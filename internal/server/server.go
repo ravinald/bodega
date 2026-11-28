@@ -600,7 +600,7 @@ func (s *Server) Handler() http.Handler {
 
 // handler builds the middleware chain around the mux.
 func (s *Server) handler() http.Handler {
-	var h http.Handler = apiCompression(s.mux)
+	h := apiCompression(s.mux)
 	h = AuditMiddleware(s.auditDB)(h)
 	tokens := &tokenCache{db: s.auditDB, logger: s.logger}
 	h = mutationAuth(s.adminNetsFunc(), tokens, s.auditDB, s.pepper, s.logger, s.selfAuthenticated)(h)
