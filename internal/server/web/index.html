@@ -168,6 +168,17 @@ body.resizing { cursor: col-resize; user-select: none; }
    that shrinks, or a long one pushes past the panel edge uncut. */
 .group-header, .entry { min-width: 0; }
 .group-header .arrow, .group-header .icon, .entry .status { flex-shrink: 0; }
+.advisories { border-collapse: collapse; margin: 4px 0 8px; font-size: 12px; text-align: left; }
+.advisories th, .advisories td { padding: 2px 12px 2px 0; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.advisories th { color: var(--fg-dim); font-weight: normal; }
+.advisories .cve-link { color: var(--fg-dim); font-size: 11px; }
+.sev { text-decoration: none; }
+.sev-critical, .sev-high { color: var(--red); font-weight: bold; }
+.sev-medium { color: var(--yellow); }
+.sev-low, .sev-none, .sev- { color: var(--fg-dim); }
+details.json-section > summary, details.notes > summary { cursor: pointer; color: var(--fg-dim); text-align: left; }
+details.json-section > summary h3 { display: inline; }
+details.notes { margin: 2px 0 6px; font-size: 12px; }
 .tree-name {
   min-width: 0;
   overflow: hidden;
@@ -731,10 +742,11 @@ function showDetail(type, entry) {
   if (entry.metadata && typeof entry.metadata === 'object') {
     fields.push(['__section__', 'Apt Metadata']);
     for (const [mk, mv] of Object.entries(entry.metadata)) {
-      if (mk !== 'Description-Full') {
+      if (mk !== 'Description-Full' && mk !== 'vetting.osv.severity' && mk !== 'vetting.osv.vulns') {
         fields.push([mk, mv]);
       }
     }
+    if (entry.metadata['vetting.osv.vulns']) fields.push(['__advisories__']);
   }
 
   for (const [k, v, cls] of fields) {
@@ -748,12 +760,16 @@ function showDetail(type, entry) {
       html += '<div class="client-config"></div>';
       continue;
     }
+    if (k === '__advisories__') {
+      html += advisoriesHtml(entry.metadata);
+      continue;
+    }
     html += fieldHtml(k, v, cls);
   }
 
-  html += '<div class="json-section"><h3>Package JSON Config ' +
+  html += '<details class="json-section"><summary><h3>Package JSON Config ' +
     '<span class="copy-link copy-json" title="Copy JSON">\u{1F517}</span>' +
-    '</h3><pre class="json-pre">Loading...</pre></div>';
+    '</h3></summary><pre class="json-pre">Loading...</pre></details>';
 
   d.innerHTML = html;
 
@@ -793,6 +809,95 @@ function showDetail(type, entry) {
     });
 }
 
+// cvss3Score is the CVSS v3.0/v3.1 base score of a vector string, per the
+// FIRST specification (https://www.first.org/cvss/v3.1/specification-document,
+// section 7), or null when the vector is not a complete v3 base vector. v3.1
+// changed only the rounding function; both are here.
+function cvss3Score(vector) {
+  var m = /^CVSS:3\.([01])\/(.*)$/.exec(vector || '');
+  if (!m) return null;
+  var v = {};
+  for (const part of m[2].split('/')) { var kv = part.split(':'); v[kv[0]] = kv[1]; }
+  var W = {
+    AV: {N: 0.85, A: 0.62, L: 0.55, P: 0.2}, AC: {L: 0.77, H: 0.44},
+    UI: {N: 0.85, R: 0.62}, CIA: {H: 0.56, L: 0.22, N: 0}
+  };
+  var changed = v.S === 'C';
+  var PR = {N: 0.85, L: changed ? 0.68 : 0.62, H: changed ? 0.5 : 0.27}[v.PR];
+  var AV = W.AV[v.AV], AC = W.AC[v.AC], UI = W.UI[v.UI];
+  var C = W.CIA[v.C], I = W.CIA[v.I], A = W.CIA[v.A];
+  if ([PR, AV, AC, UI, C, I, A].some(function(x) { return x === undefined; }) || (v.S !== 'U' && v.S !== 'C')) return null;
+  var iss = 1 - (1 - C) * (1 - I) * (1 - A);
+  var impact = changed ? 7.52 * (iss - 0.029) - 3.25 * Math.pow(iss - 0.02, 15) : 6.42 * iss;
+  var expl = 8.22 * AV * AC * PR * UI;
+  if (impact <= 0) return 0;
+  var raw = Math.min(changed ? 1.08 * (impact + expl) : impact + expl, 10);
+  if (m[1] === '0') return Math.ceil(raw * 10) / 10;
+  var n = Math.round(raw * 100000);
+  return n % 10000 === 0 ? n / 100000 : (Math.floor(n / 10000) + 1) / 10;
+}
+
+function cvssRating(score) {
+  if (score === null) return '';
+  if (score === 0) return 'None';
+  if (score < 4) return 'Low';
+  if (score < 7) return 'Medium';
+  if (score < 9) return 'High';
+  return 'Critical';
+}
+
+// advisoryLinks links an OSV id to its osv.dev record, which every ecosystem's
+// ids resolve at, and a CVE-derived id to cve.org as well. A non-CVE id
+// (GHSA-, PYSEC-, MAL-) gets osv.dev alone: the synced database keeps no
+// aliases to map it to a CVE.
+function advisoryLinks(id) {
+  var html = '<a href="https://osv.dev/vulnerability/' + encodeURIComponent(id) + '" target="_blank" rel="noopener" style="color:var(--cyan)">' + escapeHtml(id) + '</a>';
+  var cve = /(?:^|-)(CVE-\d{4}-\d+)$/.exec(id);
+  if (cve) html += ' <a href="https://www.cve.org/CVERecord?id=' + cve[1] + '" target="_blank" rel="noopener" class="cve-link" title="' + cve[1] + ' on cve.org">cve.org</a>';
+  return html;
+}
+
+// advisoryRows turns the vetting.osv.vulns list and vetting.osv.severity
+// record into one row per advisory, worst first.
+function advisoryRows(meta) {
+  var ids = String(meta['vetting.osv.vulns'] || '').split(',').map(function(x) { return x.trim(); }).filter(Boolean);
+  var sev = {};
+  try { sev = JSON.parse(meta['vetting.osv.severity'] || '{}') || {}; } catch (_) { sev = {}; }
+  var rank = {critical: 4, high: 3, medium: 2, low: 1, negligible: 0};
+  var rows = ids.map(function(id) {
+    var row = {id: id, priority: '', vector: '', version: '', score: null};
+    for (const s of sev[id] || []) {
+      if (s.type === 'Ubuntu' || s.type === 'Debian') row.priority = s.score;
+      else if (/^CVSS_V/.test(s.type) && !row.vector) { row.vector = s.score; row.version = s.type; }
+    }
+    row.score = cvss3Score(row.vector);
+    return row;
+  });
+  rows.sort(function(a, b) {
+    var sa = a.score === null ? -1 : a.score, sb = b.score === null ? -1 : b.score;
+    if (sb !== sa) return sb - sa;
+    var pa = rank[String(a.priority).toLowerCase()], pb = rank[String(b.priority).toLowerCase()];
+    return (pb === undefined ? -1 : pb) - (pa === undefined ? -1 : pa) || a.id.localeCompare(b.id);
+  });
+  return rows;
+}
+
+function advisoriesHtml(meta) {
+  var rows = advisoryRows(meta);
+  var html = '<div style="margin-top:12px;margin-bottom:4px;font-size:12px;font-weight:bold;text-align:left">OSV advisories (' + rows.length + ')</div>' +
+    '<table class="advisories"><thead><tr><th>Advisory</th><th>Priority</th><th>CVSS</th></tr></thead><tbody>';
+  for (const r of rows) {
+    var cvss = '';
+    if (r.vector) {
+      var calc = /^CVSS:4\./.test(r.vector) ? '4.0' : /^CVSS:3\.0/.test(r.vector) ? '3.0' : '3.1';
+      var label = r.score === null ? 'vector' : r.score.toFixed(1) + ' ' + cvssRating(r.score);
+      cvss = '<a href="https://www.first.org/cvss/calculator/' + calc + '#' + escapeHtml(r.vector) + '" target="_blank" rel="noopener" title="' + escapeHtml(r.vector) + '" class="sev sev-' + cvssRating(r.score).toLowerCase() + '">' + escapeHtml(label) + '</a>';
+    }
+    html += '<tr><td>' + advisoryLinks(r.id) + '</td><td>' + escapeHtml(r.priority) + '</td><td>' + cvss + '</td></tr>';
+  }
+  return html + '</tbody></table>';
+}
+
 function escapeHtml(s) {
   if (s == null) return '';
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
@@ -819,6 +924,11 @@ function fieldHtml(k, v, cls) {
 function entryScopes(entry) {
   var out = [];
   if (entry.suites) out = out.concat(entry.suites);
+  // A host capture names no suite; the server sends the mirrored pockets of
+  // the release it was captured on, and all of them belong to this entry.
+  if (!(entry.suites && entry.suites.length) && entry.capture_suite) {
+    for (const pocket of ['', '-updates', '-security', '-backports', '-proposed']) out.push(entry.capture_suite + pocket);
+  }
   if (entry.version) out.push(entry.version);
   if (entry.ref) out.push(entry.ref);
   if (entry.filename) out.push(entry.filename);
@@ -862,13 +972,18 @@ function clientConfigHtml(type, entry, files) {
     html += fieldHtml(f.label, f.content.replace(/\n$/, ''), 'url');
     var where = pathSummary(f.paths);
     if (where) html += fieldHtml('Path', where);
-    for (const note of f.notes || []) html += fieldHtml('Note', note);
+    var notes = f.notes || [];
+    if (notes.length) {
+      html += '<details class="notes"><summary>' + notes.length + (notes.length === 1 ? ' note' : ' notes') + '</summary>';
+      for (const note of notes) html += fieldHtml('Note', note);
+      html += '</details>';
+    }
   }
   return html;
 }
 
 async function showDashboard() {
-  detailGen++;
+  const gen = ++detailGen;
   selectedKey = null;
   render();
   var d = document.getElementById('detail');
@@ -877,6 +992,7 @@ async function showDashboard() {
   try {
     var resp = await fetch('/api/v1/metrics');
     var m = resp.ok ? await resp.json() : null;
+    if (gen !== detailGen) return;
     if (!m) { d.innerHTML = '<div class="detail-empty">Could not load metrics.</div>'; return; }
 
     var g = m.global;
@@ -912,10 +1028,11 @@ async function showDashboard() {
     html += '</div>';
 
     html += await queueSection();
+    if (gen !== detailGen) return;
 
     d.innerHTML = html;
   } catch(e) {
-    d.innerHTML = '<div class="detail-empty">Error loading metrics.</div>';
+    if (gen === detailGen) d.innerHTML = '<div class="detail-empty">Error loading metrics.</div>';
   }
 }
 
@@ -942,6 +1059,7 @@ async function queueSection() {
 }
 
 async function showTypeMetrics(type) {
+  const gen = ++detailGen;
   var d = document.getElementById('detail');
   var entries = entriesForType(type);
   var html = '<div class="detail-title"><span class="type-badge">' + escapeHtml(type) + '</span> Repository</div>';
@@ -977,6 +1095,7 @@ async function showTypeMetrics(type) {
   html += dashCard(hidden, 'Hidden');
   html += '</div>';
 
+  if (gen !== detailGen) return;
   d.innerHTML = html;
 }
 
@@ -1118,11 +1237,16 @@ document.getElementById('filter').addEventListener('input', render);
 // dashboard. The dashboard fetches its own metrics, so redrawing it alone left
 // the tree and its header on the numbers from page load.
 async function refresh() {
-  if (await load()) showDashboard();
+  var gen = detailGen;
+  if (await load() && gen === detailGen) showDashboard();
 }
 
 async function init() {
+  var gen = detailGen;
   if (!await load()) return;
+  // A selection made while the first load was in flight wins over the
+  // default view: drawing the dashboard now would replace what was opened.
+  if (gen !== detailGen) return;
   // Show dashboard by default, or navigate to hash permalink.
   if (!location.hash) {
     showDashboard();

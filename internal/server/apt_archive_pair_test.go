@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -681,6 +682,54 @@ func TestAptReleasePocketKeepsItsBuildBesideUpdates(t *testing.T) {
 			if _, got := mirrorGet(t, s, "/apt/dists/"+suite+"/"+rest); string(got) != want {
 				t.Errorf("with no hide left, %s/%s is not the archive's bytes", suite, rest)
 			}
+		}
+	}
+}
+
+// A version captured from a host's dpkg database names no suite. Its client
+// lines are the mirrored pockets of the release it was captured on, never the
+// default suite: that one lists only entries bodega builds, so pointing a
+// host at it for a captured version names a stanza that never carries it.
+func TestCapturedAptVersionPointsAtItsReleasePockets(t *testing.T) {
+	s := mirrorServer(t)
+	s.cfg.AptUpstreams = map[string][]config.AptUpstream{
+		"noble":         {{URL: "https://archive.example.invalid/ubuntu"}},
+		"noble-updates": {{URL: "https://archive.example.invalid/ubuntu"}},
+		"noble-auth-51": {{URL: "https://repo.example.invalid/powerdns"}},
+		"jammy":         {{URL: "https://archive.example.invalid/ubuntu"}},
+		vendorNoble:     {{URL: "https://vendor.example.invalid/apt"}},
+	}
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/packages/apt/openssl", nil)
+	keys := func(pm *manifest.PackageManifest) []string {
+		var out []string
+		for _, b := range s.aptSourcesForPackage(r, pm) {
+			out = append(out, s.aptSourceKey(b))
+		}
+		slices.Sort(out)
+		return out
+	}
+
+	captured := &manifest.PackageManifest{Type: manifest.TypeApt, Name: "openssl",
+		Versions: []manifest.VersionEntry{{Version: "3.0.13-0ubuntu3.12", CaptureSuite: "noble"}}}
+	if got, want := keys(captured), []string{"noble", "noble-updates"}; !slices.Equal(got, want) {
+		t.Errorf("captured noble version: sources %v, want %v", got, want)
+	}
+
+	built := &manifest.PackageManifest{Type: manifest.TypeApt, Name: "house-tool",
+		Versions: []manifest.VersionEntry{{Version: "1.0"}}}
+	if got := keys(built); slices.Contains(got, "noble") || slices.Contains(got, "noble-updates") {
+		t.Errorf("an entry bodega builds was pointed at the mirrored pockets: %v", got)
+	}
+}
+
+func TestAptPocketRelease(t *testing.T) {
+	for suite, want := range map[string]string{
+		"noble": "noble", "noble-updates": "noble", "noble-security": "noble",
+		"noble-backports": "noble", "noble-proposed": "noble",
+		"noble-auth-51": "", "tailscale/noble": "", "": "",
+	} {
+		if got := aptPocketRelease(suite); got != want {
+			t.Errorf("aptPocketRelease(%q) = %q, want %q", suite, got, want)
 		}
 	}
 }

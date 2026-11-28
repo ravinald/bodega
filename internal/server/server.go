@@ -1389,8 +1389,13 @@ func (s *Server) clientFiles(r *http.Request, t string, pm *manifest.PackageMani
 func (s *Server) aptSourcesForPackage(r *http.Request, pm *manifest.PackageManifest) []aptsources.Sources {
 	blocks := s.aptStatusFor(r).Sources
 	want := map[string]bool{}
+	captured := map[string]bool{}
 	for _, ve := range pm.Versions {
 		if ve.Hidden {
+			continue
+		}
+		if len(ve.Suites) == 0 && ve.CaptureSuite != "" {
+			captured[ve.CaptureSuite] = true
 			continue
 		}
 		for _, suite := range ve.EffectiveSuites(s.cfg.AptCodename) {
@@ -1399,7 +1404,8 @@ func (s *Server) aptSourcesForPackage(r *http.Request, pm *manifest.PackageManif
 	}
 	var out []aptsources.Sources
 	for _, b := range blocks {
-		if want[s.aptSourceKey(b)] {
+		key := s.aptSourceKey(b)
+		if want[key] || (b.Mirrored && b.Archive == "" && captured[aptPocketRelease(key)]) {
 			out = append(out, b)
 		}
 	}
@@ -1407,6 +1413,27 @@ func (s *Server) aptSourcesForPackage(r *http.Request, pm *manifest.PackageManif
 		out = blocks[:1]
 	}
 	return out
+}
+
+// aptPocketRelease names the release a mirrored distribution suite belongs to:
+// noble for noble, noble-updates, noble-security, noble-backports and
+// noble-proposed, and "" for anything else.
+//
+// A version captured from a host's dpkg database names no suite. It reached
+// that host through the distribution's mirrored pockets, so its client lines
+// are those pockets, not the default suite, which is where entries bodega
+// builds are published and which never lists a captured version. A vendor
+// suite in the default archive (noble-auth-51) is not a pocket of noble.
+func aptPocketRelease(suite string) string {
+	for _, pocket := range []string{"-updates", "-security", "-backports", "-proposed"} {
+		if rel, ok := strings.CutSuffix(suite, pocket); ok {
+			return rel
+		}
+	}
+	if strings.Contains(suite, "-") || strings.Contains(suite, "/") {
+		return ""
+	}
+	return suite
 }
 
 // handleAPIPackageVersion returns a PackageManifest scoped to a single

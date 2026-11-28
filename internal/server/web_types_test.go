@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -770,5 +771,124 @@ func TestWebTreeTopStaysInPlace(t *testing.T) {
 	}
 	if !strings.Contains(src, `id="wordmark" onclick="refresh(); return false;"`) {
 		t.Error("the wordmark does not call refresh(), so clicking it leaves the tree counts from page load")
+	}
+}
+
+// advisoryProbe evaluates the page's advisory helpers on fixed input.
+const advisoryProbe = `
+const vectors = JSON.parse(process.env.HARNESS_VECTORS);
+const scores = vectors.map(v => cvss3Score(v));
+const meta = {
+  'vetting.osv.vulns': 'UBUNTU-CVE-2026-1,GHSA-aaaa-bbbb-cccc,UBUNTU-CVE-2026-3',
+  'vetting.osv.severity': JSON.stringify({
+    'UBUNTU-CVE-2026-1': [{type: 'CVSS_V3', score: 'CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:H'}, {type: 'Ubuntu', score: 'medium'}],
+    'UBUNTU-CVE-2026-3': [{type: 'CVSS_V3', score: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H'}, {type: 'Ubuntu', score: 'high'}],
+    'GHSA-aaaa-bbbb-cccc': [{type: 'CVSS_V4', score: 'CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N'}],
+  }),
+};
+const rows = advisoryRows(meta).map(r => r.id);
+const html = advisoriesHtml(meta);
+const scopes = entryScopes({version: '3.0.13-0ubuntu3.12', capture_suite: 'noble'});
+console.log(JSON.stringify({scores, rows, html, scopes}));
+`
+
+// Vectors with the base scores FIRST's specification and NVD publish for
+// them, so the port is checked against the spec's own arithmetic.
+func TestWebAdvisoryTableScoresSortsAndLinks(t *testing.T) {
+	vectors := []string{
+		"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", // 9.8
+		"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H", // 7.5
+		"CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N", // 6.1
+		"CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:H", // 7.7
+		"CVSS:3.0/AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:H", // 9.9
+		"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N", // 0
+		"CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N",
+	}
+	want := []any{9.8, 7.5, 6.1, 7.7, 9.9, 0.0, nil}
+	vj, _ := json.Marshal(vectors)
+	out := runScript(t, advisoryProbe, "HARNESS_VECTORS="+string(vj))
+	var got struct {
+		Scores []any
+		Rows   []string
+		HTML   string
+		Scopes []string
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode %q: %v", out, err)
+	}
+	for i, w := range want {
+		if fmt.Sprint(got.Scores[i]) != fmt.Sprint(w) {
+			t.Errorf("cvss3Score(%s) = %v, want %v", vectors[i], got.Scores[i], w)
+		}
+	}
+	if !equalStrings(got.Rows, []string{"UBUNTU-CVE-2026-3", "UBUNTU-CVE-2026-1", "GHSA-aaaa-bbbb-cccc"}) {
+		t.Errorf("advisory order = %v, want the 9.8 first, then the 7.7, then the unscored v4", got.Rows)
+	}
+	for _, link := range []string{
+		`https://osv.dev/vulnerability/UBUNTU-CVE-2026-3`,
+		`https://www.cve.org/CVERecord?id=CVE-2026-3`,
+		`https://osv.dev/vulnerability/GHSA-aaaa-bbbb-cccc`,
+		`https://www.first.org/cvss/calculator/3.1#CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H`,
+		`https://www.first.org/cvss/calculator/4.0#CVSS:4.0/`,
+		`9.8 Critical`, `7.7 High`,
+	} {
+		if !strings.Contains(got.HTML, link) {
+			t.Errorf("advisory table lacks %q", link)
+		}
+	}
+	if strings.Contains(got.HTML, "cve.org/CVERecord?id=GHSA") {
+		t.Error("a GHSA id was linked to cve.org")
+	}
+	for _, s := range []string{"noble", "noble-updates", "noble-security"} {
+		if !slices.Contains(got.Scopes, s) {
+			t.Errorf("a noble capture's scopes %v lack %q", got.Scopes, s)
+		}
+	}
+}
+
+// raceProbe opens a package while the first load is still in flight, then
+// lets the load finish: the package must still be on screen.
+const raceProbe = `
+(async () => {
+  let release;
+  const held = new Promise(r => { release = r; });
+  const canned = JSON.parse(process.env.HARNESS_CANNED);
+  globalThis.fetch = async url => {
+    if (url === '/api/v1/status') await held;
+    for (const path of Object.keys(canned)) {
+      if (url.startsWith(path)) return { ok: true, json: async () => canned[path] };
+    }
+    return { ok: false, json: async () => null };
+  };
+  const done = init();
+  await new Promise(setImmediate);
+  showDetail('git', {name: 'github/acme/tool', type: 'git'});
+  // The stub's location is a plain object, so the hash showDetail wrote would
+  // send an unguarded init down the permalink path to this same package.
+  location.hash = '';
+  const opened = document.getElementById('detail')._html;
+  release();
+  await done;
+  for (let i = 0; i < 5; i++) await new Promise(setImmediate);
+  console.log(JSON.stringify({same: document.getElementById('detail')._html === opened, title: opened.slice(0, 80)}));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+func TestWebFirstLoadKeepsAViewOpenedMeanwhile(t *testing.T) {
+	canned, _ := json.Marshal(map[string]any{
+		"/api/v1/metrics":  map[string]any{"global": map[string]int{}, "by_type": map[string]any{}},
+		"/api/v1/status":   map[string]any{"entry_count": map[string]int{"git": 1}},
+		"/api/v1/packages": map[string]any{"git": []map[string]any{{"name": "github/acme/tool", "type": "git"}}},
+	})
+	out := runScript(t, raceProbe, "HARNESS_HASH=", "HARNESS_CANNED="+string(canned))
+	var got struct {
+		Same  bool
+		Title string
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode %q: %v", out, err)
+	}
+	if !got.Same {
+		t.Errorf("the first load replaced the package view opened while it ran (%q)", got.Title)
 	}
 }

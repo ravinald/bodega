@@ -9654,6 +9654,10 @@ The wordmark, the filter box and the expand and collapse buttons stay at the top
 
 The separator between the tree and the detail pane moves. Drag it, or focus it with Tab and use the arrow keys (Shift for larger steps, Home and End for the limits); a double-click returns it to 300 pixels. The tree keeps between 200 pixels and 70% of the window, and the browser remembers the width across reloads. A name wider than the tree is cut with an ellipsis inside its row, and hovering it shows the whole name.
 
+A version the OSV gate flagged lists its advisories in a table, worst first: the advisory id linked to its osv.dev record, with a cve.org link beside any id built on a CVE number; the distribution's priority; and the CVSS v3 base score with its rating, computed from the vector by the specification's formula and linked to FIRST's calculator for that vector. A CVSS v4 vector is linked without a score. The JSON panel and each Sources block's notes start collapsed.
+
+An apt version captured from a host's package database names no suite of its own. Its Sources blocks are the mirrored pockets of the release it was captured on (`noble`, `noble-updates`, `noble-security`), the lines that host fetches it through, rather than the suite bodega generates, which lists only what bodega builds.
+
 The dashboard is read-only. Mutations are made via CLI, TUI, or REST API.
 
 ---
