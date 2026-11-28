@@ -891,18 +891,32 @@ async function fleetSection() {
   } catch (e) { f = null; }
   if (!f || !f.flagged_versions) return '';
   var html = '<div class="dash-section"><h3>Vulnerabilities</h3><div class="dash-tiles-inline">' +
-    '<a href="#" onclick="setFilter(\'is:flagged\'); return false;">' + f.flagged_versions + ' flagged versions</a> on ' +
+    filterLink(f.flagged_versions + ' flagged versions', 'is:flagged') + ' on ' +
     f.hosts + ' hosts, ' + f.total + ' distinct advisories. The worst ' + f.advisories.length + ':</div>' +
     '<table class="advisories"><thead><tr><th>Advisory</th><th>Priority</th><th>CVSS</th><th>Hosts</th><th>Versions</th><th>Packages</th></tr></thead><tbody>';
   for (const a of f.advisories) {
     var score = cvss3Score(a.cvss);
     html += '<tr><td>' + advisoryLinks(a.id) + '</td><td>' + escapeHtml(a.priority || '') + '</td><td>' +
       (score === null ? '' : '<span class="sev sev-' + cvssRating(score).toLowerCase() + '">' + score.toFixed(1) + '</span>') +
-      '</td><td>' + a.hosts + '</td><td><a href="#" onclick="setFilter(\'adv:' + escapeHtml(a.id) + '\'); return false;">' + a.versions +
-      '</a></td><td>' + escapeHtml((a.packages || []).join(', ')) + '</td></tr>';
+      '</td><td>' + a.hosts + '</td><td>' + filterLink(String(a.versions), 'adv:' + a.id) +
+      '</td><td>' + escapeHtml((a.packages || []).join(', ')) + '</td></tr>';
   }
   return html + '</tbody></table></div>';
 }
+
+// filterLink sets the tree filter when clicked. The filter travels in an
+// escaped data- attribute read by one delegated handler, so an advisory id
+// from the OSV data is never spliced into script.
+function filterLink(text, filter) {
+  return '<a href="#" class="open" data-filter="' + escapeHtml(filter) + '">' + escapeHtml(text) + '</a>';
+}
+
+document.getElementById('detail').addEventListener('click', function(ev) {
+  var a = ev.target.closest && ev.target.closest('a.open');
+  if (!a || !a.dataset.filter) return;
+  ev.preventDefault();
+  setFilter(a.dataset.filter);
+});
 
 function setFilter(text) {
   var f = document.getElementById('filter');
