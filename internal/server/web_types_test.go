@@ -707,3 +707,68 @@ func TestWebLoadFailureLeavesNoLoadingPane(t *testing.T) {
 		t.Errorf("detail %q does not name the endpoint that failed", got.Detail)
 	}
 }
+
+// refreshProbe loads the page, swaps the canned envelopes for larger ones, and
+// clicks the wordmark: the header must report the new totals, not the ones
+// from page load.
+const refreshProbe = `
+(async () => {
+  await init();
+  const before = document.getElementById('status-text').textContent;
+  const next = JSON.parse(process.env.HARNESS_NEXT);
+  globalThis.fetch = async url => {
+    for (const path of Object.keys(next)) {
+      if (url === path) return { ok: true, json: async () => next[path] };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  await refresh();
+  console.log(JSON.stringify({before, after: document.getElementById('status-text').textContent}));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+func TestWebWordmarkReloadsTheTreeCounts(t *testing.T) {
+	envelope := func(n int) map[string]any {
+		pkgs := make([]map[string]any, n)
+		for i := range pkgs {
+			pkgs[i] = map[string]any{"name": fmt.Sprintf("p%d", i), "type": "apt", "versions": []map[string]any{{"version": "1"}}}
+		}
+		return map[string]any{
+			"/api/v1/packages": map[string]any{"apt": pkgs},
+			"/api/v1/status":   map[string]any{"entry_count": map[string]int{"apt": n}},
+		}
+	}
+	first, _ := json.Marshal(envelope(1))
+	next, _ := json.Marshal(envelope(3))
+	out := runScript(t, refreshProbe, "HARNESS_HASH=", "HARNESS_CANNED="+string(first), "HARNESS_NEXT="+string(next))
+	var got struct{ Before, After string }
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode %q: %v", out, err)
+	}
+	if got.Before != "1 package, 1 version" || got.After != "3 packages, 3 versions" {
+		t.Errorf("header before/after refresh = %q / %q, want %q / %q", got.Before, got.After, "1 package, 1 version", "3 packages, 3 versions")
+	}
+}
+
+func TestWebTreeTopStaysInPlace(t *testing.T) {
+	src := webIndex(t)
+	m := regexp.MustCompile(`(?s)\.tree-top\s*\{(.*?)\}`).FindStringSubmatch(src)
+	if m == nil {
+		t.Fatal("web/index.html: no .tree-top rule")
+	}
+	for _, want := range []string{"position: sticky", "top: 0", "background: var(--bg)"} {
+		if !strings.Contains(m[1], want) {
+			t.Errorf(".tree-top does not declare %q, so the wordmark, filter and expand buttons scroll away with the tree", want)
+		}
+	}
+	top := strings.Index(src, `<div class="tree-top">`)
+	tree := strings.Index(src, `<div id="tree">`)
+	for _, id := range []string{`id="wordmark"`, `id="filter"`, `onclick="expandAll()"`} {
+		if i := strings.Index(src, id); i < top || i > tree {
+			t.Errorf("%s is not inside .tree-top", id)
+		}
+	}
+	if !strings.Contains(src, `id="wordmark" onclick="refresh(); return false;"`) {
+		t.Error("the wordmark does not call refresh(), so clicking it leaves the tree counts from page load")
+	}
+}

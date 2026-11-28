@@ -9650,6 +9650,8 @@ The first load waits at most 60 seconds. After two, the pane names the request i
 
 A permalink naming a type the server does not serve is refused by name: `#<type>/<name>/<version>` is checked against those same keys, and a stale bookmark gets a message naming the type it asked for and the types this instance answers for.
 
+The wordmark, the filter box and the expand and collapse buttons stay at the top of the tree while it scrolls. Clicking the wordmark re-reads the package list and both header counts, then shows the dashboard; the page otherwise loads them once.
+
 The separator between the tree and the detail pane moves. Drag it, or focus it with Tab and use the arrow keys (Shift for larger steps, Home and End for the limits); a double-click returns it to 300 pixels. The tree keeps between 200 pixels and 70% of the window, and the browser remembers the width across reloads. A name wider than the tree is cut with an ellipsis inside its row, and hovering it shows the whole name.
 
 The dashboard is read-only. Mutations are made via CLI, TUI, or REST API.

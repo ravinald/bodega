@@ -66,8 +66,19 @@ body {
   max-width: 70vw;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 12px 0;
+  padding: 0 0 12px;
   flex-shrink: 0;
+}
+/* The wordmark, filter and expand buttons stay put while the tree scrolls
+   under them. */
+.tree-top {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg);
+  padding-top: 12px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
 }
 /* The separator is a sibling of the panels, not a border, so it can take the
    pointer and keyboard focus. */
@@ -366,11 +377,13 @@ body.resizing { cursor: col-resize; user-select: none; }
 </div>
 
 <div class="tree-panel">
-  <div class="header"><a href="#" id="wordmark" onclick="showDashboard(); return false;" style="color:inherit;text-decoration:none">bodega</a> <span id="status-text"></span></div>
+  <div class="tree-top">
+  <div class="header"><a href="#" id="wordmark" onclick="refresh(); return false;" title="Reload packages and show the dashboard" style="color:inherit;text-decoration:none">bodega</a> <span id="status-text"></span></div>
   <div class="filter-bar"><input type="text" id="filter" placeholder="/ filter..."></div>
   <div class="tree-actions">
     <button class="tree-action-btn" onclick="expandAll()" title="Expand all">&#9660; all</button>
     <button class="tree-action-btn" onclick="collapseAll()" title="Collapse all">&#9654; all</button>
+  </div>
   </div>
   <div id="tree"></div>
 </div>
@@ -1100,6 +1113,13 @@ document.getElementById('filter').addEventListener('input', render);
   });
   window.addEventListener('resize', () => apply(panel.getBoundingClientRect().width, false));
 })();
+
+// refresh re-reads the package list and the header counts before showing the
+// dashboard. The dashboard fetches its own metrics, so redrawing it alone left
+// the tree and its header on the numbers from page load.
+async function refresh() {
+  if (await load()) showDashboard();
+}
 
 async function init() {
   if (!await load()) return;
