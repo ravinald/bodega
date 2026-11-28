@@ -113,6 +113,7 @@ body.resizing { cursor: col-resize; user-select: none; }
   letter-spacing: 0.5px;
 }
 .header span { color: var(--fg-dim); font-weight: normal; font-size: 12px; }
+#status-text { display: block; font-size: 11px; letter-spacing: 0; }
 
 /* Filter */
 .filter-bar {
@@ -780,6 +781,8 @@ function showDetail(type, entry) {
     html += fieldHtml(k, v, cls);
   }
 
+  if (!entryVersion(type, entry)) html += versionTableHtml(type, entry.name);
+
   html += '<details class="json-section"><summary><h3>Package JSON Config ' +
     '<span class="copy-link copy-json" title="Copy JSON">\u{1F517}</span>' +
     '</h3></summary><pre class="json-pre">Loading...</pre></details>';
@@ -847,9 +850,10 @@ function hostsHtml(origin) {
   var hosts = String(origin || '').split(',').map(function(h) { return h.trim(); }).filter(Boolean).sort();
   if (!hosts.length) return '';
   var label = hosts.length + (hosts.length === 1 ? ' host' : ' hosts');
-  if (hosts.length <= 3) return fieldHtml('Hosts', hosts.join(', '));
+  var links = hosts.map(hostLink).join(', ');
+  if (hosts.length <= 3) return '<div class="field"><span class="key">Hosts:</span><span class="val">' + links + '</span></div>';
   return '<div class="field"><span class="key">Hosts:</span><span class="val"><details class="hosts"><summary>' + label +
-    '</summary>' + hosts.map(escapeHtml).join(', ') + '</details></span></div>';
+    '</summary>' + links + '</details></span></div>';
 }
 
 // filterTerms splits the filter box into terms that must all match. A term
@@ -904,19 +908,118 @@ async function fleetSection() {
   return html + '</tbody></table></div>';
 }
 
-// filterLink sets the tree filter when clicked. The filter travels in an
-// escaped data- attribute read by one delegated handler, so an advisory id
-// from the OSV data is never spliced into script.
-function filterLink(text, filter) {
-  return '<a href="#" class="open" data-filter="' + escapeHtml(filter) + '">' + escapeHtml(text) + '</a>';
+function filterLink(text, filter) { return openLink(text, {filter: filter}); }
+
+// openLink renders text that opens a host page or a catalog entry when
+// clicked. The target travels in data- attributes, escaped like any other
+// attribute, and one delegated handler on the detail pane reads them, so no
+// package name or version is ever spliced into script.
+function openLink(text, attrs) {
+  var a = '';
+  for (const k of Object.keys(attrs)) a += ' data-' + k + '="' + escapeHtml(attrs[k]) + '"';
+  return '<a href="#" class="open"' + a + '>' + escapeHtml(text) + '</a>';
+}
+
+function hostLink(h) { return openLink(h, {host: h}); }
+
+function openEntry(type, name, version) {
+  expandedGroups.add(type);
+  expandedPkgs.add(type + '/' + name);
+  var e = version ? entriesForType(type).find(function(x) { return x.name === name && entryVersion(type, x) === version; }) : null;
+  selectedKey = type + '/' + name + (e ? '/' + version : '');
+  render();
+  showDetail(type, e || {name: name, type: type});
 }
 
 document.getElementById('detail').addEventListener('click', function(ev) {
   var a = ev.target.closest && ev.target.closest('a.open');
-  if (!a || !a.dataset.filter) return;
+  if (!a) return;
   ev.preventDefault();
-  setFilter(a.dataset.filter);
+  if (a.dataset.filter) setFilter(a.dataset.filter);
+  else if (a.dataset.host) showHost(a.dataset.host);
+  else if (a.dataset.type) openEntry(a.dataset.type, a.dataset.name, a.dataset.version || '');
 });
+
+// hostIndex groups the catalog by the hosts each version's capture named.
+function hostIndex() {
+  var hosts = {};
+  for (const type of Object.keys(allData || {})) {
+    for (const e of entriesForType(type)) {
+      for (const h of entryHosts(e)) (hosts[h] = hosts[h] || []).push({type: type, e: e});
+    }
+  }
+  return hosts;
+}
+
+function hostsSection() {
+  var idx = hostIndex(), names = Object.keys(idx);
+  if (!names.length) return '';
+  var rows = names.map(function(h) {
+    return {h: h, n: idx[h].length, flagged: idx[h].filter(function(x) { return advisoryCount(x.e) > 0; }).length};
+  }).sort(function(a, b) { return b.flagged - a.flagged || b.n - a.n || a.h.localeCompare(b.h); });
+  var html = '<div class="dash-section"><h3>Hosts (' + rows.length + ')</h3><table class="advisories"><thead><tr><th>Host</th><th>Versions</th><th>Flagged</th></tr></thead><tbody>';
+  for (const r of rows.slice(0, 50)) {
+    html += '<tr><td>' + hostLink(r.h) + '</td><td>' + r.n + '</td><td>' + r.flagged + '</td></tr>';
+  }
+  if (rows.length > 50) html += '<tr><td colspan="3">' + (rows.length - 50) + ' more; filter with host:{name}</td></tr>';
+  return html + '</tbody></table></div>';
+}
+
+// showHost lists what one host's capture reported, flagged versions first.
+function showHost(h) {
+  detailGen++;
+  selectedKey = null;
+  render();
+  var items = (hostIndex()[h] || []).slice().sort(function(a, b) {
+    return advisoryCount(b.e) - advisoryCount(a.e) || a.e.name.localeCompare(b.e.name);
+  });
+  var flagged = items.filter(function(x) { return advisoryCount(x.e) > 0; }).length;
+  var html = '<div class="detail-title"><span class="type-badge">host</span> ' + escapeHtml(h) + '</div>' +
+    '<div class="dash-tiles-inline">' + items.length + ' versions captured, ' + flagged + ' flagged. ' +
+    openLink('Filter the tree', {filter: 'host:' + h}) + '</div>' +
+    '<table class="advisories"><thead><tr><th>Package</th><th>Version</th><th>Release</th><th>Advisories</th></tr></thead><tbody>';
+  for (const x of items) {
+    var v = entryVersion(x.type, x.e);
+    html += '<tr><td>' + openLink(x.e.name, {type: x.type, name: x.e.name}) + '</td><td>' +
+      openLink(v, {type: x.type, name: x.e.name, version: v}) + '</td><td>' + escapeHtml(x.e.capture_suite || '') +
+      '</td><td>' + (advisoryCount(x.e) || '') + '</td></tr>';
+  }
+  document.getElementById('detail').innerHTML = html + '</tbody></table>';
+}
+
+// versionTableHtml is a package's versions in one table, for a package whose
+// versions the tree would otherwise list one row at a time.
+function versionTableHtml(type, name) {
+  var vs = entriesForType(type).filter(function(e) { return e.name === name && entryVersion(type, e); });
+  if (!vs.length) return '';
+  var html = '<div style="margin-top:12px;margin-bottom:4px;font-size:12px;font-weight:bold;text-align:left">Versions (' + vs.length + ')</div>' +
+    '<table class="advisories"><thead><tr><th>Version</th><th>Release</th><th>Hosts</th><th>Advisories</th><th>State</th></tr></thead><tbody>';
+  for (const e of vs) {
+    var v = entryVersion(type, e), state = [e.frozen ? 'frozen' : '', e.hidden ? 'hidden' : ''].filter(Boolean).join(', ');
+    html += '<tr><td>' + openLink(v, {type: type, name: name, version: v}) + '</td><td>' + escapeHtml(e.capture_suite || (e.suites || []).join(', ')) +
+      '</td><td>' + entryHosts(e).length + '</td><td>' + (advisoryCount(e) || '') + '</td><td>' + escapeHtml(state) + '</td></tr>';
+  }
+  return html + '</tbody></table>';
+}
+
+// mostFlaggedHtml lists a type's packages with the most flagged versions.
+function mostFlaggedHtml(type, entries) {
+  var by = {};
+  for (const e of entries) {
+    var n = advisoryCount(e);
+    if (!n) continue;
+    var p = by[e.name] || (by[e.name] = {name: e.name, versions: 0, advisories: 0});
+    p.versions++;
+    p.advisories = Math.max(p.advisories, n);
+  }
+  var list = Object.values(by).sort(function(a, b) { return b.advisories - a.advisories || a.name.localeCompare(b.name); });
+  if (!list.length) return '';
+  var html = '<div class="dash-section"><h3>Most flagged packages</h3><table class="advisories"><thead><tr><th>Package</th><th>Flagged versions</th><th>Most advisories on one version</th></tr></thead><tbody>';
+  for (const p of list.slice(0, 15)) {
+    html += '<tr><td>' + openLink(p.name, {type: type, name: p.name}) + '</td><td>' + p.versions + '</td><td>' + p.advisories + '</td></tr>';
+  }
+  return html + '</tbody></table></div>';
+}
 
 function setFilter(text) {
   var f = document.getElementById('filter');
@@ -1143,6 +1246,7 @@ async function showDashboard() {
     html += '</div>';
 
     html += await fleetSection();
+    html += hostsSection();
     html += await queueSection();
     if (gen !== detailGen) return;
 
@@ -1210,6 +1314,7 @@ async function showTypeMetrics(type) {
   html += dashCard(frozen, 'Frozen');
   html += dashCard(hidden, 'Hidden');
   html += '</div>';
+  html += mostFlaggedHtml(type, entries);
 
   if (gen !== detailGen) return;
   d.innerHTML = html;

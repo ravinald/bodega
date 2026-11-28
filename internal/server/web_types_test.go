@@ -961,10 +961,10 @@ func TestWebFleetFiltersAndBadges(t *testing.T) {
 	if !strings.Contains(got.Badge, ">2<") || !strings.Contains(got.Badge, "2 OSV advisories") {
 		t.Errorf("badge = %q", got.Badge)
 	}
-	if strings.Contains(got.Few, "<details") || !strings.Contains(got.Few, "db01, web") {
-		t.Errorf("two hosts should be listed inline: %q", got.Few)
+	if strings.Contains(got.Few, "<details") || !strings.Contains(got.Few, `data-host="db01">db01</a>, <a href="#" class="open" data-host="web">web</a>`) {
+		t.Errorf("two hosts should be listed inline as links: %q", got.Few)
 	}
-	if !strings.Contains(got.Many, "<summary>5 hosts</summary>") || !strings.Contains(got.Many, "h1, h2, h3, h4, h5") {
+	if !strings.Contains(got.Many, "<summary>5 hosts</summary>") || !regexp.MustCompile(`h1</a>, .*h2</a>, .*h3</a>, .*h4</a>, .*h5</a>`).MatchString(got.Many) {
 		t.Errorf("five hosts should collapse behind a count, sorted: %q", got.Many)
 	}
 }
@@ -985,5 +985,56 @@ func TestPackagesSummaryDropsOnlyTheSeverityRecord(t *testing.T) {
 	}
 	if _, ok := pm.Versions[0].Metadata[policy.OSVMetaSeverity]; !ok {
 		t.Error("summarizing the public copy changed the stored manifest")
+	}
+}
+
+// hostProbe opens a host page and a package with several versions, and checks
+// that a hostile host name reaches the page only as escaped data.
+const hostProbe = `
+(async () => {
+  await init();
+  showHost('web');
+  const host = document.getElementById('detail')._html;
+  const table = versionTableHtml('apt', 'openssl');
+  const flagged = mostFlaggedHtml('apt', entriesForType('apt'));
+  const evil = hostsSection();
+  console.log(JSON.stringify({host, table, flagged, evil, link: openLink("x'\"<b>", {host: "a'\"<b>"})}));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+func TestWebHostPageVersionTableAndEscaping(t *testing.T) {
+	v := func(version, origin, vulns string) map[string]any {
+		md := map[string]string{"_origin": origin}
+		if vulns != "" {
+			md["vetting.osv.vulns"] = vulns
+		}
+		return map[string]any{"version": version, "capture_suite": "noble", "metadata": md}
+	}
+	canned, _ := json.Marshal(map[string]any{
+		"/api/v1/status": map[string]any{"entry_count": map[string]int{"apt": 2}},
+		"/api/v1/packages": map[string]any{"apt": []map[string]any{
+			{"name": "openssl", "type": "apt", "versions": []any{v("1.29", "ns0", "A,B"), v("1.30", "mail,web", "A"), v("3.12", "db01", "")}},
+			{"name": "curl", "type": "apt", "versions": []any{v("8.5", "web", "")}},
+		}},
+	})
+	out := runScript(t, hostProbe, "HARNESS_HASH=", "HARNESS_CANNED="+string(canned))
+	var got struct{ Host, Table, Flagged, Evil, Link string }
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode %q: %v", out, err)
+	}
+	if !strings.Contains(got.Host, "2 versions captured, 1 flagged") || strings.Index(got.Host, ">openssl<") > strings.Index(got.Host, ">curl<") {
+		t.Errorf("host page should count 2 versions, 1 flagged, flagged first: %q", got.Host)
+	}
+	if strings.Count(got.Table, `data-version=`) != 3 || !strings.Contains(got.Table, "Versions (3)") {
+		t.Errorf("openssl version table should list its 3 versions: %q", got.Table)
+	}
+	if !strings.Contains(got.Flagged, ">openssl<") || strings.Contains(got.Flagged, ">curl<") {
+		t.Errorf("most-flagged list should hold openssl only: %q", got.Flagged)
+	}
+	if strings.Contains(got.Link, `"<b>`) || strings.Contains(got.Link, `'"<b>`) || !strings.Contains(got.Link, `data-host="a&#39;&quot;&lt;b&gt;"`) {
+		t.Errorf("a hostile name was not escaped into the data attribute: %q", got.Link)
+	}
+	if strings.Contains(got.Host, "onclick") || strings.Contains(got.Evil, "onclick") {
+		t.Error("host views put a name into an onclick handler")
 	}
 }
