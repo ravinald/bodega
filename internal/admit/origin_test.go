@@ -132,7 +132,7 @@ func TestMergeVersionsFillsAMissingCaptureSuite(t *testing.T) {
 }
 
 func TestMergeVersionsKeepsAStoredCaptureSuite(t *testing.T) {
-	stored := entry("1.0-1", "angus")
+	stored := entry("1.0-1", "db01")
 	stored.CaptureSuite = "noble"
 	existing := pkg("tool", stored)
 	incoming := entry("1.0-1", "mail")
