@@ -7998,6 +7998,10 @@ Both are approver routes, so they also need the engineer's address inside `admin
 
 API responses are JSON, apart from the plain-text refusals the reference's introduction describes. The [API reference](../api/), published at `/api/` on the project site, renders every route with its parameters, bodies and examples, and its introduction is where a new operator starts: when to use the API, how to authenticate, what an error looks like, and a first set of requests to run. The document behind it is [`api/openapi.yaml`](../api/openapi.yaml "Download the OpenAPI document"), an OpenAPI 3.0 file you can download and hand to a client generator.
 
+A client that sends `Accept-Encoding: gzip` gets `/api/` responses and the web page gzipped, with `Vary: Accept-Encoding`; `/api/v1/packages` is the one that needs it, since it carries every version's OSV severity records. The package routes (`/apt/`, `/npm/`, `/v2/` and the rest) are never re-encoded, because clients check lengths and digests against the bytes an index names.
+
+The server keeps every manifest in memory. It reads the whole catalog from storage in the background at start and again after each reload, so a request that lists packages does not wait on one storage read per package.
+
 ### Read endpoints
 
 | Method | Path                                                   | Description                                                                                                                                                                             |

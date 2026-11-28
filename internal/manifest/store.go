@@ -116,6 +116,50 @@ func (s *Store) LoadIndex(ctx context.Context) error {
 	return nil
 }
 
+// Warm reads every indexed manifest into the cache, up to workers at a time,
+// and returns how many it holds afterwards.
+//
+// LoadIndex empties the cache, and the API's package list and status both
+// read every manifest through GetPackage. On an object-store backend that is
+// one round trip per package, one after another, so the first request after a
+// reload paid for the whole catalog: 1,939 packages on Linode Object Storage
+// took 22 s. A read that fails is skipped here and reported again by the
+// caller that next asks for that package.
+func (s *Store) Warm(ctx context.Context, workers int) int {
+	if workers < 1 {
+		workers = 1
+	}
+	type ref struct{ typ, name string }
+	refs := make(chan ref)
+	var held int64
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for r := range refs {
+				if pm, err := s.GetPackage(ctx, r.typ, r.name); err == nil && pm != nil {
+					mu.Lock()
+					held++
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	for _, typ := range AllTypes {
+		for _, name := range s.ListPackages(typ) {
+			select {
+			case refs <- ref{typ, name}:
+			case <-ctx.Done():
+			}
+		}
+	}
+	close(refs)
+	wg.Wait()
+	return int(held)
+}
+
 // SaveIndex serialises the in-memory index and writes it to the backend.
 // The caller is responsible for holding or acquiring appropriate locks if
 // the index is being mutated concurrently.

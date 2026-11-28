@@ -601,8 +601,16 @@ func (s *Server) reloadManifests(ctx context.Context) {
 			"error", err)
 		return
 	}
+	start := time.Now()
+	held := s.store.Warm(ctx, manifestWarmWorkers)
+	s.logger.Info("manifest cache warmed", "packages", held, "elapsed", time.Since(start).Round(time.Millisecond))
 	s.aptPool.Store(nil)
 }
+
+// manifestWarmWorkers bounds the reads Warm keeps in flight after a reload:
+// enough to hide object-store latency, few enough not to look like a burst
+// to a provider's rate limit.
+const manifestWarmWorkers = 16
 
 // buildAptSnapshot generates every served suite's index from current manifest
 // and pool state.
