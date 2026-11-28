@@ -9644,7 +9644,13 @@ The type list is the server's, not the page's. The tree, the per-type bars and b
 
 The header states two counts, not one: `2 packages, 4 versions`. The first is the package total the server reports in `entry_count`; the second is summed from the same function the tree renders each group from, so it equals the group counts below it by construction rather than by coincidence. Both are the served totals and neither follows the filter box.
 
+A permalink is `#<type>/<name>` for a package or `#<type>/<name>/<version>` for one version, and both a name (`github/mailcow/mailcow-dockerized`) and a git ref (`release/1.0`) can contain slashes, so the page matches the whole fragment against the names and versions it was sent rather than splitting it. A link that matches nothing says which package it named instead of leaving the pane empty.
+
+The first load waits at most 60 seconds. After two, the pane names the request it is still waiting on (`/api/v1/packages`, `/api/v1/status`) and how long it has waited; a request that fails or runs out the bound is named in the pane beside a **Retry** button.
+
 A permalink naming a type the server does not serve is refused by name: `#<type>/<name>/<version>` is checked against those same keys, and a stale bookmark gets a message naming the type it asked for and the types this instance answers for.
+
+The separator between the tree and the detail pane moves. Drag it, or focus it with Tab and use the arrow keys (Shift for larger steps, Home and End for the limits); a double-click returns it to 300 pixels. The tree keeps between 200 pixels and 70% of the window, and the browser remembers the width across reloads. A name wider than the tree is cut with an ellipsis inside its row, and hovering it shows the whole name.
 
 The dashboard is read-only. Mutations are made via CLI, TUI, or REST API.
 

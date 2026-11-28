@@ -61,15 +61,32 @@ body {
 
 /* Layout */
 .tree-panel {
-  width: 300px;
+  width: var(--tree-width, 300px);
   min-width: 200px;
-  border-right: 1px solid var(--border);
+  max-width: 70vw;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 12px 0;
   flex-shrink: 0;
 }
+/* The separator is a sibling of the panels, not a border, so it can take the
+   pointer and keyboard focus. */
+.splitter {
+  flex: 0 0 5px;
+  margin: 0 -2px;
+  z-index: 1;
+  cursor: col-resize;
+  background: linear-gradient(var(--border), var(--border)) center / 1px 100% no-repeat;
+  touch-action: none;
+}
+.splitter:hover, .splitter:focus-visible, .splitter.dragging {
+  background: linear-gradient(var(--accent), var(--accent)) center / 3px 100% no-repeat;
+  outline: none;
+}
+body.resizing { cursor: col-resize; user-select: none; }
 .detail-panel {
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
   padding: 16px 24px;
 }
@@ -135,7 +152,17 @@ body {
 .group-header:hover { background: var(--bg-panel); }
 .group-header .icon { width: 14px; text-align: center; }
 .group-header .arrow { width: 10px; font-size: 10px; }
-.group-header .count { color: var(--fg-dim); font-weight: normal; font-size: 11px; }
+.group-header .count { color: var(--fg-dim); font-weight: normal; font-size: 11px; flex-shrink: 0; }
+/* A flex row ignores text-overflow on itself; the name has to be the item
+   that shrinks, or a long one pushes past the panel edge uncut. */
+.group-header, .entry { min-width: 0; }
+.group-header .arrow, .group-header .icon, .entry .status { flex-shrink: 0; }
+.tree-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .entry {
   padding: 2px 12px 2px 32px;
@@ -348,6 +375,8 @@ body {
   <div id="tree"></div>
 </div>
 
+<div class="splitter" id="splitter" role="separator" aria-orientation="vertical" aria-label="Resize the package list" aria-controls="tree" tabindex="0" title="Drag to resize; double-click to reset"></div>
+
 <div class="detail-panel">
   <div id="detail" class="detail-empty">Loading...</div>
 </div>
@@ -386,14 +415,53 @@ let savedExpandedGroups = null;
 let savedExpandedPkgs = null;
 let wasFiltering = false;
 
-async function load() {
+// LOAD_TIMEOUT_MS bounds the first load. fetch has no timeout of its own, and
+// a browser holding six HTTP/1.1 connections to one host queues the seventh
+// with no error, so without a bound the page can sit on "Loading..." forever.
+const LOAD_TIMEOUT_MS = 60000;
+
+// loadJSON fetches one endpoint for the first load and records whether it is
+// still outstanding, so the progress line can name what the page waits on.
+async function loadJSON(url, signal, pending) {
+  pending.add(url);
   try {
-    const [pkgRes, statusRes] = await Promise.all([
-      fetch('/api/v1/packages'),
-      fetch('/api/v1/status')
+    const res = await fetch(url, { signal: signal });
+    if (!res.ok) throw new Error(url + ' answered HTTP ' + res.status);
+    return await res.json();
+  } finally {
+    pending.delete(url);
+  }
+}
+
+function loadFailed(msg) {
+  const d = document.getElementById('detail');
+  d.className = 'detail-empty';
+  d.textContent = msg + ' ';
+  const retry = document.createElement('button');
+  retry.className = 'tree-action-btn';
+  retry.textContent = 'Retry';
+  retry.onclick = () => { d.textContent = 'Loading...'; init(); };
+  d.appendChild(retry);
+}
+
+async function load() {
+  const ctl = new AbortController();
+  const pending = new Set();
+  const started = Date.now();
+  const detail = document.getElementById('detail');
+  const timer = setTimeout(() => ctl.abort(), LOAD_TIMEOUT_MS);
+  const ticker = setInterval(() => {
+    const s = Math.round((Date.now() - started) / 1000);
+    if (s >= 2 && pending.size) {
+      detail.textContent = 'Loading... waiting on ' + Array.from(pending).join(' and ') + ' (' + s + 's)';
+    }
+  }, 1000);
+  try {
+    const [pkgs, status] = await Promise.all([
+      loadJSON('/api/v1/packages', ctl.signal, pending),
+      loadJSON('/api/v1/status', ctl.signal, pending)
     ]);
-    allData = await pkgRes.json();
-    const status = await statusRes.json();
+    allData = pkgs;
     // /api/v1/status omits version for a caller outside admin_permit_cidr, so
     // the wordmark keeps whatever title it already had rather than announcing
     // an empty one.
@@ -412,8 +480,30 @@ async function load() {
       versions + (versions === 1 ? ' version' : ' versions');
   } catch(e) {
     document.getElementById('status-text').textContent = 'error loading';
+    loadFailed(ctl.signal.aborted
+      ? 'No answer from ' + Array.from(pending).join(' and ') + ' within ' + (LOAD_TIMEOUT_MS / 1000) + 's.'
+      : 'Loading failed: ' + e.message + '.');
+    return false;
+  } finally {
+    clearTimeout(timer);
+    clearInterval(ticker);
   }
   render();
+  return true;
+}
+
+// findPermalink resolves the part of a #type/... fragment after the type. A
+// package link carries no version, and both a name (github/mailcow/...) and a
+// git ref (release/1.0) can hold slashes, so no split point can be computed
+// from the string: the remainder is matched whole against each package name,
+// then against each entry's name/version as showDetail wrote it.
+function findPermalink(type, rest) {
+  const entries = entriesForType(type);
+  if (entries.some(e => e.name === rest)) {
+    return { pkg: rest };
+  }
+  const e = entries.find(x => entryVersion(type, x) && x.name + '/' + entryVersion(type, x) === rest);
+  return e ? { pkg: e.name, entry: e } : null;
 }
 
 function entriesForType(type) {
@@ -529,7 +619,7 @@ function render() {
         pkgHeader.style.paddingLeft = '24px';
         pkgHeader.innerHTML =
           '<span class="arrow">' + (pkgExpanded ? '\u25BC' : '\u25B6') + '</span>' +
-          '<span>' + escapeHtml(name) + '</span>' +
+          '<span class="tree-name" title="' + escapeHtml(name) + '">' + escapeHtml(name) + '</span>' +
           '<span class="count">(' + versions.length + ')</span>';
         pkgHeader.onclick = () => {
           // Toggle expansion and show the full PackageManifest in the
@@ -552,8 +642,8 @@ function render() {
               '<span class="status ' + (e.frozen ? 'frozen' : '') + '">' +
               (e.frozen ? '*' : '') + '</span>' +
               (entryVersion(type, e) === '*'
-                ? '<span style="color:var(--fg-dim)">' + escapeHtml(e.name) + '@*</span>'
-                : '<span>' + escapeHtml(entryVersion(type, e) || e.name) + '</span>');
+                ? '<span class="tree-name" style="color:var(--fg-dim)" title="' + escapeHtml(e.name) + '@*">' + escapeHtml(e.name) + '@*</span>'
+                : '<span class="tree-name" title="' + escapeHtml(entryVersion(type, e) || e.name) + '">' + escapeHtml(entryVersion(type, e) || e.name) + '</span>');
             row.onclick = () => { selectedKey = key; render(); showDetail(type, e); };
             group.appendChild(row);
           }
@@ -955,8 +1045,64 @@ function setTheme(theme) {
 
 document.getElementById('filter').addEventListener('input', render);
 
+// The width is a per-browser convenience: storage can be absent or throw (a
+// private window, blocked site data), and the layout must work without it.
+(function() {
+  const KEY = 'bodega-tree-width', DEFAULT = 300, MIN = 200, STEP = 16;
+  const root = document.documentElement;
+  const panel = document.querySelector('.tree-panel');
+  const bar = document.getElementById('splitter');
+  const max = () => Math.max(MIN, Math.floor(window.innerWidth * 0.7));
+  const clamp = w => Math.min(max(), Math.max(MIN, Math.round(w)));
+  function apply(w, save) {
+    w = clamp(w);
+    root.style.setProperty('--tree-width', w + 'px');
+    bar.setAttribute('aria-valuenow', String(w));
+    bar.setAttribute('aria-valuemin', String(MIN));
+    bar.setAttribute('aria-valuemax', String(max()));
+    if (save) { try { localStorage.setItem(KEY, String(w)); } catch (_) {} }
+  }
+  let saved = NaN;
+  try { saved = parseInt(localStorage.getItem(KEY), 10); } catch (_) {}
+  apply(Number.isFinite(saved) ? saved : DEFAULT, false);
+
+  bar.addEventListener('pointerdown', ev => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    bar.setPointerCapture(ev.pointerId);
+    bar.classList.add('dragging');
+    document.body.classList.add('resizing');
+    const left = panel.getBoundingClientRect().left;
+    const move = e => apply(e.clientX - left, false);
+    const done = e => {
+      bar.releasePointerCapture(e.pointerId);
+      bar.removeEventListener('pointermove', move);
+      bar.removeEventListener('pointerup', done);
+      bar.removeEventListener('pointercancel', done);
+      bar.classList.remove('dragging');
+      document.body.classList.remove('resizing');
+      apply(panel.getBoundingClientRect().width, true);
+    };
+    bar.addEventListener('pointermove', move);
+    bar.addEventListener('pointerup', done);
+    bar.addEventListener('pointercancel', done);
+  });
+  bar.addEventListener('dblclick', () => apply(DEFAULT, true));
+  bar.addEventListener('keydown', ev => {
+    const w = panel.getBoundingClientRect().width;
+    const step = ev.shiftKey ? STEP * 4 : STEP;
+    if (ev.key === 'ArrowLeft') apply(w - step, true);
+    else if (ev.key === 'ArrowRight') apply(w + step, true);
+    else if (ev.key === 'Home') apply(MIN, true);
+    else if (ev.key === 'End') apply(max(), true);
+    else return;
+    ev.preventDefault();
+  });
+  window.addEventListener('resize', () => apply(panel.getBoundingClientRect().width, false));
+})();
+
 async function init() {
-  await load();
+  if (!await load()) return;
   // Show dashboard by default, or navigate to hash permalink.
   if (!location.hash) {
     showDashboard();
@@ -977,18 +1123,25 @@ async function init() {
         render();
         return;
       }
-      var name = parts.slice(1, -1).join('/') || parts[1];
-      var ver = parts.length > 2 ? parts[parts.length - 1] : '';
+      var rest = parts.slice(1).join('/');
+      var hit = findPermalink(type, rest);
       expandedGroups.add(type);
-      expandedPkgs.add(type + '/' + name);
-      var entries = entriesForType(type);
-      for (var e of entries) {
-        if (e.name === name) {
-          selectedKey = type + '/' + e.name + '/' + entryVersion(type, e);
-          render();
-          showDetail(type, e);
-          break;
-        }
+      if (!hit) {
+        var nf = document.getElementById('detail');
+        nf.className = 'detail-empty';
+        nf.textContent = 'This link names ' + type + '/' + rest + ', which this server does not hold.';
+        render();
+        return;
+      }
+      expandedPkgs.add(type + '/' + hit.pkg);
+      if (hit.entry) {
+        selectedKey = type + '/' + hit.pkg + '/' + entryVersion(type, hit.entry);
+        render();
+        showDetail(type, hit.entry);
+      } else {
+        selectedKey = type + '/' + hit.pkg;
+        render();
+        showDetail(type, { name: hit.pkg, type: type });
       }
     }
   }

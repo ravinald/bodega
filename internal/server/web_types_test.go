@@ -178,7 +178,7 @@ func TestWebUIEnvelopesCarryCargo(t *testing.T) {
 const domStub = `
 class El {
   constructor(tag) {
-    this.tagName = tag; this.className = ''; this.style = {}; this.childNodes = [];
+    this.tagName = tag; this.className = ''; this.style = { setProperty() {} }; this.childNodes = [];
     this.textContent = ''; this.title = ''; this.value = ''; this._html = '';
     this.classList = { add() {}, remove() {}, toggle() {} };
   }
@@ -189,6 +189,7 @@ class El {
   setAttribute() {}
   querySelector() { return null; }
   closest() { return null; }
+  getBoundingClientRect() { return { left: 0, width: 300 }; }
 }
 const __els = {};
 globalThis.document = {
@@ -196,10 +197,12 @@ globalThis.document = {
   body: new El('body'),
   getElementById(id) { return __els[id] || (__els[id] = new El('div')); },
   createElement(tag) { return new El(tag); },
+  querySelector() { return new El('div'); },
   addEventListener() {},
   querySelectorAll() { return []; },
 };
 globalThis.localStorage = { getItem() { return null; }, setItem() {} };
+globalThis.window = { innerWidth: 1280, addEventListener() {} };
 globalThis.location = { hash: process.env.HARNESS_HASH || '', origin: 'http://127.0.0.1', protocol: 'http:' };
 const __base = process.env.HARNESS_BASE;
 const __canned = JSON.parse(process.env.HARNESS_CANNED || '{}');
@@ -602,5 +605,105 @@ func TestWebMultiLineClientInstructionWraps(t *testing.T) {
 		if !strings.Contains(decls, want) {
 			t.Errorf(".field .val does not declare %q, so a client instruction carrying a newline renders as one line: {%s}", want, decls)
 		}
+	}
+}
+
+var reTreeNameRule = regexp.MustCompile(`(?s)\.tree-name\s*\{(.*?)\}`)
+
+// A tree row is a flex container, and text-overflow on a flex container cuts
+// nothing: the name span has to shrink and clip itself, or a long name such as
+// github/mailcow/mailcow-dockerized runs past the panel edge.
+func TestWebTreeNamesClipInsideTheirColumn(t *testing.T) {
+	src := webIndex(t)
+	m := reTreeNameRule.FindStringSubmatch(src)
+	if m == nil {
+		t.Fatal("web/index.html: no .tree-name rule found; the test's regexp and the page have drifted")
+	}
+	for _, want := range []string{"min-width: 0", "overflow: hidden", "text-overflow: ellipsis", "white-space: nowrap"} {
+		if !strings.Contains(m[1], want) {
+			t.Errorf(".tree-name does not declare %q: {%s}", want, m[1])
+		}
+	}
+	// The package row and both version-row forms each render the name through it,
+	// with the full text in title for the width the panel cuts off.
+	if n := strings.Count(src, `'<span class="tree-name`); n != 3 {
+		t.Errorf("%d tree rows render a .tree-name span, want 3 (package row, version row, wildcard version row)", n)
+	}
+	if n := strings.Count(src, `class="tree-name" title="' + escapeHtml(`) + strings.Count(src, `class="tree-name" style="color:var(--fg-dim)" title="' + escapeHtml(`); n != 3 {
+		t.Errorf("%d .tree-name spans carry an escaped title, want 3", n)
+	}
+	for _, want := range []string{`role="separator"`, `aria-orientation="vertical"`, `tabindex="0"`, `width: var(--tree-width, 300px)`} {
+		if !strings.Contains(src, want) {
+			t.Errorf("web/index.html lacks %q, so the tree/detail separator cannot be dragged or reached by keyboard", want)
+		}
+	}
+}
+
+// permalinkProbe loads the page under a hash and reports what it selected and
+// what the detail pane says. A probe that resolved nothing used to leave the
+// pane on its initial "Loading...", which is what a stuck page looks like.
+const permalinkProbe = `
+(async () => {
+  await init();
+  await new Promise(setImmediate);
+  console.log(JSON.stringify({selected: selectedKey, detail: document.getElementById('detail').textContent, hash: location.hash}));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+func TestWebPermalinkResolvesSlashedNames(t *testing.T) {
+	packages := map[string]any{"git": []map[string]any{
+		{"name": "github/mailcow/mailcow-dockerized", "type": "git", "versions": []any{}},
+		{"name": "github/acme/tool", "type": "git", "versions": []map[string]any{{"ref": "v1.2.0"}, {"ref": "release/2.0"}}},
+	}}
+	status := map[string]any{"entry_count": map[string]int{"git": 2}}
+	cases := []struct {
+		hash, selected, detail string
+	}{
+		{"#git%2Fgithub%2Fmailcow%2Fmailcow-dockerized", "git/github/mailcow/mailcow-dockerized", ""},
+		{"#git%2Fgithub%2Facme%2Ftool", "git/github/acme/tool", ""},
+		{"#git%2Fgithub%2Facme%2Ftool%2Fv1.2.0", "git/github/acme/tool/v1.2.0", ""},
+		{"#git%2Fgithub%2Facme%2Ftool%2Frelease%2F2.0", "git/github/acme/tool/release/2.0", ""},
+		{"#git%2Fgithub%2Fnobody%2Fthere", "", "github/nobody/there, which this server does not hold"},
+	}
+	canned, err := json.Marshal(map[string]any{"/api/v1/packages": packages, "/api/v1/status": status})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cases {
+		t.Run(c.hash, func(t *testing.T) {
+			out := runScript(t, permalinkProbe, "HARNESS_HASH="+c.hash, "HARNESS_CANNED="+string(canned))
+			var got struct {
+				Selected *string
+				Detail   string
+			}
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatalf("decode %q: %v", out, err)
+			}
+			sel := ""
+			if got.Selected != nil {
+				sel = *got.Selected
+			}
+			if sel != c.selected {
+				t.Errorf("selected %q, want %q", sel, c.selected)
+			}
+			if c.detail != "" && !strings.Contains(got.Detail, c.detail) {
+				t.Errorf("detail %q does not say %q", got.Detail, c.detail)
+			}
+			if got.Detail == "Loading..." {
+				t.Error("detail pane still reads Loading... after init returned")
+			}
+		})
+	}
+}
+
+func TestWebLoadFailureLeavesNoLoadingPane(t *testing.T) {
+	canned, _ := json.Marshal(map[string]any{"/api/v1/packages": map[string]any{"git": []any{}}})
+	out := runScript(t, permalinkProbe, "HARNESS_HASH=", "HARNESS_CANNED="+string(canned))
+	var got struct{ Detail string }
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode %q: %v", out, err)
+	}
+	if !strings.Contains(got.Detail, "Loading failed: /api/v1/status answered HTTP") {
+		t.Errorf("detail %q does not name the endpoint that failed", got.Detail)
 	}
 }
