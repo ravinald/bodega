@@ -92,6 +92,13 @@ func ValidateOrigin(origin string) error {
 // new information, and replacing rather than adding would lose the fact that
 // both machines have it.
 //
+// An apt CaptureSuite is filled the same way, onto a stored entry that has
+// none. A version first cataloged without a release is one the OSV gate can
+// only answer for under the server's own codename, which has no advisory
+// feed, so dropping the release a host capture brings leaves that version
+// unchecked for as long as it stays in the catalog. A stored release is kept:
+// filling an empty field overwrites nothing.
+//
 // A ref-only entry (git) is matched by its Ref: matched by Version, every one
 // of them reads as "" and an incoming ref merges into whichever ref came first.
 //
@@ -106,6 +113,9 @@ func MergeVersions(existing, incoming *manifest.PackageManifest) (added, folded 
 	for _, ve := range incoming.Versions {
 		if i := mergeTarget(existing, ve); i >= 0 {
 			addOrigins(&existing.Versions[i], Origins(ve))
+			if existing.Versions[i].CaptureSuite == "" {
+				existing.Versions[i].CaptureSuite = ve.CaptureSuite
+			}
 			folded++
 			continue
 		}
