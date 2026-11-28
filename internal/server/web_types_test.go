@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/policy"
 )
 
 // webIndex returns the embedded page as the server serves it. Nothing else in
@@ -719,7 +720,7 @@ const refreshProbe = `
   const next = JSON.parse(process.env.HARNESS_NEXT);
   globalThis.fetch = async url => {
     for (const path of Object.keys(next)) {
-      if (url === path) return { ok: true, json: async () => next[path] };
+      if (url.split('?')[0] === path) return { ok: true, json: async () => next[path] };
     }
     return { ok: true, json: async () => ({}) };
   };
@@ -890,5 +891,99 @@ func TestWebFirstLoadKeepsAViewOpenedMeanwhile(t *testing.T) {
 	}
 	if !got.Same {
 		t.Errorf("the first load replaced the package view opened while it ran (%q)", got.Title)
+	}
+}
+
+// fleetProbe loads a small catalog and exercises the filter terms, the tree
+// badges and the host count in the detail pane.
+const fleetProbe = `
+(async () => {
+  await init();
+  const count = text => { document.getElementById('filter').value = text; return entriesForType('apt').filter(e => entryMatches('apt', e, filterTerms(text.toLowerCase()))).map(e => e.name + '@' + e.version); };
+  console.log(JSON.stringify({
+    flagged: count('is:flagged'),
+    host: count('host:web'),
+    adv: count('cve-2026-1'),
+    advPrefix: count('adv:CVE-2026-1'),
+    both: count('is:flagged host:mail'),
+    name: count('curl'),
+    badge: flagBadge(2, 'OSV advisory', 'OSV advisories'),
+    few: hostsHtml('db01,web'),
+    many: hostsHtml('h5,h1,h2,h3,h4'),
+  }));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+func TestWebFleetFiltersAndBadges(t *testing.T) {
+	v := func(version, origin, vulns string) map[string]any {
+		md := map[string]string{"_origin": origin}
+		if vulns != "" {
+			md["vetting.osv.vulns"] = vulns
+		}
+		return map[string]any{"version": version, "metadata": md}
+	}
+	canned, _ := json.Marshal(map[string]any{
+		"/api/v1/status": map[string]any{"entry_count": map[string]int{"apt": 2}},
+		"/api/v1/packages": map[string]any{"apt": []map[string]any{
+			{"name": "openssl", "type": "apt", "versions": []any{
+				v("1.29", "ns0", "UBUNTU-CVE-2026-1,UBUNTU-CVE-2026-2"),
+				v("1.30", "mail,web", "UBUNTU-CVE-2026-1"),
+				v("3.12", "db01", ""),
+			}},
+			{"name": "curl", "type": "apt", "versions": []any{v("8.5", "db01,web", "")}},
+		}},
+	})
+	out := runScript(t, fleetProbe, "HARNESS_HASH=", "HARNESS_CANNED="+string(canned))
+	var got struct {
+		Flagged, Host, Adv, AdvPrefix, Both, Name, Top []string
+		Badge, Few, Many                               string
+		Tally                                          []int
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode %q: %v", out, err)
+	}
+	checks := []struct {
+		what      string
+		got, want []string
+	}{
+		{"is:flagged", got.Flagged, []string{"openssl@1.29", "openssl@1.30"}},
+		{"host:web", got.Host, []string{"openssl@1.30", "curl@8.5"}},
+		{"plain text names, not advisories", got.Adv, nil},
+		{"adv:", got.AdvPrefix, []string{"openssl@1.29", "openssl@1.30"}},
+		{"is:flagged host:mail", got.Both, []string{"openssl@1.30"}},
+		{"name", got.Name, []string{"curl@8.5"}},
+	}
+	for _, c := range checks {
+		if !slices.Equal(c.got, c.want) {
+			t.Errorf("%s = %v, want %v", c.what, c.got, c.want)
+		}
+	}
+	if !strings.Contains(got.Badge, ">2<") || !strings.Contains(got.Badge, "2 OSV advisories") {
+		t.Errorf("badge = %q", got.Badge)
+	}
+	if strings.Contains(got.Few, "<details") || !strings.Contains(got.Few, "db01, web") {
+		t.Errorf("two hosts should be listed inline: %q", got.Few)
+	}
+	if !strings.Contains(got.Many, "<summary>5 hosts</summary>") || !strings.Contains(got.Many, "h1, h2, h3, h4, h5") {
+		t.Errorf("five hosts should collapse behind a count, sorted: %q", got.Many)
+	}
+}
+
+func TestPackagesSummaryDropsOnlyTheSeverityRecord(t *testing.T) {
+	pm := &manifest.PackageManifest{Type: manifest.TypeApt, Name: "openssl", Versions: []manifest.VersionEntry{{
+		Version:  "1.29",
+		Metadata: map[string]string{"_origin": "ns0", "vetting.osv.vulns": "UBUNTU-CVE-2026-1", policy.OSVMetaSeverity: `{"UBUNTU-CVE-2026-1":[]}`},
+	}}}
+	public := pm.Public(nil)
+	summarizePackages([]*manifest.PackageManifest{public})
+	md := public.Versions[0].Metadata
+	if _, ok := md[policy.OSVMetaSeverity]; ok {
+		t.Error("summary kept the severity record")
+	}
+	if md["vetting.osv.vulns"] == "" || md["_origin"] == "" {
+		t.Errorf("summary dropped more than the severity record: %v", md)
+	}
+	if _, ok := pm.Versions[0].Metadata[policy.OSVMetaSeverity]; !ok {
+		t.Error("summarizing the public copy changed the stored manifest")
 	}
 }

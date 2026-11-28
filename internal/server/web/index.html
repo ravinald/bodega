@@ -168,9 +168,13 @@ body.resizing { cursor: col-resize; user-select: none; }
    that shrinks, or a long one pushes past the panel edge uncut. */
 .group-header, .entry { min-width: 0; }
 .group-header .arrow, .group-header .icon, .entry .status { flex-shrink: 0; }
+.flag { margin-left: 4px; padding: 0 5px; border-radius: 8px; background: var(--red); color: var(--bg); font-size: 10px; flex-shrink: 0; }
+.entry.selected .flag { background: var(--bg); color: var(--red); }
+details.hosts > summary { cursor: pointer; }
 .advisories { border-collapse: collapse; margin: 4px 0 8px; font-size: 12px; text-align: left; }
 .advisories th, .advisories td { padding: 2px 12px 2px 0; border-bottom: 1px solid var(--border); white-space: nowrap; }
 .advisories th { color: var(--fg-dim); font-weight: normal; }
+.advisories td:last-child { white-space: normal; }
 .advisories .cve-link { color: var(--fg-dim); font-size: 11px; }
 .sev { text-decoration: none; }
 .sev-critical, .sev-high { color: var(--red); font-weight: bold; }
@@ -447,13 +451,14 @@ const LOAD_TIMEOUT_MS = 60000;
 // loadJSON fetches one endpoint for the first load and records whether it is
 // still outstanding, so the progress line can name what the page waits on.
 async function loadJSON(url, signal, pending) {
-  pending.add(url);
+  const path = url.split('?')[0];
+  pending.add(path);
   try {
     const res = await fetch(url, { signal: signal });
-    if (!res.ok) throw new Error(url + ' answered HTTP ' + res.status);
+    if (!res.ok) throw new Error(path + ' answered HTTP ' + res.status);
     return await res.json();
   } finally {
-    pending.delete(url);
+    pending.delete(path);
   }
 }
 
@@ -482,7 +487,7 @@ async function load() {
   }, 1000);
   try {
     const [pkgs, status] = await Promise.all([
-      loadJSON('/api/v1/packages', ctl.signal, pending),
+      loadJSON('/api/v1/packages?summary=true', ctl.signal, pending),
       loadJSON('/api/v1/status', ctl.signal, pending)
     ]);
     allData = pkgs;
@@ -602,7 +607,8 @@ function render() {
   for (const type of renderTypes(Object.keys(allData || {}))) {
     let entries = entriesForType(type);
     if (filter) {
-      entries = entries.filter(e => entryDisplayName(type, e).toLowerCase().includes(filter));
+      const terms = filterTerms(filter);
+      entries = entries.filter(e => entryMatches(type, e, terms));
     }
 
     // When filtering, auto-expand groups that have matches.
@@ -644,7 +650,7 @@ function render() {
         pkgHeader.innerHTML =
           '<span class="arrow">' + (pkgExpanded ? '\u25BC' : '\u25B6') + '</span>' +
           '<span class="tree-name" title="' + escapeHtml(name) + '">' + escapeHtml(name) + '</span>' +
-          '<span class="count">(' + versions.length + ')</span>';
+          '<span class="count">(' + versions.length + ')</span>' + flagBadge(versions.filter(v => advisoryCount(v) > 0).length, 'flagged version', 'flagged versions');
         pkgHeader.onclick = () => {
           // Toggle expansion and show the full PackageManifest in the
           // detail pane — complements the per-version view from clicking
@@ -668,6 +674,7 @@ function render() {
               (entryVersion(type, e) === '*'
                 ? '<span class="tree-name" style="color:var(--fg-dim)" title="' + escapeHtml(e.name) + '@*">' + escapeHtml(e.name) + '@*</span>'
                 : '<span class="tree-name" title="' + escapeHtml(entryVersion(type, e) || e.name) + '">' + escapeHtml(entryVersion(type, e) || e.name) + '</span>');
+            row.innerHTML += flagBadge(advisoryCount(e), 'OSV advisory', 'OSV advisories');
             row.onclick = () => { selectedKey = key; render(); showDetail(type, e); };
             group.appendChild(row);
           }
@@ -742,7 +749,9 @@ function showDetail(type, entry) {
   if (entry.metadata && typeof entry.metadata === 'object') {
     fields.push(['__section__', 'Apt Metadata']);
     for (const [mk, mv] of Object.entries(entry.metadata)) {
-      if (mk !== 'Description-Full' && mk !== 'vetting.osv.severity' && mk !== 'vetting.osv.vulns') {
+      if (mk === '_origin') {
+        fields.push(['__hosts__', mv]);
+      } else if (mk !== 'Description-Full' && mk !== 'vetting.osv.severity' && mk !== 'vetting.osv.vulns') {
         fields.push([mk, mv]);
       }
     }
@@ -758,6 +767,10 @@ function showDetail(type, entry) {
     // The client configuration arrives with the package fetch below.
     if (k === '__client__') {
       html += '<div class="client-config"></div>';
+      continue;
+    }
+    if (k === '__hosts__') {
+      html += hostsHtml(v);
       continue;
     }
     if (k === '__advisories__') {
@@ -807,6 +820,94 @@ function showDetail(type, entry) {
       var jsonCopyEl = d.querySelector('.copy-json');
       if (jsonCopyEl) jsonCopyEl._jsonData = jsonStr;
     });
+}
+
+// entryHosts is the hosts a version's capture named, from its _origin.
+function entryHosts(e) {
+  var o = e && e.metadata && e.metadata._origin;
+  return o ? String(o).split(',').map(function(h) { return h.trim(); }).filter(Boolean) : [];
+}
+
+function entryAdvisories(e) {
+  var v = e && e.metadata && e.metadata['vetting.osv.vulns'];
+  return v ? String(v).split(',').map(function(x) { return x.trim(); }).filter(Boolean) : [];
+}
+
+function advisoryCount(e) { return entryAdvisories(e).length; }
+
+function flagBadge(n, one, many) {
+  if (!n) return '';
+  return '<span class="flag" title="' + n + ' ' + (n === 1 ? one : many) + '">' + n + '</span>';
+}
+
+// hostsHtml shows how many hosts reported a version, and names them only on
+// request: one line per host stops being readable long before a fleet of a
+// few hundred, and the count is the part an operator scans for.
+function hostsHtml(origin) {
+  var hosts = String(origin || '').split(',').map(function(h) { return h.trim(); }).filter(Boolean).sort();
+  if (!hosts.length) return '';
+  var label = hosts.length + (hosts.length === 1 ? ' host' : ' hosts');
+  if (hosts.length <= 3) return fieldHtml('Hosts', hosts.join(', '));
+  return '<div class="field"><span class="key">Hosts:</span><span class="val"><details class="hosts"><summary>' + label +
+    '</summary>' + hosts.map(escapeHtml).join(', ') + '</details></span></div>';
+}
+
+// filterTerms splits the filter box into terms that must all match. A term
+// with a prefix narrows on something other than the name: is:flagged,
+// is:hidden, is:frozen, host:{name}, and adv: or cve: for an advisory id.
+function filterTerms(text) {
+  return text.split(/\s+/).filter(Boolean).map(function(t) {
+    var m = /^(is|host|adv|cve):(.*)$/.exec(t);
+    return m ? {kind: m[1] === 'cve' ? 'adv' : m[1], value: m[2]} : {kind: 'name', value: t};
+  });
+}
+
+function entryMatches(type, e, terms) {
+  return terms.every(function(t) {
+    var v = t.value.toLowerCase();
+    switch (t.kind) {
+    case 'is':
+      if (v === 'flagged') return advisoryCount(e) > 0;
+      if (v === 'hidden') return !!e.hidden;
+      if (v === 'frozen') return !!e.frozen;
+      return false;
+    case 'host':
+      return entryHosts(e).some(function(h) { return h.toLowerCase().includes(v); });
+    case 'adv':
+      return entryAdvisories(e).some(function(a) { return a.toLowerCase().includes(v); });
+    default:
+      return entryDisplayName(type, e).toLowerCase().includes(v);
+    }
+  });
+}
+
+// fleetSection lists the advisories /api/v1/advisories ranks across the
+// catalog: worst distribution priority first, then the most hosts.
+async function fleetSection() {
+  var f;
+  try {
+    var resp = await fetch('/api/v1/advisories?limit=15');
+    f = resp.ok ? await resp.json() : null;
+  } catch (e) { f = null; }
+  if (!f || !f.flagged_versions) return '';
+  var html = '<div class="dash-section"><h3>Vulnerabilities</h3><div class="dash-tiles-inline">' +
+    '<a href="#" onclick="setFilter(\'is:flagged\'); return false;">' + f.flagged_versions + ' flagged versions</a> on ' +
+    f.hosts + ' hosts, ' + f.total + ' distinct advisories. The worst ' + f.advisories.length + ':</div>' +
+    '<table class="advisories"><thead><tr><th>Advisory</th><th>Priority</th><th>CVSS</th><th>Hosts</th><th>Versions</th><th>Packages</th></tr></thead><tbody>';
+  for (const a of f.advisories) {
+    var score = cvss3Score(a.cvss);
+    html += '<tr><td>' + advisoryLinks(a.id) + '</td><td>' + escapeHtml(a.priority || '') + '</td><td>' +
+      (score === null ? '' : '<span class="sev sev-' + cvssRating(score).toLowerCase() + '">' + score.toFixed(1) + '</span>') +
+      '</td><td>' + a.hosts + '</td><td><a href="#" onclick="setFilter(\'adv:' + escapeHtml(a.id) + '\'); return false;">' + a.versions +
+      '</a></td><td>' + escapeHtml((a.packages || []).join(', ')) + '</td></tr>';
+  }
+  return html + '</tbody></table></div>';
+}
+
+function setFilter(text) {
+  var f = document.getElementById('filter');
+  f.value = text;
+  render();
 }
 
 // cvss3Score is the CVSS v3.0/v3.1 base score of a vector string, per the
@@ -1027,6 +1128,7 @@ async function showDashboard() {
     }
     html += '</div>';
 
+    html += await fleetSection();
     html += await queueSection();
     if (gen !== detailGen) return;
 

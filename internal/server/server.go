@@ -1157,6 +1157,7 @@ func (s *Server) registerRoutes() {
 
 	// REST API
 	m.HandleFunc("GET /api/v1/packages", s.handleAPIPackages)
+	m.HandleFunc("GET /api/v1/advisories", s.handleAPIAdvisories)
 	m.HandleFunc("GET /api/v1/packages/{type}", s.handleAPIPackagesByType)
 	m.HandleFunc("GET /api/v1/packages/{type}/{name}", s.handleAPIPackage)
 	m.HandleFunc("GET /api/v1/packages/{type}/{name}/{version}", s.handleAPIPackageVersion)
@@ -1271,11 +1272,31 @@ type packagesResponse map[string][]*manifest.PackageManifest
 
 func (s *Server) handleAPIPackages(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	summary := r.URL.Query().Get("summary") == "true"
 	resp := make(packagesResponse, len(manifest.AllTypes))
 	for _, typ := range manifest.AllTypes {
-		resp[typ] = loadPublicPackages(ctx, s.store, typ, []byte(s.pepper))
+		pkgs := loadPublicPackages(ctx, s.store, typ, []byte(s.pepper))
+		if summary {
+			pkgs = summarizePackages(pkgs)
+		}
+		resp[typ] = pkgs
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// summarizePackages drops each version's OSV severity record, which is most of
+// the list's weight once a catalog has been rescanned (22 MB of 29 MB on a
+// 1,939-package catalog) and which only a single version's detail shows. The
+// advisory ids stay, so a list reader can still count and filter on them.
+// Public hands back fresh metadata maps, so deleting here leaves the cache as
+// it was.
+func summarizePackages(pkgs []*manifest.PackageManifest) []*manifest.PackageManifest {
+	for _, pm := range pkgs {
+		for i := range pm.Versions {
+			delete(pm.Versions[i].Metadata, policy.OSVMetaSeverity)
+		}
+	}
+	return pkgs
 }
 
 func (s *Server) handleAPIPackagesByType(w http.ResponseWriter, r *http.Request) {

@@ -220,6 +220,17 @@ paths:
       description: Returns all package manifests grouped by type.
       operationId: listPackages
       tags: [packages]
+      parameters:
+        - name: summary
+          in: query
+          description: >-
+            When true, each version's `vetting.osv.severity` metadata is left
+            out. The advisory ids in `vetting.osv.vulns` stay. The web UI loads
+            the list this way and fetches one version's full record for its
+            detail view.
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: All packages by type
@@ -227,6 +238,67 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/PackagesResponse"
+
+  /api/v1/advisories:
+    get:
+      summary: Rank the OSV advisories across the catalog
+      description: |
+        Aggregates the advisories the OSV gate stamped on cataloged versions
+        (`vetting.osv.vulns` and `vetting.osv.severity`). Each one carries the
+        worst distribution priority any version records for it, a CVSS vector
+        when OSV gives one, how many hosts (from `_origin`) run a version that
+        lists it, and how many versions list it. Sorted by priority, then
+        hosts, then versions. Hidden versions are left out.
+      operationId: listAdvisories
+      tags: [packages]
+      parameters:
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+      responses:
+        "200":
+          description: Fleet advisories, worst first
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [flagged_versions, hosts, total, advisories]
+                properties:
+                  flagged_versions:
+                    type: integer
+                    description: Versions with at least one advisory
+                  hosts:
+                    type: integer
+                    description: Distinct hosts named by any version's `_origin`
+                  total:
+                    type: integer
+                    description: Distinct advisories, before `limit`
+                  advisories:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, hosts, versions, packages]
+                      properties:
+                        id:
+                          type: string
+                          example: UBUNTU-CVE-2026-75803
+                        priority:
+                          type: string
+                          example: high
+                        cvss:
+                          type: string
+                          example: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+                        hosts:
+                          type: integer
+                        versions:
+                          type: integer
+                        packages:
+                          type: array
+                          items:
+                            type: string
+                          description: Up to five package names listing it
 
   /api/v1/packages/import:
     post:

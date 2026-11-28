@@ -8002,7 +8002,8 @@ API responses are JSON, apart from the plain-text refusals the reference's intro
 
 | Method | Path                                                   | Description                                                                                                                                                                             |
 | ------ | ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| GET    | `/api/v1/packages`                                     | All entries across all types                                                                                                                                                            |
+| GET    | `/api/v1/packages`                                     | All entries across all types; `summary=true` leaves out each version's `vetting.osv.severity`                                                                                           |
+| GET    | `/api/v1/advisories`                                   | OSV advisories across the catalog, ranked by priority then hosts; `limit` (default 50) caps the list                                                                                    |
 | GET    | `/api/v1/packages/{type}`                              | Entries for one type                                                                                                                                                                    |
 | GET    | `/api/v1/packages/{type}/{name}`                       | Single entry details, with `client_config`: what a client of the package installs. See [`client_config`](#client_config-on-get-apiv1packagestypename)                                   |
 | GET    | `/api/v1/packages/{type}/{name}/{version}`             | One version, as a manifest scoped to it. Carries the `vetting.osv.*` keys on `metadata`                                                                                                 |
@@ -9653,6 +9654,12 @@ A permalink naming a type the server does not serve is refused by name: `#<type>
 The wordmark, the filter box and the expand and collapse buttons stay at the top of the tree while it scrolls. Clicking the wordmark re-reads the package list and both header counts, then shows the dashboard; the page otherwise loads them once.
 
 The separator between the tree and the detail pane moves. Drag it, or focus it with Tab and use the arrow keys (Shift for larger steps, Home and End for the limits); a double-click returns it to 300 pixels. The tree keeps between 200 pixels and 70% of the window, and the browser remembers the width across reloads. A name wider than the tree is cut with an ellipsis inside its row, and hovering it shows the whole name.
+
+The filter box takes space-separated terms that must all match. Plain text matches the package name and version; `is:flagged`, `is:hidden` and `is:frozen` match a version's state; `host:{name}` matches a host in the version's `_origin`; `adv:{id}` (or `cve:{id}`) matches part of an advisory id. `is:flagged host:web openssl` lists the flagged openssl versions captured on web. A version with OSV advisories carries a red count in the tree, and its package carries the count of its flagged versions.
+
+A version's `_origin` shows as a host count. Up to three hosts are listed inline; more are behind a disclosure, sorted, so a version a few hundred machines report is one line until it is opened.
+
+The dashboard's Vulnerabilities section counts the flagged versions and the hosts they were captured on, and lists the fifteen worst advisories from [`/api/v1/advisories`](#read-endpoints): worst distribution priority first, then the most hosts. Each count filters the tree to the versions behind it.
 
 A version the OSV gate flagged lists its advisories in a table, worst first: the advisory id linked to its osv.dev record, with a cve.org link beside any id built on a CVE number; the distribution's priority; and the CVSS v3 base score with its rating, computed from the vector by the specification's formula and linked to FIRST's calculator for that vector. A CVSS v4 vector is linked without a score. The JSON panel and each Sources block's notes start collapsed.
 
