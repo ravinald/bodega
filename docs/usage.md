@@ -9661,6 +9661,8 @@ A version's `_origin` shows as a host count. Up to three hosts are listed inline
 
 The dashboard's Vulnerabilities section counts the flagged versions and the hosts they were captured on, and lists the fifteen worst advisories from [`/api/v1/advisories`](#read-endpoints): worst distribution priority first, then the most hosts. Each count filters the tree to the versions behind it.
 
+Below it, a Hosts table lists every host any version's `_origin` names, with how many versions its capture reported and how many are flagged, worst first. A host's name, there or in a version's detail, opens that host's page: each version it reported, flagged first, with the release it was captured on. Opening a package lists its versions in one table (release, host count, advisory count, frozen or hidden), and a type's page adds that type's most-flagged packages.
+
 A version the OSV gate flagged lists its advisories in a table, worst first: the advisory id linked to its osv.dev record, with a cve.org link beside any id built on a CVE number; the distribution's priority; and the CVSS v3 base score with its rating, computed from the vector by the specification's formula and linked to FIRST's calculator for that vector. A CVSS v4 vector is linked without a score. The JSON panel and each Sources block's notes start collapsed.
 
 An apt version captured from a host's package database names no suite of its own. Its Sources blocks are the mirrored pockets of the release it was captured on (`noble`, `noble-updates`, `noble-security`), the lines that host fetches it through, rather than the suite bodega generates, which lists only what bodega builds.
