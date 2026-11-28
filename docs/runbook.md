@@ -7,7 +7,7 @@ Bodega is pre-1.0. Read the release notes before upgrading and validate the pack
 1. Follow the [quick start](quickstart.md) with a single package and a disposable client.
 2. Configure [TLS and client trust](usage.md#http-server). Use the hostname of your own package server.
 3. Configure [authentication and scopes](usage.md#authentication). Separate client reads from administration and approvals.
-4. Review [source policy, release age, and vulnerability handling](usage.md#supply-chain-management) for each package type you serve.
+4. Review [source policy, release age, and vulnerability handling](usage.md#supply-chain-management) for each package type you serve. Run `bodega policy osv sync` once and install the [daily sync](usage.md#scheduled-sync), or the vulnerability gate has no database and admits every version with a warning.
 5. Run `bodega doctor` on the relevant hosts and inspect the findings. Review changes before applying client configuration.
 6. Install the [systemd unit](usage.md#running-under-systemd) or [rc.d service](usage.md#running-under-rcd), then test service restart and a real client installation.
 

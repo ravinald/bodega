@@ -3143,7 +3143,7 @@ Every unanswered version earns its own row. An unanswered version keeps the stam
 
 A rescan that wrote anything signals a running `bodega serve`, so the API reflects the new stamps without a restart. `manifest.Store` answers a package request from its cache once it has served that package, so without the signal a long-running server would keep calling a freshly flagged version clean for the life of the process. A walk that saved nothing sends nothing, and a walk that saved some packages before failing on others signals anyway before it exits 1.
 
-Nothing schedules a rescan. Pair it with `sync` in the same cron entry: refreshing the mirror and never re-reading it against what is stored leaves the gate current for imports that have not happened yet and stale for everything already served. To act on what a refreshed mirror says rather than only record it, [`bodega policy revet`](#bodega-policy-revet---type-type---name-name---version-version---older-than-duration) re-runs admission and applies `revet_on_block`, and `revet_interval` schedules it inside `bodega serve`.
+Nothing inside bodega schedules a rescan, and `sync` without one leaves the gate current for imports that have not happened yet and stale for everything already served. Run the two together; [Scheduled sync](#scheduled-sync) has the units. To act on what a refreshed mirror says rather than only record it, [`bodega policy revet`](#bodega-policy-revet---type-type---name-name---version-version---older-than-duration) re-runs admission and applies `revet_on_block`, and `revet_interval` schedules it inside `bodega serve`.
 
 Results surface where an operator already looks. `bodega show pkg <type> <name>` carries an `OSV` and a `CHECKED` column per version and names the flagged ids underneath:
 
@@ -3162,6 +3162,28 @@ Flagged by OSV:
 The `OSV` cell reads `n/a` on `binary`, `git`, `helm`, `freebsd` and `distfiles`. Four of them have no OSV ecosystem identifier, and a `freebsd` entry is a repository at an ABI whose packages are checked against VuXML as each is fetched, so no rescan can ever answer for any of the five, and `unchecked` would send the operator to a verb that refuses to run on them. On the covered types the cell reads `unchecked`, `clean` or a finding count, and `CHECKED` carries the date of the last conclusive answer. The `Flagged by OSV` block obeys the same rule: a version whose row reads `n/a` never appears in it. `bodega pkg import` accepts a manifest carrying `vetting.osv.*` keys for any type, so a stamp exported from another instance can land on `git`, and printing it as a dated finding under a cell that says the check can never run would contradict the row four lines above it.
 
 `GET /api/v1/packages/{type}/{name}/{version}` carries the same keys on the version's `metadata`, plus `vetting.osv.malware`, which lists the stamped ids that are malware records.
+
+#### Scheduled sync
+
+`bodega serve` never fetches the OSV exports itself, so a database that nothing refreshes passes `osv_db_max_age` a week after the last `sync` and every clean answer turns into a warning. Two files ship beside [bodega.service](bodega.service) and run `sync` then `rescan` once a day: [bodega-osv-sync.service](bodega-osv-sync.service) and [bodega-osv-sync.timer](bodega-osv-sync.timer).
+
+```bash
+sudo cp docs/bodega-osv-sync.service docs/bodega-osv-sync.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now bodega-osv-sync.timer
+sudo systemctl start bodega-osv-sync.service    # the first run, rather than waiting for 05:15 UTC
+systemctl list-timers bodega-osv-sync.timer
+```
+
+The service runs as the server's account and needs the server's storage credentials. Both commands read the catalog and `rescan` rewrites it, so on an `s3` or `gcs` backend copy whatever gives `bodega.service` its credentials into this unit too: the `EnvironmentFile=` and `AWS_CONFIG_FILE` lines it carries, or a `LoadCredential=` drop-in with `AWS_SHARED_CREDENTIALS_FILE=%d/{name}`. Without them `sync` prints `skipped apt: manifests unreadable` and exits 0, having fetched only the apt releases `config.json` names, and `rescan` exits 1 with `Error: load manifests: load index: ...` before checking anything.
+
+Run both as that account rather than as root. `sync` writes `osv_db_dir`, and files a root run leaves there are files the next run as the service account cannot replace.
+
+Without systemd, one cron line in the service account's crontab does the same. `&&` skips the rescan when the sync failed, as the unit's second `ExecStart=` is skipped:
+
+```text
+15 5 * * * BODEGA_CONFIG_FILE=/etc/bodega/config.json /usr/local/bin/bodega policy osv sync && /usr/local/bin/bodega policy osv rescan
+```
 
 ### `bodega policy age <set|list|remove>`
 
