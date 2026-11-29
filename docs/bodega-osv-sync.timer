@@ -1,0 +1,16 @@
+# Daily trigger for bodega-osv-sync.service; see that file for installation.
+#
+# Daily keeps well inside osv_db_max_age (168h by default), past which a clean
+# answer from the database warns instead of passing. Persistent=true runs a
+# missed day at the next boot.
+
+[Unit]
+Description=Daily OSV refresh and catalog re-check for bodega
+
+[Timer]
+OnCalendar=*-*-* 05:15:00 UTC
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -561,7 +561,7 @@ The JSON format is the same `PackageManifest` used internally:
 
 Without `--merge`, importing a package that already exists is an error. With `--merge`, new versions are added to the existing package.
 
-A merge matches an incoming entry to a stored one by version, and an entry whose version is already stored adds only its origins. apt is the exception: an apt entry with a `url` that no stored entry of the same version carries, and no URL-less stored entry of that version can take, is added as its own entry, with its own `url` and `checksum`. That is how a second architecture of one version is merged in: osquery publishes `5.23.1-1` as `osquery_5.23.1-1.linux_amd64.deb` and `osquery_5.23.1-1.linux_arm64.deb`, and merging the arm64 entry onto a stored amd64 one keeps both. Other types stay matched by version alone, because an npm or pypi `url` names a registry rather than an artifact. The output counts both cases:
+A merge matches an incoming entry to a stored one by version, and an entry whose version is already stored adds only its origins, plus its apt `capture_suite` when the stored entry records none. A stored release is kept, so the first capture to name one decides it. Without the fill, a version first cataloged with no release keeps none, and the [OSV gate](#apt) can only look it up under the server's own `apt_codename`, which has no advisory feed. apt is the exception: an apt entry with a `url` that no stored entry of the same version carries, and no URL-less stored entry of that version can take, is added as its own entry, with its own `url` and `checksum`. That is how a second architecture of one version is merged in: osquery publishes `5.23.1-1` as `osquery_5.23.1-1.linux_amd64.deb` and `osquery_5.23.1-1.linux_arm64.deb`, and merging the arm64 entry onto a stored amd64 one keeps both. Other types stay matched by version alone, because an npm or pypi `url` names a registry rather than an artifact. The output counts both cases:
 
 ```console
 $ bodega pkg import --merge osquery-arm64.json
@@ -3143,7 +3143,7 @@ Every unanswered version earns its own row. An unanswered version keeps the stam
 
 A rescan that wrote anything signals a running `bodega serve`, so the API reflects the new stamps without a restart. `manifest.Store` answers a package request from its cache once it has served that package, so without the signal a long-running server would keep calling a freshly flagged version clean for the life of the process. A walk that saved nothing sends nothing, and a walk that saved some packages before failing on others signals anyway before it exits 1.
 
-Nothing schedules a rescan. Pair it with `sync` in the same cron entry: refreshing the mirror and never re-reading it against what is stored leaves the gate current for imports that have not happened yet and stale for everything already served. To act on what a refreshed mirror says rather than only record it, [`bodega policy revet`](#bodega-policy-revet---type-type---name-name---version-version---older-than-duration) re-runs admission and applies `revet_on_block`, and `revet_interval` schedules it inside `bodega serve`.
+Nothing inside bodega schedules a rescan, and `sync` without one leaves the gate current for imports that have not happened yet and stale for everything already served. Run the two together; [Scheduled sync](#scheduled-sync) has the units. To act on what a refreshed mirror says rather than only record it, [`bodega policy revet`](#bodega-policy-revet---type-type---name-name---version-version---older-than-duration) re-runs admission and applies `revet_on_block`, and `revet_interval` schedules it inside `bodega serve`.
 
 Results surface where an operator already looks. `bodega show pkg <type> <name>` carries an `OSV` and a `CHECKED` column per version and names the flagged ids underneath:
 
@@ -3162,6 +3162,28 @@ Flagged by OSV:
 The `OSV` cell reads `n/a` on `binary`, `git`, `helm`, `freebsd` and `distfiles`. Four of them have no OSV ecosystem identifier, and a `freebsd` entry is a repository at an ABI whose packages are checked against VuXML as each is fetched, so no rescan can ever answer for any of the five, and `unchecked` would send the operator to a verb that refuses to run on them. On the covered types the cell reads `unchecked`, `clean` or a finding count, and `CHECKED` carries the date of the last conclusive answer. The `Flagged by OSV` block obeys the same rule: a version whose row reads `n/a` never appears in it. `bodega pkg import` accepts a manifest carrying `vetting.osv.*` keys for any type, so a stamp exported from another instance can land on `git`, and printing it as a dated finding under a cell that says the check can never run would contradict the row four lines above it.
 
 `GET /api/v1/packages/{type}/{name}/{version}` carries the same keys on the version's `metadata`, plus `vetting.osv.malware`, which lists the stamped ids that are malware records.
+
+#### Scheduled sync
+
+`bodega serve` never fetches the OSV exports itself, so a database that nothing refreshes passes `osv_db_max_age` a week after the last `sync` and every clean answer turns into a warning. Two files ship beside [bodega.service](bodega.service) and run `sync` then `rescan` once a day: [bodega-osv-sync.service](bodega-osv-sync.service) and [bodega-osv-sync.timer](bodega-osv-sync.timer).
+
+```bash
+sudo cp docs/bodega-osv-sync.service docs/bodega-osv-sync.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now bodega-osv-sync.timer
+sudo systemctl start bodega-osv-sync.service    # the first run, rather than waiting for 05:15 UTC
+systemctl list-timers bodega-osv-sync.timer
+```
+
+The service runs as the server's account and needs the server's storage credentials. Both commands read the catalog and `rescan` rewrites it, so on an `s3` or `gcs` backend copy whatever gives `bodega.service` its credentials into this unit too: the `EnvironmentFile=` and `AWS_CONFIG_FILE` lines it carries, or a `LoadCredential=` drop-in with `AWS_SHARED_CREDENTIALS_FILE=%d/{name}`. Without them `sync` prints `skipped apt: manifests unreadable` and exits 0, having fetched only the apt releases `config.json` names, and `rescan` exits 1 with `Error: load manifests: load index: ...` before checking anything.
+
+Run both as that account rather than as root. `sync` writes `osv_db_dir`, and files a root run leaves there are files the next run as the service account cannot replace.
+
+Without systemd, one cron line in the service account's crontab does the same. `&&` skips the rescan when the sync failed, as the unit's second `ExecStart=` is skipped:
+
+```text
+15 5 * * * BODEGA_CONFIG_FILE=/etc/bodega/config.json /usr/local/bin/bodega policy osv sync && /usr/local/bin/bodega policy osv rescan
+```
 
 ### `bodega policy age <set|list|remove>`
 
@@ -7997,6 +8019,10 @@ Both are approver routes, so they also need the engineer's address inside `admin
 ## REST API
 
 API responses are JSON, apart from the plain-text refusals the reference's introduction describes. The [API reference](../api/), published at `/api/` on the project site, renders every route with its parameters, bodies and examples, and its introduction is where a new operator starts: when to use the API, how to authenticate, what an error looks like, and a first set of requests to run. The document behind it is [`api/openapi.yaml`](../api/openapi.yaml "Download the OpenAPI document"), an OpenAPI 3.0 file you can download and hand to a client generator.
+
+A client that sends `Accept-Encoding: gzip` gets `/api/` responses and the web page gzipped, with `Vary: Accept-Encoding`; `/api/v1/packages` is the one that needs it, since it carries every version's OSV severity records. The package routes (`/apt/`, `/npm/`, `/v2/` and the rest) are never re-encoded, because clients check lengths and digests against the bytes an index names.
+
+The server keeps every manifest in memory. It reads the whole catalog from storage in the background at start and again after each reload, so a request that lists packages does not wait on one storage read per package.
 
 ### Read endpoints
 

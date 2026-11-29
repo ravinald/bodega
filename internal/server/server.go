@@ -6,6 +6,8 @@
 package server
 
 import (
+	"github.com/klauspost/compress/gzhttp"
+
 	"context"
 	cryptoRand "crypto/rand"
 	"crypto/tls"
@@ -598,7 +600,7 @@ func (s *Server) Handler() http.Handler {
 
 // handler builds the middleware chain around the mux.
 func (s *Server) handler() http.Handler {
-	var h http.Handler = s.mux
+	h := apiCompression(s.mux)
 	h = AuditMiddleware(s.auditDB)(h)
 	tokens := &tokenCache{db: s.auditDB, logger: s.logger}
 	h = mutationAuth(s.adminNetsFunc(), tokens, s.auditDB, s.pepper, s.logger, s.selfAuthenticated)(h)
@@ -621,6 +623,24 @@ func (s *Server) handler() http.Handler {
 	// 1918 peer on an install that narrowed trusted_proxies.
 	h = RealIPMiddleware(s.trustedNetsFunc())(h)
 	return h
+}
+
+// apiCompression gzips the JSON API and the web page for a client that accepts
+// it. /api/v1/packages carries every version's OSV severity record, which put
+// a 1,939-package catalog at 29 MB per page load and 1.5 MB compressed.
+//
+// The package routes are left alone. apt, npm, pip and the registries check
+// lengths and digests against the exact bytes an index names, and the
+// artifacts behind them are compressed already.
+func apiCompression(next http.Handler) http.Handler {
+	gz := gzhttp.GzipHandler(next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" || strings.HasPrefix(r.URL.Path, "/api/") {
+			gz.ServeHTTP(w, r)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // guardPlaintext refuses to bind an unencrypted listener nobody requested.
@@ -832,6 +852,15 @@ func (s *Server) Start(ctx context.Context) error {
 	// does not move, so without this loop a long-running server eventually
 	// serves an expired Release and every client fails apt update at once.
 	go s.aptRefreshLoop(ctx)
+
+	// The store opened with an empty cache. Filled in the background, so the
+	// first page load after a restart does not read the catalog one manifest
+	// at a time; requests meanwhile read through as before.
+	go func() {
+		start := time.Now()
+		held := s.store.Warm(ctx, manifestWarmWorkers)
+		s.logger.Info("manifest cache warmed", "packages", held, "elapsed", time.Since(start).Round(time.Millisecond))
+	}()
 
 	// Inventory pull polls and the retention sweep.
 	go s.inventory.Run(ctx)
