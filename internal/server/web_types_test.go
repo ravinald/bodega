@@ -648,7 +648,8 @@ const permalinkProbe = `
 (async () => {
   await init();
   await new Promise(setImmediate);
-  console.log(JSON.stringify({selected: selectedKey, detail: document.getElementById('detail').textContent, hash: location.hash}));
+  const d = document.getElementById('detail');
+  console.log(JSON.stringify({selected: selectedKey, detail: d.textContent, html: d._html, hash: location.hash}));
 })().catch(e => { console.error(e); process.exit(1); });
 `
 
@@ -666,6 +667,7 @@ func TestWebPermalinkResolvesSlashedNames(t *testing.T) {
 		{"#git%2Fgithub%2Facme%2Ftool%2Fv1.2.0", "git/github/acme/tool/v1.2.0", ""},
 		{"#git%2Fgithub%2Facme%2Ftool%2Frelease%2F2.0", "git/github/acme/tool/release/2.0", ""},
 		{"#git%2Fgithub%2Fnobody%2Fthere", "", "github/nobody/there, which this server does not hold"},
+		{"#capture%3Aweb", "", "Captured from web"},
 	}
 	canned, err := json.Marshal(map[string]any{"/api/v1/packages": packages, "/api/v1/status": status})
 	if err != nil {
@@ -677,6 +679,7 @@ func TestWebPermalinkResolvesSlashedNames(t *testing.T) {
 			var got struct {
 				Selected *string
 				Detail   string
+				HTML     string
 			}
 			if err := json.Unmarshal(out, &got); err != nil {
 				t.Fatalf("decode %q: %v", out, err)
@@ -688,7 +691,7 @@ func TestWebPermalinkResolvesSlashedNames(t *testing.T) {
 			if sel != c.selected {
 				t.Errorf("selected %q, want %q", sel, c.selected)
 			}
-			if c.detail != "" && !strings.Contains(got.Detail, c.detail) {
+			if c.detail != "" && !strings.Contains(got.Detail+got.HTML, c.detail) {
 				t.Errorf("detail %q does not say %q", got.Detail, c.detail)
 			}
 			if got.Detail == "Loading..." {
@@ -1022,8 +1025,18 @@ func TestWebHostPageVersionTableAndEscaping(t *testing.T) {
 	if err := json.Unmarshal(out, &got); err != nil {
 		t.Fatalf("decode %q: %v", out, err)
 	}
-	if !strings.Contains(got.Host, "2 versions captured, 1 flagged") || strings.Index(got.Host, ">openssl<") > strings.Index(got.Host, ">curl<") {
-		t.Errorf("host page should count 2 versions, 1 flagged, flagged first: %q", got.Host)
+	for _, want := range []string{
+		"Captured from web",
+		"2 versions in the catalog name web as their origin, 1 flagged",
+		"bodega profile create CLASS --from-origin web --out CLASS.json",
+		`data-url="bodega profile create CLASS --from-origin web --out CLASS.json"`,
+	} {
+		if !strings.Contains(got.Host, want) {
+			t.Errorf("capture page lacks %q", want)
+		}
+	}
+	if strings.Index(got.Host, ">openssl<") > strings.Index(got.Host, ">curl<") {
+		t.Errorf("capture page should list flagged versions first: %q", got.Host)
 	}
 	if strings.Count(got.Table, `data-version=`) != 3 || !strings.Contains(got.Table, "Versions (3)") {
 		t.Errorf("openssl version table should list its 3 versions: %q", got.Table)
