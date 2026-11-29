@@ -131,6 +131,28 @@ func TestMergeVersionsFillsAMissingCaptureSuite(t *testing.T) {
 	}
 }
 
+// A version cataloged with no source package is looked up by OSV under its
+// binary name, which distro advisories are not filed under. The capture that
+// names the source has to leave it on the stored entry.
+func TestMergeVersionsFillsAMissingSourcePackage(t *testing.T) {
+	existing := pkg("libssl3", entry("3.0.2-0ubuntu1.29"))
+	incoming := entry("3.0.2-0ubuntu1.29", "ns0")
+	incoming.SourcePackage = "openssl"
+	MergeVersions(existing, pkg("libssl3", incoming))
+	if got := existing.Versions[0].SourcePackage; got != "openssl" {
+		t.Errorf("source_package = %q, want %q", got, "openssl")
+	}
+	stored := entry("1.0-1", "db01")
+	stored.SourcePackage = "tool-src"
+	kept := pkg("tool", stored)
+	other := entry("1.0-1", "mail")
+	other.SourcePackage = "other-src"
+	MergeVersions(kept, pkg("tool", other))
+	if got := kept.Versions[0].SourcePackage; got != "tool-src" {
+		t.Errorf("source_package = %q, want the stored %q", got, "tool-src")
+	}
+}
+
 func TestMergeVersionsKeepsAStoredCaptureSuite(t *testing.T) {
 	stored := entry("1.0-1", "db01")
 	stored.CaptureSuite = "noble"
