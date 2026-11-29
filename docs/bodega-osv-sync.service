@@ -1,0 +1,53 @@
+# Systemd unit that refreshes bodega's OSV database and re-checks the catalog
+#
+# Run by bodega-osv-sync.timer. Copy both files beside bodega.service:
+#
+#   sudo cp docs/bodega-osv-sync.service docs/bodega-osv-sync.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now bodega-osv-sync.timer
+#   sudo systemctl start bodega-osv-sync.service     # first run now, not at 05:15
+#   journalctl -u bodega-osv-sync
+#
+# Two steps, in this order. `sync` downloads osv.dev's exports into osv_db_dir
+# ({storage_path}/osv unless config.json says otherwise). `rescan` then checks
+# every version already in the catalog against them and stamps the result. A
+# sync without the rescan keeps new imports current while every version
+# already served keeps the verdict it had on the day it arrived.
+#
+# Both read the catalog, and rescan writes it, so this unit needs the same
+# storage credentials as bodega.service. On an s3 or gcs backend, give it
+# whatever that unit has: the commented lines below match its own. Without
+# them, sync prints "skipped apt: manifests unreadable" and still exits 0
+# having fetched only the releases config.json names, and rescan exits 1 with
+# "Error: load manifests".
+#
+# The account matters for the same reason as in bodega.service: run as root,
+# sync leaves osv_db_dir and its files owned by root and the next run as
+# bodega cannot replace them.
+
+[Unit]
+Description=Refresh bodega's OSV database and re-check the catalog
+Documentation=https://github.com/ravinald/bodega
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=bodega
+Group=bodega
+WorkingDirectory=/var/lib/bodega
+Environment=BODEGA_CONFIG_FILE=/etc/bodega/config.json
+
+#EnvironmentFile=/etc/bodega/aws.env
+#Environment=AWS_CONFIG_FILE=/etc/bodega/aws-config AWS_PROFILE=bodega
+
+# A rescan that could not answer for any version exits 1, so a missing or
+# stale database fails the unit rather than reading as a clean run.
+ExecStart=/usr/local/bin/bodega policy osv sync
+ExecStart=/usr/local/bin/bodega policy osv rescan
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/bodega /var/log/bodega

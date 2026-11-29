@@ -112,6 +112,37 @@ func TestMergeVersionsKeepsTheStoredEntry(t *testing.T) {
 	}
 }
 
+// A version cataloged with no release, then reported by a host capture that
+// names one, has to come out of the merge with that release: without it the
+// OSV gate looks the version up under the server's codename and answers for
+// nothing.
+func TestMergeVersionsFillsAMissingCaptureSuite(t *testing.T) {
+	existing := pkg("openssl", entry("3.0.2-0ubuntu1.29"))
+	incoming := entry("3.0.2-0ubuntu1.29", "ns0")
+	incoming.CaptureSuite = "jammy"
+	if added, folded := MergeVersions(existing, pkg("openssl", incoming)); added != 0 || folded != 1 {
+		t.Fatalf("added %d, folded %d; want 0, 1", added, folded)
+	}
+	if got := existing.Versions[0].CaptureSuite; got != "jammy" {
+		t.Errorf("capture_suite = %q, want %q", got, "jammy")
+	}
+	if got := Origins(existing.Versions[0]); !slices.Equal(got, []string{"ns0"}) {
+		t.Errorf("origins = %v, want [ns0]", got)
+	}
+}
+
+func TestMergeVersionsKeepsAStoredCaptureSuite(t *testing.T) {
+	stored := entry("1.0-1", "db01")
+	stored.CaptureSuite = "noble"
+	existing := pkg("tool", stored)
+	incoming := entry("1.0-1", "mail")
+	incoming.CaptureSuite = "jammy"
+	MergeVersions(existing, pkg("tool", incoming))
+	if got := existing.Versions[0].CaptureSuite; got != "noble" {
+		t.Errorf("capture_suite = %q, want the stored %q", got, "noble")
+	}
+}
+
 const (
 	osqueryAmd64 = "https://pkg.osquery.io/deb/pool/main/o/osquery/osquery_5.23.1-1.linux_amd64.deb"
 	osqueryArm64 = "https://pkg.osquery.io/deb/pool/main/o/osquery/osquery_5.23.1-1.linux_arm64.deb"

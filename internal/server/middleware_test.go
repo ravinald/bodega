@@ -740,3 +740,30 @@ func TestDebugRequestLogRedactsCredentialHeaders(t *testing.T) {
 		t.Fatalf("an ordinary header lost its value:\n%s", buf.String())
 	}
 }
+
+// The JSON API and the page compress; a package route keeps the exact bytes
+// its index names, since clients check lengths and digests against them.
+func TestAPICompressionCoversTheAPIAndNotPackageRoutes(t *testing.T) {
+	body := strings.Repeat(`{"name":"openssl","version":"3.0.2-0ubuntu1.29"},`, 2000)
+	h := apiCompression(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, body)
+	}))
+	for path, want := range map[string]string{
+		"/":                "gzip",
+		"/api/v1/packages": "gzip",
+		"/apt/dists/noble/main/binary-amd64/Packages": "",
+		"/npm/left-pad": "",
+	} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if got := rec.Header().Get("Content-Encoding"); got != want {
+			t.Errorf("%s: Content-Encoding %q, want %q", path, got, want)
+		}
+		if want == "" && rec.Body.String() != body {
+			t.Errorf("%s: body changed on a route that must stay byte-exact", path)
+		}
+	}
+}
