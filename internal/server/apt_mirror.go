@@ -896,8 +896,9 @@ type aptPoolIndex struct {
 	// digests is, per triple in documents, the SHA256 the Release listed for
 	// the Packages its document was parsed from whole. A rebuild whose
 	// Release lists the same one keeps the document rather than reading the
-	// file again. A broken document, or one taken from a served copy, has
-	// none.
+	// file again, whichever compression of it the Release lists that digest
+	// under. A broken document has none, and neither does one merged from two
+	// files.
 	digests map[string]string
 	failed  []string
 	at      time.Time
@@ -987,15 +988,16 @@ func (idx *aptPoolIndex) carryDocuments(codename string, docs map[string]aptPool
 			for k, st := range d.stanzas {
 				idx.add(k, st)
 			}
+			if d.sha256 != "" && !d.broken {
+				idx.digests[d.triple] = d.sha256
+			}
 		} else {
 			idx.documents[d.triple] = maps.Clone(idx.documents[d.triple])
 			add := idx.read(codename, d.triple, d.at)
 			for k, st := range d.stanzas {
 				add(k, st)
 			}
-		}
-		if d.sha256 != "" && !d.broken {
-			idx.digests[d.triple] = d.sha256
+			delete(idx.digests, d.triple)
 		}
 	}
 }
@@ -1342,14 +1344,20 @@ func (s *Server) indexAptPool(ctx context.Context, codename string, prev *aptPoo
 			}
 			triple := codename + "/" + comp.name + "/" + arch
 			digest := digests[comp.index[arch]]
-			if doc, ok := prev.reusable(codename, archive, triple, digest); ok {
+			rest, held := comp.index[arch], digest
+			if prev != nil && prev.digests[triple] != digest {
+				if listed := aptListedCompression(digests, rest, prev.digests[triple]); listed != "" {
+					rest, held = listed, prev.digests[triple]
+				}
+			}
+			if doc, ok := prev.reusable(codename, archive, triple, held); ok {
 				// The Release just read publishes this document's digest,
 				// which is upstream confirming it as surely as a read.
 				if confirmed.After(doc.at) {
 					doc.at = confirmed
 				}
 				docs[triple] = doc
-				s.retryAptPoolObservation(ctx, codename, archive, comp.index[arch], doc)
+				s.retryAptPoolObservation(ctx, codename, archive, rest, doc)
 				continue
 			}
 			doc, notPublished, err := s.aptPoolRead(ctx, codename, archive, comp, arch, release)
@@ -1373,6 +1381,30 @@ func (s *Server) indexAptPool(ctx context.Context, codename string, prev *aptPoo
 		return docs, skipped, fmt.Errorf("the Release lists the Packages for %s, which bodega read before, but upstream answered 404 for it", strings.Join(vanished, " "))
 	}
 	return docs, skipped, nil
+}
+
+// aptListedCompression is the compression of the Packages at rest whose
+// digest release lists as sum, "" when none is. The pool reads the .gz while
+// apt clients fetch the .xz, so a document kept from a client's read carries
+// the digest of a sibling of the file the pool would fetch, which describes
+// the same paragraphs.
+func aptListedCompression(digests map[string]string, rest, sum string) string {
+	if sum == "" {
+		return ""
+	}
+	base := rest
+	for _, ext := range aptPackagesCompressions {
+		if ext != "" && strings.HasSuffix(rest, ext) {
+			base = strings.TrimSuffix(rest, ext)
+			break
+		}
+	}
+	for _, ext := range aptPackagesCompressions {
+		if digests[base+ext] == sum {
+			return base + ext
+		}
+	}
+	return ""
 }
 
 // retryAptPoolObservation records the versions a reused document lists when
@@ -1517,12 +1549,14 @@ type aptServedCodename struct {
 	releases []map[string]string
 }
 
-// aptServedTriple is the paragraphs of one served Packages file and when
-// bodega read that file from upstream. A file a client was served from the
-// cache has a zero time: bodega learned nothing new about upstream by
-// delivering it, so it ranks below every read that did.
+// aptServedTriple is the paragraphs of one served Packages file, the SHA256
+// of that file, which a served Release listed, and when bodega read it from
+// upstream. A file a client was served from the cache has a zero time:
+// bodega learned nothing new about upstream by delivering it, so it ranks
+// below every read that did.
 type aptServedTriple struct {
 	stanzas map[string]aptPoolStanza
+	sha256  string
 	at      time.Time
 }
 
@@ -1569,16 +1603,17 @@ func (sv *aptServedIndexes) releasePath(codename, archive, sum string) string {
 	return ""
 }
 
-// record keeps stanzas as what triple of codename says, unless a file read
-// from upstream after at already does.
-func (sv *aptServedIndexes) record(codename, archive, triple string, stanzas map[string]aptPoolStanza, at time.Time) {
+// record keeps stanzas, parsed whole from the file whose SHA256 is sum, as
+// what triple of codename says, unless a file read from upstream after at
+// already does.
+func (sv *aptServedIndexes) record(codename, archive, triple string, stanzas map[string]aptPoolStanza, sum string, at time.Time) {
 	sv.mu.Lock()
 	defer sv.mu.Unlock()
 	c := sv.entry(codename, archive)
 	if held, ok := c.triples[triple]; ok && at.Before(held.at) {
 		return
 	}
-	c.triples[triple] = aptServedTriple{stanzas: stanzas, at: at}
+	c.triples[triple] = aptServedTriple{stanzas: stanzas, sha256: sum, at: at}
 }
 
 // indexed reports whether a file served for triple of codename, under
@@ -1651,7 +1686,7 @@ func (sv *aptServedIndexes) choose(prev *aptPoolIndex, codename, archive string,
 	}
 	if c := sv.byCodename[codename]; c != nil && c.archive == archive {
 		for triple, t := range c.triples {
-			offer(aptPoolDocument{triple: triple, stanzas: t.stanzas, at: t.at})
+			offer(aptPoolDocument{triple: triple, stanzas: t.stanzas, at: t.at, sha256: t.sha256})
 		}
 	}
 	return chosen
@@ -1709,7 +1744,7 @@ func (s *Server) retainAptServedIndex(ctx context.Context, codename, rest string
 			"codename", codename, "index", rest, "error", err)
 		return
 	}
-	s.aptServed.record(codename, archive, codename+"/"+component+"/"+arch, stanzas, acquired)
+	s.aptServed.record(codename, archive, codename+"/"+component+"/"+arch, stanzas, digest, acquired)
 }
 
 // The age gate's record of a mirrored codename is built from observations: a

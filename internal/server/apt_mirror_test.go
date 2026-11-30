@@ -3577,7 +3577,7 @@ func TestPoolIndexChoosesEachDocumentByUpstreamRead(t *testing.T) {
 				}
 				served := &aptServedIndexes{}
 				if tc.src.served != nil {
-					served.record(mirroredCodename, "", triple, tc.src.served.stanzas, tc.src.served.at)
+					served.record(mirroredCodename, "", triple, tc.src.served.stanzas, "", tc.src.served.at)
 				}
 				current := map[string]aptPoolDocument{triple: *tc.src.current}
 				// A parse break fails the build, so a broken read is never part of a complete one.
@@ -4399,5 +4399,128 @@ func TestReviewF123IdentChangeDoesNotOverlapRebuild(t *testing.T) {
 	}
 	if started := archive.count(rel) - before; started != 1 {
 		t.Errorf("%d Release GETs entered while the first rebuild was held; want one active build across an ident change", started)
+	}
+}
+
+func TestReviewF123ReusesServedFallbackDocument(t *testing.T) {
+	archive := archesArchive(t, mirroredCodename, []string{"amd64"}, map[string]string{
+		packagesPath: fixturePackages(fixtureDeb, fixtureDebBody),
+	}, nil)
+	s := mirrorServer(t, archive)
+	rel := "dists/" + mirroredCodename + "/Release"
+	pkg := "dists/" + mirroredCodename + "/" + packagesPath + ".gz"
+	release, ok := archive.object(rel)
+	if !ok {
+		t.Fatal("fixture has no Release")
+	}
+	raw, ok := archive.object(pkg)
+	if !ok {
+		t.Fatal("fixture has no Packages")
+	}
+	for _, path := range []string{rel, pkg} {
+		if code, body := mirrorGet(t, s, "/apt/"+path); code != http.StatusOK {
+			t.Fatalf("client GET %s = %d %q", path, code, body)
+		}
+	}
+	s.aptUpstreamIdx.Clear()
+	archive.removeObject(rel)
+	first := s.buildAptPoolIndex(t.Context(), []string{mirroredCodename})
+	triple := mirroredCodename + "/main/amd64"
+	if len(first.failed) == 0 || len(first.documents[triple]) != 1 {
+		t.Fatalf("expected the complete served document after the Release outage: failed=%v document=%v", first.failed, first.documents[triple])
+	}
+	if got, want := first.digests[triple], sha256Of(raw); got != want {
+		t.Errorf("fallback document SHA256 = %q, want its served Release digest %q", got, want)
+	}
+	archive.setObject(rel, release)
+	s.aptUpstreamIdx.Clear()
+	before := archive.count(pkg)
+	second := s.buildAptPoolIndexFrom(t.Context(), []string{mirroredCodename}, first)
+	if len(second.failed) != 0 {
+		t.Fatal(second.failed)
+	}
+	if got := archive.count(pkg) - before; got != 0 {
+		t.Errorf("unchanged fallback document fetched Packages %d times during rebuild, want 0", got)
+	}
+	if reflect.ValueOf(second.documents[triple]).UnsafePointer() != reflect.ValueOf(first.documents[triple]).UnsafePointer() {
+		t.Error("unchanged fallback document was parsed into a different map, want the held document shared")
+	}
+	if !slices.Equal(slices.Sorted(maps.Keys(second.byKey)), slices.Sorted(maps.Keys(first.byKey))) {
+		t.Errorf("rebuilt pool paths = %v, want %v", second.byKey, first.byKey)
+	}
+}
+
+// R6: apt clients fetch a compression the pool does not, so a fallback kept
+// from a client's read is reused when the Release lists its digest under a
+// sibling of the path the pool would fetch.
+func TestPoolReusesServedFallbackOfSiblingCompression(t *testing.T) {
+	archive := archesArchive(t, mirroredCodename, []string{"amd64"}, map[string]string{
+		packagesPath: fixturePackages(fixtureDeb, fixtureDebBody),
+	}, nil)
+	rel := "dists/" + mirroredCodename + "/Release"
+	gz := "dists/" + mirroredCodename + "/" + packagesPath + ".gz"
+	plain := "dists/" + mirroredCodename + "/" + packagesPath
+	body := fixturePackages(fixtureDeb, fixtureDebBody)
+	release, _ := archive.object(rel)
+	release += fmt.Sprintf(" %s %d %s\n", sha256Of(body), len(body), packagesPath)
+	archive.setObject(rel, release)
+	archive.setObject(plain, body)
+	s := mirrorServer(t, archive)
+	for _, path := range []string{rel, plain} {
+		if code, got := mirrorGet(t, s, "/apt/"+path); code != http.StatusOK {
+			t.Fatalf("client GET %s = %d %q", path, code, got)
+		}
+	}
+	s.aptUpstreamIdx.Clear()
+	archive.removeObject(rel)
+	first := s.buildAptPoolIndex(t.Context(), []string{mirroredCodename})
+	triple := mirroredCodename + "/main/amd64"
+	if got, want := first.digests[triple], sha256Of(body); got != want {
+		t.Fatalf("fallback document SHA256 = %q, want the uncompressed file's %q", got, want)
+	}
+	archive.setObject(rel, release)
+	s.aptUpstreamIdx.Clear()
+	before := archive.count(gz) + archive.count(plain)
+	second := s.buildAptPoolIndexFrom(t.Context(), []string{mirroredCodename}, first)
+	if len(second.failed) != 0 {
+		t.Fatal(second.failed)
+	}
+	if got := archive.count(gz) + archive.count(plain) - before; got != 0 {
+		t.Errorf("rebuild fetched Packages %d times, want 0 for a document the Release lists under a sibling path", got)
+	}
+	if reflect.ValueOf(second.documents[triple]).UnsafePointer() != reflect.ValueOf(first.documents[triple]).UnsafePointer() {
+		t.Error("rebuild parsed the document again, want the held one shared")
+	}
+	if second.digests[triple] != first.digests[triple] {
+		t.Errorf("reused document SHA256 = %q, want %q", second.digests[triple], first.digests[triple])
+	}
+}
+
+// R6: a document is reusable only as the one file it was parsed from, so
+// neither a broken document nor two merged into one triple carries a digest.
+func TestPoolDocumentDigestOnlyForOneWholeFile(t *testing.T) {
+	triple := mirroredCodename + "/main/amd64"
+	newIdx := func() *aptPoolIndex {
+		return &aptPoolIndex{byKey: map[string]aptPoolStanza{}, shadow: map[string][]aptPoolStanza{},
+			conflicts: map[string]aptPoolConflict{}, archives: map[string]string{}, indexed: map[string]bool{},
+			owners: map[string]string{}, acquired: map[string]time.Time{},
+			documents: map[string]map[string]aptPoolStanza{}, digests: map[string]string{}}
+	}
+	doc := func(key, sum string, broken bool) aptPoolDocument {
+		return aptPoolDocument{triple: triple, stanzas: map[string]aptPoolStanza{key: {}}, at: time.Now(), sha256: sum, broken: broken}
+	}
+	idx := newIdx()
+	idx.carryDocuments(mirroredCodename, map[string]aptPoolDocument{triple: doc("a", "aa", true)})
+	if got := idx.digests[triple]; got != "" {
+		t.Errorf("broken document SHA256 = %q, want none", got)
+	}
+	idx = newIdx()
+	idx.carryDocuments(mirroredCodename, map[string]aptPoolDocument{triple: doc("a", "aa", false)})
+	idx.carryDocuments(mirroredCodename, map[string]aptPoolDocument{triple: doc("b", "bb", false)})
+	if got := idx.digests[triple]; got != "" {
+		t.Errorf("merged document SHA256 = %q, want none", got)
+	}
+	if len(idx.documents[triple]) != 2 {
+		t.Fatalf("merged document = %v, want both paragraphs", idx.documents[triple])
 	}
 }
