@@ -58,6 +58,11 @@ type auditQueue struct {
 	onFull  func()
 	onFlush func()
 	onWrite func(n int)
+
+	// recordBatch is db.RecordBatch, and budget is auditWriteTimeout, except
+	// in a test that has to drive a sink failing past the budget.
+	recordBatch func(context.Context, []audit.Event) (int, error)
+	budget      time.Duration
 }
 
 // queuedAudit is one row, or a flush marker when done is non-nil.
@@ -76,7 +81,9 @@ func newAuditQueue(db *audit.DB, logger *slog.Logger, capacity int) *auditQueue 
 		batch:  auditBatchSize,
 		slow:   auditSlowBatch,
 		wait:   auditWriteTimeout,
+		budget: auditWriteTimeout,
 	}
+	q.recordBatch = db.RecordBatch
 	db.SetPending(q.flush)
 	return q
 }
@@ -155,16 +162,21 @@ func (q *auditQueue) run() {
 	}
 }
 
-// write stores batch's rows in one transaction, then releases its flush
-// markers. A failed attempt is retried until auditWriteTimeout, measured from
-// the first attempt, runs out: SQLite's busy wait for an outside writer is
-// shorter than that budget, and the request that queued the row already has
-// its answer, so nothing else will retry it. A batch that exhausts the budget
-// reports every row in it, because the transaction lands whole or not at all.
+// write stores batch's rows, then releases its flush markers. A failed attempt
+// is retried until auditWriteTimeout, measured from the first attempt, runs
+// out: SQLite's busy wait for an outside writer is shorter than that budget,
+// and the request that queued the row already has its answer, so nothing else
+// will retry it. Each attempt resends only the rows the sink has not yet
+// acknowledged, and a batch that exhausts the budget reports only those: the
+// SQLite sink acknowledges a whole transaction or nothing, while the others
+// commit a row at a time and would otherwise store a row twice, or report one
+// lost that is in the trail.
 func (q *auditQueue) write(batch []queuedAudit, depth int) {
+	rows := make([]queuedAudit, 0, len(batch))
 	evs := make([]audit.Event, 0, len(batch))
 	for _, it := range batch {
 		if it.done == nil {
+			rows = append(rows, it)
 			evs = append(evs, it.ev)
 		}
 	}
@@ -173,14 +185,14 @@ func (q *auditQueue) write(batch []queuedAudit, depth int) {
 			q.onWrite(len(evs))
 		}
 		began := time.Now()
-		err := q.writeWithRetry(evs)
+		stored, err := q.writeWithRetry(evs)
 		if took := time.Since(began); took > q.slow {
 			q.logger.Warn(auditSlowBatchMsg,
 				"batch", len(evs), "duration", formatDuration(took), "queue_depth", depth)
 		}
 		if err != nil {
-			for _, it := range batch {
-				if it.done == nil && it.fail != nil {
+			for _, it := range rows[stored:] {
+				if it.fail != nil {
 					it.fail(err)
 				}
 			}
@@ -196,26 +208,29 @@ func (q *auditQueue) write(batch []queuedAudit, depth int) {
 // auditRetryMax caps the pause between attempts on a refused batch.
 const auditRetryMax = 500 * time.Millisecond
 
-// writeWithRetry returns nil once evs are stored, or the last write error
-// joined with the budget's DeadlineExceeded once the budget is spent.
-func (q *auditQueue) writeWithRetry(evs []audit.Event) error {
-	ctx, cancel := context.WithTimeout(context.Background(), auditWriteTimeout)
+// writeWithRetry returns how many of evs, counted from the front, are stored.
+// It is len(evs) with a nil error, or fewer with the last write error joined
+// with the budget's DeadlineExceeded once the budget is spent.
+func (q *auditQueue) writeWithRetry(evs []audit.Event) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), q.budget)
 	defer cancel()
 	pause := 10 * time.Millisecond
+	stored := 0
 	for {
-		err := q.db.RecordBatch(ctx, evs)
+		n, err := q.recordBatch(ctx, evs[stored:])
+		stored += n
 		if err == nil {
-			return nil
+			return stored, nil
 		}
 		if ctx.Err() != nil {
-			return errors.Join(ctx.Err(), err)
+			return stored, errors.Join(ctx.Err(), err)
 		}
 		t := time.NewTimer(pause)
 		select {
 		case <-t.C:
 		case <-ctx.Done():
 			t.Stop()
-			return errors.Join(ctx.Err(), err)
+			return stored, errors.Join(ctx.Err(), err)
 		}
 		pause = min(2*pause, auditRetryMax)
 	}

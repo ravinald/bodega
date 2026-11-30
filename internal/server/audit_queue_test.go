@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -469,7 +470,7 @@ func TestRecordBatchWritesInOneTransaction(t *testing.T) {
 	for i := range evs {
 		evs[i] = audit.Event{EventType: audit.EventCache, Status: audit.CacheHit, PkgName: fmt.Sprintf("m%d", i)}
 	}
-	if err := s.auditDB.RecordBatch(context.Background(), evs); err != nil {
+	if _, err := s.auditDB.RecordBatch(context.Background(), evs); err != nil {
 		t.Fatal(err)
 	}
 	if got := rawEventCount(t, s, audit.EventCache); got != len(evs) {
@@ -478,7 +479,7 @@ func TestRecordBatchWritesInOneTransaction(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := s.auditDB.RecordBatch(ctx, evs); !errors.Is(err, context.Canceled) {
+	if _, err := s.auditDB.RecordBatch(ctx, evs); !errors.Is(err, context.Canceled) {
 		t.Fatalf("batch on a canceled context = %v, want context.Canceled", err)
 	}
 	if got := rawEventCount(t, s, audit.EventCache); got != len(evs) {
@@ -660,5 +661,73 @@ func TestDrainWritesABacklogOfManyBatches(t *testing.T) {
 				t.Errorf("stored rows after the drain = %d, want %d", c, n)
 			}
 		})
+	}
+}
+
+// TestRefusedBatchResendsAndReportsOnlyUnacknowledgedRows: a row-by-row sink
+// that stored a and then refuses b for the whole budget has a in the trail, so
+// no retry may resend it and the failure fan-out must not call it lost.
+func TestRefusedBatchResendsAndReportsOnlyUnacknowledgedRows(t *testing.T) {
+	s := newProxyAuditServer(t, "http://127.0.0.1:1", 0)
+	q := newAuditQueue(s.auditDB, s.logger, 16)
+	q.batch = 3
+	q.budget = 50 * time.Millisecond
+	refused := errors.New("injected persistent refusal")
+	var sent [][]string
+	q.recordBatch = func(_ context.Context, evs []audit.Event) (int, error) {
+		names := make([]string, len(evs))
+		for i, ev := range evs {
+			names[i] = ev.PkgName
+		}
+		sent = append(sent, names)
+		if evs[0].PkgName == "a" {
+			return 1, refused
+		}
+		return 0, refused
+	}
+	gate := make(chan struct{})
+	var hold sync.Once
+	started := make(chan struct{})
+	q.onWrite = func(int) { hold.Do(func() { close(started); <-gate }) }
+
+	var mu sync.Mutex
+	var lost []string
+	fail := func(name string) func(error) {
+		return func(err error) {
+			if !errors.Is(err, refused) || !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("row %s lost with %v, want the refusal and the spent budget", name, err)
+			}
+			mu.Lock()
+			lost = append(lost, name)
+			mu.Unlock()
+		}
+	}
+	q.record(context.Background(), audit.Event{EventType: audit.EventCache, PkgName: "warmup"}, fail("warmup"))
+	<-started
+	for _, name := range []string{"a", "b", "c"} {
+		q.record(context.Background(), audit.Event{EventType: audit.EventCache, Status: audit.CacheHit, PkgName: name}, fail(name))
+	}
+	close(gate)
+	if err := q.flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	slices.Sort(lost)
+	if !slices.Equal(lost, []string{"b", "c", "warmup"}) {
+		t.Errorf("rows reported lost = %v, want [b c warmup]: a was acknowledged", lost)
+	}
+	var abatch int
+	for _, names := range sent {
+		if slices.Contains(names, "a") {
+			abatch++
+		}
+	}
+	if abatch != 1 {
+		t.Errorf("a was sent %d times, want 1: %v", abatch, sent)
+	}
+	if len(sent) < 3 {
+		t.Errorf("batch was not retried past a's acknowledgement: %v", sent)
 	}
 }

@@ -753,23 +753,29 @@ func (a *DB) Attribute(ctx context.Context, ev Event) (Event, bool) {
 	return ev, true
 }
 
-// RecordBatch writes events that already went through Attribute. The SQLite
+// RecordBatch writes events that already went through Attribute and reports
+// how many of them, counted from the front, the sink acknowledged. The SQLite
 // sink writes them in one transaction, so the batch costs one commit and lands
-// whole or not at all; the other sinks write them one at a time, as Record
-// would. It is silent on a read-only SQLite handle, as Record is.
-func (a *DB) RecordBatch(ctx context.Context, evs []Event) error {
+// whole or not at all: stored is len(evs) or 0. The other sinks commit one row
+// per Record, so a failure leaves evs[:stored] written, and a caller retrying
+// must resend only evs[stored:] or it duplicates acknowledged rows. It is
+// silent on a read-only SQLite handle, as Record is.
+func (a *DB) RecordBatch(ctx context.Context, evs []Event) (stored int, err error) {
 	if len(evs) == 0 {
-		return nil
+		return 0, nil
 	}
 	if b, ok := a.sink.(eventBatcher); ok {
-		return b.recordEvents(ctx, evs)
+		if err := b.recordEvents(ctx, evs); err != nil {
+			return 0, err
+		}
+		return len(evs), nil
 	}
-	for _, ev := range evs {
+	for i, ev := range evs {
 		if err := a.sink.Record(ctx, ev); err != nil {
-			return err
+			return i, err
 		}
 	}
-	return nil
+	return len(evs), nil
 }
 
 // eventBatcher is a sink that writes several events in one transaction.
