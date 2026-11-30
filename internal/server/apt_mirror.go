@@ -1064,22 +1064,18 @@ func (idx *aptPoolIndex) add(key string, st aptPoolStanza) {
 	}
 }
 
-// aptPoolIndexCache holds the one pool index. A first build, or one for a new
-// configuration, runs under the lock so a burst of cold fetches reads the
-// archive's indexes once, not per .deb. A rebuild of an index that has only
-// aged runs outside it, one at a time, with rebuilding set until it lands.
+// aptPoolIndexCache holds the one pool index. Every build, a first one, one
+// for a new configuration or a rebuild of one that has only aged, holds build,
+// so two never read the archive at once; mu guards idx and rebuilding alone
+// and is never held across a build, so lookups answered from a held index
+// never wait on one. rebuilding is set while a background rebuild is queued or
+// running.
 type aptPoolIndexCache struct {
+	build      sync.Mutex
 	mu         sync.Mutex
 	idx        *aptPoolIndex
 	rebuilding chan struct{}
 }
-
-// aptPoolRebuildWait is how long the request that starts a rebuild waits for
-// it before answering from the index it replaces. A rebuild that reads
-// nothing new lands inside it; one that reads a changed archive takes tens of
-// seconds, and every pool request waiting that long is what the background
-// rebuild exists to stop.
-const aptPoolRebuildWait = 500 * time.Millisecond
 
 // aptPoolIndexIdent names the configuration an index was built for: which
 // codenames are mirrored and the archive each belongs to. An index built
@@ -1111,12 +1107,8 @@ func (s *Server) aptPoolIndexNow(ctx context.Context) *aptPoolIndex {
 	c.mu.Lock()
 	idx := c.idx
 	if idx == nil || idx.ident != ident {
-		defer c.mu.Unlock()
-		// Detached from the request: a client hanging up mid-build would
-		// otherwise leave a failed index every other fetch is answered from.
-		idx = s.buildAptPoolIndexFrom(context.WithoutCancel(ctx), codenames, idx)
-		c.idx = idx
-		return idx
+		c.mu.Unlock()
+		return s.buildAptPoolIndexFor(ctx, codenames, ident)
 	}
 	if time.Since(idx.at) < idx.ttl || c.rebuilding != nil {
 		c.mu.Unlock()
@@ -1127,26 +1119,48 @@ func (s *Server) aptPoolIndexNow(ctx context.Context) *aptPoolIndex {
 	c.mu.Unlock()
 	go func() {
 		defer close(done)
-		next := s.buildAptPoolIndexFrom(context.WithoutCancel(ctx), codenames, idx)
+		c.build.Lock()
+		defer c.build.Unlock()
 		c.mu.Lock()
-		defer c.mu.Unlock()
-		// An index replaced meanwhile, by a build for a new configuration,
-		// is newer than this one.
-		if c.idx == idx {
-			c.idx = next
+		current := c.idx
+		c.mu.Unlock()
+		// A build for a new configuration that ran while this one queued
+		// replaced the index it was started for.
+		if current == idx {
+			next := s.buildAptPoolIndexFrom(context.WithoutCancel(ctx), codenames, idx)
+			c.mu.Lock()
+			if c.idx == idx {
+				c.idx = next
+			}
+			c.mu.Unlock()
 		}
-		c.rebuilding = nil
-	}()
-	wait := time.NewTimer(aptPoolRebuildWait)
-	defer wait.Stop()
-	select {
-	case <-done:
 		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.idx
-	case <-wait.C:
-	case <-ctx.Done():
+		c.rebuilding = nil
+		c.mu.Unlock()
+	}()
+	return idx
+}
+
+// buildAptPoolIndexFor builds the index for ident once any build in flight
+// has finished, and returns it. A burst of requests arriving with no index
+// for ident queues on the build lock and takes the index the first of them
+// built rather than reading the archive again.
+func (s *Server) buildAptPoolIndexFor(ctx context.Context, codenames []string, ident string) *aptPoolIndex {
+	c := &s.aptPoolIdx
+	c.build.Lock()
+	defer c.build.Unlock()
+	c.mu.Lock()
+	prev := c.idx
+	c.mu.Unlock()
+	if prev != nil && prev.ident == ident {
+		return prev
 	}
+	// Detached from the request: a client hanging up mid-build would
+	// otherwise leave a failed index every other fetch is answered from.
+	idx := s.buildAptPoolIndexFrom(context.WithoutCancel(ctx), codenames, prev)
+	c.mu.Lock()
+	c.idx = idx
+	c.mu.Unlock()
 	return idx
 }
 
@@ -1335,6 +1349,7 @@ func (s *Server) indexAptPool(ctx context.Context, codename string, prev *aptPoo
 					doc.at = confirmed
 				}
 				docs[triple] = doc
+				s.retryAptPoolObservation(ctx, codename, archive, comp.index[arch], doc)
 				continue
 			}
 			doc, notPublished, err := s.aptPoolRead(ctx, codename, archive, comp, arch, release)
@@ -1358,6 +1373,29 @@ func (s *Server) indexAptPool(ctx context.Context, codename string, prev *aptPoo
 		return docs, skipped, fmt.Errorf("the Release lists the Packages for %s, which bodega read before, but upstream answered 404 for it", strings.Join(vanished, " "))
 	}
 	return docs, skipped, nil
+}
+
+// retryAptPoolObservation records the versions a reused document lists when
+// the audit database holds no record of the Packages it was parsed from. The
+// read that parsed it tried to record them, and that write is best effort: a
+// rebuild that reuses the document reads no bytes the observer could retry
+// from, so without this a version the failed write missed stays undated, and
+// unchecked by the age gate, until the archive republishes that file. The
+// document's own paragraphs are the membership, so the retry fetches and
+// parses nothing.
+func (s *Server) retryAptPoolObservation(ctx context.Context, codename, archive, rest string, doc aptPoolDocument) {
+	if s.auditDB == nil {
+		return
+	}
+	if seen, err := s.auditDB.AptIndexObserved(ctx, codename, doc.sha256); err == nil && seen {
+		return
+	}
+	prefix := manifest.AptArchiveKey(archive, "")
+	entries := make([]audit.AptIndexEntry, 0, len(doc.stanzas))
+	for key, st := range doc.stanzas {
+		entries = append(entries, audit.AptIndexEntry{Filename: strings.TrimPrefix(key, prefix), Source: st.source, Version: st.version})
+	}
+	_ = s.recordAptIndexEntries(ctx, codename, rest, doc.sha256, entries)
 }
 
 // aptReleaseConfirmed is when upstream last confirmed the Release cached for
@@ -1397,7 +1435,7 @@ func (s *Server) aptPoolRead(ctx context.Context, codename, archive string, comp
 					doc.stanzas[key] = st
 				}
 			})
-			err = r.err
+			err = r.drain()
 			doc.broken = doc.parseErr != nil
 		}
 	}
@@ -1780,11 +1818,7 @@ func (s *Server) observeAptMirrorDists(ctx context.Context, codename, rest strin
 		s.logger.Warn("could not tie a mirrored apt index bodega read to a Release, so the age gate dates the versions it lists when a Release publishing it is recorded",
 			"codename", codename, "path", rest, "error", err)
 	}
-	body, err := aptDecompressSniffed(codename, rest, raw)
-	var entries []audit.AptIndexEntry
-	if err == nil {
-		entries, err = aptIndexEntries(body)
-	}
+	entries, err := aptSniffedIndexEntries(codename, rest, raw)
 	if !listed && (err != nil || !aptEntriesNameAVersion(entries)) {
 		// apt's pdiffs and a binary-<arch>/Release reach here by hash: no
 		// Release lists them as a Packages file and they list no version.
@@ -1813,18 +1847,41 @@ func aptEntriesNameAVersion(entries []audit.AptIndexEntry) bool {
 // because a by-hash path carries no suffix and the Release that would name
 // the compression may not be recorded yet.
 func aptDecompressSniffed(codename, rest string, raw []byte) ([]byte, error) {
-	as := "Packages"
-	switch {
-	case bytes.HasPrefix(raw, []byte{0x1f, 0x8b}):
-		as = "Packages.gz"
-	case bytes.HasPrefix(raw, []byte{0xfd, '7', 'z', 'X', 'Z', 0x00}):
-		as = "Packages.xz"
-	}
-	body, err := aptDecompressIndex(codename, as, raw)
+	body, err := aptDecompressIndex(codename, aptSniffCompression(raw), raw)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", rest, err)
 	}
 	return body, nil
+}
+
+// aptSniffedIndexEntries is aptIndexEntries of one Packages file still
+// compressed, parsed as it decompresses: the pool index build reaches the
+// observer with every Packages it fetches, and holding one decompressed whole
+// here is the peak the build's own streaming parse exists to avoid. A body
+// that fails to decompress, or runs past maxUpstreamBody, returns that error
+// rather than a parse error the parser met first.
+func aptSniffedIndexEntries(codename, rest string, raw []byte) ([]audit.AptIndexEntry, error) {
+	r, err := aptDecompressStream(codename, aptSniffCompression(raw), raw)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", rest, err)
+	}
+	entries, parseErr := aptIndexEntriesFrom(r)
+	if err := r.drain(); err != nil {
+		return nil, fmt.Errorf("%s: %w", rest, err)
+	}
+	return entries, parseErr
+}
+
+// aptSniffCompression names raw's compression by its leading bytes as the
+// Release-relative path aptDecompressStream reads it from.
+func aptSniffCompression(raw []byte) string {
+	switch {
+	case bytes.HasPrefix(raw, []byte{0x1f, 0x8b}):
+		return "Packages.gz"
+	case bytes.HasPrefix(raw, []byte{0xfd, '7', 'z', 'X', 'Z', 0x00}):
+		return "Packages.xz"
+	}
+	return "Packages"
 }
 
 // recordAptIndexEntries records the versions one Packages file lists and a
@@ -1879,8 +1936,12 @@ type aptPendingReadKey struct{}
 // aptIndexEntries is the pool Filename and source version of every paragraph
 // of one decompressed Packages file.
 func aptIndexEntries(body []byte) ([]audit.AptIndexEntry, error) {
+	return aptIndexEntriesFrom(bytes.NewReader(body))
+}
+
+func aptIndexEntriesFrom(body io.Reader) ([]audit.AptIndexEntry, error) {
 	var entries []audit.AptIndexEntry
-	err := deb822.ParseStreamRaw(bytes.NewReader(body), func(_ []byte, fields map[string]string) error {
+	err := deb822.ParseStreamRaw(body, func(_ []byte, fields map[string]string) error {
 		entries = append(entries, audit.AptIndexEntry{Filename: strings.TrimSpace(fields["Filename"]),
 			Source: deb822.SourceName(fields), Version: aptSourceVersion(fields)})
 		return nil

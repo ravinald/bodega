@@ -739,6 +739,17 @@ func (a *aptIndexReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// drain reads what a parser left unread and returns the reader's error. A
+// parser stops at its first bad paragraph, and the bytes past it still decide
+// whether the body decompressed within maxUpstreamBody: a body that did not
+// is refused whole, whatever parsed before the break.
+func (a *aptIndexReader) drain() error {
+	if a.err == nil {
+		_, _ = io.Copy(io.Discard, a)
+	}
+	return a.err
+}
+
 // aptUpstreamFetch reads one path under a mirrored codename's dists/ tree from
 // the first archive configured for it, allow-list first.
 //

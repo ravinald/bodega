@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -3936,6 +3937,19 @@ func expireAptPoolIndex(s *Server) {
 	s.aptPoolIdx.mu.Unlock()
 }
 
+// rebuildAptPoolIndexOnNextLookup makes the next lookup rebuild the pool
+// index before it answers, with the held index as the one it replaces. A
+// lookup past the TTL answers from the held index while the rebuild runs in
+// the background, so a test asserting what the rebuilt index says on its next
+// request marks the held one as built for no configuration instead.
+func rebuildAptPoolIndexOnNextLookup(s *Server) {
+	s.aptPoolIdx.mu.Lock()
+	defer s.aptPoolIdx.mu.Unlock()
+	if s.aptPoolIdx.idx != nil {
+		s.aptPoolIdx.idx.ident = ""
+	}
+}
+
 // rebuiltAptPoolIndex waits for the rebuild a request past the TTL started
 // to land, and returns the index that replaced old.
 func rebuiltAptPoolIndex(t *testing.T, s *Server, old *aptPoolIndex) *aptPoolIndex {
@@ -4211,5 +4225,179 @@ func TestPoolIndexStreamRefusesPastTheBound(t *testing.T) {
 	}
 	if len(idx.byKey) != 0 {
 		t.Errorf("index names %d paths from a Packages past the bound, want none", len(idx.byKey))
+	}
+}
+
+func TestReviewF123PoolStreamsWithAudit(t *testing.T) {
+	const paragraphs = 200_000
+	description := strings.Repeat(" a description line padding this paragraph to an archive's size\n", 32)
+	var size int
+	archive := archesArchive(t, mirroredCodename, []string{"amd64"}, func() map[string]string {
+		var b strings.Builder
+		for i := range paragraphs {
+			fmt.Fprintf(&b, "Package: pkg-%d\nVersion: 1.0-%d\nArchitecture: amd64\nFilename: pool/main/p/pkg-%d/pkg-%d_1.0-%d_amd64.deb\nSize: %d\nSHA256: %064x\nDescription: generated package %d\n%s\n",
+				i, i, i, i, i, 4096+i, i, i, description)
+		}
+		size = b.Len()
+		return map[string]string{packagesPath: b.String()}
+	}(), nil)
+	s := mirrorServer(t, archive)
+	if s.auditDB == nil {
+		t.Fatal("fixture has no audit database")
+	}
+	// 200,000 paragraphs of 2 KB is past the 256 MiB the decompressor is
+	// bounded at, which is the size of index this test exists to stream.
+	shrinkUpstreamCap(t, 1<<30)
+
+	runtime.GC()
+	var peak atomic.Uint64
+	stop := make(chan struct{})
+	sampled := make(chan struct{})
+	go func() {
+		defer close(sampled)
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
+		var ms runtime.MemStats
+		for {
+			runtime.ReadMemStats(&ms)
+			if ms.HeapInuse > peak.Load() {
+				peak.Store(ms.HeapInuse)
+			}
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+	idx := s.buildAptPoolIndex(t.Context(), []string{mirroredCodename})
+	close(stop)
+	<-sampled
+	runtime.GC()
+	var after runtime.MemStats
+	runtime.ReadMemStats(&after)
+
+	if len(idx.failed) > 0 {
+		t.Fatalf("build failed: %v", idx.failed)
+	}
+	if got := len(idx.byKey); got != paragraphs {
+		t.Fatalf("index holds %d paths, want %d", got, paragraphs)
+	}
+	const mb = 1 << 20
+	over := (float64(peak.Load()) - float64(after.HeapInuse)) / mb
+	t.Logf("decompressed Packages %d MB; peak HeapInuse %d MB, %.0f MB over the retained index", size/mb, peak.Load()/mb, over)
+	if over >= float64(size)/2/mb {
+		t.Errorf("peak HeapInuse ran %.0f MB over the retained index, want under half the %d MB decompressed body", over, size/mb)
+	}
+	runtime.KeepAlive(idx)
+}
+
+func TestReviewF123PoolChecksBoundAfterParseError(t *testing.T) {
+	body := fixturePackages(fixtureDeb, fixtureDebBody) + "malformed field\n\n" + strings.Repeat("padding\n", 40000)
+	archive := archesArchive(t, mirroredCodename, []string{"amd64"}, map[string]string{packagesPath: body}, nil)
+	s := mirrorServer(t, archive)
+	shrinkUpstreamCap(t, 128<<10)
+	idx := s.buildAptPoolIndex(t.Context(), []string{mirroredCodename})
+	want := "decompresses past bodega's 131072-byte buffer"
+	if len(idx.failed) != 1 || !strings.Contains(idx.failed[0], want) {
+		t.Errorf("failed = %q, want decompression bound error %q", idx.failed, want)
+	}
+	if len(idx.byKey) != 0 {
+		t.Errorf("retained %d paragraphs from a Packages exceeding the decompression bound, want none", len(idx.byKey))
+	}
+}
+
+func TestReviewF123PoolReuseRetriesAgeEvidence(t *testing.T) {
+	archive := newFixtureArchive(t, map[string]string{})
+	s := mirrorServer(t, archive)
+	setAptAge(t, s, policy.ActionBlock)
+	now := time.Now().UTC().Truncate(time.Second)
+	publish := func(body string, date time.Time) {
+		for rel, data := range pocketObjects(mirroredCodename, map[string]string{packagesPath: body}) {
+			if strings.HasSuffix(rel, "/Release") {
+				data = "Date: " + date.Format(time.RFC1123Z) + "\n" + data
+			}
+			archive.setObject(rel, data)
+		}
+		s.aptUpstreamIdx.Clear()
+	}
+	publish(hideStanza("htop", "1.0-1", "amd64"), now.Add(-30*24*time.Hour))
+	first := s.aptPoolIndexNow(t.Context())
+	if len(first.failed) != 0 {
+		t.Fatal(first.failed)
+	}
+	db, err := sql.Open("sqlite", s.cfg.AuditDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TRIGGER review_f123_fail_observation BEFORE INSERT ON apt_observed_indexes
+        BEGIN SELECT RAISE(FAIL, 'temporary observation write failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	publish(hideStanza("htop", "1.0-1", "amd64")+hideStanza("nginx", "1.24-1", "amd64"), now.Add(-time.Hour))
+	second := s.buildAptPoolIndexFrom(t.Context(), []string{mirroredCodename}, first)
+	if len(second.failed) != 0 {
+		t.Fatal(second.failed)
+	}
+	if _, ok, err := s.auditDB.GetAptVersionDate(t.Context(), []string{mirroredCodename}, "nginx", "1.24-1"); err != nil || ok {
+		t.Fatalf("failed-write setup: recorded=%v err=%v, want no date", ok, err)
+	}
+	if _, err := db.Exec("DROP TRIGGER review_f123_fail_observation"); err != nil {
+		t.Fatal(err)
+	}
+	ageAptUpstreamCache(s, 2*s.cache.MetadataTTL)
+	third := s.buildAptPoolIndexFrom(t.Context(), []string{mirroredCodename}, second)
+	if len(third.failed) != 0 {
+		t.Fatal(third.failed)
+	}
+	s.aptPoolIdx.mu.Lock()
+	s.aptPoolIdx.idx = third
+	s.aptPoolIdx.mu.Unlock()
+	key := manifest.AptKey("pool/main/n/nginx/nginx_1.24-1_amd64.deb")
+	if result, ran := s.aptMirrorAge(t.Context(), key); !ran || result.Action != policy.ActionBlock {
+		t.Errorf("age gate after database recovery and unchanged pool rebuild: ran=%v action=%s reason=%s; want block for a one-hour-old version under the seven-day policy", ran, result.Action, result.Reason)
+	}
+}
+
+func TestReviewF123StaleLookupReturnsHeldIndex(t *testing.T) {
+	s, _, _ := twoPocketServer(t)
+	old := s.aptPoolIndexNow(t.Context())
+	expireAptPoolIndex(s)
+	got := s.aptPoolIndexNow(t.Context())
+	rebuiltAptPoolIndex(t, s, old)
+	if got != old {
+		t.Fatal("TTL-expired lookup waited for and returned its replacement; R7 requires it to return the held index and rebuild in the background")
+	}
+}
+
+func TestReviewF123IdentChangeDoesNotOverlapRebuild(t *testing.T) {
+	archive := archesArchive(t, mirroredCodename, []string{"amd64"}, map[string]string{packagesPath: fixturePackages(fixtureDeb, fixtureDebBody)}, nil)
+	s := mirrorServer(t, archive)
+	s.aptPoolIndexNow(t.Context())
+	expireAptPoolIndex(s)
+	rel := "dists/" + mirroredCodename + "/Release"
+	before := archive.count(rel)
+	release := archive.hold(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s.aptPoolIndexNow(ctx)
+	waitFor(t, func() bool { return archive.count(rel) == before+1 })
+	s.aptPoolIdx.mu.Lock()
+	firstDone := s.aptPoolIdx.rebuilding
+	s.aptPoolIdx.mu.Unlock()
+	s.cfg.AptArchitectures = []string{"amd64"}
+	secondDone := make(chan struct{})
+	go func() {
+		defer close(secondDone)
+		s.aptPoolIndexNow(t.Context())
+	}()
+	defer func() { release(); <-secondDone; <-firstDone }()
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for time.Now().Before(deadline) && archive.count(rel) < before+2 {
+		time.Sleep(time.Millisecond)
+	}
+	if started := archive.count(rel) - before; started != 1 {
+		t.Errorf("%d Release GETs entered while the first rebuild was held; want one active build across an ident change", started)
 	}
 }
