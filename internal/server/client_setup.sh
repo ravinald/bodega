@@ -509,6 +509,125 @@ composer_home() {
 	printf '%s\n' "$1"
 }
 
+# npm_value prints the npm path option NGC_V as npm 11.20.0's parse-field.js
+# reads it: trimmed, each ${NAME} or ${NAME?} replaced from the environment
+# unless NGC_RAW is set, ~/ under HOME, anything else made absolute against
+# the working directory, then cleaned as Node's path.resolve cleans it. A
+# backslash before ${ is an escape this port does not carry, and is refused.
+npm_value() {
+	awk '
+	function clean(p,    n, i, parts, out, k) {
+		n = split(p, parts, "/")
+		k = 0
+		for (i = 1; i <= n; i++) {
+			if (parts[i] == "" || parts[i] == ".") continue
+			if (parts[i] == "..") { if (k > 0) k--; continue }
+			out[++k] = parts[i]
+		}
+		p = ""
+		for (i = 1; i <= k; i++) p = p "/" out[i]
+		return p == "" ? "/" : p
+	}
+	BEGIN {
+		v = ENVIRON["NGC_V"]
+		sub(/^[ \t\r\n]+/, "", v)
+		sub(/[ \t\r\n]+$/, "", v)
+		if (ENVIRON["NGC_RAW"] == "") {
+			r = ""
+			while (match(v, /\$\{[^${}?]+\??\}/)) {
+				pre = substr(v, 1, RSTART - 1)
+				if (pre ~ /\\$/) exit 2
+				name = substr(v, RSTART + 2, RLENGTH - 3)
+				opt = name ~ /\?$/
+				if (opt) name = substr(name, 1, length(name) - 1)
+				val = ENVIRON[name]
+				if (val == "" && !opt) val = "${" name "}"
+				r = r pre val
+				v = substr(v, RSTART + RLENGTH)
+			}
+			v = r v
+		}
+		if (substr(v, 1, 2) == "~/" && ENVIRON["HOME"] != "") v = ENVIRON["HOME"] "/" substr(v, 3)
+		else if (substr(v, 1, 1) != "/") v = ENVIRON["PWD"] "/" v
+		print clean(v)
+	}'
+}
+
+# npm_builtin <npmrc> <key> prints the top-level value npm/ini reads for key
+# in npm's builtin npmrc, the last line setting it winning: name and value
+# trimmed, a value in matching quotes unquoted, an unquoted one cut at ; or
+# #. Nothing when the file is missing or never sets key.
+npm_builtin() {
+	[ -r "$1" ] || return 0
+	awk -v want="$2" '
+	function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+	/^[ \t]*\[/ { exit }
+	/^[ \t]*[#;]/ { next }
+	{
+		sub(/\r$/, "")
+		i = index($0, "=")
+		if (i == 0) next
+		k = trim(substr($0, 1, i - 1))
+		if (k != want) next
+		v = trim(substr($0, i + 1))
+		q = substr(v, 1, 1)
+		if ((q == "\"" || q == "'"'"'") && length(v) > 1 && substr(v, length(v), 1) == q) v = substr(v, 2, length(v) - 2)
+		else { sub(/[;#].*/, "", v); v = trim(v) }
+		found = v
+	}
+	END { if (found != "") print found }' "$1"
+}
+
+# npm_env <name> <NAME> prints npm_config_<name> or NPM_CONFIG_<NAME>, and
+# refuses the two set to different values: npm reads them as one option, the
+# later in the environment winning, an order this script cannot see.
+npm_env() {
+	eval "ngc_l=\${npm_config_$1:-} ngc_u=\${NPM_CONFIG_$2:-}"
+	if [ -n "$ngc_l" ] && [ -n "$ngc_u" ] && [ "$ngc_l" != "$ngc_u" ]; then
+		die "npm: npm_config_$1 and NPM_CONFIG_$2 are both set and differ, and npm reads them as one option, so its global config file cannot be told. Nothing was written"
+	fi
+	printf '%s' "${ngc_l:-$ngc_u}"
+}
+
+# npm_globalconfig prints the global npmrc npm 11.20.0 loads on this host, by
+# the steps internal/clientconf NpmGlobalConfig ports from @npmcli/config:
+# npm_config_globalconfig; else the globalconfig of the builtin npmrc at the
+# root of npm's install directory; else {prefix}/etc/npmrc, the prefix being
+# npm_config_prefix, the builtin npmrc's prefix, PREFIX, or the directory
+# above the one holding node, with DESTDIR before it. It runs neither npm nor
+# node, and guesses no path when either is missing.
+npm_globalconfig() {
+	ngc_fix="set npm_config_globalconfig to the file npm should read, then re-run. Nothing was written"
+	ngc_v=$(npm_env globalconfig GLOBALCONFIG) || exit 1
+	if [ -n "$ngc_v" ]; then
+		NGC_V=$ngc_v npm_value || die "npm: npm_config_globalconfig escapes a \${NAME} reference, which this script does not resolve; $ngc_fix"
+		return
+	fi
+	ngc_npm=$(command -v npm 2>/dev/null) || die "npm: npm's global config file cannot be found: npm is not on PATH; $ngc_fix"
+	ngc_cli=$(readlink -f "$ngc_npm") || die "npm: npm's global config file cannot be found: $ngc_npm on PATH does not resolve; $ngc_fix"
+	case $ngc_cli in
+	*/bin/npm-cli.js) ngc_root=${ngc_cli%/bin/npm-cli.js} ;;
+	*) die "npm: npm's global config file cannot be found: $ngc_npm on PATH resolves to $ngc_cli, not npm's bin/npm-cli.js, so npm's install directory is unknown; $ngc_fix" ;;
+	esac
+	ngc_v=$(npm_builtin "$ngc_root/npmrc" globalconfig)
+	if [ -n "$ngc_v" ]; then
+		NGC_V=$ngc_v npm_value || die "npm: $ngc_root/npmrc escapes a \${NAME} reference in globalconfig, which this script does not resolve; $ngc_fix"
+		return
+	fi
+	ngc_p=$(npm_env prefix PREFIX) || exit 1
+	[ -n "$ngc_p" ] || ngc_p=$(npm_builtin "$ngc_root/npmrc" prefix)
+	[ -n "$ngc_p" ] || ngc_p=${PREFIX:-}
+	if [ -z "$ngc_p" ]; then
+		ngc_node=$(command -v node 2>/dev/null) || die "npm: npm's global config file cannot be found: node is not on PATH; $ngc_fix"
+		ngc_exec=$(readlink -f "$ngc_node") || die "npm: npm's global config file cannot be found: $ngc_node on PATH does not resolve; $ngc_fix"
+		ngc_p=${ngc_exec%/*}
+		ngc_p=${ngc_p%/*}
+		[ -z "${DESTDIR:-}" ] || ngc_p=$DESTDIR/$ngc_p
+	fi
+	ngc_p=$(NGC_V=$ngc_p npm_value) || die "npm: the prefix $ngc_p escapes a \${NAME} reference, which this script does not resolve; $ngc_fix"
+	NGC_RAW=1 NGC_V=$ngc_p/etc/npmrc npm_value
+}
+
 # redact <file> prints it with every secret replaced by <redacted>: the
 # whole userinfo of an http or https URL, user and password, empty or not, up
 # to the last @ before the path, since a token can sit in either half and a
@@ -681,6 +800,7 @@ while IFS=$tab read -r identity profile match system action path url sha reason 
 	esac
 	# shellcheck disable=SC2088 # the plan's literal ~, expanded below
 	case $path in
+	npm:globalconfig) target=$(npm_globalconfig) || exit 1 ;;
 	'~/'*)
 		[ -n "${HOME:-}" ] || die "the plan puts $system in $path and HOME is unset"
 		target=$HOME/${path#"~/"}

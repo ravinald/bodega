@@ -617,21 +617,22 @@ func NpmEnvConflict(getenv func(string) string) string {
 	return ""
 }
 
-// NpmConfigFiles lists the npmrc files npm loads on this host, lowest
-// priority first: the global one under root and the per-user one in home,
-// each replaced by the file the environment names in its place, which npm
-// then reads instead. A project's own .npmrc is not listed.
-func NpmConfigFiles(getenv func(string) string, goos, home, root string) []string {
+// NpmConfigFiles lists the npmrc files npm loads on h, lowest priority
+// first: the global one NpmGlobalConfig resolves, under h.Root, and the
+// per-user one in home, each replaced by the file the environment names in
+// its place, which npm then reads instead and which is taken as written. A
+// host whose global file cannot be resolved has no npm to read one, and the
+// list leaves it out. A project's own .npmrc is not listed.
+func NpmConfigFiles(h NpmHost, home string) []string {
 	env := func(key string) string {
-		v, _ := NpmEnv(getenv, key)
+		v, _ := NpmEnv(h.Getenv, key)
 		return v
 	}
-	files := []string{filepath.Join(root, "/etc/npmrc")}
-	if goos == OSFreeBSD {
-		files = append(files, filepath.Join(root, "/usr/local/etc/npmrc"))
-	}
+	var files []string
 	if v := env("globalconfig"); v != "" {
 		files = []string{v}
+	} else if global, err := NpmGlobalConfig(h); err == nil {
+		files = []string{filepath.Join(h.Root, global)}
 	}
 	switch v := env("userconfig"); {
 	case v != "":

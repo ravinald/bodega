@@ -244,9 +244,9 @@ done`
 	}
 }
 
-// The npm plan is .npmrc plus, for an open nodejs.org namespace, the file
-// setting NODEJS_ORG_MIRROR: profile.d under root=1, the user's environment.d
-// file otherwise. A catalog namespace or a FreeBSD user gets the registry
+// The npm plan is ~/.npmrc, or npm's global npmrc under root=1, plus, for an
+// open nodejs.org namespace, the file setting NODEJS_ORG_MIRROR: profile.d
+// under root=1, the user's environment.d file otherwise. A catalog namespace or a FreeBSD user gets the registry
 // line alone and a note on its record. Every file the plan names is served
 // at its URL with bytes its digest covers, and no file carries disturl.
 func TestClientPlanNpmPointsNodeGypThroughNodeMirror(t *testing.T) {
@@ -262,9 +262,9 @@ func TestClientPlanNpmPointsNodeGypThroughNodeMirror(t *testing.T) {
 		{"open namespace, user", open, "os=linux",
 			map[string]string{"~/.npmrc": registry, clientconf.NodeMirrorUserPath: "NODEJS_ORG_MIRROR=https://bodega.internal/binaries/node/dist\n"}, ""},
 		{"open namespace, root", open, "os=linux&root=1",
-			map[string]string{"~/.npmrc": registry, clientconf.NodeMirrorSystemPath: "export NODEJS_ORG_MIRROR='https://bodega.internal/binaries/node/dist'\n"}, ""},
+			map[string]string{clientconf.NpmGlobalConfigPath: registry, clientconf.NodeMirrorSystemPath: "export NODEJS_ORG_MIRROR='https://bodega.internal/binaries/node/dist'\n"}, ""},
 		{"open namespace, freebsd root", open, "os=freebsd&root=1",
-			map[string]string{"~/.npmrc": registry, clientconf.NodeMirrorSystemPath: "export NODEJS_ORG_MIRROR='https://bodega.internal/binaries/node/dist'\n"}, ""},
+			map[string]string{clientconf.NpmGlobalConfigPath: registry, clientconf.NodeMirrorSystemPath: "export NODEJS_ORG_MIRROR='https://bodega.internal/binaries/node/dist'\n"}, ""},
 		{"open namespace, freebsd user", open, "os=freebsd",
 			map[string]string{"~/.npmrc": registry}, "nothing on freebsd reads a per-user environment file"},
 		{"catalog namespace", map[string]config.BinaryUpstream{"node": {URL: "https://nodejs.org/", Mode: config.UpstreamModeCatalog}}, "os=linux",
@@ -274,6 +274,9 @@ func TestClientPlanNpmPointsNodeGypThroughNodeMirror(t *testing.T) {
 			map[string]string{"~/.npmrc": registry}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			// NewChange resolves npm's global npmrc on this host.
+			t.Setenv("npm_config_globalconfig", filepath.Join(t.TempDir(), "npmrc"))
+			t.Setenv("NPM_CONFIG_GLOBALCONFIG", "")
 			s := hostedServer(t)
 			s.cfg.PublicURL = "https://bodega.internal"
 			s.cfg.BinaryUpstreams = tc.upstreams
@@ -1132,6 +1135,178 @@ func setupScriptAgainst(t *testing.T, s *Server, token string, env []string, arg
 	cmd.Env = append([]string{"HOME=" + t.TempDir(), "PATH=" + stub + ":" + os.Getenv("PATH"), "TMPDIR=" + os.TempDir(), "BODEGA_TOKEN=" + token}, env...)
 	out, err := cmd.CombinedOutput()
 	return string(out), plans, err
+}
+
+// npmLayout plants stub node and npm, which nothing runs, as one of the
+// layouts NpmGlobalConfig resolves, and returns the directory to put on PATH.
+func npmLayout(t *testing.T, d, kind string) string {
+	t.Helper()
+	bin, npmRoot, builtin := filepath.Join(d, "bin"), filepath.Join(d, "lib/node_modules/npm"), ""
+	if kind == "debian" {
+		bin, npmRoot, builtin = filepath.Join(d, "usr/bin"), filepath.Join(d, "usr/share/nodejs/npm"), "globalconfig=/etc/npmrc\nprefix=/usr/local\n"
+	}
+	for _, dir := range []string{bin, filepath.Join(npmRoot, "bin")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []string{filepath.Join(bin, "node"), filepath.Join(npmRoot, "bin/npm-cli.js")} {
+		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if builtin != "" {
+		if err := os.WriteFile(filepath.Join(npmRoot, "npmrc"), []byte(builtin), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rel, err := filepath.Rel(bin, filepath.Join(npmRoot, "bin/npm-cli.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(rel, filepath.Join(bin, "npm")); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+// scriptFunctions is the setup script's npm resolution and die(), to source.
+func scriptFunctions(t *testing.T) string {
+	t.Helper()
+	src := string(clientSetupScript)
+	start, end := strings.Index(src, "\nnpm_value() {\n"), strings.Index(src, "\n# redact <file>")
+	die := strings.Index(src, "\ndie() {\n")
+	if start < 0 || end < start || die < 0 {
+		t.Fatal("client_setup.sh has no npm_value() ... npm_globalconfig() block or no die(); the test cannot reach them")
+	}
+	fn := filepath.Join(t.TempDir(), "npm.sh")
+	body := "prog=bodega-setup\n" + src[die+1:die+1+strings.Index(src[die+1:], "\n}\n")+3] + src[start+1:end+1]
+	if err := os.WriteFile(fn, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return fn
+}
+
+// B207 R4, R6: the setup script resolves npm's global npmrc to the file
+// clientconf.NpmGlobalConfig does, over fixtures (a) to (c), and refuses with
+// the same reason when npm is not on PATH.
+func TestSetupScriptResolvesNpmGlobalConfigAsClientconf(t *testing.T) {
+	for _, tool := range []string{"sh", "awk", "readlink"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not on PATH", tool)
+		}
+	}
+	fn := scriptFunctions(t)
+	// The resolution's own tools, and no npm or node of this host's.
+	tools := t.TempDir()
+	for _, tool := range []string{"awk", "readlink"} {
+		p, _ := exec.LookPath(tool)
+		if err := os.Symlink(p, filepath.Join(tools, tool)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		name, kind string
+		env        func(d string) map[string]string
+	}{
+		{"a nodejs.org prefix", "nodejs", nil},
+		{"b Debian builtin npmrc", "debian", nil},
+		{"c npm_config_globalconfig", "nodejs", func(d string) map[string]string {
+			return map[string]string{"npm_config_globalconfig": filepath.Join(d, "custom.npmrc")}
+		}},
+		{"e no npm on PATH", "", nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := tools
+			if c.kind != "" {
+				path = npmLayout(t, d, c.kind) + ":" + tools
+			}
+			env := map[string]string{"HOME": d}
+			if c.env != nil {
+				env = c.env(d)
+			}
+			want, wantErr := clientconf.NpmGlobalConfig(clientconf.NpmHost{GOOS: clientconf.OSLinux, Getenv: func(k string) string {
+				if k == "PATH" {
+					return path
+				}
+				return env[k]
+			}})
+			cmd := exec.Command("sh", "-c", `. "$1"; PATH=$2; npm_globalconfig`, "sh", fn, path)
+			cmd.Dir = d
+			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "PWD=" + d}
+			for k, v := range env {
+				cmd.Env = append(cmd.Env, k+"="+v)
+			}
+			var stderr strings.Builder
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
+			if wantErr != nil {
+				if err == nil || !strings.Contains(stderr.String(), "npm is not on PATH") || !strings.Contains(stderr.String(), "npm_config_globalconfig") {
+					t.Fatalf("npm_globalconfig = %q, %v, stderr %q; want the refusal clientconf gives: %v", out, err, stderr.String(), wantErr)
+				}
+				return
+			}
+			if got := strings.TrimSuffix(string(out), "\n"); err != nil || got != want {
+				t.Fatalf("npm_globalconfig = %q, %v (%s); clientconf.NpmGlobalConfig = %q", got, err, stderr.String(), want)
+			}
+		})
+	}
+}
+
+// B207 R4: run as root, the script writes the registry line into npm's
+// global npmrc and leaves ~/.npmrc alone; where npm's install cannot be
+// found, it refuses and writes nothing.
+func TestSetupScriptWritesNpmGlobalConfigAsRoot(t *testing.T) {
+	for _, tool := range []string{"sh", "awk", "diff", "cmp", "readlink"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not on PATH", tool)
+		}
+	}
+	for _, broken := range []bool{false, true} {
+		t.Run(fmt.Sprintf("broken=%v", broken), func(t *testing.T) {
+			s := hostedServer(t)
+			f := bindProfile(t, s, "open", "open-host", nil, nil)
+			d, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			bin := npmLayout(t, d, "nodejs")
+			if broken {
+				// npm that is not npm's npm-cli.js leaves its install unknown.
+				if err := os.Remove(filepath.Join(bin, "npm")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(bin, "npm"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stub, home := t.TempDir(), t.TempDir()
+			for name, body := range map[string]string{"uname": "echo Linux", "id": "echo 0"} {
+				if err := os.WriteFile(filepath.Join(stub, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, _, err := setupScriptAgainst(t, s, f.token, []string{"HOME=" + home, "PATH=" + stub + ":" + bin + ":" + os.Getenv("PATH")}, "--systems", "npm", "--apply")
+			global := filepath.Join(d, "etc/npmrc")
+			got, readErr := os.ReadFile(global)
+			if _, err := os.Stat(filepath.Join(home, ".npmrc")); err == nil {
+				t.Errorf("a run as root wrote ~/.npmrc:\n%s", out)
+			}
+			if broken {
+				if err == nil || readErr == nil || !strings.Contains(out, "npm_config_globalconfig") || !strings.Contains(out, "Nothing was written") {
+					t.Fatalf("script with npm's install unknown: err %v, %s holds %q; want a refusal that writes nothing:\n%s", err, global, got, out)
+				}
+				return
+			}
+			if err != nil || !strings.Contains(string(got), "registry=") || !strings.Contains(string(got), "/npm/") {
+				t.Fatalf("script as root: err %v, %s holds %q (%v); want the registry line:\n%s", err, global, got, readErr, out)
+			}
+		})
+	}
 }
 
 // B147 R1, R4: a script user on a server serving several suites names one,

@@ -106,6 +106,11 @@ func (h CAHost) environ() Environ {
 	return NewEnviron(h.Getenv, h.LookupEnv)
 }
 
+// npm is the host npm's global npmrc is resolved on.
+func (h CAHost) npm() NpmHost {
+	return NpmHost{Getenv: h.Getenv, GOOS: h.GOOS, Root: h.Root}
+}
+
 // shadow is an existing configuration file, other than the one a plan
 // writes, whose settings the client reads ahead of the plan's. whole says the
 // client reads it for everything the plan sets, so it takes the plan's whole
@@ -450,7 +455,7 @@ func (h CAHost) ignored(rec PlanRecord, target string) error {
 				}
 			}
 		}
-		loaded := NpmConfigFiles(h.Getenv, h.GOOS, h.Home, h.Root)
+		loaded := NpmConfigFiles(h.npm(), h.Home)
 		// A line that cannot be told apart from a registry or CA option is
 		// refused in every file npm loads and every file this edit writes,
 		// ahead of the checks below, which read only lines they can name.
@@ -1469,7 +1474,7 @@ func AddCA(changes []Change, ca CA, h CAHost) (CAInstall, error) {
 	// resolve turns a path as a plan writes it into this host's: ~/ under the
 	// home directory, anything else under Root.
 	resolve := func(path string) (string, error) {
-		target, err := TargetPath(path, h.Home)
+		target, err := targetPath(path, h.Home, h.npm())
 		if err != nil || strings.HasPrefix(path, "~/") {
 			return target, err
 		}

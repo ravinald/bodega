@@ -2105,7 +2105,7 @@ paths:
                   backend: default
                   healthy: true
                   error: ''
-                client_setup_sha256: c9f45017ad9456d3cfea3dbbedcc4786f49425c99e7160894512d08d0f2365e9
+                client_setup_sha256: 3689679a6682f41eddeb8e5793a7cd0b6d13f9511e5e500efd6d712634f903eb
               schema:
                 $ref: "#/components/schemas/StatusResponse"
 

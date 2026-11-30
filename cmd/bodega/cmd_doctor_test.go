@@ -2167,9 +2167,13 @@ func TestNpmCALayersVerifyAsNpmDoes(t *testing.T) {
 			if reached := strings.Contains(string(out), "E404"); reached != tc.trusted {
 				t.Fatalf("native npm completed TLS = %v, want %v:\n%s", reached, tc.trusted, out)
 			}
+			// The same global npmrc the native run names with --globalconfig.
 			p := host.TrustProbe{Root: root, Home: home, GOOS: clientconf.OSLinux, Node: host.AskNode, Getenv: func(key string) string {
-				if key == "NODE_EXTRA_CA_CERTS" {
+				switch key {
+				case "NODE_EXTRA_CA_CERTS":
 					return caFile
+				case "npm_config_globalconfig":
+					return global
 				}
 				return ""
 			}}
