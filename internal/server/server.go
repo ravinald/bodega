@@ -80,7 +80,10 @@ type Server struct {
 	logger        *slog.Logger
 	cache         CacheConfig
 	auditDB       *audit.DB
-	policy        *policy.Checker
+	// auditQueue writes the cache and serve_fetch rows off the response
+	// path. newServer sets it whenever it opens auditDB.
+	auditQueue *auditQueue
+	policy     *policy.Checker
 	// indexFilter decides which versions a proxied index withholds; nil with
 	// no audit database, which holds its switch. publishTimes caches the
 	// upstream publish times it decides by.
@@ -485,6 +488,7 @@ func newServer(cfg *config.Config, store *manifest.Store, stores storage.Resolve
 					dbPath, os.Getuid())
 			}
 			s.auditDB = db
+			s.auditQueue = newAuditQueue(db, logger, auditQueueSize)
 			s.policy = policy.NewChecker(db)
 			s.indexFilter = policy.NewIndexFilter(db, admit.OSVChecker(cfg, db))
 			logger.Info("audit store opened", "path", dbPath, "sink", db.SinkName(), "queryable", db.EventsQueryable())
@@ -601,7 +605,7 @@ func (s *Server) Handler() http.Handler {
 // handler builds the middleware chain around the mux.
 func (s *Server) handler() http.Handler {
 	h := apiCompression(s.mux)
-	h = AuditMiddleware(s.auditDB)(h)
+	h = AuditMiddleware(s.auditQueue)(h)
 	tokens := &tokenCache{db: s.auditDB, logger: s.logger}
 	h = mutationAuth(s.adminNetsFunc(), tokens, s.auditDB, s.pepper, s.logger, s.selfAuthenticated)(h)
 	h = s.clientMiddleware(h)
@@ -847,6 +851,10 @@ func (s *Server) Start(ctx context.Context) error {
 	// including the one where Serve returns an error.
 	s.recordLifecycle(audit.EventServeStart, boundAddr, tlsMode)
 	defer s.recordLifecycle(audit.EventServeStop, boundAddr, tlsMode)
+	// Deferred after the stop row so it runs before it: srv.Shutdown has
+	// returned by then, so every handler that queued a row has, and the stop
+	// row still follows every row the run served.
+	defer s.drainAuditQueue()
 
 	// Apt index refresh. Valid-Until is stamped when a snapshot is built and
 	// does not move, so without this loop a long-running server eventually
@@ -898,6 +906,20 @@ func (s *Server) Start(ctx context.Context) error {
 		}
 		s.logger.Info("server stopped")
 		return nil
+	}
+}
+
+// drainAuditQueue writes every queued audit row. The process exits after
+// Start returns without closing the audit database, so this is the only
+// point the queue is emptied on a clean stop.
+func (s *Server) drainAuditQueue() {
+	if s.auditQueue == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*auditWriteTimeout)
+	defer cancel()
+	if err := s.auditQueue.flush(ctx); err != nil {
+		s.logger.Error("audit queue not drained at shutdown, queued cache and serve_fetch rows may be lost", "error", err)
 	}
 }
 

@@ -170,7 +170,7 @@ func TestUnidentifiedRequestIsStillServedAndStillRecorded(t *testing.T) {
 		w.Header().Set("X-Seen-Identity", Identity(r))
 		w.WriteHeader(http.StatusOK)
 	})
-	h = AuditMiddleware(s.auditDB)(h)
+	h = AuditMiddleware(s.auditQueue)(h)
 	h = IdentityMiddleware(s.identityFunc())(h)
 
 	for _, tc := range []struct{ name, ip, want string }{
@@ -466,7 +466,7 @@ func TestACIDRBindingResolvesAConnectionAndNotAForgedHeader(t *testing.T) {
 			w.Header().Set("X-Seen-Identity", Identity(r))
 			w.WriteHeader(http.StatusOK)
 		})
-		h = AuditMiddleware(s.auditDB)(h)
+		h = AuditMiddleware(s.auditQueue)(h)
 		h = IdentityMiddleware(s.identityFunc())(h)
 		h = RealIPMiddleware(s.trustedNetsFunc())(h)
 		req := httptest.NewRequest(http.MethodGet, "/cargo/config.json", nil)

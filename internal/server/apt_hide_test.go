@@ -763,7 +763,7 @@ func TestReviewE30WarmRebuildRetriesAgeEvidence(t *testing.T) {
 	publish(hideStanza("htop", "1.0-1", "amd64"), now.Add(-30*24*time.Hour))
 	first := buildFrom(t, s, nil)
 
-	db, err := sql.Open("sqlite", s.cfg.AuditDB)
+	db, err := sql.Open("sqlite", s.cfg.AuditDB+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -862,7 +862,7 @@ func TestReviewE30DelayedReadKeepsSnapshotEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	db, err := sql.Open("sqlite", s.cfg.AuditDB)
+	db, err := sql.Open("sqlite", s.cfg.AuditDB+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1003,7 +1003,7 @@ func TestReviewB201RewriteMustBeDurableBeforeItIsServed(t *testing.T) {
 	original, _ := archive.object(rel)
 	archive.setObject(rel, "Date: "+time.Now().UTC().Add(-200*24*time.Hour).Format(time.RFC1123Z)+"\n"+original)
 	s.rebuildAptSnapshot(t.Context())
-	db, err := sql.Open("sqlite", s.cfg.AuditDB)
+	db, err := sql.Open("sqlite", s.cfg.AuditDB+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1080,7 +1080,7 @@ func TestMirroredRewriteWhoseDateWriteFailsKeepsThePreviousRewrite(t *testing.T)
 	s.rebuildAptSnapshot(ctx)
 	hiddenDate := servedMatchesRecord("after the hide")
 
-	db, err := sql.Open("sqlite", s.cfg.AuditDB)
+	db, err := sql.Open("sqlite", s.cfg.AuditDB+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}

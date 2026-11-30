@@ -54,6 +54,47 @@ func (s *sqliteSink) Record(ctx context.Context, ev Event) error {
 	return err
 }
 
+// eventInsertCols is the column count each row of a batched events INSERT
+// binds; eventBatchRows x this stays under SQLite's 32,766 variable ceiling.
+const (
+	eventInsertCols = 13
+	eventBatchRows  = 500
+)
+
+// recordEvents writes evs in one transaction, as multi-row INSERTs of at most
+// eventBatchRows rows, so the batch takes the write connection once and pays
+// one commit.
+func (s *sqliteSink) recordEvents(ctx context.Context, evs []Event) error {
+	if s.readOnly || len(evs) == 0 {
+		return nil
+	}
+	tx, err := s.writer().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for start := 0; start < len(evs); start += eventBatchRows {
+		chunk := evs[start:min(start+eventBatchRows, len(evs))]
+		var q strings.Builder
+		q.WriteString(`INSERT INTO events (event_type, pkg_type, pkg_name, pkg_version, client_ip, user_agent, status, duration_ms, details, actor, identity, object_key, digest) VALUES `)
+		args := make([]any, 0, len(chunk)*eventInsertCols)
+		for i, ev := range chunk {
+			if i > 0 {
+				q.WriteString(", ")
+			}
+			q.WriteString("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+			args = append(args,
+				string(ev.EventType), ev.PkgType, ev.PkgName, ev.PkgVersion,
+				ev.ClientIP, ev.UserAgent, ev.Status, ev.DurationMs, ev.Details, ev.Actor, ev.Identity,
+				nullIfEmpty(ev.ObjectKey), nullIfEmpty(ev.Digest))
+		}
+		if _, err := tx.ExecContext(ctx, q.String(), args...); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 // RecordDiscovery upserts the batch. One multi-row INSERT is one implicit
 // transaction, so a chunk lands whole or not at all without an explicit BEGIN,
 // and the drain pays one write lock per batch instead of one per observation.
