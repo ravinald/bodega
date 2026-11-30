@@ -8403,7 +8403,7 @@ On a publicly reachable instance the database is the only queryable record of a 
 
 ## Proxy/Cache
 
-When `proxy_cache_enabled` is `true`, the server fetches from upstream on cache miss. See [Upstream hosts](#upstream-hosts) for which registry each type reaches.
+When `proxy_cache_enabled` is `true`, the server fetches from upstream on cache miss. For a package no manifest entry names, that holds only for the types that proxy an uncataloged name, and pypi is not one of them: an uncataloged pypi distribution is never fetched from upstream, whatever `proxy_cache_enabled` says. `/pypi/simple/<dist>/` republishes the upstream index only for a proxy-mode entry, so an uncataloged distribution never gets a wheel URL for pip to follow, and serving the index for it anyway would cost a simple-index fetch per request. Catalog pypi distributions with the generate-manifests and import rounds under [`bodega discover ...`](#bodega-discover-) instead. See [Upstream hosts](#upstream-hosts) for which registry each type reaches.
 
 **Flow:**
 
