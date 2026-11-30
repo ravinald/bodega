@@ -358,3 +358,71 @@ func TestDoctorRestoreUbuntuProUndoesOnlyWhatItRan(t *testing.T) {
 		t.Errorf("second restore = %v, ran %v:\n%s", err, fake.ran, out)
 	}
 }
+
+func TestUbuntuProHookRowSkipsWhenSystemctlReadFails(t *testing.T) {
+	fake := &fakePro{attached: "false", aptNews: "False"}
+	h := stubUbuntuPro(t, true, fake)
+	const diagnostic = "Failed to get unit file state for esm-cache.service: Permission denied"
+	h.run = func(argv []string) (string, error) {
+		if strings.Join(argv, " ") == "systemctl is-enabled esm-cache.service" {
+			return diagnostic, errors.New("exit status 1")
+		}
+		return fake.run(argv)
+	}
+	f, ok := h.finding()
+	if !ok || f.Status != host.StatusSkip {
+		t.Errorf("finding = %v %+v, want SKIPPED after failed systemctl read", ok, f)
+	}
+	for _, want := range []string{"systemctl is-enabled esm-cache.service", diagnostic} {
+		if !strings.Contains(f.Detail, want) {
+			t.Errorf("detail lacks %q: %s", want, f.Detail)
+		}
+	}
+}
+
+// TestUbuntuProHookRowReadsSystemctlState drives the is-enabled read through
+// the exit statuses systemctl gives real states, and the outputs that carry
+// none, through both the row and the --quiet-ubuntu-pro plan.
+func TestUbuntuProHookRowReadsSystemctlState(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		out    string
+		err    error
+		status host.Status
+		plan   []string
+	}{
+		{name: "masked, exit 1", out: "masked", err: errors.New("exit status 1"), status: host.StatusOK},
+		{name: "masked-runtime, exit 1", out: "masked-runtime", err: errors.New("exit status 1"), status: host.StatusOK},
+		{name: "disabled, exit 1", out: "disabled", err: errors.New("exit status 1"), status: host.StatusWarn, plan: []string{proStepESMCache}},
+		{name: "not-found with a warning, exit 4", out: "Warning: something\nnot-found", err: errors.New("exit status 4"), status: host.StatusWarn, plan: []string{proStepESMCache}},
+		{name: "static, exit 0", out: "static", status: host.StatusWarn, plan: []string{proStepESMCache}},
+		{name: "nothing, exit 1", out: "", err: errors.New("exit status 1"), status: host.StatusSkip},
+		{name: "no state, exit 0", out: "System has not been booted with systemd", status: host.StatusSkip},
+		{name: "state word inside a diagnostic", out: "Failed to get unit file state: masked unit", err: errors.New("exit status 1"), status: host.StatusSkip},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := &fakePro{attached: "false", aptNews: "False"}
+			h := stubUbuntuPro(t, true, fake)
+			h.run = func(argv []string) (string, error) {
+				if strings.Join(argv, " ") == "systemctl is-enabled esm-cache.service" {
+					return tc.out, tc.err
+				}
+				return fake.run(argv)
+			}
+			f, ok := h.finding()
+			if !ok || f.Status != tc.status {
+				t.Fatalf("finding = %v %+v, want %s", ok, f, tc.status)
+			}
+			steps, _, err := h.quietSteps()
+			if tc.status == host.StatusSkip {
+				if err == nil {
+					t.Errorf("quietSteps planned %v on a failed read", steps)
+				}
+				return
+			}
+			if err != nil || !slices.Equal(steps, tc.plan) {
+				t.Errorf("quietSteps = %v, %v; want %v", steps, err, tc.plan)
+			}
+		})
+	}
+}

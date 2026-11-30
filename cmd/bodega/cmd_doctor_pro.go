@@ -244,13 +244,37 @@ func (h *proHost) missingQuietSteps() (missing []string, err error) {
 	if fields := strings.Fields(news); len(fields) != 2 || !strings.EqualFold(fields[1], "false") {
 		missing = append(missing, proStepAptNews)
 	}
-	// is-enabled exits non-zero for a masked unit, so its answer is the output.
-	state, err := h.run([]string{"systemctl", "is-enabled", "esm-cache.service"})
-	if state == "" {
-		return nil, fmt.Errorf("`systemctl is-enabled esm-cache.service` printed nothing (%v)", err)
+	// is-enabled exits non-zero for masked, disabled and not-found alike, so
+	// the state word it prints is the answer, and output without one is a
+	// failed read whatever the exit status.
+	out, err := h.run([]string{"systemctl", "is-enabled", "esm-cache.service"})
+	state, ok := unitFileState(out)
+	if !ok {
+		if err == nil {
+			err = errors.New("exit status 0")
+		}
+		return nil, fmt.Errorf("`systemctl is-enabled esm-cache.service` printed no unit file state (%v): %s", err, out)
 	}
-	if !strings.HasPrefix(state, "masked") {
+	if state != "masked" && state != "masked-runtime" {
 		missing = append(missing, proStepESMCache)
 	}
 	return missing, nil
+}
+
+// unitFileStates is every state systemctl(1) documents is-enabled printing.
+var unitFileStates = map[string]bool{
+	"enabled": true, "enabled-runtime": true, "linked": true, "linked-runtime": true,
+	"alias": true, "masked": true, "masked-runtime": true, "static": true, "indirect": true,
+	"disabled": true, "generated": true, "transient": true, "bad": true, "not-found": true,
+}
+
+// unitFileState finds the state line in is-enabled's combined output, which
+// may also carry warnings on stderr.
+func unitFileState(out string) (string, bool) {
+	for line := range strings.Lines(out) {
+		if s := strings.TrimSpace(line); unitFileStates[s] {
+			return s, true
+		}
+	}
+	return "", false
 }
