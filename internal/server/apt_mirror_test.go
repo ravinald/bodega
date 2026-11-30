@@ -4524,3 +4524,81 @@ func TestPoolDocumentDigestOnlyForOneWholeFile(t *testing.T) {
 		t.Fatalf("merged document = %v, want both paragraphs", idx.documents[triple])
 	}
 }
+
+func TestReviewF123ReuseCannotBorrowAnotherReleasesConfirmation(t *testing.T) {
+	oldBody := fixturePackages(fixtureDeb, fixtureDebBody)
+	freshBody := oldBody + fixturePackages(laterDeb, laterDebBody)
+	objects := pocketObjects(mirroredCodename, map[string]string{packagesPath: oldBody})
+	rel := "dists/" + mirroredCodename + "/Release"
+	pkg := "dists/" + mirroredCodename + "/" + packagesPath + ".gz"
+	objects[rel] = "Date: " + time.Now().Add(-30*24*time.Hour).Format(time.RFC1123Z) + "\n" + objects[rel]
+	archive := newFixtureArchive(t, objects)
+	s := mirrorServer(t, archive)
+	first := s.buildAptPoolIndex(t.Context(), []string{mirroredCodename})
+	if len(first.failed) != 0 {
+		t.Fatal(first.failed)
+	}
+	fresh := pocketObjects(mirroredCodename, map[string]string{packagesPath: freshBody})
+	fresh[rel] = "Date: " + time.Now().Add(-time.Hour).Format(time.RFC1123Z) + "\n" + fresh[rel]
+	db, err := sql.Open("sqlite", s.cfg.AuditDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	conn, err := db.Conn(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	// Hold observation after the builder captured its Release, while a
+	// separate upstream read replaces the shared Release cache.
+	if _, err := conn.ExecContext(t.Context(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = conn.ExecContext(context.Background(), "ROLLBACK") }()
+	s.aptUpstreamIdx.Clear()
+	s.aptReleaseRecorded.Clear()
+	built := make(chan *aptPoolIndex, 1)
+	go func() { built <- s.buildAptPoolIndexFrom(t.Context(), []string{mirroredCodename}, first) }()
+	cacheKey := mirroredCodename + "/Release"
+	var releaseAt time.Time
+	waitFor(t, func() bool {
+		v, ok := s.aptUpstreamIdx.Load(cacheKey)
+		if !ok {
+			return false
+		}
+		releaseAt = v.(*aptUpstreamDoc).confirmed
+		return true
+	})
+	servedAt := time.Now()
+	s.retainAptServedIndex(t.Context(), mirroredCodename, "Release", []byte(fresh[rel]), servedAt)
+	s.retainAptServedIndex(t.Context(), mirroredCodename, packagesPath+".gz", []byte(fresh[pkg]), servedAt)
+	triple := mirroredCodename + "/main/amd64"
+	key := manifest.AptKey(laterDeb)
+	held := s.aptServed.choose(nil, mirroredCodename, s.cfg.AptArchiveOf(mirroredCodename), nil, false)[triple]
+	if held.sha256 != sha256Of(fresh[pkg]) || held.stanzas[key].sha256 != sha256Of(laterDebBody) {
+		t.Fatal("fixture did not retain the newer verified served document")
+	}
+	for path, body := range fresh {
+		archive.setObject(path, body)
+	}
+	refreshed := make(chan error, 1)
+	go func() { _, err := s.aptUpstreamFetchRemote(t.Context(), mirroredCodename, "Release"); refreshed <- err }()
+	waitFor(t, func() bool {
+		v, ok := s.aptUpstreamIdx.Load(cacheKey)
+		return ok && v.(*aptUpstreamDoc).sha256 == sha256Of(fresh[rel])
+	})
+	if _, err := conn.ExecContext(t.Context(), "ROLLBACK"); err != nil {
+		t.Fatal(err)
+	}
+	next := <-built
+	if err := <-refreshed; err != nil {
+		t.Fatal(err)
+	}
+	if len(next.failed) != 0 {
+		t.Fatal(next.failed)
+	}
+	if got := next.byKey[key].sha256; got != sha256Of(laterDebBody) {
+		t.Fatalf("rebuild lost the newly served pool path: digest %q, want %s; old Release confirmed %s, served document acquired %s, chosen acquired %s", got, sha256Of(laterDebBody), releaseAt.Format(time.RFC3339Nano), servedAt.Format(time.RFC3339Nano), next.acquired[triple].Format(time.RFC3339Nano))
+	}
+}

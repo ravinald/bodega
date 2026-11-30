@@ -1324,7 +1324,7 @@ func aptArchiveLabel(archive string) string {
 // nothing about whether the paths it named are still published.
 func (s *Server) indexAptPool(ctx context.Context, codename string, prev *aptPoolIndex) (map[string]aptPoolDocument, []string, error) {
 	docs := map[string]aptPoolDocument{}
-	release, err := s.aptUpstreamRelease(ctx, codename)
+	release, confirmed, err := s.aptUpstreamReleaseConfirmed(ctx, codename)
 	if err != nil {
 		return docs, nil, fmt.Errorf("read the Release for %s: %w", codename, err)
 	}
@@ -1335,7 +1335,6 @@ func (s *Server) indexAptPool(ctx context.Context, codename string, prev *aptPoo
 	archive := s.cfg.AptArchiveOf(codename)
 	skipped := s.aptSkippedArches(layout)
 	digests := aptReleaseDigests(release)
-	confirmed := s.aptReleaseConfirmed(codename)
 	var vanished []string
 	for _, comp := range layout {
 		for _, arch := range comp.arches {
@@ -1428,20 +1427,6 @@ func (s *Server) retryAptPoolObservation(ctx context.Context, codename, archive,
 		entries = append(entries, audit.AptIndexEntry{Filename: strings.TrimPrefix(key, prefix), Source: st.source, Version: st.version})
 	}
 	_ = s.recordAptIndexEntries(ctx, codename, rest, doc.sha256, entries)
-}
-
-// aptReleaseConfirmed is when upstream last confirmed the Release cached for
-// codename, zero when none is cached.
-func (s *Server) aptReleaseConfirmed(codename string) time.Time {
-	v, ok := s.aptUpstreamIdx.Load(codename + "/Release")
-	if !ok {
-		return time.Time{}
-	}
-	doc, ok := v.(*aptUpstreamDoc)
-	if !ok {
-		return time.Time{}
-	}
-	return doc.confirmed
 }
 
 // aptPoolRead fetches one Packages of codename, checks it against release,

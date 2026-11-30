@@ -614,11 +614,29 @@ func (s *Server) aptUpstreamComponents(base string, release map[string]string) (
 // aptUpstreamPackages — and docs/threat-model.md states what that does and
 // does not buy.
 func (s *Server) aptUpstreamRelease(ctx context.Context, base string) (map[string]string, error) {
-	body, err := s.aptUpstreamFetch(ctx, base, "Release")
-	if err != nil {
-		return nil, err
+	release, _, err := s.aptUpstreamReleaseConfirmed(ctx, base)
+	return release, err
+}
+
+// aptUpstreamReleaseConfirmed is aptUpstreamRelease with when upstream
+// confirmed the bytes it parsed. Both come from one read of the cache or the
+// archive: another fetch can replace the cached Release at any moment, and a
+// second lookup would pair this digest list with that Release's time.
+func (s *Server) aptUpstreamReleaseConfirmed(ctx context.Context, base string) (map[string]string, time.Time, error) {
+	doc, ok := s.aptUpstreamCachedDoc(base + "/Release")
+	if ok {
+		s.observeAptMirrorDists(ctx, base, "Release", doc.body)
+	} else {
+		var err error
+		if doc, err = s.aptUpstreamFetchRemote(ctx, base, "Release"); err != nil {
+			return nil, time.Time{}, err
+		}
 	}
-	return deb822.ParseSingle(body)
+	release, err := deb822.ParseSingle(doc.body)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return release, doc.confirmed, nil
 }
 
 // aptUpstreamPackages fetches one architecture's Packages index at rest, the
