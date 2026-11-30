@@ -102,43 +102,70 @@ func (h *proHost) finding() (host.Finding, bool) {
 // its commands are guarded on the client's binaries existing, so nothing runs
 // it and there is nothing to report.
 func (h *proHost) check() (f host.Finding, ok bool, why string) {
+	f, ok, why, _ = h.inspect()
+	return f, ok, why
+}
+
+// inspect is check plus the quiet steps the host still lacks, so
+// --quiet-ubuntu-pro plans from the same read that decided the row.
+func (h *proHost) inspect() (f host.Finding, ok bool, why string, missing []string) {
 	f = host.Finding{Check: "ubuntu-pro-hook"}
 	hook := filepath.Join(h.root, esmHookConf)
 	if _, err := os.Stat(hook); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return f, false, "no " + esmHookConf
+			return f, false, "no " + esmHookConf, nil
 		}
 		f.Status = host.StatusSkip
 		f.Detail = "could not stat " + hook + ": " + err.Error()
 		f.Remediation = skipRemedy(hook, err)
-		return f, true, ""
+		return f, true, "", nil
 	}
 	if _, err := h.lookPath("pro"); err != nil {
 		if errors.Is(err, exec.ErrNotFound) {
-			return f, false, filepath.Base(esmHookConf) + " is left from a removed ubuntu-pro-client; nothing runs it"
+			return f, false, filepath.Base(esmHookConf) + " is left from a removed ubuntu-pro-client; nothing runs it", nil
 		}
 		f.Status = host.StatusSkip
 		f.Detail = esmHookConf + " is present and looking up `pro` in $PATH failed: " + err.Error()
 		f.Remediation = "run `command -v pro` to see why the lookup fails, then re-run `bodega doctor`"
-		return f, true, ""
+		return f, true, "", nil
 	}
 	attached, err := h.attached()
 	if err != nil {
 		f.Status = host.StatusSkip
 		f.Detail = esmHookConf + " is present and " + err.Error()
 		f.Remediation = "run `pro api u.pro.status.is_attached.v1` and `pro status --format json` to see why they fail, then re-run `bodega doctor`"
-		return f, true, ""
+		return f, true, "", nil
 	}
 	if attached {
-		return f, false, "Ubuntu Pro is attached"
+		return f, false, "Ubuntu Pro is attached", nil
 	}
-	f.Status = host.StatusWarn
-	f.Detail = esmHookConf + " starts apt-news.service and esm-cache.service on every apt update and runs " +
-		"apt-esm-json-hook on upgrade, and each contacts esm.ubuntu.com whatever the apt sources say; " +
-		"Ubuntu Pro is not attached, so they fetch nothing this host uses"
-	f.Remediation = "pro config set apt_news=false and systemctl mask esm-cache.service, " +
-		"or bodega doctor --configure apt --quiet-ubuntu-pro --apply, which records both for --restore-ubuntu-pro"
-	return f, true, ""
+	missing, err = h.missingQuietSteps()
+	if err != nil {
+		f.Status = host.StatusSkip
+		f.Detail = esmHookConf + " is present and " + err.Error()
+		f.Remediation = "run `pro config show apt_news` and `systemctl is-enabled esm-cache.service` to see why they fail, then re-run `bodega doctor`"
+		return f, true, "", nil
+	}
+	switch len(missing) {
+	case 0:
+		f.Status = host.StatusOK
+		f.Detail = esmHookConf + " is present and Ubuntu Pro is not attached, but apt_news is false and esm-cache.service is masked"
+	case len(proSteps):
+		f.Status = host.StatusWarn
+		f.Detail = esmHookConf + " starts apt-news.service and esm-cache.service on every apt update and runs " +
+			"apt-esm-json-hook on upgrade, and each contacts esm.ubuntu.com whatever the apt sources say; " +
+			"Ubuntu Pro is not attached, so they fetch nothing this host uses"
+		f.Remediation = "pro config set apt_news=false and systemctl mask esm-cache.service, " +
+			"or bodega doctor --configure apt --quiet-ubuntu-pro --apply, which records both for --restore-ubuntu-pro"
+	default:
+		unit := map[string]string{proStepAptNews: "apt-news.service", proStepESMCache: "esm-cache.service"}[missing[0]]
+		f.Status = host.StatusWarn
+		f.Detail = esmHookConf + " starts " + unit + " on every apt update, and it contacts esm.ubuntu.com " +
+			"whatever the apt sources say; Ubuntu Pro is not attached, so it fetches nothing this host uses"
+		f.Remediation = strings.Join(proSteps[missing[0]].do, " ") +
+			", or bodega doctor --configure apt --quiet-ubuntu-pro --apply, which records it for --restore-ubuntu-pro"
+	}
+	return f, true, "", missing
 }
 
 // attached asks pro api first because it reads the host's own attachment
@@ -191,33 +218,63 @@ func (h *proHost) attachedAPI() (bool, error) {
 }
 
 // quietSteps plans what --quiet-ubuntu-pro changes on this host. It plans
-// nothing, and says why, where doctor would report no row, and leaves out a
-// step whose end state the host already has, so the record never claims a
-// change somebody else made.
+// nothing, and says why, where doctor would report no row or an OK one, and
+// leaves out a step whose end state the host already has, so the record never
+// claims a change somebody else made.
 func (h *proHost) quietSteps() (steps []string, why string, err error) {
-	switch f, ok, why := h.check(); {
+	f, ok, why, missing := h.inspect()
+	switch {
 	case !ok:
 		return nil, why, nil
+	case f.Status == host.StatusOK:
+		return nil, "apt_news is already false and esm-cache.service already masked", nil
 	case f.Status != host.StatusWarn:
 		return nil, "", fmt.Errorf("--quiet-ubuntu-pro cannot plan: %s", f.Detail)
 	}
+	return missing, "", nil
+}
+
+// missingQuietSteps reads the two settings --quiet-ubuntu-pro changes and
+// returns the steps whose end state the host does not have yet.
+func (h *proHost) missingQuietSteps() (missing []string, err error) {
 	news, err := h.run([]string{"pro", "config", "show", "apt_news"})
 	if err != nil {
-		return nil, "", fmt.Errorf("--quiet-ubuntu-pro cannot read apt_news: `pro config show apt_news` failed (%v): %s", err, news)
+		return nil, fmt.Errorf("`pro config show apt_news` failed (%v): %s", err, news)
 	}
 	if fields := strings.Fields(news); len(fields) != 2 || !strings.EqualFold(fields[1], "false") {
-		steps = append(steps, proStepAptNews)
+		missing = append(missing, proStepAptNews)
 	}
-	// is-enabled exits non-zero for a masked unit, so its answer is the output.
-	state, err := h.run([]string{"systemctl", "is-enabled", "esm-cache.service"})
-	if state == "" {
-		return nil, "", fmt.Errorf("--quiet-ubuntu-pro cannot read esm-cache.service: `systemctl is-enabled` printed nothing (%v)", err)
+	// is-enabled exits non-zero for masked, disabled and not-found alike, so
+	// the state word it prints is the answer, and output without one is a
+	// failed read whatever the exit status.
+	out, err := h.run([]string{"systemctl", "is-enabled", "esm-cache.service"})
+	state, ok := unitFileState(out)
+	if !ok {
+		if err == nil {
+			err = errors.New("exit status 0")
+		}
+		return nil, fmt.Errorf("`systemctl is-enabled esm-cache.service` printed no unit file state (%v): %s", err, out)
 	}
-	if !strings.HasPrefix(state, "masked") {
-		steps = append(steps, proStepESMCache)
+	if state != "masked" && state != "masked-runtime" {
+		missing = append(missing, proStepESMCache)
 	}
-	if len(steps) == 0 {
-		why = "apt_news is already false and esm-cache.service already masked"
+	return missing, nil
+}
+
+// unitFileStates is every state systemctl(1) documents is-enabled printing.
+var unitFileStates = map[string]bool{
+	"enabled": true, "enabled-runtime": true, "linked": true, "linked-runtime": true,
+	"alias": true, "masked": true, "masked-runtime": true, "static": true, "indirect": true,
+	"disabled": true, "generated": true, "transient": true, "bad": true, "not-found": true,
+}
+
+// unitFileState finds the state line in is-enabled's combined output, which
+// may also carry warnings on stderr.
+func unitFileState(out string) (string, bool) {
+	for line := range strings.Lines(out) {
+		if s := strings.TrimSpace(line); unitFileStates[s] {
+			return s, true
+		}
 	}
-	return steps, why, nil
+	return "", false
 }
