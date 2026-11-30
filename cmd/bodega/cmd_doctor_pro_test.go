@@ -18,13 +18,15 @@ import (
 // attached, pro config show answers aptNews, and systemctl is-enabled answers
 // unit. api set to "unknown" makes pro api fail as an ubuntu-pro-client that
 // predates it, and "failure" makes it return a failed result; statusErr makes
-// pro status fail with it, and lookErr makes the lookup of pro fail with it.
+// pro status fail with it, newsErr makes pro config show fail with it, and
+// lookErr makes the lookup of pro fail with it.
 // calls logs every argv; ran logs only the ones not
 // scripted above, which is how a test sees what a step changed.
 type fakePro struct {
 	attached  string
 	api       string
 	statusErr error
+	newsErr   error
 	lookErr   error
 	aptNews   string
 	unit      string
@@ -57,6 +59,9 @@ func (f *fakePro) run(argv []string) (string, error) {
 		}
 		return `{"_doc":"x","attached":` + f.attached + `,"services":[]}`, nil
 	case "pro config show apt_news":
+		if f.newsErr != nil {
+			return "permission denied: /etc/ubuntu-advantage/uaclient.conf", f.newsErr
+		}
 		return "apt_news " + f.aptNews, nil
 	case "systemctl is-enabled esm-cache.service":
 		if strings.HasPrefix(f.unit, "masked") {
@@ -94,18 +99,38 @@ func TestUbuntuProHookRow(t *testing.T) {
 		hook     bool
 		attached string
 		api      string
+		aptNews  string
+		unit     string
+		newsErr  error
 		wantRow  bool
+		status   host.Status
+		detail   []string
+		notIn    []string
+		remedy   []string
 	}{
-		{"unattached with the hook", true, "false", "", true},
-		{"attached with the hook", true, "true", "", false},
-		{"no hook", false, "false", "", false},
-		{"pro api unknown, pro status unattached", true, "false", "unknown", true},
-		{"pro api failure, pro status unattached", true, "false", "failure", true},
-		{"pro api unknown, pro status attached", true, "true", "unknown", false},
+		{name: "unattached with the hook", hook: true, attached: "false", aptNews: "True", unit: "static", wantRow: true, status: host.StatusWarn,
+			detail: []string{esmHookConf, "esm.ubuntu.com"}, remedy: []string{"pro config set apt_news=false", "systemctl mask esm-cache.service"}},
+		{name: "attached with the hook", hook: true, attached: "true"},
+		{name: "no hook", hook: false, attached: "false"},
+		{name: "pro api unknown, pro status unattached", hook: true, attached: "false", api: "unknown", aptNews: "True", unit: "static", wantRow: true, status: host.StatusWarn,
+			detail: []string{esmHookConf, "esm.ubuntu.com"}, remedy: []string{"pro config set apt_news=false", "systemctl mask esm-cache.service"}},
+		{name: "pro api failure, pro status unattached", hook: true, attached: "false", api: "failure", aptNews: "True", unit: "static", wantRow: true, status: host.StatusWarn,
+			detail: []string{esmHookConf, "esm.ubuntu.com"}, remedy: []string{"pro config set apt_news=false", "systemctl mask esm-cache.service"}},
+		{name: "pro api unknown, pro status attached", hook: true, attached: "true", api: "unknown"},
+		{name: "apt_news false and esm-cache masked", hook: true, attached: "false", aptNews: "False", unit: "masked", wantRow: true, status: host.StatusOK,
+			detail: []string{esmHookConf, "apt_news is false", "esm-cache.service is masked"}},
+		{name: "only apt_news false", hook: true, attached: "false", aptNews: "False", unit: "static", wantRow: true, status: host.StatusWarn,
+			detail: []string{esmHookConf, "esm-cache.service", "esm.ubuntu.com"}, notIn: []string{"apt_news", "apt-news"},
+			remedy: []string{"systemctl mask esm-cache.service"}},
+		{name: "only esm-cache masked", hook: true, attached: "false", aptNews: "True", unit: "masked", wantRow: true, status: host.StatusWarn,
+			detail: []string{esmHookConf, "apt-news.service", "esm.ubuntu.com"}, notIn: []string{"esm-cache"},
+			remedy: []string{"pro config set apt_news=false"}},
+		{name: "pro config show apt_news fails", hook: true, attached: "false", unit: "masked", newsErr: errors.New("exit status 1"), wantRow: true, status: host.StatusSkip,
+			detail: []string{esmHookConf, "`pro config show apt_news` failed (exit status 1)", "permission denied"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			fake := &fakePro{attached: tc.attached, api: tc.api}
+			fake := &fakePro{attached: tc.attached, api: tc.api, aptNews: tc.aptNews, unit: tc.unit, newsErr: tc.newsErr}
 			h := stubUbuntuPro(t, tc.hook, fake)
 			f, ok := h.finding()
 			if ok != tc.wantRow {
@@ -118,20 +143,52 @@ func TestUbuntuProHookRow(t *testing.T) {
 			if !ok {
 				return
 			}
-			if f.Status != host.StatusWarn {
-				t.Errorf("status = %s, want WARN", f.Status)
+			if f.Status != tc.status {
+				t.Errorf("status = %s, want %s", f.Status, tc.status)
 			}
-			for _, want := range []string{esmHookConf, "esm.ubuntu.com"} {
+			for _, want := range tc.detail {
 				if !strings.Contains(f.Detail, want) {
 					t.Errorf("detail lacks %q: %s", want, f.Detail)
 				}
 			}
-			for _, want := range []string{"pro config set apt_news=false", "systemctl mask esm-cache.service"} {
+			for _, not := range tc.notIn {
+				if strings.Contains(f.Detail, not) || strings.Contains(f.Remediation, not) {
+					t.Errorf("detail or remediation names %q: %s / %s", not, f.Detail, f.Remediation)
+				}
+			}
+			if tc.status == host.StatusOK && f.Remediation != "" {
+				t.Errorf("OK row carries remediation %q", f.Remediation)
+			}
+			for _, want := range tc.remedy {
 				if !strings.Contains(f.Remediation, want) {
 					t.Errorf("remediation lacks %q: %s", want, f.Remediation)
 				}
 			}
 		})
+	}
+}
+
+// A host already in the quiet state gets an OK row and nothing to plan, so
+// --quiet-ubuntu-pro --apply changes nothing and writes no record.
+func TestDoctorQuietUbuntuProAlreadyQuiet(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	fake := &fakePro{attached: "false", aptNews: "False", unit: "masked"}
+	h := stubUbuntuPro(t, true, fake)
+	steps, why, err := h.quietSteps()
+	if err != nil || len(steps) != 0 || why != "apt_news is already false and esm-cache.service already masked" {
+		t.Fatalf("quietSteps = %q, %q, %v; want none, already quiet", steps, why, err)
+	}
+
+	srv, _ := planServer(t, map[string]string{"apt": "Types: deb\n"})
+	out, err := runDoctor(t, "--configure", "apt", "--quiet-ubuntu-pro", "--apply", "--url", srv.URL, "--allow-plaintext")
+	if err != nil {
+		t.Fatalf("--apply = %v:\n%s", err, out)
+	}
+	if len(fake.ran) != 0 {
+		t.Errorf("--apply ran %v on a quiet host", fake.ran)
+	}
+	if _, err := os.Stat(h.record); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("--apply wrote %s with nothing to quiet: %v", h.record, err)
 	}
 }
 
