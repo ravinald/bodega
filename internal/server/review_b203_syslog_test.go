@@ -78,6 +78,10 @@ func TestReviewB203BlockedSyslogHonorsWriteBudget(t *testing.T) {
 		t.Errorf("audit drain still blocked after %s with no write-timeout failure; queue_depth=%d", auditWriteTimeout+2*time.Second, len(q.ch))
 	}
 	// Recover the collector so cleanup does not leave an in-flight sink write.
+	// The 1 KB buffer that forced the block is smaller than FreeBSD's loopback
+	// MSS, which leaves the sender on its persist timer and the backlog
+	// draining far slower than the wait below allows.
+	_ = p.conn.(*net.TCPConn).SetReadBuffer(1 << 20)
 	readDone := make(chan struct{})
 	go func() { _, _ = io.Copy(io.Discard, p.conn); close(readDone) }()
 	select {
