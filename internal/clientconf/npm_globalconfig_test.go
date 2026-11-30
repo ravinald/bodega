@@ -488,3 +488,54 @@ func TestB207AuditRelativeGlobalConfigFromSymlinkedCWD(t *testing.T) {
 		t.Fatalf("Go = %q, %v; npm %s = %q", got, err, oracletest.NpmVersion, want)
 	}
 }
+
+func TestB207AuditGlobalCAUsesOnlyNativeResolvedOverride(t *testing.T) {
+	npm := oracletest.Npm(t)
+	d := realDir(t)
+	physical := filepath.Join(d, "physical", "work")
+	if err := os.MkdirAll(physical, 0755); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(d, "work")
+	if err := os.Symlink(physical, linked); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(linked)
+	t.Setenv("PWD", linked)
+	t.Setenv("HOME", d)
+	t.Setenv("npm_config_globalconfig", "../npmrc")
+	for _, k := range []string{"NPM_CONFIG_GLOBALCONFIG", "npm_config_userconfig", "NPM_CONFIG_USERCONFIG", "npm_config_ca", "NPM_CONFIG_CA", "npm_config_cafile", "NPM_CONFIG_CAFILE"} {
+		t.Setenv(k, "")
+	}
+	unrelated := filepath.Join(d, "npmrc")
+	if err := os.WriteFile(unrelated, []byte("registry=https://unrelated.example/\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(npm, "config", "get", "globalconfig").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.TrimSpace(string(out))
+	content := []byte(Npm(testBase, nil).Content)
+	c, err := NewChange(PlanRecord{System: "npm", Action: PlanInstall, Path: NpmGlobalConfigPath, SHA256: sha256Hex(content)}, content, d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Target != want {
+		t.Fatalf("target = %q; npm %s = %q", c.Target, oracletest.NpmVersion, want)
+	}
+	pem, _, _ := testCA(t, "bodega.example.com")
+	ca, err := ParseCA(pem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := AddCA([]Change{c}, ca, CAHost{Base: testBase, Home: d, GOOS: OSLinux, Getenv: os.Getenv, LookupEnv: os.LookupEnv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range in.Changes {
+		if change.Record.System == "npm" && change.Target != want {
+			t.Fatalf("--ca-file plans an npm write to %q containing %q; npm %s reads only %q", change.Target, change.New, oracletest.NpmVersion, want)
+		}
+	}
+}
