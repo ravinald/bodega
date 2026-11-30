@@ -911,16 +911,14 @@ func (s *Server) Start(ctx context.Context) error {
 
 // drainAuditQueue writes every queued audit row. The process exits after
 // Start returns without closing the audit database, so this is the only
-// point the queue is emptied on a clean stop.
+// point the queue is emptied on a clean stop. It has no total deadline: the
+// queue bounds each batch's write and holds at most its capacity, so it
+// returns once every accepted row is stored or reported lost.
 func (s *Server) drainAuditQueue() {
 	if s.auditQueue == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*auditWriteTimeout)
-	defer cancel()
-	if err := s.auditQueue.flush(ctx); err != nil {
-		s.logger.Error("audit queue not drained at shutdown, queued cache and serve_fetch rows may be lost", "error", err)
-	}
+	_ = s.auditQueue.flush(context.Background())
 }
 
 // recordLifecycle writes a serve_start or serve_stop row. The context is

@@ -525,3 +525,140 @@ func (l lockedWriter) Write(p []byte) (int, error) {
 	defer l.mu.Unlock()
 	return l.w.Write(p)
 }
+
+func TestReviewB203BusyWriterUsesTheAuditTimeout(t *testing.T) {
+	s := newProxyAuditServer(t, "http://127.0.0.1:1", 0)
+	outside, err := sql.Open("sqlite", s.cfg.AuditDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outside.Close()
+	tx, err := outside.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec("UPDATE events SET status = status"); err != nil {
+		t.Fatal(err)
+	}
+
+	lost := make(chan error, 1)
+	began := time.Now()
+	s.auditQueue.record(context.Background(), audit.Event{
+		EventType: audit.EventCache, Status: audit.CacheHit, PkgName: "held",
+	}, func(err error) { lost <- err })
+	select {
+	case err := <-lost:
+		if !errors.Is(err, context.DeadlineExceeded) || time.Since(began) < auditWriteTimeout {
+			t.Errorf("row lost after %s without exhausting auditWriteTimeout (%s): %v", time.Since(began).Round(time.Millisecond), auditWriteTimeout, err)
+		}
+	case <-time.After(auditQueueFailAfter):
+		t.Fatal("the held writer never reached its bounded failure")
+	}
+	_ = tx.Rollback()
+	if err := s.auditQueue.flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReviewB203ClosePreservesRowsWhenDrainFails(t *testing.T) {
+	s := newProxyAuditServer(t, "http://127.0.0.1:1", 0)
+	q := s.auditQueue
+	gate := make(chan struct{})
+	started := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(gate) }) }
+	defer release()
+	q.onWrite = func(int) { close(started); <-gate }
+	lost := make(chan error, 1)
+	q.record(context.Background(), audit.Event{
+		EventType: audit.EventCache, Status: audit.CacheHit, PkgName: "pending-at-close",
+	}, func(err error) { lost <- err })
+	<-started
+
+	// Inject the same failure as Close's drain deadline, without a 15 s wait.
+	s.auditDB.SetPending(func(context.Context) error { return context.DeadlineExceeded })
+	if err := s.auditDB.Close(); err == nil {
+		t.Error("Close returned nil despite a failed drain and an accepted row still pending")
+	}
+	s.auditDB.SetPending(q.flush)
+	release()
+	if err := q.flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-lost:
+		t.Errorf("accepted row lost after Close: %v", err)
+	default:
+	}
+	if n := rawEventCount(t, s, audit.EventCache); n != 1 {
+		t.Errorf("stored rows after releasing the writer = %d, want 1", n)
+	}
+}
+
+// TestDrainWritesABacklogOfManyBatches holds the writer until a backlog of
+// several batches is queued, then drains it through each shutdown path: the
+// server's own drain and audit.DB's Close. Neither may stop early or put a
+// total deadline on the drain, since a backlog takes as long as its batches.
+func TestDrainWritesABacklogOfManyBatches(t *testing.T) {
+	for _, path := range []string{"server", "close"} {
+		t.Run(path, func(t *testing.T) {
+			const n, batch = 40, 4
+			s := newProxyAuditServer(t, "http://127.0.0.1:1", 0)
+			q := s.auditQueue
+			q.batch = batch
+			gate := make(chan struct{})
+			var once sync.Once
+			release := func() { once.Do(func() { close(gate) }) }
+			t.Cleanup(release)
+			started := make(chan struct{}, 1)
+			var mu sync.Mutex
+			batches := 0
+			q.onWrite = func(int) {
+				mu.Lock()
+				batches++
+				mu.Unlock()
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-gate
+			}
+			for i := range n {
+				q.record(context.Background(), audit.Event{
+					EventType: audit.EventCache, Status: audit.CacheHit,
+					PkgName: fmt.Sprintf("backlog-%d", i),
+				}, func(err error) { t.Errorf("row %d lost: %v", i, err) })
+			}
+			<-started
+			s.auditDB.SetPending(func(ctx context.Context) error {
+				if _, ok := ctx.Deadline(); ok {
+					t.Error("Close drained under a total deadline")
+				}
+				return q.flush(ctx)
+			})
+			release()
+			switch path {
+			case "server":
+				s.drainAuditQueue()
+			case "close":
+				if err := s.auditDB.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+			}
+			mu.Lock()
+			got := batches
+			mu.Unlock()
+			if got < n/batch {
+				t.Errorf("backlog written in %d batches, want at least %d", got, n/batch)
+			}
+			if path == "close" {
+				// Close released the handles, so count through a fresh one.
+				s.auditDB.SetPending(nil)
+			}
+			if c := rawEventCount(t, s, audit.EventCache); c != n {
+				t.Errorf("stored rows after the drain = %d, want %d", c, n)
+			}
+		})
+	}
+}

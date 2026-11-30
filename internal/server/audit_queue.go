@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -155,8 +156,11 @@ func (q *auditQueue) run() {
 }
 
 // write stores batch's rows in one transaction, then releases its flush
-// markers. A refused batch reports every row in it, because the transaction
-// lands whole or not at all.
+// markers. A failed attempt is retried until auditWriteTimeout, measured from
+// the first attempt, runs out: SQLite's busy wait for an outside writer is
+// shorter than that budget, and the request that queued the row already has
+// its answer, so nothing else will retry it. A batch that exhausts the budget
+// reports every row in it, because the transaction lands whole or not at all.
 func (q *auditQueue) write(batch []queuedAudit, depth int) {
 	evs := make([]audit.Event, 0, len(batch))
 	for _, it := range batch {
@@ -168,12 +172,9 @@ func (q *auditQueue) write(batch []queuedAudit, depth int) {
 		if q.onWrite != nil {
 			q.onWrite(len(evs))
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), auditWriteTimeout)
 		began := time.Now()
-		err := q.db.RecordBatch(ctx, evs)
-		took := time.Since(began)
-		cancel()
-		if took > q.slow {
+		err := q.writeWithRetry(evs)
+		if took := time.Since(began); took > q.slow {
 			q.logger.Warn(auditSlowBatchMsg,
 				"batch", len(evs), "duration", formatDuration(took), "queue_depth", depth)
 		}
@@ -189,5 +190,33 @@ func (q *auditQueue) write(batch []queuedAudit, depth int) {
 		if it.done != nil {
 			close(it.done)
 		}
+	}
+}
+
+// auditRetryMax caps the pause between attempts on a refused batch.
+const auditRetryMax = 500 * time.Millisecond
+
+// writeWithRetry returns nil once evs are stored, or the last write error
+// joined with the budget's DeadlineExceeded once the budget is spent.
+func (q *auditQueue) writeWithRetry(evs []audit.Event) error {
+	ctx, cancel := context.WithTimeout(context.Background(), auditWriteTimeout)
+	defer cancel()
+	pause := 10 * time.Millisecond
+	for {
+		err := q.db.RecordBatch(ctx, evs)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return errors.Join(ctx.Err(), err)
+		}
+		t := time.NewTimer(pause)
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			t.Stop()
+			return errors.Join(ctx.Err(), err)
+		}
+		pause = min(2*pause, auditRetryMax)
 	}
 }

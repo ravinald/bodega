@@ -694,13 +694,20 @@ func openStore(path string, sc SinkConfig, forceReadOnly bool) (*DB, error) {
 // no-ops on a read-only handle; Query keeps working.
 func (a *DB) ReadOnly() bool { return a.readOnly }
 
-// Close closes the sink and then both embedded handles. The sqlite sink shares
-// them and its Close is a no-op, so each is closed once.
+// Close stores every row a queue registered through SetPending has accepted,
+// then closes the sink and both embedded handles. The sqlite sink shares them
+// and its Close is a no-op, so each is closed once.
+//
+// The drain has no deadline of its own: the queue bounds each batch's write,
+// and a backlog of many batches needs as long as those batches take. A drain
+// that fails leaves the handles open and returns its error, because closing
+// them would turn every row still queued into a write against a closed
+// database.
 func (a *DB) Close() error {
 	if a.pending != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), closeDrainTimeout)
-		_ = a.pending(ctx)
-		cancel()
+		if err := a.pending(context.Background()); err != nil {
+			return fmt.Errorf("audit queue not drained, database left open: %w", err)
+		}
 	}
 	sinkErr := a.sink.Close()
 	var wErr error
@@ -778,10 +785,6 @@ func (a *DB) BeginWrite(ctx context.Context) (*sql.Tx, error) {
 	}
 	return a.writer().BeginTx(ctx, nil)
 }
-
-// closeDrainTimeout bounds how long Close waits for queued rows to be written
-// before it closes the handles under them.
-const closeDrainTimeout = 15 * time.Second
 
 // Query returns events matching the filter, ordered by timestamp descending,
 // with timestamps rendered in the display timezone. It refuses rather than
