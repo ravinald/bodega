@@ -4840,7 +4840,7 @@ func TestNpmExclusiveOptionsMatchNativeNpm(t *testing.T) {
 		out, err := cmd.CombinedOutput()
 		native := err != nil && strings.Contains(string(out), "cannot be provided when using")
 		getenv := func(k string) string { return env[k] }
-		ours := NpmExclusive(getenv, NpmConfigFiles(NpmHost{Getenv: getenv, GOOS: OSLinux, Root: home}, home))
+		ours := NpmExclusive(getenv, NpmConfigFiles(NpmHost{Getenv: getenv, GOOS: OSLinux}, home))
 		if native != (ours != "") {
 			t.Errorf("%s: npm err=%v (%s); doctor says %q", name, err, strings.TrimSpace(string(out)), ours)
 		}

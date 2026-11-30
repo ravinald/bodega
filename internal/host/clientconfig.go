@@ -362,22 +362,16 @@ func CheckNpmConfig() Finding {
 	return checkNpmConfig("", runtime.GOOS, home)
 }
 
-// npmPaths lists the npmrc files npm reads. The global one is
-// $PREFIX/etc/npmrc, and the FreeBSD package's prefix is /usr/local.
-func npmPaths(goos, home string) []string {
-	paths := []string{"/etc/npmrc"}
-	if goos == "freebsd" {
-		paths = append(paths, "/usr/local/etc/npmrc")
-	}
-	if home != "" {
-		paths = append(paths, filepath.Join(home, ".npmrc"))
-	}
-	return paths
-}
-
+// checkNpmConfig reads the npmrc files clientconf.NpmConfigFiles lists, the
+// global one resolved as npm resolves it, which is also the file doctor
+// writes, from this process's environment with root under every host path.
 func checkNpmConfig(root, goos, home string) Finding {
 	f := Finding{Check: "npm-config"}
-	hit := firstHit(rooted(root, npmPaths(goos, home)), publicUpstreams["npm"])
+	if home != "" {
+		home = filepath.Join(root, home)
+	}
+	files := clientconf.NpmConfigFiles(clientconf.NpmHost{Getenv: os.Getenv, LookupEnv: os.LookupEnv, GOOS: goos, Root: root}, home)
+	hit := firstHit(files, publicUpstreams["npm"])
 	if hit.path == "" {
 		f.Status = StatusOK
 		f.Detail = "no .npmrc references public registry.npmjs.org"

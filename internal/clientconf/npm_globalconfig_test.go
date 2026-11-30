@@ -415,3 +415,49 @@ func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
+
+func TestB207ReviewR2NoNodeWithPrefix(t *testing.T) {
+	d := realDir(t)
+	in := nodejsOrg(d)
+	in.plant(t, "", "")
+	if err := os.Remove(in.node); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"PATH": in.bin, "PREFIX": filepath.Join(d, "prefix")}
+	got, err := NpmGlobalConfig(NpmHost{GOOS: OSLinux, Getenv: func(k string) string { return env[k] }})
+	if err == nil || !strings.Contains(err.Error(), "node is not on PATH") || !strings.Contains(err.Error(), "npm_config_globalconfig") {
+		t.Fatalf("got %q, %v; want missing node error naming npm_config_globalconfig", got, err)
+	}
+}
+
+func TestB207ReviewR3GlobalOverrideExpansion(t *testing.T) {
+	d := realDir(t)
+	env := map[string]string{"HOME": d, "npm_config_globalconfig": "~/etc/npmrc"}
+	h := NpmHost{GOOS: OSLinux, Getenv: func(k string) string { return env[k] }}
+	want, err := NpmGlobalConfig(h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := NpmConfigFiles(h, d)
+	if len(files) == 0 || files[0] != want {
+		t.Fatalf("NpmConfigFiles = %q; resolver selects %q", files, want)
+	}
+}
+
+func TestB207ReviewR1EmptyEnvironmentMatchesNpm(t *testing.T) {
+	npm := oracletest.Npm(t)
+	t.Setenv("NPM_CONFIG_GLOBALCONFIG", "")
+	t.Setenv("npm_config_globalconfig", "${B207_EMPTY}/etc/npmrc")
+	t.Setenv("B207_EMPTY", "")
+	t.Setenv("HOME", realDir(t))
+	cmd := exec.Command(npm, "config", "get", "globalconfig")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.TrimSpace(string(out))
+	got, err := NpmGlobalConfig(HostNpm())
+	if err != nil || got != want {
+		t.Fatalf("Go = %q, %v; npm %s = %q", got, err, oracletest.NpmVersion, want)
+	}
+}

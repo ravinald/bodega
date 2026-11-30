@@ -3494,3 +3494,16 @@ func TestDockerHandCheckWordsSurviveTheShell(t *testing.T) {
 		}
 	}
 }
+
+func TestB207ReviewR3RegistryUsesGlobalConfig(t *testing.T) {
+	d := t.TempDir()
+	global := filepath.Join(d, "npmrc")
+	writeTrustFile(t, global, "registry=https://registry.npmjs.org/\n")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("npm_config_globalconfig", global)
+	t.Setenv("NPM_CONFIG_GLOBALCONFIG", "")
+	got := CheckNpmConfig()
+	if got.Status != StatusWarn || !strings.Contains(got.Detail, global) {
+		t.Fatalf("CheckNpmConfig = %+v; want WARN naming %s", got, global)
+	}
+}

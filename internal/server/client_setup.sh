@@ -511,11 +511,13 @@ composer_home() {
 
 # npm_value prints the npm path option NGC_V as npm 11.20.0's parse-field.js
 # reads it: trimmed, each ${NAME} or ${NAME?} replaced from the environment
-# unless NGC_RAW is set, ~/ under HOME, anything else made absolute against
-# the working directory, then cleaned as Node's path.resolve cleans it. A
-# backslash before ${ is an escape this port does not carry, and is refused.
+# unless NGC_RAW is set (a set variable even when empty, an unset one left
+# written unless optional), ~/ under HOME, anything else made absolute
+# against the working directory, then cleaned as Node's path.resolve cleans
+# it. A backslash before ${ is an escape this port does not carry, and is
+# refused.
 npm_value() {
-	awk '
+	LC_ALL=C awk -v ws="$npm_ws" '
 	function clean(p,    n, i, parts, out, k) {
 		n = split(p, parts, "/")
 		k = 0
@@ -530,8 +532,8 @@ npm_value() {
 	}
 	BEGIN {
 		v = ENVIRON["NGC_V"]
-		sub(/^[ \t\r\n]+/, "", v)
-		sub(/[ \t\r\n]+$/, "", v)
+		sub("^" ws "+", "", v)
+		sub(ws "+$", "", v)
 		if (ENVIRON["NGC_RAW"] == "") {
 			r = ""
 			while (match(v, /\$\{[^${}?]+\??\}/)) {
@@ -540,8 +542,8 @@ npm_value() {
 				name = substr(v, RSTART + 2, RLENGTH - 3)
 				opt = name ~ /\?$/
 				if (opt) name = substr(name, 1, length(name) - 1)
-				val = ENVIRON[name]
-				if (val == "" && !opt) val = "${" name "}"
+				if (name in ENVIRON) val = ENVIRON[name]
+				else val = opt ? "" : "${" name "}"
 				r = r pre val
 				v = substr(v, RSTART + RLENGTH)
 			}
@@ -553,29 +555,69 @@ npm_value() {
 	}'
 }
 
-# npm_builtin <npmrc> <key> prints the top-level value npm/ini reads for key
-# in npm's builtin npmrc, the last line setting it winning: name and value
-# trimmed, a value in matching quotes unquoted, an unquoted one cut at ; or
-# #. Nothing when the file is missing or never sets key.
+# npm_ws is the ERE for one character JavaScript's String.prototype.trim
+# removes, as bytes, for an awk run under LC_ALL=C: ASCII space, the line
+# terminators, NBSP, the BOM and Unicode's space separators.
+npm_ws='([ \t\n\v\f\r]|\302\240|\357\273\277|\341\232\200|\342\200[\200-\212\250\251\257]|\342\201\237|\343\200\200)'
+
+# npm_builtin <npmrc> <key> prints the top-level value npm/ini 6.0.0 reads for
+# key in npm's builtin npmrc, as internal/clientconf npmDecodeLine decodes
+# it: the name and the value each through ini's unsafe(), so a quoted name
+# is the name it quotes; a name ending [] is a list and not key; the first
+# section header ends the top level; the last line setting key wins, a bare
+# key setting it empty. Nothing when the file is missing or never sets key.
+# A line whose quoted name or value needs a JSON escape decoded exits 3:
+# this reader carries no JSON decoder, and a guess picks a file npm may not.
 npm_builtin() {
 	[ -r "$1" ] || return 0
-	awk -v want="$2" '
-	function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
-	/^[ \t]*\[/ { exit }
-	/^[ \t]*[#;]/ { next }
-	{
-		sub(/\r$/, "")
-		i = index($0, "=")
-		if (i == 0) next
-		k = trim(substr($0, 1, i - 1))
-		if (k != want) next
-		v = trim(substr($0, i + 1))
-		q = substr(v, 1, 1)
-		if ((q == "\"" || q == "'"'"'") && length(v) > 1 && substr(v, length(v), 1) == q) v = substr(v, 2, length(v) - 2)
-		else { sub(/[;#].*/, "", v); v = trim(v) }
-		found = v
+	LC_ALL=C awk -v want="$2" -v ws="$npm_ws" '
+	function trim(s) { sub("^" ws "+", "", s); sub(ws "+$", "", s); return s }
+	# unsafe ports npm/ini unsafe(). bad: a JSON escape this port cannot
+	# decode. odd: JSON.parse gives something other than a string.
+	function unsafe(v,    n, q, inner, j, i, c, r, esc) {
+		v = trim(v); n = length(v); q = substr(v, 1, 1)
+		if ((q == "\"" || q == "\047") && substr(v, n, 1) == q) {
+			inner = v
+			if (q == "\047") inner = n > 1 ? substr(v, 2, n - 2) : ""
+			j = inner
+			sub(/^[ \t\n\r]+/, "", j); sub(/[ \t\n\r]+$/, "", j)
+			if (j ~ /\\/) { bad = 1; return inner }
+			if (j ~ /^"[^"]*"$/ && j !~ /[\001-\037]/) return substr(j, 2, length(j) - 2)
+			if (j ~ /^(true|false|null)$/ || j ~ /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/) { odd = 1; return inner }
+			if (j ~ /^[[{]/) { bad = 1; return inner }
+			return inner
+		}
+		r = ""; esc = 0
+		for (i = 1; i <= n; i++) {
+			c = substr(v, i, 1)
+			if (esc) { if (c != "\\" && c != ";" && c != "#") r = r "\\"; r = r c; esc = 0 }
+			else if (c == ";" || c == "#") break
+			else if (c == "\\") esc = 1
+			else r = r c
+		}
+		if (esc) r = r "\\"
+		return trim(r)
 	}
-	END { if (found != "") print found }' "$1"
+	{ sub(/\r+$/, "") }
+	($0 ~ ("^" ws "*$")) || ($0 ~ ("^" ws "*[;#]")) { next }
+	/^\[[^]]*\][ \t\n\f\r]*$/ { exit }
+	($0 ~ ("^" ws "*\\[")) || /\r/ || /\342\200[\250\251]/ { next }
+	{
+		i = index($0, "=")
+		raw = i ? substr($0, 1, i - 1) : $0
+		if (raw == "") next
+		bad = 0; odd = 0
+		k = unsafe(raw)
+		if (bad) { refused = 1; exit 3 }
+		if (odd || k != want) next
+		if (i == 0) { found = ""; next }
+		found = unsafe(substr($0, i + 1))
+		if (bad) { refused = 1; exit 3 }
+	}
+	END {
+		if (refused) exit 3
+		if (found != "") print found
+	}' "$1"
 }
 
 # npm_env <name> <NAME> prints npm_config_<name> or NPM_CONFIG_<NAME>, and
@@ -594,8 +636,9 @@ npm_env() {
 # npm_config_globalconfig; else the globalconfig of the builtin npmrc at the
 # root of npm's install directory; else {prefix}/etc/npmrc, the prefix being
 # npm_config_prefix, the builtin npmrc's prefix, PREFIX, or the directory
-# above the one holding node, with DESTDIR before it. It runs neither npm nor
-# node, and guesses no path when either is missing.
+# above the one holding node, with DESTDIR before it. Past the environment
+# override, npm and node must both be found whichever step decides. It runs
+# neither npm nor node, and guesses no path when either is missing.
 npm_globalconfig() {
 	ngc_fix="set npm_config_globalconfig to the file npm should read, then re-run. Nothing was written"
 	ngc_v=$(npm_env globalconfig GLOBALCONFIG) || exit 1
@@ -609,17 +652,19 @@ npm_globalconfig() {
 	*/bin/npm-cli.js) ngc_root=${ngc_cli%/bin/npm-cli.js} ;;
 	*) die "npm: npm's global config file cannot be found: $ngc_npm on PATH resolves to $ngc_cli, not npm's bin/npm-cli.js, so npm's install directory is unknown; $ngc_fix" ;;
 	esac
-	ngc_v=$(npm_builtin "$ngc_root/npmrc" globalconfig)
+	ngc_node=$(command -v node 2>/dev/null) || die "npm: npm's global config file cannot be found: node is not on PATH; $ngc_fix"
+	ngc_exec=$(readlink -f "$ngc_node") || die "npm: npm's global config file cannot be found: $ngc_node on PATH does not resolve; $ngc_fix"
+	ngc_v=$(npm_builtin "$ngc_root/npmrc" globalconfig) || die "npm: $ngc_root/npmrc quotes a name or value with a JSON escape, which this script does not decode; $ngc_fix"
 	if [ -n "$ngc_v" ]; then
 		NGC_V=$ngc_v npm_value || die "npm: $ngc_root/npmrc escapes a \${NAME} reference in globalconfig, which this script does not resolve; $ngc_fix"
 		return
 	fi
 	ngc_p=$(npm_env prefix PREFIX) || exit 1
-	[ -n "$ngc_p" ] || ngc_p=$(npm_builtin "$ngc_root/npmrc" prefix)
+	if [ -z "$ngc_p" ]; then
+		ngc_p=$(npm_builtin "$ngc_root/npmrc" prefix) || die "npm: $ngc_root/npmrc quotes a name or value with a JSON escape, which this script does not decode; $ngc_fix"
+	fi
 	[ -n "$ngc_p" ] || ngc_p=${PREFIX:-}
 	if [ -z "$ngc_p" ]; then
-		ngc_node=$(command -v node 2>/dev/null) || die "npm: npm's global config file cannot be found: node is not on PATH; $ngc_fix"
-		ngc_exec=$(readlink -f "$ngc_node") || die "npm: npm's global config file cannot be found: $ngc_node on PATH does not resolve; $ngc_fix"
 		ngc_p=${ngc_exec%/*}
 		ngc_p=${ngc_p%/*}
 		[ -z "${DESTDIR:-}" ] || ngc_p=$DESTDIR/$ngc_p

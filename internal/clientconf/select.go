@@ -618,23 +618,25 @@ func NpmEnvConflict(getenv func(string) string) string {
 }
 
 // NpmConfigFiles lists the npmrc files npm loads on h, lowest priority
-// first: the global one NpmGlobalConfig resolves, under h.Root, and the
-// per-user one in home, each replaced by the file the environment names in
-// its place, which npm then reads instead and which is taken as written. A
-// host whose global file cannot be resolved has no npm to read one, and the
-// list leaves it out. A project's own .npmrc is not listed.
+// first: the global one NpmGlobalConfig resolves, the environment's
+// npm_config_globalconfig included, under h.Root, and the per-user one in
+// home, or the file npm_config_userconfig names in its place, resolved as
+// npm resolves a path option. Every entry is the file the writer, through
+// TargetPath, would write. A host whose global file cannot be resolved has
+// no npm to read one, and the list leaves it out. A project's own .npmrc is
+// not listed.
 func NpmConfigFiles(h NpmHost, home string) []string {
-	env := func(key string) string {
-		v, _ := NpmEnv(h.Getenv, key)
-		return v
-	}
 	var files []string
-	if v := env("globalconfig"); v != "" {
-		files = []string{v}
-	} else if global, err := NpmGlobalConfig(h); err == nil {
+	if global, err := NpmGlobalConfig(h); err == nil {
 		files = []string{filepath.Join(h.Root, global)}
 	}
-	switch v := env("userconfig"); {
+	v, _ := NpmEnv(h.Getenv, "userconfig")
+	if v != "" {
+		if p, err := h.npmPath(v); err == nil {
+			v = p
+		}
+	}
+	switch {
 	case v != "":
 		files = append(files, v)
 	case home != "":

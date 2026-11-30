@@ -1257,17 +1257,141 @@ func TestSetupScriptResolvesNpmGlobalConfigAsClientconf(t *testing.T) {
 	}
 }
 
-// B207 R4: run as root, the script writes the registry line into npm's
+// B207 R1, R2, R4: over the builtin npmrc forms npm/ini decodes and the
+// environment npm substitutes, the setup script answers what
+// clientconf.NpmGlobalConfig answers, or both refuse naming the override.
+// Past the override, a missing node refuses even where a prefix or the
+// builtin npmrc would decide the file. A quoted name or value holding a JSON
+// escape is one the script cannot decode: it refuses where Go answers,
+// rather than choose a different file.
+func TestSetupScriptNpmGlobalConfigEdgesMatchClientconf(t *testing.T) {
+	for _, tool := range []string{"sh", "awk", "readlink"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not on PATH", tool)
+		}
+	}
+	fn := scriptFunctions(t)
+	tools := t.TempDir()
+	for _, tool := range []string{"awk", "readlink"} {
+		p, _ := exec.LookPath(tool)
+		if err := os.Symlink(p, filepath.Join(tools, tool)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const custom = "{d}/custom.npmrc"
+	for _, c := range []struct {
+		name, builtin string
+		noNode        bool
+		env           map[string]string
+		// shellRefuses is a refusal only the script makes, Go answering.
+		shellRefuses string
+		wantErr      string
+	}{
+		{name: "PREFIX without node", noNode: true, env: map[string]string{"PREFIX": "{d}/prefix"}, wantErr: "node is not on PATH"},
+		{name: "builtin prefix without node", noNode: true, builtin: "prefix={d}/b\n", wantErr: "node is not on PATH"},
+		{name: "builtin globalconfig without node", noNode: true, builtin: "globalconfig=" + custom + "\n", wantErr: "node is not on PATH"},
+		{name: "override without node", noNode: true, env: map[string]string{"npm_config_globalconfig": custom}},
+		{name: "empty variable substituted", env: map[string]string{"npm_config_globalconfig": "${B207_EMPTY}/etc/npmrc", "B207_EMPTY": ""}},
+		{name: "unset variable kept", env: map[string]string{"npm_config_globalconfig": "~/${B207_UNSET}/npmrc"}},
+		{name: "optional unset variable dropped", env: map[string]string{"npm_config_globalconfig": "~/x${B207_UNSET?}/npmrc"}},
+		{name: "empty PREFIX ignored", env: map[string]string{"PREFIX": ""}},
+		{name: "double-quoted name", builtin: "\"globalconfig\"=" + custom + "\n"},
+		{name: "single-quoted name", builtin: "'globalconfig' = " + custom + "\n"},
+		{name: "JSON inside single quotes", builtin: "'\"globalconfig\"'=\"" + custom + "\"\n"},
+		{name: "quoted value", builtin: "globalconfig = \"" + custom + "\"\n"},
+		{name: "comment after value", builtin: "globalconfig=" + custom + " # note\n"},
+		{name: "escaped hash", builtin: "globalconfig=" + custom + "\\#x\n"},
+		{name: "CRLF", builtin: "globalconfig=" + custom + "\r\n"},
+		{name: "NBSP around value", builtin: "globalconfig=\u00a0" + custom + "\u00a0\n"},
+		{name: "bare name clears", builtin: "globalconfig=" + custom + "\nglobalconfig\n"},
+		{name: "list form is not the option", builtin: "globalconfig[]=" + custom + "\n"},
+		{name: "section ends the top level", builtin: "[x]\nglobalconfig=" + custom + "\n"},
+		{name: "unclosed bracket is no section", builtin: "[x\nglobalconfig=" + custom + "\n"},
+		{name: "commented out", builtin: "  ; globalconfig=" + custom + "\n"},
+		{name: "JSON escape in name", builtin: "\"glob\\u0061lconfig\"=" + custom + "\n", shellRefuses: "JSON escape"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			fill := func(v string) string { return strings.ReplaceAll(v, "{d}", d) }
+			bin := npmLayout(t, d, "nodejs")
+			if c.noNode {
+				if err := os.Remove(filepath.Join(bin, "node")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.builtin != "" {
+				if err := os.WriteFile(filepath.Join(d, "lib/node_modules/npm/npmrc"), []byte(fill(c.builtin)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			env := map[string]string{"PATH": bin + ":" + tools, "HOME": d}
+			for k, v := range c.env {
+				env[k] = fill(v)
+			}
+			want, wantErr := clientconf.NpmGlobalConfig(clientconf.NpmHost{GOOS: clientconf.OSLinux,
+				Getenv:    func(k string) string { return env[k] },
+				LookupEnv: func(k string) (string, bool) { v, ok := env[k]; return v, ok },
+			})
+			cmd := exec.Command("sh", "-c", `. "$1"; npm_globalconfig`, "sh", fn)
+			cmd.Dir = d
+			cmd.Env = []string{"PWD=" + d}
+			for k, v := range env {
+				cmd.Env = append(cmd.Env, k+"="+v)
+			}
+			var stderr strings.Builder
+			cmd.Stderr = &stderr
+			out, err := cmd.Output()
+			got := strings.TrimSuffix(string(out), "\n")
+			switch {
+			case c.wantErr != "":
+				if wantErr == nil || !strings.Contains(wantErr.Error(), c.wantErr) || !strings.Contains(wantErr.Error(), "npm_config_globalconfig") {
+					t.Fatalf("clientconf.NpmGlobalConfig = %q, %v; want an error naming %q and npm_config_globalconfig", want, wantErr, c.wantErr)
+				}
+				if err == nil || !strings.Contains(stderr.String(), c.wantErr) || !strings.Contains(stderr.String(), "npm_config_globalconfig") {
+					t.Fatalf("npm_globalconfig = %q, %v, stderr %q; want the refusal clientconf gives: %v", got, err, stderr.String(), wantErr)
+				}
+			case wantErr != nil:
+				t.Fatalf("clientconf.NpmGlobalConfig: %v", wantErr)
+			case c.shellRefuses != "":
+				if err == nil || !strings.Contains(stderr.String(), c.shellRefuses) || !strings.Contains(stderr.String(), "npm_config_globalconfig") {
+					t.Fatalf("npm_globalconfig = %q, %v, stderr %q; want a refusal naming %q where Go answers %q", got, err, stderr.String(), c.shellRefuses, want)
+				}
+			case err != nil || got != want:
+				t.Fatalf("npm_globalconfig = %q, %v (%s); clientconf.NpmGlobalConfig = %q", got, err, stderr.String(), want)
+			}
+		})
+	}
+}
+
+// B207 R2, R4: run as root, the script writes the registry line into npm's
 // global npmrc and leaves ~/.npmrc alone; where npm's install cannot be
-// found, it refuses and writes nothing.
+// found, or node cannot though PREFIX names the prefix, it refuses and
+// writes nothing.
 func TestSetupScriptWritesNpmGlobalConfigAsRoot(t *testing.T) {
 	for _, tool := range []string{"sh", "awk", "diff", "cmp", "readlink"} {
 		if _, err := exec.LookPath(tool); err != nil {
 			t.Skipf("%s is not on PATH", tool)
 		}
 	}
-	for _, broken := range []bool{false, true} {
-		t.Run(fmt.Sprintf("broken=%v", broken), func(t *testing.T) {
+	// This host's tools without its own node and npm, so a fixture lacking
+	// node finds none.
+	hostTools := t.TempDir()
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			switch e.Name() {
+			case "node", "nodejs", "npm", "npx", "corepack":
+				continue
+			}
+			_ = os.Symlink(filepath.Join(dir, e.Name()), filepath.Join(hostTools, e.Name()))
+		}
+	}
+	for _, mode := range []string{"ok", "broken", "no node"} {
+		broken := mode != "ok"
+		t.Run(mode, func(t *testing.T) {
 			s := hostedServer(t)
 			f := bindProfile(t, s, "open", "open-host", nil, nil)
 			d, err := filepath.EvalSymlinks(t.TempDir())
@@ -1275,7 +1399,16 @@ func TestSetupScriptWritesNpmGlobalConfigAsRoot(t *testing.T) {
 				t.Fatal(err)
 			}
 			bin := npmLayout(t, d, "nodejs")
-			if broken {
+			env := []string{"PATH=" + "{stub}:" + bin + ":" + os.Getenv("PATH")}
+			why := "npm_config_globalconfig"
+			if mode == "no node" {
+				if err := os.Remove(filepath.Join(bin, "node")); err != nil {
+					t.Fatal(err)
+				}
+				env = []string{"PATH={stub}:" + bin + ":" + hostTools, "PREFIX=" + d}
+				why = "node is not on PATH"
+			}
+			if mode == "broken" {
 				// npm that is not npm's npm-cli.js leaves its install unknown.
 				if err := os.Remove(filepath.Join(bin, "npm")); err != nil {
 					t.Fatal(err)
@@ -1290,14 +1423,15 @@ func TestSetupScriptWritesNpmGlobalConfigAsRoot(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			out, _, err := setupScriptAgainst(t, s, f.token, []string{"HOME=" + home, "PATH=" + stub + ":" + bin + ":" + os.Getenv("PATH")}, "--systems", "npm", "--apply")
+			env[0] = strings.Replace(env[0], "{stub}", stub, 1)
+			out, _, err := setupScriptAgainst(t, s, f.token, append(env, "HOME="+home), "--systems", "npm", "--apply")
 			global := filepath.Join(d, "etc/npmrc")
 			got, readErr := os.ReadFile(global)
 			if _, err := os.Stat(filepath.Join(home, ".npmrc")); err == nil {
 				t.Errorf("a run as root wrote ~/.npmrc:\n%s", out)
 			}
 			if broken {
-				if err == nil || readErr == nil || !strings.Contains(out, "npm_config_globalconfig") || !strings.Contains(out, "Nothing was written") {
+				if err == nil || readErr == nil || !strings.Contains(out, why) || !strings.Contains(out, "npm_config_globalconfig") || !strings.Contains(out, "Nothing was written") {
 					t.Fatalf("script with npm's install unknown: err %v, %s holds %q; want a refusal that writes nothing:\n%s", err, global, got, out)
 				}
 				return
@@ -2144,5 +2278,31 @@ func TestUsageDocumentsArchiveClients(t *testing.T) {
 	if !strings.Contains(doc, "#### Moving a running server to archives\n") ||
 		strings.Index(doc, "### Mirroring an upstream archive") > strings.Index(doc, "#### Moving a running server to archives") {
 		t.Error("the migration section is not under \"Mirroring an upstream archive\"")
+	}
+}
+
+func TestB207ReviewR4QuotedBuiltinKey(t *testing.T) {
+	d, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := npmLayout(t, d, "nodejs")
+	global := filepath.Join(d, "custom.npmrc")
+	builtin := filepath.Join(d, "lib/node_modules/npm/npmrc")
+	if err := os.WriteFile(builtin, []byte("\"globalconfig\"="+global+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := bin + ":" + os.Getenv("PATH")
+	env := map[string]string{"PATH": path, "HOME": d}
+	want, err := clientconf.NpmGlobalConfig(clientconf.NpmHost{GOOS: clientconf.OSLinux, Getenv: func(k string) string { return env[k] }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "-c", `. "$1"; npm_globalconfig`, "sh", scriptFunctions(t))
+	cmd.Env = []string{"PATH=" + path, "HOME=" + d, "PWD=" + d}
+	cmd.Dir = d
+	out, err := cmd.CombinedOutput()
+	if got := strings.TrimSpace(string(out)); err != nil || got != want {
+		t.Fatalf("shell = %q, %v; Go = %q", got, err, want)
 	}
 }

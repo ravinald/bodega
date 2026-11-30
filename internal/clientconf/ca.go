@@ -108,7 +108,7 @@ func (h CAHost) environ() Environ {
 
 // npm is the host npm's global npmrc is resolved on.
 func (h CAHost) npm() NpmHost {
-	return NpmHost{Getenv: h.Getenv, GOOS: h.GOOS, Root: h.Root}
+	return NpmHost{Getenv: h.Getenv, LookupEnv: h.LookupEnv, GOOS: h.GOOS, Root: h.Root}
 }
 
 // shadow is an existing configuration file, other than the one a plan

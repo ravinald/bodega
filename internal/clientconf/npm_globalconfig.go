@@ -23,7 +23,12 @@ const NpmGlobalConfigPath = "npm:globalconfig"
 // NpmHost is what finding npm's global npmrc reads from a host.
 type NpmHost struct {
 	Getenv func(string) string
-	GOOS   string
+	// LookupEnv says whether a variable Getenv reads as empty is set at all,
+	// as os.LookupEnv does: npm substitutes a set, empty variable into a
+	// ${NAME} reference and leaves an unset one written. Nil reads every
+	// empty variable as unset.
+	LookupEnv func(string) (string, bool)
+	GOOS      string
 	// Root is the directory the host's absolute paths sit under, "" for the
 	// host's own. The paths NpmGlobalConfig returns are the host's, without
 	// Root.
@@ -35,7 +40,17 @@ type NpmHost struct {
 
 // HostNpm is this process's host as NpmGlobalConfig reads it.
 func HostNpm() NpmHost {
-	return NpmHost{Getenv: os.Getenv, GOOS: runtime.GOOS}
+	return NpmHost{Getenv: os.Getenv, LookupEnv: os.LookupEnv, GOOS: runtime.GOOS}
+}
+
+// lookupEnv is the variable key and whether it is set, as npm's process.env
+// holds it.
+func (h NpmHost) lookupEnv(key string) (string, bool) {
+	if v := h.getenv(key); v != "" || h.LookupEnv == nil {
+		return v, v != ""
+	}
+	_, ok := h.LookupEnv(key)
+	return "", ok
 }
 
 func (h NpmHost) getenv(key string) string {
@@ -61,6 +76,10 @@ func (h NpmHost) getenv(key string) string {
 //     the default Config.loadGlobalPrefix sets: PREFIX, else the directory
 //     above the one holding node, with DESTDIR prepended.
 //
+// Past the environment override, npm and node must both be found whichever
+// step decides the file: an npm that cannot start writes and reads no npmrc,
+// and a path answered for it would be a guess.
+//
 // The user and project npmrc can set either option too; this reads neither.
 func NpmGlobalConfig(h NpmHost) (string, error) {
 	const override = "set npm_config_globalconfig to the file npm should read"
@@ -83,6 +102,10 @@ func NpmGlobalConfig(h NpmHost) (string, error) {
 	if filepath.Base(cli) != "npm-cli.js" || filepath.Base(filepath.Dir(cli)) != "bin" {
 		return "", fmt.Errorf("npm's global config file cannot be found: %s on PATH resolves to %s, not npm's bin/npm-cli.js, so npm's install directory is unknown; %s", npmBin, cli, override)
 	}
+	nodeExec, err := h.nodeExec()
+	if err != nil {
+		return "", fmt.Errorf("npm's global config file cannot be found: %w; %s", err, override)
+	}
 	builtin := npmBuiltin(filepath.Join(h.Root, filepath.Dir(filepath.Dir(cli)), "npmrc"))
 	if v := builtin["globalconfig"]; v != "" {
 		return h.npmPath(v)
@@ -95,9 +118,7 @@ func NpmGlobalConfig(h NpmHost) (string, error) {
 		prefix = builtin["prefix"]
 	}
 	if prefix == "" {
-		if prefix, err = h.npmDefaultPrefix(); err != nil {
-			return "", fmt.Errorf("npm's global config file cannot be found: %w; %s", err, override)
-		}
+		prefix = h.npmDefaultPrefix(nodeExec)
 	}
 	p, err := h.npmPath(prefix)
 	if err != nil {
@@ -106,13 +127,10 @@ func NpmGlobalConfig(h NpmHost) (string, error) {
 	return filepath.Join(p, "etc", "npmrc"), nil
 }
 
-// npmDefaultPrefix ports Config.loadGlobalPrefix. execPath is the node npm
-// runs under, which its #!/usr/bin/env node shebang finds on PATH and which
-// Node reports with its symlinks resolved.
-func (h NpmHost) npmDefaultPrefix() (string, error) {
-	if v := h.getenv("PREFIX"); v != "" {
-		return v, nil
-	}
+// nodeExec is process.execPath of the node npm runs under, which its
+// #!/usr/bin/env node shebang finds on PATH and which Node reports with its
+// symlinks resolved.
+func (h NpmHost) nodeExec() (string, error) {
 	nodeBin, err := h.lookPath("node")
 	if err != nil {
 		return "", fmt.Errorf("node is not on PATH (%v)", err)
@@ -121,14 +139,23 @@ func (h NpmHost) npmDefaultPrefix() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%s on PATH does not resolve (%v)", nodeBin, err)
 	}
-	if h.GOOS == "windows" {
-		return filepath.Dir(exec), nil
+	return exec, nil
+}
+
+// npmDefaultPrefix ports Config.loadGlobalPrefix, which tests PREFIX and
+// DESTDIR for truth, so an empty one is ignored.
+func (h NpmHost) npmDefaultPrefix(nodeExec string) string {
+	if v := h.getenv("PREFIX"); v != "" {
+		return v
 	}
-	prefix := filepath.Dir(filepath.Dir(exec))
+	if h.GOOS == "windows" {
+		return filepath.Dir(nodeExec)
+	}
+	prefix := filepath.Dir(filepath.Dir(nodeExec))
 	if d := h.getenv("DESTDIR"); d != "" {
 		prefix = filepath.Join(d, prefix)
 	}
-	return prefix, nil
+	return prefix
 }
 
 // npmBuiltin reads the top-level globalconfig and prefix of the builtin
@@ -151,7 +178,7 @@ func npmBuiltin(path string) map[string]string {
 // npmPath ports parse-field.js for a path option: trimmed, ${NAME} replaced
 // from the environment, ~/ under HOME, anything else made absolute.
 func (h NpmHost) npmPath(v string) (string, error) {
-	v = npmEnvReplace(strings.TrimFunc(v, isJSSpace), h.getenv)
+	v = npmEnvReplace(strings.TrimFunc(v, isJSSpace), h.lookupEnv)
 	if home := h.getenv("HOME"); strings.HasPrefix(v, "~/") && home != "" {
 		return filepath.Join(home, v[2:]), nil
 	}
@@ -162,14 +189,14 @@ var npmEnvExpr = regexp.MustCompile(`(\\*)\$\{([^${}?]+)(\?)?\}`)
 
 // npmEnvReplace ports env-replace.js. Its pattern opens with a lookbehind
 // for a backslash, which RE2 lacks; matching leftmost takes the whole run of
-// backslashes instead, which is the same match. An empty variable reads as
-// unset here, where npm would substitute the empty string.
-func npmEnvReplace(f string, getenv func(string) string) string {
+// backslashes instead, which is the same match. A set variable is
+// substituted even when empty, as env[name] !== undefined tests.
+func npmEnvReplace(f string, lookup func(string) (string, bool)) string {
 	return npmEnvExpr.ReplaceAllStringFunc(f, func(orig string) string {
 		m := npmEnvExpr.FindStringSubmatch(orig)
 		esc, name, optional := m[1], m[2], m[3] == "?"
-		val := getenv(name)
-		if val == "" && !optional {
+		val, set := lookup(name)
+		if !set && !optional {
 			val = "${" + name + "}"
 		}
 		if len(esc)%2 == 1 {
