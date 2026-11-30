@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"math"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime/debug"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -133,6 +137,7 @@ output continues to respect log_level in the config.`,
 			level := logging.SlogLevel(cfg.LogLevel)
 			handler := logging.NewHandler(os.Stderr, level)
 			logger := slog.New(handler)
+			memory := applyMemoryLimit(cfg, logger)
 
 			// Before binding: a hidden gomod manifest still stored under the
 			// escaped module path is one no request finds, so its module would
@@ -187,6 +192,7 @@ output continues to respect log_level in the config.`,
 
 			srv := server.New(cfg, store, stores, resolvedAddr, logger)
 			srv.SetQuiet(quiet)
+			srv.SetMemoryLimit(memory)
 			srv.SetReloadSignals(reloads)
 
 			// Graceful shutdown on SIGTERM/SIGINT.
@@ -326,4 +332,123 @@ func totalPackages(store *manifest.Store) int {
 		n += len(names)
 	}
 	return n
+}
+
+// memoryProbe is where the limit resolution reads the memory available to
+// bodega, and what the environment already set, so it is a function of file
+// contents a test can supply rather than of the host it runs on.
+type memoryProbe struct {
+	procSelfCgroup string
+	cgroupRoot     string
+	meminfo        string
+	// gomemlimit is $GOMEMLIMIT when it is set and non-empty, which the Go
+	// runtime has already applied as runtimeLimit.
+	gomemlimit   string
+	runtimeLimit int64
+}
+
+// resolveMemoryLimit is the Go memory limit serve applies for setting, and
+// whether a memory_limit the operator set is ignored because GOMEMLIMIT is.
+// A percentage is of the cgroup v2 memory.max of bodega's own cgroup when that
+// holds a number, of MemTotal otherwise, and sets no limit where neither is
+// readable.
+func resolveMemoryLimit(setting config.MemoryLimitSetting, p memoryProbe) (server.MemoryLimit, bool) {
+	if p.gomemlimit != "" {
+		lim := server.MemoryLimit{Source: "env"}
+		if p.runtimeLimit > 0 && p.runtimeLimit < math.MaxInt64 {
+			lim.LimitBytes = p.runtimeLimit
+		}
+		return lim, setting.Set
+	}
+	switch {
+	case setting.Off:
+		return server.MemoryLimit{Source: "none"}, false
+	case setting.Bytes > 0:
+		return server.MemoryLimit{LimitBytes: setting.Bytes, Source: "config"}, false
+	}
+	source, basis := "cgroup", cgroupMemoryMax(p.procSelfCgroup, p.cgroupRoot)
+	if basis <= 0 {
+		source, basis = "physical", memTotal(p.meminfo)
+	}
+	if basis <= 0 {
+		return server.MemoryLimit{Source: "none"}, false
+	}
+	return server.MemoryLimit{LimitBytes: basis/100*int64(setting.Percent) + basis%100*int64(setting.Percent)/100, Source: source, BasisBytes: basis}, false
+}
+
+// cgroupMemoryMax is memory.max of the cgroup v2 group /proc/self/cgroup
+// names, 0 when it is unreadable or reads "max".
+func cgroupMemoryMax(procSelfCgroup, root string) int64 {
+	data, err := os.ReadFile(procSelfCgroup)
+	if err != nil {
+		return 0
+	}
+	for line := range strings.Lines(string(data)) {
+		group, ok := strings.CutPrefix(strings.TrimSpace(line), "0::")
+		if !ok {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(root, filepath.Clean("/"+group), "memory.max"))
+		if err != nil {
+			return 0
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+		if err != nil || n <= 0 {
+			return 0
+		}
+		return n
+	}
+	return 0
+}
+
+// memTotal is MemTotal in /proc/meminfo, in bytes, 0 when unreadable.
+func memTotal(meminfo string) int64 {
+	data, err := os.ReadFile(meminfo)
+	if err != nil {
+		return 0
+	}
+	for line := range strings.Lines(string(data)) {
+		rest, ok := strings.CutPrefix(line, "MemTotal:")
+		if !ok {
+			continue
+		}
+		f := strings.Fields(rest)
+		if len(f) != 2 || f[1] != "kB" {
+			return 0
+		}
+		kb, err := strconv.ParseInt(f[0], 10, 64)
+		if err != nil || kb <= 0 || kb > math.MaxInt64/1024 {
+			return 0
+		}
+		return kb * 1024
+	}
+	return 0
+}
+
+// applyMemoryLimit sets the Go memory limit memory_limit resolves to on this
+// host and says so once. GOMEMLIMIT, when set, has already been applied by
+// the runtime and stays as it is.
+func applyMemoryLimit(cfg *config.Config, logger *slog.Logger) server.MemoryLimit {
+	setting, err := cfg.ResolvedMemoryLimit()
+	if err != nil {
+		// Load refused this value already; a Config built otherwise takes
+		// the default rather than no limit.
+		setting, _ = config.ParseMemoryLimit("")
+	}
+	lim, ignored := resolveMemoryLimit(setting, memoryProbe{
+		procSelfCgroup: "/proc/self/cgroup",
+		cgroupRoot:     "/sys/fs/cgroup",
+		meminfo:        "/proc/meminfo",
+		gomemlimit:     os.Getenv("GOMEMLIMIT"),
+		runtimeLimit:   debug.SetMemoryLimit(-1),
+	})
+	if lim.Source != "env" && lim.LimitBytes > 0 {
+		debug.SetMemoryLimit(lim.LimitBytes)
+	}
+	if ignored {
+		logger.Warn("memory_limit is ignored because GOMEMLIMIT is set, and the Go runtime applied that instead; remove one of them",
+			"memory_limit", setting.Raw, "GOMEMLIMIT", os.Getenv("GOMEMLIMIT"))
+	}
+	logger.Info(lim.String(), "limit_bytes", lim.LimitBytes, "source", lim.Source, "basis_bytes", lim.BasisBytes)
+	return lim
 }

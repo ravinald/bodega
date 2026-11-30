@@ -182,3 +182,51 @@ func TestStatusBackendErrorIsAdminOnly(t *testing.T) {
 		}
 	}
 }
+
+// F123 requirement 3: the memory limit serve applied is on the banner and on
+// /api/v1/status for an admin caller, and absent for everyone else.
+func TestStatusMemoryIsAdminOnly(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		AptCodename:     "noble",
+		LogDir:          dir,
+		StoragePath:     dir,
+		AuditDB:         filepath.Join(dir, "audit.db"),
+		AdminPermitCIDR: []string{"127.0.0.0/8"},
+	}
+	s := newServer(cfg, manifest.NewLocalStore(t.TempDir()), nil, "127.0.0.1:0",
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if s.auditDB != nil {
+		t.Cleanup(func() { _ = s.auditDB.Close() })
+	}
+	want := MemoryLimit{LimitBytes: 3404390400, Source: "cgroup", BasisBytes: 4005165056}
+	s.SetMemoryLimit(want)
+
+	if got, line := s.memoryBanner(), "memory limit 3404390400 bytes (source cgroup, 85% of 4005165056 bytes)"; !strings.Contains(got, line) {
+		t.Errorf("banner = %q, want it to say %q", got, line)
+	}
+	for _, tc := range []struct {
+		remote string
+		want   *MemoryLimit
+	}{{"127.0.0.1:40000", &want}, {"203.0.113.9:40000", nil}} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+		req.RemoteAddr = tc.remote
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		var got struct {
+			Memory *MemoryLimit `json:"memory"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode %q: %v", rec.Body.String(), err)
+		}
+		switch {
+		case tc.want == nil && got.Memory != nil:
+			t.Errorf("%s: memory = %+v, want it withheld", tc.remote, *got.Memory)
+		case tc.want != nil && (got.Memory == nil || *got.Memory != *tc.want):
+			t.Errorf("%s: memory = %+v, want %+v", tc.remote, got.Memory, *tc.want)
+		}
+	}
+	if !strings.Contains(MemoryLimit{Source: "none"}.String(), "no memory limit") {
+		t.Errorf("a server with no limit does not say so: %q", MemoryLimit{Source: "none"}.String())
+	}
+}

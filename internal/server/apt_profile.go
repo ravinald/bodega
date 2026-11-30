@@ -642,6 +642,18 @@ func (s *Server) aptUpstreamRelease(ctx context.Context, base string) (map[strin
 // same path, publishing this body's digest, is the newer evidence, and the
 // pool index has to weigh it as such.
 func (s *Server) aptUpstreamPackages(ctx context.Context, base, rest, arch string, release map[string]string) ([]byte, time.Time, error) {
+	doc, err := s.aptUpstreamPackagesDoc(ctx, base, rest, arch, release)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	out, err := aptDecompressIndex(base, rest, doc.body)
+	return out, doc.confirmed, err
+}
+
+// aptUpstreamPackagesDoc is aptUpstreamPackages before decompression: the
+// body at rest, read from the cache or upstream, once its SHA256 is the one
+// release publishes.
+func (s *Server) aptUpstreamPackagesDoc(ctx context.Context, base, rest, arch string, release map[string]string) (aptUpstreamDoc, error) {
 	want := aptReleaseDigests(release)[rest]
 	key := base + "/" + rest
 	doc, ok := s.aptUpstreamCachedDoc(key)
@@ -651,22 +663,36 @@ func (s *Server) aptUpstreamPackages(ctx context.Context, base, rest, arch strin
 	if !ok || (want != "" && doc.sha256 != want) {
 		var err error
 		if doc, err = s.aptUpstreamFetchRemote(ctx, base, rest); err != nil {
-			return nil, time.Time{}, err
+			return aptUpstreamDoc{}, err
 		}
 	}
-	body, confirmed := doc.body, doc.confirmed
 	if want != "" && doc.sha256 != want {
 		s.aptUpstreamIdx.Delete(base + "/Release")
-		return nil, time.Time{}, fmt.Errorf("the %s served for %s/%s does not match the SHA256 its own Release publishes: the archive's index and its digest list are from different syncs, and signing it would vouch for stanzas naming artifacts the pool no longer has",
+		return aptUpstreamDoc{}, fmt.Errorf("the %s served for %s/%s does not match the SHA256 its own Release publishes: the archive's index and its digest list are from different syncs, and signing it would vouch for stanzas naming artifacts the pool no longer has",
 			rest, base, arch)
 	}
-	out, err := aptDecompressIndex(base, rest, body)
-	return out, confirmed, err
+	return doc, nil
 }
 
 // aptDecompressIndex decompresses one Packages file of base by the
 // compression its Release-relative path rest names.
 func aptDecompressIndex(base, rest string, body []byte) ([]byte, error) {
+	r, err := aptDecompressStream(base, rest, body)
+	if err != nil {
+		return nil, err
+	}
+	out, err := io.ReadAll(r)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// aptDecompressStream is aptDecompressIndex as a reader, so a caller that
+// parses the index never holds it decompressed whole. A Packages file runs
+// ten times its compressed size, and an Ubuntu main/binary-amd64 is tens of
+// megabytes before it is parsed.
+func aptDecompressStream(base, rest string, body []byte) (*aptIndexReader, error) {
 	var r io.Reader = bytes.NewReader(body)
 	switch {
 	case strings.HasSuffix(rest, ".gz"):
@@ -674,7 +700,6 @@ func aptDecompressIndex(base, rest string, body []byte) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("decompress %s for %s: %w", rest, base, err)
 		}
-		defer func() { _ = gz.Close() }()
 		r = gz
 	case strings.HasSuffix(rest, ".xz"):
 		xr, err := xz.NewReader(r)
@@ -683,14 +708,35 @@ func aptDecompressIndex(base, rest string, body []byte) ([]byte, error) {
 		}
 		r = xr
 	}
-	out, err := io.ReadAll(io.LimitReader(r, maxUpstreamBody+1))
-	if err != nil {
-		return nil, fmt.Errorf("decompress %s for %s: %w", rest, base, err)
+	return &aptIndexReader{r: r, base: base, rest: rest}, nil
+}
+
+// aptIndexReader bounds a decompressing reader at maxUpstreamBody and keeps
+// the first error it returned, so a caller handing it to a parser can tell a
+// body that failed to decompress, or ran past the bound, from paragraphs that
+// failed to parse: the parser reports both as its own error.
+type aptIndexReader struct {
+	r          io.Reader
+	base, rest string
+	n          int64
+	err        error
+}
+
+func (a *aptIndexReader) Read(p []byte) (int, error) {
+	if a.err != nil {
+		return 0, a.err
 	}
-	if int64(len(out)) > maxUpstreamBody {
-		return nil, fmt.Errorf("%s for %s decompresses past bodega's %d-byte buffer", rest, base, maxUpstreamBody)
+	n, err := a.r.Read(p)
+	a.n += int64(n)
+	if a.n > maxUpstreamBody {
+		a.err = fmt.Errorf("%s for %s decompresses past bodega's %d-byte buffer", a.rest, a.base, maxUpstreamBody)
+		return 0, a.err
 	}
-	return out, nil
+	if err != nil && !errors.Is(err, io.EOF) {
+		a.err = fmt.Errorf("decompress %s for %s: %w", a.rest, a.base, err)
+		return n, a.err
+	}
+	return n, err
 }
 
 // aptUpstreamFetch reads one path under a mirrored codename's dists/ tree from

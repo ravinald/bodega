@@ -275,6 +275,8 @@ func fillConfig(t *testing.T, cfg *config.Config) {
 		"private_upstream_hosts": []string{"registry.example.internal", "10.0.0.5"},
 		// Load requires Debian architecture names.
 		"apt_architectures": []string{"amd64", "riscv64"},
+		// Load requires an IEC size, a percentage or off.
+		"memory_limit": "3GiB",
 	}
 
 	v := reflect.ValueOf(cfg).Elem()
@@ -961,6 +963,69 @@ func TestLoadRefusesAVuXMLURLThatIsNotHTTPS(t *testing.T) {
 		writeConfig(t, `{"freebsd_vuxml_url":"`+raw+`"}`)
 		if _, err := config.Load(t.TempDir(), "", "", "", false, false); err == nil || !strings.Contains(err.Error(), "freebsd_vuxml_url") {
 			t.Errorf("Load(freebsd_vuxml_url=%q) = %v, want a refusal naming the key", raw, err)
+		}
+	}
+}
+
+// F123 requirement 1: memory_limit takes an IEC size, a percentage from 1 to
+// 100, or off; unset is 85%, and $BODEGA_MEMORY_LIMIT wins over the file.
+func TestMemoryLimitResolves(t *testing.T) {
+	for _, tc := range []struct {
+		file, env string
+		want      config.MemoryLimitSetting
+	}{
+		{"", "", config.MemoryLimitSetting{Percent: 85, Raw: "85%"}},
+		{"1536MiB", "", config.MemoryLimitSetting{Bytes: 1536 << 20, Set: true, Raw: "1536MiB"}},
+		{"3GiB", "", config.MemoryLimitSetting{Bytes: 3 << 30, Set: true, Raw: "3GiB"}},
+		{"1%", "", config.MemoryLimitSetting{Percent: 1, Set: true, Raw: "1%"}},
+		{"100%", "", config.MemoryLimitSetting{Percent: 100, Set: true, Raw: "100%"}},
+		{"off", "", config.MemoryLimitSetting{Off: true, Set: true, Raw: "off"}},
+		{"3GiB", "70%", config.MemoryLimitSetting{Percent: 70, Set: true, Raw: "70%"}},
+		{"", "2GiB", config.MemoryLimitSetting{Bytes: 2 << 30, Set: true, Raw: "2GiB"}},
+		{"70%", "off", config.MemoryLimitSetting{Off: true, Set: true, Raw: "off"}},
+	} {
+		isolateConfig(t)
+		t.Setenv(config.EnvMemoryLimit, tc.env)
+		if tc.file != "" {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(`{"memory_limit": "`+tc.file+`"}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(config.EnvConfigFile, path)
+		}
+		cfg, err := config.Load(t.TempDir(), "", "", "", false, false)
+		if err != nil {
+			t.Fatalf("file %q env %q: Load: %v", tc.file, tc.env, err)
+		}
+		got, err := cfg.ResolvedMemoryLimit()
+		if err != nil || got != tc.want {
+			t.Errorf("file %q env %q: resolved %+v, %v; want %+v", tc.file, tc.env, got, err, tc.want)
+		}
+	}
+}
+
+func TestMemoryLimitRefusesOtherValues(t *testing.T) {
+	for _, v := range []string{"0", "0MiB", "-1GiB", "101%", "0%", "4GB", "4G", "1.5GiB", "512", "lots", "85 %"} {
+		for _, via := range []string{"file", "env"} {
+			isolateConfig(t)
+			t.Setenv(config.EnvMemoryLimit, "")
+			if via == "env" {
+				t.Setenv(config.EnvMemoryLimit, v)
+			} else {
+				path := filepath.Join(t.TempDir(), "config.json")
+				if err := os.WriteFile(path, []byte(`{"memory_limit": "`+v+`"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv(config.EnvConfigFile, path)
+			}
+			_, err := config.Load(t.TempDir(), "", "", "", false, false)
+			if err == nil {
+				t.Errorf("memory_limit %q via %s loaded; want an error", v, via)
+				continue
+			}
+			if !strings.Contains(err.Error(), "memory_limit") || !strings.Contains(err.Error(), `"`+v+`"`) {
+				t.Errorf("memory_limit %q via %s: error %q does not name the key and the value", v, via, err)
+			}
 		}
 	}
 }

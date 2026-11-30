@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net/http"
 	"path"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -890,9 +893,15 @@ type aptPoolIndex struct {
 	// triple's document against the one served for the same triple alone:
 	// a newer read of arm64 says nothing about amd64.
 	documents map[string]map[string]aptPoolStanza
-	failed    []string
-	at        time.Time
-	ttl       time.Duration
+	// digests is, per triple in documents, the SHA256 the Release listed for
+	// the Packages its document was parsed from whole. A rebuild whose
+	// Release lists the same one keeps the document rather than reading the
+	// file again. A broken document, or one taken from a served copy, has
+	// none.
+	digests map[string]string
+	failed  []string
+	at      time.Time
+	ttl     time.Duration
 }
 
 // aptPoolDocument is the paragraphs of one Packages, for one triple, and when
@@ -903,6 +912,11 @@ type aptPoolDocument struct {
 	stanzas map[string]aptPoolStanza
 	at      time.Time
 	broken  bool
+	// sha256 is the Release's digest for the file stanzas came from, "" when
+	// unknown.
+	sha256 string
+	// parseErr is why a broken document stopped.
+	parseErr error
 }
 
 // supersedes reports whether d should answer for its triple in place of held.
@@ -943,7 +957,7 @@ func (idx *aptPoolIndex) documentsOf(codename, archive string) map[string]aptPoo
 	}
 	for triple := range idx.indexed {
 		if idx.owners[triple] == codename {
-			docs[triple] = aptPoolDocument{triple: triple, stanzas: idx.documents[triple], at: idx.acquired[triple]}
+			docs[triple] = aptPoolDocument{triple: triple, stanzas: idx.documents[triple], at: idx.acquired[triple], sha256: idx.digests[triple]}
 		}
 	}
 	return docs
@@ -964,11 +978,46 @@ func (idx *aptPoolIndex) carryDocuments(codename string, docs map[string]aptPool
 		return ordered[i].triple < ordered[j].triple
 	})
 	for _, d := range ordered {
-		add := idx.read(codename, d.triple, d.at)
-		for k, st := range d.stanzas {
-			add(k, st)
+		// The document is shared with the index it came from rather than
+		// copied: neither index writes to it once built, and a copy per
+		// rebuild is the old index and a whole new one live at once.
+		if idx.documents[d.triple] == nil {
+			idx.acquire(codename, d.triple, d.at)
+			idx.documents[d.triple] = d.stanzas
+			for k, st := range d.stanzas {
+				idx.add(k, st)
+			}
+		} else {
+			idx.documents[d.triple] = maps.Clone(idx.documents[d.triple])
+			add := idx.read(codename, d.triple, d.at)
+			for k, st := range d.stanzas {
+				add(k, st)
+			}
+		}
+		if d.sha256 != "" && !d.broken {
+			idx.digests[d.triple] = d.sha256
 		}
 	}
+}
+
+// reusable is prev's document for codename's triple when the Release in hand
+// lists the digest prev parsed it from, so a rebuild keeps it without
+// fetching or parsing that Packages again.
+func (prev *aptPoolIndex) reusable(codename, archive, triple, digest string) (aptPoolDocument, bool) {
+	if prev == nil || digest == "" || prev.archives[codename] != archive || prev.owners[triple] != codename ||
+		prev.digests[triple] != digest || prev.documents[triple] == nil {
+		return aptPoolDocument{}, false
+	}
+	return aptPoolDocument{triple: triple, stanzas: prev.documents[triple], at: prev.acquired[triple], sha256: digest}, true
+}
+
+// paragraphs is how many paragraphs idx's documents hold between them.
+func (idx *aptPoolIndex) paragraphs() int {
+	n := 0
+	for _, doc := range idx.documents {
+		n += len(doc)
+	}
+	return n
 }
 
 // acquire records that the Packages of codename's triple read from upstream at
@@ -1015,12 +1064,22 @@ func (idx *aptPoolIndex) add(key string, st aptPoolStanza) {
 	}
 }
 
-// aptPoolIndexCache holds the one pool index. Its builder runs under the lock
-// so a burst of cold fetches reads the archive's indexes once, not per .deb.
+// aptPoolIndexCache holds the one pool index. A first build, or one for a new
+// configuration, runs under the lock so a burst of cold fetches reads the
+// archive's indexes once, not per .deb. A rebuild of an index that has only
+// aged runs outside it, one at a time, with rebuilding set until it lands.
 type aptPoolIndexCache struct {
-	mu  sync.Mutex
-	idx *aptPoolIndex
+	mu         sync.Mutex
+	idx        *aptPoolIndex
+	rebuilding chan struct{}
 }
+
+// aptPoolRebuildWait is how long the request that starts a rebuild waits for
+// it before answering from the index it replaces. A rebuild that reads
+// nothing new lands inside it; one that reads a changed archive takes tens of
+// seconds, and every pool request waiting that long is what the background
+// rebuild exists to stop.
+const aptPoolRebuildWait = 500 * time.Millisecond
 
 // aptPoolIndexIdent names the configuration an index was built for: which
 // codenames are mirrored and the archive each belongs to. An index built
@@ -1041,19 +1100,52 @@ func (s *Server) aptIndexesArch(arch string) bool {
 	return arch == "all" || slices.Contains(s.cfg.AptIndexArchitectures(), arch)
 }
 
-// aptPoolIndexNow is the current pool index, rebuilt first when it is stale or
-// was built for another configuration.
+// aptPoolIndexNow is the current pool index. One built for another
+// configuration, or none, is built first and the request waits for it. One
+// that has only passed its TTL keeps answering while one rebuild replaces it
+// in the background.
 func (s *Server) aptPoolIndexNow(ctx context.Context) *aptPoolIndex {
 	codenames := s.cfg.MirroredAptCodenames()
 	ident := s.aptPoolIndexIdent(codenames)
-	s.aptPoolIdx.mu.Lock()
-	defer s.aptPoolIdx.mu.Unlock()
-	idx := s.aptPoolIdx.idx
-	if idx == nil || idx.ident != ident || time.Since(idx.at) >= idx.ttl {
+	c := &s.aptPoolIdx
+	c.mu.Lock()
+	idx := c.idx
+	if idx == nil || idx.ident != ident {
+		defer c.mu.Unlock()
 		// Detached from the request: a client hanging up mid-build would
 		// otherwise leave a failed index every other fetch is answered from.
 		idx = s.buildAptPoolIndexFrom(context.WithoutCancel(ctx), codenames, idx)
-		s.aptPoolIdx.idx = idx
+		c.idx = idx
+		return idx
+	}
+	if time.Since(idx.at) < idx.ttl || c.rebuilding != nil {
+		c.mu.Unlock()
+		return idx
+	}
+	done := make(chan struct{})
+	c.rebuilding = done
+	c.mu.Unlock()
+	go func() {
+		defer close(done)
+		next := s.buildAptPoolIndexFrom(context.WithoutCancel(ctx), codenames, idx)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		// An index replaced meanwhile, by a build for a new configuration,
+		// is newer than this one.
+		if c.idx == idx {
+			c.idx = next
+		}
+		c.rebuilding = nil
+	}()
+	wait := time.NewTimer(aptPoolRebuildWait)
+	defer wait.Stop()
+	select {
+	case <-done:
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.idx
+	case <-wait.C:
+	case <-ctx.Done():
 	}
 	return idx
 }
@@ -1114,16 +1206,15 @@ func (s *Server) buildAptPoolIndexFrom(ctx context.Context, codenames []string, 
 	idx := &aptPoolIndex{ident: s.aptPoolIndexIdent(codenames), byKey: map[string]aptPoolStanza{},
 		shadow: map[string][]aptPoolStanza{}, conflicts: map[string]aptPoolConflict{}, archives: map[string]string{},
 		indexed: map[string]bool{}, owners: map[string]string{}, acquired: map[string]time.Time{}, documents: map[string]map[string]aptPoolStanza{},
-		at: time.Now(), ttl: s.cache.MetadataTTL}
+		digests: map[string]string{}, at: time.Now(), ttl: s.cache.MetadataTTL}
 	if idx.ttl <= 0 {
 		idx.ttl = aptRouteTTL
 	}
-	reads := map[string]aptIndexRead{}
 	var skipped []string
 	for _, c := range codenames {
 		archive := s.cfg.AptArchiveOf(c)
 		idx.archives[c] = archive
-		current, unread, err := s.indexAptPool(ctx, c, prev, reads)
+		current, unread, err := s.indexAptPool(ctx, c, prev)
 		if len(unread) > 0 {
 			skipped = append(skipped, c+": "+strings.Join(unread, " "))
 		}
@@ -1145,7 +1236,31 @@ func (s *Server) buildAptPoolIndexFrom(ctx context.Context, codenames []string, 
 			"skipped", strings.Join(skipped, "; "), "apt_architectures", strings.Join(s.cfg.AptIndexArchitectures(), " "))
 	}
 	s.logAptPoolConflicts(idx)
+	s.warnAptPoolMemory(idx)
 	return idx
+}
+
+// aptPoolLiveHeapShare is the share of the memory limit a live heap may
+// reach after a build before bodega says the limit is too low. Past it the
+// collector runs nearly back to back to stay under the limit, and the server
+// spends its CPU there with nothing in the log to say why.
+const aptPoolLiveHeapShare = 0.9
+
+// warnAptPoolMemory collects once after a build and logs one Warn when the
+// heap still live exceeds aptPoolLiveHeapShare of the memory limit.
+func (s *Server) warnAptPoolMemory(idx *aptPoolIndex) {
+	limit := s.memory.LimitBytes
+	if limit <= 0 {
+		return
+	}
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	if float64(ms.HeapAlloc) <= aptPoolLiveHeapShare*float64(limit) {
+		return
+	}
+	s.logger.Warn("the heap live after the apt pool index build exceeds 90% of the Go memory limit, so the collector runs near continuously to stay under it; raise memory_limit, or the memory available to bodega, above the live heap (docs/sizing.md)",
+		"memory_limit", s.memory.LimitBytes, "source", s.memory.Source, "live_heap", ms.HeapAlloc, "paragraphs", idx.paragraphs())
 }
 
 // logAptPoolConflicts writes one ERROR per pair of codenames whose paragraphs
@@ -1183,14 +1298,15 @@ func aptArchiveLabel(archive string) string {
 // leaves unread. A parse break keeps what came before it as a broken
 // document, since each entry is a paragraph that did parse.
 //
-// Each body is dropped from reads once parsed, so a build holds one
-// decompressed Packages at a time rather than every one it read.
+// Each Packages is parsed as it decompresses, so a build holds no
+// decompressed body at all, and a triple whose Release digest is the one prev
+// parsed keeps prev's document without being read.
 //
 // A 404 for a Packages prev read a body for is returned as an error once the
 // rest are read, so the caller carries prev's paragraphs: the Release still
 // lists that document, and a mirror mid-sync answering 404 for it says
 // nothing about whether the paths it named are still published.
-func (s *Server) indexAptPool(ctx context.Context, codename string, prev *aptPoolIndex, reads map[string]aptIndexRead) (map[string]aptPoolDocument, []string, error) {
+func (s *Server) indexAptPool(ctx context.Context, codename string, prev *aptPoolIndex) (map[string]aptPoolDocument, []string, error) {
 	docs := map[string]aptPoolDocument{}
 	release, err := s.aptUpstreamRelease(ctx, codename)
 	if err != nil {
@@ -1202,34 +1318,39 @@ func (s *Server) indexAptPool(ctx context.Context, codename string, prev *aptPoo
 	}
 	archive := s.cfg.AptArchiveOf(codename)
 	skipped := s.aptSkippedArches(layout)
+	digests := aptReleaseDigests(release)
+	confirmed := s.aptReleaseConfirmed(codename)
 	var vanished []string
 	for _, comp := range layout {
 		for _, arch := range comp.arches {
 			if !s.aptIndexesArch(arch) {
 				continue
 			}
-			read, err := s.aptUpstreamRead(ctx, codename, comp, arch, release, reads)
+			triple := codename + "/" + comp.name + "/" + arch
+			digest := digests[comp.index[arch]]
+			if doc, ok := prev.reusable(codename, archive, triple, digest); ok {
+				// The Release just read publishes this document's digest,
+				// which is upstream confirming it as surely as a read.
+				if confirmed.After(doc.at) {
+					doc.at = confirmed
+				}
+				docs[triple] = doc
+				continue
+			}
+			doc, notPublished, err := s.aptPoolRead(ctx, codename, archive, comp, arch, release)
 			if err != nil {
 				return docs, skipped, err
 			}
-			triple := codename + "/" + comp.name + "/" + arch
-			delete(reads, triple)
-			if read.notPublished {
+			if notPublished {
 				if (prev != nil && prev.indexed[triple]) || s.aptServed.indexed(codename, archive, triple) {
 					vanished = append(vanished, triple)
 				}
 				continue
 			}
-			doc := aptPoolDocument{triple: triple, stanzas: map[string]aptPoolStanza{}, at: read.confirmed}
-			parseErr := aptPoolStanzas(read.body, archive, codename, func(key string, st aptPoolStanza) {
-				if _, seen := doc.stanzas[key]; !seen {
-					doc.stanzas[key] = st
-				}
-			})
-			doc.broken = parseErr != nil
+			doc.triple, doc.sha256 = triple, digest
 			docs[triple] = doc
-			if parseErr != nil {
-				return docs, skipped, fmt.Errorf("parse the Packages for %s/%s/%s: %w", codename, comp.name, arch, parseErr)
+			if doc.broken {
+				return docs, skipped, fmt.Errorf("parse the Packages for %s/%s/%s: %w", codename, comp.name, arch, doc.parseErr)
 			}
 		}
 	}
@@ -1237,6 +1358,53 @@ func (s *Server) indexAptPool(ctx context.Context, codename string, prev *aptPoo
 		return docs, skipped, fmt.Errorf("the Release lists the Packages for %s, which bodega read before, but upstream answered 404 for it", strings.Join(vanished, " "))
 	}
 	return docs, skipped, nil
+}
+
+// aptReleaseConfirmed is when upstream last confirmed the Release cached for
+// codename, zero when none is cached.
+func (s *Server) aptReleaseConfirmed(codename string) time.Time {
+	v, ok := s.aptUpstreamIdx.Load(codename + "/Release")
+	if !ok {
+		return time.Time{}
+	}
+	doc, ok := v.(*aptUpstreamDoc)
+	if !ok {
+		return time.Time{}
+	}
+	return doc.confirmed
+}
+
+// aptPoolRead fetches one Packages of codename, checks it against release,
+// and parses it as it decompresses. notPublished is a 404, the archive saying
+// it carries no such architecture. A body that fails to decompress, or that
+// runs past maxUpstreamBody, returns the error with none of its paragraphs;
+// one that fails to parse returns a broken document of the paragraphs before
+// the break.
+func (s *Server) aptPoolRead(ctx context.Context, codename, archive string, comp aptUpstreamComponent, arch string, release map[string]string) (doc aptPoolDocument, notPublished bool, err error) {
+	rest := comp.index[arch]
+	up, err := s.aptUpstreamPackagesDoc(ctx, codename, rest, arch, release)
+	if errors.Is(err, errUpstreamNotFound) {
+		s.logger.Info("an apt base declares an architecture this archive does not serve, so filtered codenames over it carry the rest; the arch is served from another host (ports.ubuntu.com for Ubuntu's non-x86 ports) and reaching it needs its own apt_upstreams entry",
+			"base", codename, "component", comp.name, "arch", arch)
+		return aptPoolDocument{}, true, nil
+	}
+	if err == nil {
+		var r *aptIndexReader
+		if r, err = aptDecompressStream(codename, rest, up.body); err == nil {
+			doc = aptPoolDocument{stanzas: map[string]aptPoolStanza{}, at: up.confirmed}
+			doc.parseErr = aptPoolStanzas(r, archive, codename, func(key string, st aptPoolStanza) {
+				if _, seen := doc.stanzas[key]; !seen {
+					doc.stanzas[key] = st
+				}
+			})
+			err = r.err
+			doc.broken = doc.parseErr != nil
+		}
+	}
+	if err != nil {
+		return aptPoolDocument{}, false, fmt.Errorf("read the upstream Packages for %s/%s/%s: %w", codename, comp.name, arch, err)
+	}
+	return doc, false, nil
 }
 
 // aptSkippedArches is every architecture layout publishes that
@@ -1263,8 +1431,8 @@ func (s *Server) aptSkippedArches(layout []aptUpstreamComponent) []string {
 // Every field is cloned so a stanza owns its strings: the index outlives the
 // body by a metadata_ttl, and a stanza holding a substring of whatever the
 // parser handed it would keep that whole allocation alive with it.
-func aptPoolStanzas(body []byte, archive, codename string, add func(key string, st aptPoolStanza)) error {
-	return deb822.ParseStreamRaw(bytes.NewReader(body), func(_ []byte, fields map[string]string) error {
+func aptPoolStanzas(body io.Reader, archive, codename string, add func(key string, st aptPoolStanza)) error {
+	return deb822.ParseStreamRaw(body, func(_ []byte, fields map[string]string) error {
 		filename := strings.TrimSpace(fields["Filename"])
 		if filename == "" {
 			return nil
@@ -1494,7 +1662,7 @@ func (s *Server) retainAptServedIndex(ctx context.Context, codename, rest string
 		return
 	}
 	stanzas := map[string]aptPoolStanza{}
-	if err := aptPoolStanzas(body, archive, codename, func(key string, st aptPoolStanza) {
+	if err := aptPoolStanzas(bytes.NewReader(body), archive, codename, func(key string, st aptPoolStanza) {
 		if _, seen := stanzas[key]; !seen {
 			stanzas[key] = st
 		}

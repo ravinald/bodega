@@ -8,6 +8,7 @@ package server
 import (
 	"github.com/klauspost/compress/gzhttp"
 
+	"cmp"
 	"context"
 	cryptoRand "crypto/rand"
 	"crypto/tls"
@@ -294,7 +295,40 @@ type Server struct {
 	certs atomic.Pointer[certReloader]
 	// certPollEvery overrides certPollInterval when positive.
 	certPollEvery time.Duration
+
+	// memory is the Go memory limit serve applied before New, for the banner,
+	// /api/v1/status and the pool index's check against its live heap.
+	memory MemoryLimit
 }
+
+// MemoryLimit is the Go memory limit in force and where it came from. Source
+// is config (a memory_limit size), env (GOMEMLIMIT, left as the runtime read
+// it), cgroup or physical (a memory_limit percentage of BasisBytes, the
+// cgroup's memory.max or MemTotal), or none. LimitBytes is 0 under none.
+type MemoryLimit struct {
+	LimitBytes int64  `json:"limit_bytes"`
+	Source     string `json:"source"`
+	BasisBytes int64  `json:"basis_bytes"`
+}
+
+// String is the limit as one line of the banner and the startup log.
+func (m MemoryLimit) String() string {
+	switch {
+	case m.LimitBytes <= 0:
+		return "no memory limit (source " + cmp.Or(m.Source, "none") + "); set memory_limit to bound the heap"
+	case m.BasisBytes > 0:
+		return fmt.Sprintf("memory limit %d bytes (source %s, %.0f%% of %d bytes)", m.LimitBytes, m.Source, 100*float64(m.LimitBytes)/float64(m.BasisBytes), m.BasisBytes)
+	default:
+		return fmt.Sprintf("memory limit %d bytes (source %s)", m.LimitBytes, m.Source)
+	}
+}
+
+// memoryBanner is the startup banner's line for the memory limit.
+func (s *Server) memoryBanner() string { return "  " + s.memory.String() + "\n" }
+
+// SetMemoryLimit records the limit serve applied, for reporting. It does not
+// apply one: that is debug.SetMemoryLimit's, before New.
+func (s *Server) SetMemoryLimit(m MemoryLimit) { s.memory = m }
 
 // SetReloadSignals hands Start a channel already registered for SIGHUP.
 // serve registers it before loading anything, because New builds the first
@@ -826,6 +860,7 @@ func (s *Server) Start(ctx context.Context) error {
 			scheme = "https"
 		}
 		_, _ = fmt.Fprintf(os.Stderr, "bodega listening on %s://%s\n", scheme, boundAddr)
+		_, _ = fmt.Fprint(os.Stderr, s.memoryBanner())
 		_, _ = fmt.Fprint(os.Stderr, s.agePolicyBanner())
 		_, _ = fmt.Fprint(os.Stderr, s.aptSourcesBanner())
 	}
@@ -1530,11 +1565,14 @@ type statusResponse struct {
 	// repository answers the whole fleet, so its build number is a public
 	// statement of which advisories apply to it unless the field is gated the
 	// way spool.Dir is.
-	Version        string               `json:"version,omitempty"`
-	EntryCount     map[string]int       `json:"entry_count"`
-	Apt            aptStatus            `json:"apt"`
-	FreeBSD        freebsdStatus        `json:"freebsd"`
-	Spool          spoolStats           `json:"spool"`
+	Version    string         `json:"version,omitempty"`
+	EntryCount map[string]int `json:"entry_count"`
+	Apt        aptStatus      `json:"apt"`
+	FreeBSD    freebsdStatus  `json:"freebsd"`
+	Spool      spoolStats     `json:"spool"`
+	// Memory is the Go memory limit in force, for an admin caller only: the
+	// cgroup or host size it is a share of is a fact about the machine.
+	Memory         *MemoryLimit         `json:"memory,omitempty"`
 	BackendEntries []backendEntryStatus `json:"backend_entries,omitempty"`
 	Error          string               `json:"error,omitempty"`
 	// ClientSetupSHA256 is the digest of GET /client/setup.sh, published
@@ -1592,8 +1630,14 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 	for _, typ := range manifest.AllTypes {
 		entryCount[typ] = len(s.store.ListPackages(typ))
 	}
+	var memory *MemoryLimit
+	if admin {
+		m := s.memory
+		memory = &m
+	}
 	resp := statusResponse{
 		Healthy:    true,
+		Memory:     memory,
 		Version:    version,
 		Apt:        s.aptStatusFor(r),
 		FreeBSD:    freebsd,

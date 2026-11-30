@@ -4927,6 +4927,20 @@ Or clear the key and keep everything under `build_root`. `apt_root`, `git_root`,
 
 The audit DB path defaults to `{log_dir}/audit.db`, and its parent directory and the file are created on first use. It holds the served fetches, the mutations, the cache events, every refused request and the server's own start and stop — unless `audit_sink` sends that stream elsewhere, in which case the file still holds the ACLs, the API tokens, the cached checksums and the policy tables. See [Audit Trail](#audit-trail) for the sinks, the event types and what is deliberately left out.
 
+### Memory limit
+
+`memory_limit` is the Go memory limit `bodega serve` sets for itself.
+It takes a size in IEC units (`"1536MiB"`, `"3GiB"`), a percentage from `1%` to `100%` of the memory available to bodega, or `"off"`.
+Unset means `"85%"`.
+`$BODEGA_MEMORY_LIMIT` overrides the key, and any other value, `0` among them, stops the config from loading.
+
+A percentage is of the `memory.max` of bodega's own cgroup v2 group when that holds a number, and of `MemTotal` otherwise.
+Where neither is readable, as on macOS, a percentage sets no limit.
+`GOMEMLIMIT` in the environment wins over both: bodega leaves the limit the Go runtime read from it, and logs a `WARN` naming `memory_limit` as ignored when that is set too.
+
+The startup banner and an `INFO` line name the limit, its source (`config`, `env`, `cgroup`, `physical` or `none`) and the basis a percentage was taken from, and `GET /api/v1/status` carries the same as `memory` for an admin caller.
+[Sizing a bodega host](sizing.md) covers what uses the memory and how much to give it.
+
 ### Environment variables
 
 Settings resolve in priority order: CLI flags, then environment variables, then the config file, then defaults.
@@ -4944,6 +4958,7 @@ Settings resolve in priority order: CLI flags, then environment variables, then 
 | `BOOTSTRAP_BUILD_ROOT`                                                   | Local build directory (default `/opt/bodega`). Overridden by `--build-root`                                                                                                                                                                                                 |
 | `BODEGA_MANIFEST_DIR`                                                    | Manifest directory (default: `{storage_path}/manifests`). Overridden by `--manifest-dir`.                                                                                                                                                                                   |
 | `BODEGA_LOG_LEVEL`                                                       | Logging verbosity 0-4                                                                                                                                                                                                                                                       |
+| `BODEGA_MEMORY_LIMIT` | Go memory limit for `bodega serve`. Overrides `memory_limit`; see [Memory limit](#memory-limit) |
 | `BODEGA_CONFIG_FILE`                                                     | Use this exact path as the config file, whether or not it exists. A generated default is written there too, so nothing touches `/etc` or `~/.config`.                                                                                                                       |
 | `BODEGA_LISTEN_ADDR`                                                     | HTTP listen address for `bodega serve` (default `:8080`). Overridden by `--addr`.                                                                                                                                                                                           |
 | `BODEGA_PUBLIC_URL`                                                      | Base URL clients reach the server at. Overrides `public_url`; overridden by `bodega serve --public-url`                                                                                                                                                                     |

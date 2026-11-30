@@ -3041,6 +3041,33 @@ components:
           $ref: "#/components/schemas/FreeBSDStatus"
         spool:
           $ref: "#/components/schemas/SpoolStats"
+        memory:
+          type: object
+          description: >-
+            The Go memory limit in force, present only for a caller inside
+            `admin_permit_cidr`: the size it is a share of is a fact about the
+            host. See `memory_limit` in docs/sizing.md.
+          required: [limit_bytes, source, basis_bytes]
+          properties:
+            limit_bytes:
+              type: integer
+              format: int64
+              description: The limit in bytes, `0` when none is set.
+            source:
+              type: string
+              enum: [config, env, cgroup, physical, none]
+              description: >-
+                Where the limit came from. `config` is a `memory_limit` size,
+                `env` is `GOMEMLIMIT` as the Go runtime applied it, `cgroup`
+                and `physical` are a `memory_limit` percentage of the cgroup's
+                `memory.max` or of `MemTotal`, and `none` is no limit:
+                `memory_limit` is `off`, or a percentage had no size to take.
+            basis_bytes:
+              type: integer
+              format: int64
+              description: >-
+                The `memory.max` or `MemTotal` a percentage was taken of, `0`
+                for every other source.
         backend_entries:
           type: array
           description: >-
