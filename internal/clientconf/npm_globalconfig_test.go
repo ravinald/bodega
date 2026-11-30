@@ -461,3 +461,30 @@ func TestB207ReviewR1EmptyEnvironmentMatchesNpm(t *testing.T) {
 		t.Fatalf("Go = %q, %v; npm %s = %q", got, err, oracletest.NpmVersion, want)
 	}
 }
+
+func TestB207AuditRelativeGlobalConfigFromSymlinkedCWD(t *testing.T) {
+	npm := oracletest.Npm(t)
+	d := realDir(t)
+	physical := filepath.Join(d, "physical", "work")
+	if err := os.MkdirAll(physical, 0755); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(d, "work")
+	if err := os.Symlink(physical, linked); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(linked)
+	t.Setenv("npm_config_globalconfig", "../npmrc")
+	t.Setenv("NPM_CONFIG_GLOBALCONFIG", "")
+	t.Setenv("HOME", d)
+	cmd := exec.Command(npm, "config", "get", "globalconfig")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.TrimSpace(string(out))
+	got, err := NpmGlobalConfig(HostNpm())
+	if err != nil || got != want {
+		t.Fatalf("Go = %q, %v; npm %s = %q", got, err, oracletest.NpmVersion, want)
+	}
+}

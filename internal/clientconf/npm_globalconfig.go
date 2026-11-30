@@ -176,13 +176,28 @@ func npmBuiltin(path string) map[string]string {
 }
 
 // npmPath ports parse-field.js for a path option: trimmed, ${NAME} replaced
-// from the environment, ~/ under HOME, anything else made absolute.
+// from the environment, ~/ under HOME, then Node's path.resolve. That
+// resolves a relative path against process.cwd(), which is getcwd(3) and so
+// the physical directory; os.Getwd and filepath.Abs return PWD when it names
+// the same directory through a symlink, whose parent is another directory.
+// The cwd alone is made physical: npm cleans the rest lexically and never
+// resolves links in the file it names, which need not exist yet.
 func (h NpmHost) npmPath(v string) (string, error) {
 	v = npmEnvReplace(strings.TrimFunc(v, isJSSpace), h.lookupEnv)
 	if home := h.getenv("HOME"); strings.HasPrefix(v, "~/") && home != "" {
-		return filepath.Join(home, v[2:]), nil
+		v = filepath.Join(home, v[2:])
 	}
-	return filepath.Abs(v)
+	if filepath.IsAbs(v) {
+		return filepath.Clean(v), nil
+	}
+	wd, err := os.Getwd()
+	if err == nil {
+		wd, err = filepath.EvalSymlinks(wd)
+	}
+	if err != nil {
+		return "", fmt.Errorf("npm resolves %s against its working directory, which cannot be found: %w", v, err)
+	}
+	return filepath.Join(wd, v), nil
 }
 
 var npmEnvExpr = regexp.MustCompile(`(\\*)\$\{([^${}?]+)(\?)?\}`)

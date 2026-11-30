@@ -513,8 +513,9 @@ composer_home() {
 # reads it: trimmed, each ${NAME} or ${NAME?} replaced from the environment
 # unless NGC_RAW is set (a set variable even when empty, an unset one left
 # written unless optional), ~/ under HOME, anything else made absolute
-# against the working directory, then cleaned as Node's path.resolve cleans
-# it. A backslash before ${ is an escape this port does not carry, and is
+# against the physical working directory, as Node's process.cwd() reports it
+# (PWD can name it through a symlink whose parent is another directory), then
+# cleaned lexically as Node's path.resolve cleans it. A backslash before ${ is an escape this port does not carry, and is
 # refused.
 npm_value() {
 	LC_ALL=C awk -v ws="$npm_ws" '
@@ -550,9 +551,12 @@ npm_value() {
 			v = r v
 		}
 		if (substr(v, 1, 2) == "~/" && ENVIRON["HOME"] != "") v = ENVIRON["HOME"] "/" substr(v, 3)
-		else if (substr(v, 1, 1) != "/") v = ENVIRON["PWD"] "/" v
+		if (substr(v, 1, 1) != "/") {
+			if (ARGV[1] == "") exit 4
+			v = ARGV[1] "/" v
+		}
 		print clean(v)
-	}'
+	}' "$(pwd -P 2>/dev/null)"
 }
 
 # npm_ws is the ERE for one character JavaScript's String.prototype.trim

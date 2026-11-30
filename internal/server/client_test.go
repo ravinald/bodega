@@ -2306,3 +2306,26 @@ func TestB207ReviewR4QuotedBuiltinKey(t *testing.T) {
 		t.Fatalf("shell = %q, %v; Go = %q", got, err, want)
 	}
 }
+
+func TestB207AuditShellRelativeGlobalConfigFromSymlinkedCWD(t *testing.T) {
+	d, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	physical := filepath.Join(d, "physical", "work")
+	if err := os.MkdirAll(physical, 0755); err != nil {
+		t.Fatal(err)
+	}
+	linked := filepath.Join(d, "work")
+	if err := os.Symlink(physical, linked); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "-c", `. "$1"; npm_globalconfig`, "sh", scriptFunctions(t))
+	cmd.Dir = linked
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + d, "PWD=" + linked, "npm_config_globalconfig=../npmrc"}
+	out, err := cmd.CombinedOutput()
+	want := filepath.Join(d, "physical", "npmrc")
+	if got := strings.TrimSpace(string(out)); err != nil || got != want {
+		t.Fatalf("shell = %q, %v; npm resolves ../npmrc against its physical cwd to %q", got, err, want)
+	}
+}
