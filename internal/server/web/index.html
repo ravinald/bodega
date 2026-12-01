@@ -444,6 +444,7 @@ let expandedPkgs = new Set();
 let savedExpandedGroups = null;
 let savedExpandedPkgs = null;
 let wasFiltering = false;
+let lastFilter = '';
 
 // LOAD_TIMEOUT_MS bounds the first load. fetch has no timeout of its own, and
 // a browser holding six HTTP/1.1 connections to one host queues the seventh
@@ -605,6 +606,12 @@ function render() {
     savedExpandedPkgs = null;
   }
   wasFiltering = isFiltering;
+  // A filter expands its matches once, when its text changes, so a header
+  // click or collapseAll under a standing filter is not undone by the next
+  // render. Before the catalog loads there is nothing to expand, so the text
+  // stays unconsumed until there is.
+  const filterChanged = filter !== lastFilter;
+  if (allData) lastFilter = filter;
 
   for (const type of renderTypes(Object.keys(allData || {}))) {
     let entries = entriesForType(type);
@@ -613,8 +620,7 @@ function render() {
       entries = entries.filter(e => entryMatches(type, e, terms));
     }
 
-    // When filtering, auto-expand groups that have matches.
-    if (isFiltering && entries.length > 0) {
+    if (isFiltering && filterChanged && entries.length > 0) {
       expandedGroups.add(type);
       const { order } = groupByName(type, entries);
       for (const name of order) expandedPkgs.add(type + '/' + name);
@@ -776,7 +782,7 @@ function showDetail(type, entry) {
       continue;
     }
     if (k === '__advisories__') {
-      html += advisoriesHtml(entry.metadata);
+      html += '<div class="advisories-pane">' + advisoriesHtml(entry.metadata) + '</div>';
       continue;
     }
     html += fieldHtml(k, v, cls);
@@ -814,6 +820,7 @@ function showDetail(type, entry) {
   manifestReq
     .then(function(manifest) {
       if (gen !== detailGen) return;
+      fillAdvisorySeverity(d, type, entry, scopedVer, manifest);
       if (manifest && manifest.client_config) {
         manifest = Object.assign({}, manifest);
         delete manifest.client_config;
@@ -824,6 +831,20 @@ function showDetail(type, entry) {
       var jsonCopyEl = d.querySelector('.copy-json');
       if (jsonCopyEl) jsonCopyEl._jsonData = jsonStr;
     });
+}
+
+// fillAdvisorySeverity redraws a version's advisory table from its
+// version-scoped manifest. The catalog list the tree is built from is the
+// summary form, which drops vetting.osv.severity, so until this lands the
+// table holds ids with no Priority or CVSS.
+function fillAdvisorySeverity(d, type, entry, ver, manifest) {
+  if (!entry.metadata || !entry.metadata['vetting.osv.vulns']) return;
+  if (!manifest || manifest === entry || !Array.isArray(manifest.versions)) return;
+  var scoped = manifest.versions.find(function(v) { return entryVersion(type, v) === ver; });
+  var sev = scoped && scoped.metadata && scoped.metadata['vetting.osv.severity'];
+  if (!sev) return;
+  var el = d.querySelector('.advisories-pane');
+  if (el) el.innerHTML = advisoriesHtml(Object.assign({}, entry.metadata, {'vetting.osv.severity': sev}));
 }
 
 // entryHosts is the hosts a version's capture named, from its _origin.
