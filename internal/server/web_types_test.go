@@ -1418,3 +1418,30 @@ func TestWebAdvisoryBadgeToggleHidesTreeCounts(t *testing.T) {
 		t.Errorf("pressing the toggle changed the view:\nbefore %+v\nafter  %+v", got.ViewBefore, got.ViewAfter)
 	}
 }
+
+// TestUsageFilterPassageDescribesExpansionAndBadgeToggle holds the filter
+// paragraph of docs/usage.md to what render and the tree-actions toggle do: a
+// filter expands its matches once, the tree still collapses under a filter,
+// and the counts button hides the advisory badges without changing matches.
+func TestUsageFilterPassageDescribesExpansionAndBadgeToggle(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatalf("read usage.md: %v", err)
+	}
+	_, after, ok := strings.Cut(string(raw), "\nThe filter box takes space-separated terms")
+	if !ok {
+		t.Fatal("usage.md has no paragraph opening \"The filter box takes space-separated terms\"")
+	}
+	paragraph, _, _ := strings.Cut(after, "\n")
+	for _, want := range []string{
+		"Setting or changing the filter, by typing or through a link such as an advisory's version count, expands every type and package that matches it once",
+		"the tree can be collapsed while a filter is in place",
+		"Clearing the filter restores the expansion the tree had before filtering began.",
+		"The **! counts** button beside expand and collapse hides those red counts and shows them again",
+		"`is:flagged` still finds flagged versions while the counts are hidden",
+	} {
+		if !strings.Contains(paragraph, want) {
+			t.Errorf("the filter paragraph of usage.md does not say %q", want)
+		}
+	}
+}
