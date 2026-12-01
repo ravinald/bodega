@@ -960,6 +960,25 @@ t_ok "stanza components: read under a journal prefix" "main contrib non-free non
 t_ok "stanza components: a Suites: line naming one more codename is not this stanza" 1 \
 	"$(e2e_apt_stanza_components "$banner" "resolute resolute-backports resolute-security resolute-updates" >/dev/null && echo 0 || echo 1)"
 
+# SHIP-APT-02 compares components as a set: a group bodega rewrites prints
+# them in the upstream Release's order, which for Debian is not the config's.
+debian_comps="main contrib non-free non-free-firmware"
+t_ok "stanza components: the same set in Release order compares equal" 0 \
+	"$(e2e_apt_components_equal "main contrib non-free-firmware non-free" "$debian_comps" && echo 0 || echo 1)"
+t_ok "stanza components: a missing component compares unequal" 1 \
+	"$(e2e_apt_components_equal "main contrib non-free" "$debian_comps" && echo 0 || echo 1)"
+t_ok "stanza components: an extra component compares unequal" 1 \
+	"$(e2e_apt_components_equal "$debian_comps main-extra" "$debian_comps" && echo 0 || echo 1)"
+t_ok "stanza components: a reordered set is not a SHIP-APT-02 failure" "" \
+	"$(e2e_apt_components_wrong "trixie" "$debian_comps" "non-free-firmware main non-free contrib")"
+t_ok "stanza components: the failure prints both lists as given" \
+	"Components: $debian_comps under Suites: trixie (got: non-free-firmware main contrib)" \
+	"$(e2e_apt_components_wrong "trixie" "$debian_comps" "non-free-firmware main contrib")"
+t_ok "stanza components: an empty stanza prints none" \
+	"Components: $debian_comps under Suites: trixie (got: none)" \
+	"$(e2e_apt_components_wrong "trixie" "$debian_comps" "")"
+unset debian_comps
+
 # ---- suite 85's -race bound -----------------------------------------------
 #
 # The suite is sourced with every guest call stubbed, so what is asserted is the
