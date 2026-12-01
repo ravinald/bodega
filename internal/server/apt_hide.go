@@ -275,22 +275,17 @@ func (p *aptMirrorPass) reuse(key aptMirrorIndexKey) (aptMirrorIndex, bool) {
 	return idx, ok
 }
 
-// aptMirrorHidesFrom reads every hide. A read that fails returns the previous
-// snapshot's set rather than none: an empty set would put a withdrawn version
-// back in the index and open the pool to it over a transient database error.
-func (s *Server) aptMirrorHidesFrom(ctx context.Context) aptHidesByArchive {
+// aptMirrorHidesFrom reads every hide, the one parse the pool and the index
+// both apply. A caller whose read fails keeps the set it last installed rather
+// than none: an empty set would put a withdrawn version back in the index and
+// open the pool to it over a transient database error.
+func (s *Server) aptMirrorHidesFrom(ctx context.Context) (aptHidesByArchive, error) {
 	if s.auditDB == nil {
-		return nil
+		return nil, nil
 	}
 	rows, err := s.auditDB.ListAptMirrorHides(ctx, "")
 	if err != nil {
-		var kept aptHidesByArchive
-		if prev := s.aptSnap.Load(); prev != nil {
-			kept = prev.hidden
-		}
-		s.logger.Error("could not read the mirrored apt hides, so this rebuild keeps the previous set",
-			"error", err, "kept", kept.count())
-		return kept
+		return nil, err
 	}
 	out := aptHidesByArchive{}
 	for _, h := range rows {
@@ -304,7 +299,31 @@ func (s *Server) aptMirrorHidesFrom(ctx context.Context) aptHidesByArchive {
 			out[archive][h.Name][h.Version] = true
 		}
 	}
-	return out
+	return out, nil
+}
+
+// refreshAptPoolHides installs the hides the pool refuses. It runs with the
+// rest of admission, ahead of the rebuild, so a hide is enforced at the pool
+// from the moment a reload is taken while the index catches up when the
+// rebuild lands. The rebuild never writes this set: one that read the hides
+// before a new one was recorded would put the withdrawn version back.
+//
+// The lock spans read and store, so of two concurrent refreshes the later
+// read is the one left installed.
+func (s *Server) refreshAptPoolHides(ctx context.Context) {
+	s.aptPoolHidesMu.Lock()
+	defer s.aptPoolHidesMu.Unlock()
+	hidden, err := s.aptMirrorHidesFrom(ctx)
+	if err != nil {
+		var kept aptHidesByArchive
+		if prev := s.aptPoolHides.Load(); prev != nil {
+			kept = *prev
+		}
+		s.logger.Error("could not read the mirrored apt hides, so the pool keeps refusing the previous set",
+			"error", err, "kept", kept.count())
+		return
+	}
+	s.aptPoolHides.Store(&hidden)
 }
 
 // aptMirrorGroups lists every mirrored base with the pockets of it this server
@@ -641,12 +660,12 @@ func (s *Server) aptMirrorRewritten(codename string) bool {
 // withheld it. Checked before every other gate, because a hide is the
 // operator's verdict on the bytes whoever asks.
 func (s *Server) aptPoolHidden(w http.ResponseWriter, r *http.Request, archive, poolPath string) bool {
-	snap := s.aptSnap.Load()
-	if snap == nil || len(snap.hidden) == 0 {
+	hides := s.aptPoolHides.Load()
+	if hides == nil || len(*hides) == 0 {
 		return false
 	}
 	name, poolVersion := manifest.AptDebIdentity(path.Base(poolPath))
-	version, hidden := snap.hidden.in(archive).poolHides(name, poolVersion)
+	version, hidden := hides.in(archive).poolHides(name, poolVersion)
 	if !hidden {
 		return false
 	}

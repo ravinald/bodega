@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -36,8 +37,9 @@ import (
 // in the mirrored codename with no manifest entry anywhere.
 const hiddenHtopVersion = "3.3.0-4build1"
 
-// hideMirrored records a hide the way the CLI does and rebuilds, which is what
-// the SIGHUP the CLI sends triggers on a running server.
+// hideMirrored records a hide the way the CLI does, then installs admission
+// and rebuilds, which is what the SIGHUP the CLI sends triggers on a running
+// server.
 func hideMirrored(t *testing.T, s *Server, name, version string) {
 	t.Helper()
 	if err := s.auditDB.InsertAptMirrorHide(context.Background(), audit.AptMirrorHide{
@@ -45,6 +47,7 @@ func hideMirrored(t *testing.T, s *Server, name, version string) {
 	}); err != nil {
 		t.Fatalf("record the hide: %v", err)
 	}
+	s.refreshAdmission(context.Background())
 	s.rebuildAptSnapshot(context.Background())
 }
 
@@ -240,6 +243,96 @@ func TestMirroredHidePoolRefusesWithAnAuditRow(t *testing.T) {
 	}
 }
 
+// The pool refuses from the set admission installs, so a hide holds from the
+// moment the reload is taken even though the snapshot, built before the hide,
+// still lists the version.
+func TestMirroredHidePoolRefusesBeforeTheRebuild(t *testing.T) {
+	s, archive := aptProfileServer(t)
+	recordHide(t, s, "htop", hiddenHtopVersion, mirroredCodename)
+	s.refreshAdmission(t.Context())
+
+	if got := aptIndexVersions(t, s, "/apt/dists/"+mirroredCodename+"/"+packagesPath, "htop"); !slices.Equal(got, []string{hiddenHtopVersion}) {
+		t.Fatalf("the index lists htop %v; this test needs the snapshot from before the hide", got)
+	}
+	code, body := mirrorGet(t, s, "/apt/"+profileHtopDeb)
+	if code != http.StatusForbidden {
+		t.Fatalf("pool fetch of a version hidden since the last rebuild = %d, want 403:\n%s", code, body)
+	}
+	if got := archive.count(profileHtopDeb); got != 0 {
+		t.Errorf("upstream GETs for a hidden version = %d, want 0", got)
+	}
+	ev := profileDenial(t, s, audit.DenialHidden)
+	if ev.PkgName != "htop" || ev.PkgVersion != hiddenHtopVersion {
+		t.Errorf("denial row names %s %s, want htop %s", ev.PkgName, ev.PkgVersion, hiddenHtopVersion)
+	}
+}
+
+// An unhide reaches the pool the same way, whatever the loaded index still
+// leaves out.
+func TestMirroredUnhideReachesThePoolBeforeTheRebuild(t *testing.T) {
+	s, _ := aptProfileServer(t)
+	hideMirrored(t, s, "htop", hiddenHtopVersion)
+	if _, err := s.auditDB.DeleteAptMirrorHide(t.Context(), "htop", hiddenHtopVersion); err != nil {
+		t.Fatalf("remove the hide: %v", err)
+	}
+	s.refreshAdmission(t.Context())
+
+	if !s.aptMirrorRewritten(mirroredCodename) {
+		t.Fatal("the codename is no longer rewritten; this test needs the snapshot from before the unhide")
+	}
+	if code, body := mirrorGet(t, s, "/apt/"+profileHtopDeb); code != http.StatusOK {
+		t.Errorf("pool fetch after the unhide's admission step = %d, want 200:\n%s", code, body)
+	}
+}
+
+// A hide read that fails during admission leaves the last set refusing: an
+// empty one would open the pool to a withdrawn version over a database error.
+func TestMirroredHidePoolKeepsItsSetWhenTheReadFails(t *testing.T) {
+	s, _ := aptProfileServer(t)
+	hideMirrored(t, s, "htop", hiddenHtopVersion)
+	var logs bytes.Buffer
+	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
+
+	db, err := sql.Open("sqlite", s.cfg.AuditDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec("ALTER TABLE apt_mirror_hides RENAME TO apt_mirror_hides_unreadable"); err != nil {
+		t.Fatal(err)
+	}
+	s.refreshAdmission(t.Context())
+
+	// Read before the request below: the request logger writes to logs after
+	// the response is sent.
+	var errs []string
+	for line := range strings.Lines(logs.String()) {
+		if strings.Contains(line, "level=ERROR") {
+			errs = append(errs, line)
+		}
+	}
+	if len(errs) != 1 || !strings.Contains(errs[0], "could not read the mirrored apt hides") || !strings.Contains(errs[0], "kept=1") {
+		t.Errorf("a failed hide read logged %d error lines, want one naming it and the kept set:\n%s", len(errs), logs.String())
+	}
+	if code, body := mirrorGet(t, s, "/apt/"+profileHtopDeb); code != http.StatusForbidden {
+		t.Errorf("pool fetch after a failed hide read = %d, want 403:\n%s", code, body)
+	}
+}
+
+// A server starts with the recorded hides installed, and refuses them with no
+// snapshot built, where every other apt request answers 503.
+func TestMirroredHidePoolRefusesWithNoSnapshot(t *testing.T) {
+	s, _ := aptProfileServer(t)
+	recordHide(t, s, "htop", hiddenHtopVersion, mirroredCodename)
+	restarted := restartMirrorServer(t, s)
+	restarted.aptSnap.Store(nil)
+
+	if code, body := mirrorGet(t, restarted, "/apt/"+profileHtopDeb); code != http.StatusForbidden {
+		t.Fatalf("pool fetch of a hidden version with no snapshot = %d, want 403:\n%s", code, body)
+	}
+	profileDenial(t, restarted, audit.DenialHidden)
+}
+
 func TestMirroredUnhideRestoresTheUpstreamIndex(t *testing.T) {
 	s, archive := aptProfileServer(t)
 	hideMirrored(t, s, "htop", hiddenHtopVersion)
@@ -247,6 +340,7 @@ func TestMirroredUnhideRestoresTheUpstreamIndex(t *testing.T) {
 	if _, err := s.auditDB.DeleteAptMirrorHide(context.Background(), "htop", hiddenHtopVersion); err != nil {
 		t.Fatalf("remove the hide: %v", err)
 	}
+	s.refreshAdmission(context.Background())
 	s.rebuildAptSnapshot(context.Background())
 
 	code, body := mirrorGet(t, s, "/apt/dists/"+mirroredCodename+"/"+packagesPath)
@@ -842,6 +936,35 @@ func TestUsageDocumentsWhenAnUnhiddenCodenameReturnsToProxy(t *testing.T) {
 	}
 }
 
+// TestUsageDocumentsMirroredHideTiming holds the mirrored-hide passage of
+// docs/usage.md to the order the server enforces a hide in: refreshAdmission
+// installs the pool's hide set when the reload is taken, and the indexes drop
+// the version only when rebuildAptSnapshot publishes.
+func TestUsageDocumentsMirroredHideTiming(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatalf("read usage.md: %v", err)
+	}
+	_, after, ok := strings.Cut(string(raw), "\n#### Mirrored apt versions\n")
+	if !ok {
+		t.Fatal("usage.md has no `Mirrored apt versions` passage")
+	}
+	passage, _, _ := strings.Cut(after, "\nWith the hide in place:")
+	for _, want := range []string{
+		"the server reads it at startup, at every reload and at every index rebuild",
+		"The pool refuses the hidden version as soon as the server has taken the reload, before any index is rebuilt.",
+		"Every index stops listing it when the rebuild the hide starts has finished",
+		"Removing a hide follows the same order: the pool serves the version again once the reload is taken, and the index lists it again after the rebuild.",
+	} {
+		if !strings.Contains(passage, want) {
+			t.Errorf("the mirrored-hide passage of usage.md does not say %q", want)
+		}
+	}
+	if strings.Contains(passage, "which rebuilds at once.") {
+		t.Error("the mirrored-hide passage of usage.md still ties enforcement to the rebuild alone")
+	}
+}
+
 func TestReviewE30DelayedReadKeepsSnapshotEvidence(t *testing.T) {
 	s, archive := hideGroupServer(t, map[string]map[string]string{
 		hideGroupBase: {"amd64": hideStanza("htop", "1.0-1", "amd64")},
@@ -944,6 +1067,26 @@ func TestReviewE30DelayedReadKeepsSnapshotEvidence(t *testing.T) {
 // path. The hide the command records reaches both: each archive's pool refuses
 // it, and each rebuilt index, the mirrored codenames' and a profile's filtered
 // codename over resolute, is served without it at its own archive's root.
+// The pool and the index read hides through one parse, so the set admission
+// installs and the set a rebuild filters with agree, archive by archive.
+func TestMirroredHidePoolAndIndexReadTheSameSet(t *testing.T) {
+	s, _ := hideGroupServer(t, map[string]map[string]string{
+		"resolute": {"amd64": hideStanza("htop", "1.0-1", "amd64")},
+		"trixie":   {"amd64": hideStanza("htop", "1.0-1", "amd64") + hideStanza("vim", "9.1-1", "amd64")},
+	})
+	s.cfg.AptArchives = map[string][]string{"ubuntu": {"resolute"}, "debian": {"trixie"}}
+	recordHide(t, s, "htop", "1.0-1", "resolute")
+	recordHide(t, s, "vim", "9.1-1", "trixie")
+	recordHide(t, s, "nginx", "1.24-1", "")
+	s.refreshAdmission(t.Context())
+	s.rebuildAptSnapshot(t.Context())
+
+	pool, index := *s.aptPoolHides.Load(), s.aptSnap.Load().hidden
+	if pool.count() != 3 || !reflect.DeepEqual(pool, index) {
+		t.Errorf("the pool refuses %v and the index drops %v; both should be the three recorded hides, each in its archive", pool, index)
+	}
+}
+
 func TestMirroredHideReachesEveryArchiveListingTheVersion(t *testing.T) {
 	s, _ := hideGroupServer(t, map[string]map[string]string{
 		"resolute": {"amd64": hideStanza("htop", "1.0-1", "amd64") + hideStanza("nginx", "1.24-1", "amd64")},
@@ -961,6 +1104,7 @@ func TestMirroredHideReachesEveryArchiveListingTheVersion(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("record the hide: %v", err)
 	}
+	s.refreshAdmission(ctx)
 	s.rebuildAptSnapshot(ctx)
 
 	ring, err := openpgp.ReadArmoredKeyRing(strings.NewReader(string(s.aptSign.Load().pub())))
@@ -1136,7 +1280,10 @@ func TestReviewB201OverlappingRebuildMustNotForgetServedRewrite(t *testing.T) {
 	archive.setObject(rel, "Date: "+upstreamDate.Format(time.RFC1123Z)+"\n"+original)
 	s.cache.MetadataTTL = 0
 	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
-	hidden := s.aptMirrorHidesFrom(ctx)
+	hidden, err := s.aptMirrorHidesFrom(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	seedDate := upstreamDate.Add(-24 * time.Hour)
 	indexes, reusable := s.aptMirrorRewrites(ctx, hidden, seedDate, seedDate.Add(aptValidity))
 	if indexes[hideGroupBase] == nil {

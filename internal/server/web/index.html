@@ -147,6 +147,7 @@ body.resizing { cursor: col-resize; user-select: none; }
   cursor: pointer;
 }
 .tree-action-btn:hover { color: var(--accent); border-color: var(--accent); }
+.tree-action-btn.active { color: var(--accent); border-color: var(--accent); }
 
 /* Tree */
 .group {
@@ -400,6 +401,7 @@ details.notes { margin: 2px 0 6px; font-size: 12px; }
   <div class="tree-actions">
     <button class="tree-action-btn" onclick="expandAll()" title="Expand all">&#9660; all</button>
     <button class="tree-action-btn" onclick="collapseAll()" title="Collapse all">&#9654; all</button>
+    <button class="tree-action-btn active" id="badge-toggle" onclick="toggleBadges()" aria-pressed="true" title="Hide advisory counts">! counts</button>
   </div>
   </div>
   <div id="tree"></div>
@@ -444,6 +446,7 @@ let expandedPkgs = new Set();
 let savedExpandedGroups = null;
 let savedExpandedPkgs = null;
 let wasFiltering = false;
+let lastFilter = '';
 
 // LOAD_TIMEOUT_MS bounds the first load. fetch has no timeout of its own, and
 // a browser holding six HTTP/1.1 connections to one host queues the seventh
@@ -605,6 +608,12 @@ function render() {
     savedExpandedPkgs = null;
   }
   wasFiltering = isFiltering;
+  // A filter expands its matches once, when its text changes, so a header
+  // click or collapseAll under a standing filter is not undone by the next
+  // render. Before the catalog loads there is nothing to expand, so the text
+  // stays unconsumed until there is.
+  const filterChanged = filter !== lastFilter;
+  if (allData) lastFilter = filter;
 
   for (const type of renderTypes(Object.keys(allData || {}))) {
     let entries = entriesForType(type);
@@ -613,8 +622,7 @@ function render() {
       entries = entries.filter(e => entryMatches(type, e, terms));
     }
 
-    // When filtering, auto-expand groups that have matches.
-    if (isFiltering && entries.length > 0) {
+    if (isFiltering && filterChanged && entries.length > 0) {
       expandedGroups.add(type);
       const { order } = groupByName(type, entries);
       for (const name of order) expandedPkgs.add(type + '/' + name);
@@ -652,7 +660,7 @@ function render() {
         pkgHeader.innerHTML =
           '<span class="arrow">' + (pkgExpanded ? '\u25BC' : '\u25B6') + '</span>' +
           '<span class="tree-name" title="' + escapeHtml(name) + '">' + escapeHtml(name) + '</span>' +
-          '<span class="count">(' + versions.length + ')</span>' + flagBadge(versions.filter(v => advisoryCount(v) > 0).length, 'flagged version', 'flagged versions');
+          '<span class="count">(' + versions.length + ')</span>' + treeBadge(versions.filter(v => advisoryCount(v) > 0).length, 'flagged version', 'flagged versions');
         pkgHeader.onclick = () => {
           // Toggle expansion and show the full PackageManifest in the
           // detail pane — complements the per-version view from clicking
@@ -676,7 +684,7 @@ function render() {
               (entryVersion(type, e) === '*'
                 ? '<span class="tree-name" style="color:var(--fg-dim)" title="' + escapeHtml(e.name) + '@*">' + escapeHtml(e.name) + '@*</span>'
                 : '<span class="tree-name" title="' + escapeHtml(entryVersion(type, e) || e.name) + '">' + escapeHtml(entryVersion(type, e) || e.name) + '</span>');
-            row.innerHTML += flagBadge(advisoryCount(e), 'OSV advisory', 'OSV advisories');
+            row.innerHTML += treeBadge(advisoryCount(e), 'OSV advisory', 'OSV advisories');
             row.onclick = () => { selectedKey = key; render(); showDetail(type, e); };
             group.appendChild(row);
           }
@@ -776,7 +784,7 @@ function showDetail(type, entry) {
       continue;
     }
     if (k === '__advisories__') {
-      html += advisoriesHtml(entry.metadata);
+      html += '<div class="advisories-pane">' + advisoriesHtml(entry.metadata) + '</div>';
       continue;
     }
     html += fieldHtml(k, v, cls);
@@ -814,6 +822,7 @@ function showDetail(type, entry) {
   manifestReq
     .then(function(manifest) {
       if (gen !== detailGen) return;
+      fillAdvisorySeverity(d, type, entry, scopedVer, manifest);
       if (manifest && manifest.client_config) {
         manifest = Object.assign({}, manifest);
         delete manifest.client_config;
@@ -824,6 +833,20 @@ function showDetail(type, entry) {
       var jsonCopyEl = d.querySelector('.copy-json');
       if (jsonCopyEl) jsonCopyEl._jsonData = jsonStr;
     });
+}
+
+// fillAdvisorySeverity redraws a version's advisory table from its
+// version-scoped manifest. The catalog list the tree is built from is the
+// summary form, which drops vetting.osv.severity, so until this lands the
+// table holds ids with no Priority or CVSS.
+function fillAdvisorySeverity(d, type, entry, ver, manifest) {
+  if (!entry.metadata || !entry.metadata['vetting.osv.vulns']) return;
+  if (!manifest || manifest === entry || !Array.isArray(manifest.versions)) return;
+  var scoped = manifest.versions.find(function(v) { return entryVersion(type, v) === ver; });
+  var sev = scoped && scoped.metadata && scoped.metadata['vetting.osv.severity'];
+  if (!sev) return;
+  var el = d.querySelector('.advisories-pane');
+  if (el) el.innerHTML = advisoriesHtml(Object.assign({}, entry.metadata, {'vetting.osv.severity': sev}));
 }
 
 // entryHosts is the hosts a version's capture named, from its _origin.
@@ -1355,6 +1378,28 @@ function collapseAll() {
   render();
 }
 
+// showBadges hides only the tree's advisory counts. The counts themselves, the
+// is:flagged filter and the detail pane's advisory table never consult it, so
+// hiding the noise cannot hide which versions are flagged.
+var showBadges = true;
+
+function treeBadge(n, one, many) {
+  return showBadges ? flagBadge(n, one, many) : '';
+}
+
+function syncBadgeToggle() {
+  var btn = document.getElementById('badge-toggle');
+  btn.classList.toggle('active', showBadges);
+  btn.setAttribute('aria-pressed', String(showBadges));
+  btn.title = showBadges ? 'Hide advisory counts' : 'Show advisory counts';
+}
+
+function toggleBadges() {
+  showBadges = !showBadges;
+  syncBadgeToggle();
+  render();
+}
+
 // Delegated click handler for copy-link spans.
 document.addEventListener('click', function(e) {
   var el = e.target.closest('.copy-link');
@@ -1402,6 +1447,7 @@ function setTheme(theme) {
   setTheme(saved);
 })();
 
+syncBadgeToggle();
 document.getElementById('filter').addEventListener('input', render);
 
 // The width is a per-browser convenience: storage can be absent or throw (a
