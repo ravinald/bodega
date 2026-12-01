@@ -602,6 +602,9 @@ type rpmBuildFixture struct {
 	ts       *httptest.Server
 	web01    *profileFixture
 	upstream []byte
+	// client is the upstream client buildUntil replaced, put back once the
+	// last build has stopped reading it.
+	client *http.Client
 }
 
 func newRpmBuildFixture(t *testing.T) *rpmBuildFixture {
@@ -609,9 +612,15 @@ func newRpmBuildFixture(t *testing.T) *rpmBuildFixture {
 	f := &rpmBuildFixture{m: newRPMMirror(t)}
 	f.upstream, _ = rpmFullRepo(t, f.m)
 	f.s, _ = rpmServer(t, f.m)
-	// Registered before any stall, so it runs after the stall is released:
-	// a build still writing when the test's store is removed fails cleanup.
-	t.Cleanup(f.s.rpmProfileBuilds.running.Wait)
+	// Registered before any stall, store gate or deadline, so it runs after
+	// all of them are released: a build still writing when the test's store
+	// is removed fails cleanup, and one still fetching reads upstreamClient.
+	t.Cleanup(func() {
+		f.s.rpmProfileBuilds.running.Wait()
+		if f.client != nil {
+			upstreamClient = f.client
+		}
+	})
 	f.web01 = bindProfile(t, f.s, "web", "web01",
 		[]audit.ProfileTypeRule{closedRule(manifest.TypeRpm, audit.VersionFloating, audit.ExpansionBlock)},
 		[]audit.ProfileEntry{{Type: manifest.TypeRpm, Name: "nginx"}})
@@ -1273,25 +1282,18 @@ type rpmStepStore struct {
 	hold     func(op, key string) bool
 	calls    chan func()
 	returned chan string
-	mu       sync.Mutex
-	gates    []chan struct{}
+	released chan struct{}
 }
 
 func stepStore(t *testing.T, s *Server, hold func(op, key string) bool) *rpmStepStore {
 	t.Helper()
-	st := &rpmStepStore{ObjectStore: s.typeStore(manifest.TypeRpm), hold: hold, calls: make(chan func(), 16), returned: make(chan string, 16)}
+	st := &rpmStepStore{ObjectStore: s.typeStore(manifest.TypeRpm), hold: hold, calls: make(chan func(), 16),
+		returned: make(chan string, 16), released: make(chan struct{})}
 	s.stores = rpmOneStore{Resolver: s.stores, store: st}
-	t.Cleanup(func() {
-		st.mu.Lock()
-		defer st.mu.Unlock()
-		for _, g := range st.gates {
-			select {
-			case <-g:
-			default:
-				close(g)
-			}
-		}
-	})
+	// Release stays in force: a worker that reaches a held call after the
+	// test has stopped handing out releases would otherwise park the
+	// fixture's final wait for the builds.
+	t.Cleanup(func() { close(st.released) })
 	return st
 }
 
@@ -1300,13 +1302,22 @@ func (st *rpmStepStore) step(op, key string) func() {
 		return func() {}
 	}
 	g := make(chan struct{})
-	st.mu.Lock()
-	st.gates = append(st.gates, g)
-	st.mu.Unlock()
 	var once sync.Once
-	st.calls <- func() { once.Do(func() { close(g) }) }
-	<-g
-	return func() { st.returned <- op + " " + key }
+	select {
+	case st.calls <- func() { once.Do(func() { close(g) }) }:
+	case <-st.released:
+		return func() {}
+	}
+	select {
+	case <-g:
+	case <-st.released:
+	}
+	return func() {
+		select {
+		case st.returned <- op + " " + key:
+		case <-st.released:
+		}
+	}
 }
 
 func (st *rpmStepStore) Get(ctx context.Context, key string) ([]byte, error) {
@@ -1480,17 +1491,16 @@ func (d *rpmDeadline) expire() { d.once.Do(func() { close(d.done) }) }
 func (f *rpmBuildFixture) buildUntil(t *testing.T, p *entitle.Profile) (expire func()) {
 	t.Helper()
 	d := &rpmDeadline{Context: context.Background(), done: make(chan struct{})}
-	saved := upstreamClient
-	client := *saved
+	if f.client == nil {
+		f.client = upstreamClient
+	}
+	client := *upstreamClient
 	client.Timeout = 0
 	upstreamClient = &client
-	// openUpstream reads upstreamClient on every fetch, so it is restored
-	// only once no build is left to read it.
-	t.Cleanup(func() {
-		d.expire()
-		f.s.rpmProfileBuilds.running.Wait()
-		upstreamClient = saved
-	})
+	// Waiting for the builds here would run ahead of the cleanups that
+	// release a store gate registered earlier, and a worker held in one
+	// ignores its context; the fixture's own cleanup waits and restores.
+	t.Cleanup(d.expire)
 	f.s.rpmProfileBuilds.timeout = time.Hour
 	f.s.rpmProfileBuilds.coldWait = time.Hour
 	prev := f.s.rpmProfileBuilds.serverContext()
@@ -2154,4 +2164,16 @@ func TestReviewB210BuildWaitsForExplicitExpiration(t *testing.T) {
 		t.Fatalf("build ended before expire() and before any waiter joined: %v", job.err)
 	case <-time.After(91 * time.Second):
 	}
+}
+
+func TestReviewB210BuildUntilCleansUpHeldStore(t *testing.T) {
+	t.Run("return with a held store call", func(t *testing.T) {
+		f := newRpmBuildFixture(t)
+		st := stepStore(t, f.s, func(op, key string) bool {
+			return op == "Put" && strings.HasSuffix(key, "-primary.xml.gz")
+		})
+		_, p := f.slot(t)
+		f.buildUntil(t, p)
+		<-st.calls
+	})
 }
