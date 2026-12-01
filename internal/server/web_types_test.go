@@ -182,13 +182,26 @@ class El {
   constructor(tag) {
     this.tagName = tag; this.className = ''; this.style = { setProperty() {} }; this.childNodes = [];
     this.textContent = ''; this.title = ''; this.value = ''; this._html = '';
-    this.classList = { add() {}, remove() {}, toggle() {} };
+    this._attrs = {};
+    const el = this;
+    const names = () => el.className.split(/\s+/).filter(Boolean);
+    this.classList = {
+      contains(c) { return names().includes(c); },
+      add(c) { if (!this.contains(c)) el.className = names().concat(c).join(' '); },
+      remove(c) { el.className = names().filter(n => n !== c).join(' '); },
+      toggle(c, force) {
+        const on = force === undefined ? !this.contains(c) : !!force;
+        if (on) this.add(c); else this.remove(c);
+        return on;
+      },
+    };
   }
   get innerHTML() { return this._html; }
   set innerHTML(v) { this._html = v; if (v === '') this.childNodes = []; }
   appendChild(c) { this.childNodes.push(c); return c; }
   addEventListener() {}
-  setAttribute() {}
+  setAttribute(k, v) { this._attrs[k] = String(v); }
+  getAttribute(k) { return k in this._attrs ? this._attrs[k] : null; }
   querySelector() { return null; }
   closest() { return null; }
   getBoundingClientRect() { return { left: 0, width: 300 }; }
@@ -1250,5 +1263,158 @@ func TestWebFilterExpandsOnceAndCollapses(t *testing.T) {
 	if len(got.Cleared.Groups) != len(got.Before.Groups) || len(got.Cleared.Pkgs) != len(got.Before.Pkgs) ||
 		!slices.Equal(got.Cleared.Groups, got.Before.Groups) || !slices.Equal(got.Cleared.Pkgs, got.Before.Pkgs) {
 		t.Errorf("clearing the filter left %+v, want the state from before it, %+v", got.Cleared, got.Before)
+	}
+}
+
+func TestWebAdvisoryBadgeToggleFollowsCollapse(t *testing.T) {
+	page := webIndex(t)
+	row := regexp.MustCompile(`(?s)<div class="tree-actions">(.*?)</div>`).FindStringSubmatch(page)
+	if row == nil {
+		t.Fatal("missing tree-actions row")
+	}
+	buttons := regexp.MustCompile(`(?s)<button\b[^>]*>.*?</button>`).FindAllString(row[1], -1)
+	if len(buttons) != 3 {
+		t.Fatalf("tree-actions has %d buttons; want expand, collapse, and advisory badge toggle", len(buttons))
+	}
+	if !strings.Contains(buttons[1], `onclick="collapseAll()"`) {
+		t.Fatalf("second tree action is not collapse: %s", buttons[1])
+	}
+}
+
+// badgeToggleProbe presses the badge toggle by evaluating the onclick text the
+// page's own button carries, and reports the tree's badges, the button's state
+// and the view state around each press.
+const badgeToggleProbe = `
+(async () => {
+  await init();
+  const press = () => eval(process.env.BADGE_ONCLICK);
+  const settle = () => new Promise(r => setTimeout(r, 20));
+  const nodes = (n) => [n].concat(...n.childNodes.map(nodes));
+  const tree = () => nodes(document.getElementById('tree')).slice(1);
+  const btn = document.getElementById('badge-toggle');
+  const snap = () => {
+    const all = tree();
+    const pkg = all.find(n => n.className.startsWith('group-header') && n._html.includes('title="openssl"'));
+    const ver = all.find(n => n.className.startsWith('entry') && n._html.includes('title="1.29"'));
+    return {
+      flags: all.filter(n => n._html.includes('class="flag"')).length,
+      pkgFlag: !!pkg && pkg._html.includes('class="flag"'),
+      verFlag: !!ver && ver._html.includes('class="flag"'),
+      verShown: !!ver,
+      cleanShown: all.some(n => n.className.startsWith('entry') && n._html.includes('title="3.12"')),
+      active: btn.classList.contains('active'),
+      pressed: btn.getAttribute('aria-pressed'),
+      title: btn.title,
+    };
+  };
+  const view = () => ({
+    filter: document.getElementById('filter').value,
+    groups: Array.from(expandedGroups).sort(),
+    pkgs: Array.from(expandedPkgs).sort(),
+    selected: selectedKey,
+    detail: document.getElementById('detail')._html,
+  });
+  const out = {};
+  setFilter('openssl');
+  tree().find(n => n.className.startsWith('entry') && n._html.includes('title="1.29"')).onclick();
+  await settle();
+  out.onLoad = snap();
+  out.viewBefore = view();
+  press();
+  await settle();
+  out.viewAfter = view();
+  out.pressed = snap();
+  render();
+  out.rendered = snap();
+  setFilter('is:flagged');
+  out.flagged = snap();
+  await refresh();
+  render();
+  out.refreshed = snap();
+  press();
+  out.restored = snap();
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+// TestWebAdvisoryBadgeToggleHidesTreeCounts: the tree-actions toggle hides the
+// package and version advisory counts and nothing else, and the choice holds
+// through render, a filter change and refresh.
+func TestWebAdvisoryBadgeToggleHidesTreeCounts(t *testing.T) {
+	row := regexp.MustCompile(`(?s)<div class="tree-actions">(.*?)</div>`).FindStringSubmatch(webIndex(t))
+	if row == nil {
+		t.Fatal("missing tree-actions row")
+	}
+	buttons := regexp.MustCompile(`(?s)<button\b[^>]*>.*?</button>`).FindAllString(row[1], -1)
+	if len(buttons) < 3 || !strings.Contains(buttons[2], `id="badge-toggle"`) {
+		t.Fatalf("third tree action is not the badge toggle: %q", buttons)
+	}
+	onclick := regexp.MustCompile(`onclick="([^"]*)"`).FindStringSubmatch(buttons[2])
+	if onclick == nil {
+		t.Fatalf("badge toggle has no onclick: %s", buttons[2])
+	}
+
+	v := func(version, vulns string) map[string]any {
+		md := map[string]string{"_origin": "web"}
+		if vulns != "" {
+			md["vetting.osv.vulns"] = vulns
+		}
+		return map[string]any{"version": version, "metadata": md}
+	}
+	canned, _ := json.Marshal(map[string]any{
+		"/api/v1/status": map[string]any{"entry_count": map[string]int{"apt": 1}},
+		"/api/v1/packages": map[string]any{
+			"apt": []map[string]any{
+				{"name": "openssl", "type": "apt", "versions": []any{v("1.29", "UBUNTU-CVE-2026-1,UBUNTU-CVE-2026-2"), v("3.12", "")}},
+			},
+		},
+	})
+	out := runScript(t, badgeToggleProbe, "HARNESS_HASH=", "HARNESS_CANNED="+string(canned), "BADGE_ONCLICK="+onclick[1])
+
+	type badges struct {
+		Flags                    int
+		PkgFlag, VerFlag, Active bool
+		VerShown, CleanShown     bool
+		Pressed, Title           string
+	}
+	type view struct {
+		Filter, Selected, Detail string
+		Groups, Pkgs             []string
+	}
+	var got struct {
+		OnLoad, Pressed, Rendered, Flagged, Refreshed, Restored badges
+		ViewBefore, ViewAfter                                   view
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode %q: %v", out, err)
+	}
+
+	if !got.OnLoad.PkgFlag || !got.OnLoad.VerFlag {
+		t.Errorf("on load the package header or version row has no advisory badge: %+v", got.OnLoad)
+	}
+	if !got.OnLoad.Active || got.OnLoad.Pressed != "true" || !strings.Contains(got.OnLoad.Title, "Hide") {
+		t.Errorf("on load the toggle does not read as active: %+v", got.OnLoad)
+	}
+	for name, s := range map[string]badges{"press": got.Pressed, "render": got.Rendered, "setFilter('is:flagged')": got.Flagged, "refresh": got.Refreshed} {
+		if s.Flags != 0 {
+			t.Errorf("after %s the tree holds %d .flag elements, want 0", name, s.Flags)
+		}
+		if s.Active || s.Pressed != "false" || !strings.Contains(s.Title, "Show") {
+			t.Errorf("after %s the toggle still reads as active: %+v", name, s)
+		}
+	}
+	if !got.Flagged.VerShown || got.Flagged.CleanShown {
+		t.Errorf("is:flagged with badges hidden did not list exactly the flagged version: %+v", got.Flagged)
+	}
+	if !got.Restored.PkgFlag || !got.Restored.VerFlag || !got.Restored.Active || got.Restored.Pressed != "true" {
+		t.Errorf("a second press did not restore both badges and the active state: %+v", got.Restored)
+	}
+	if got.ViewBefore.Selected == "" || !strings.Contains(got.ViewBefore.Detail, "UBUNTU-CVE-2026-1") {
+		t.Fatalf("setup did not select the flagged version: %+v", got.ViewBefore)
+	}
+	if got.ViewAfter.Filter != got.ViewBefore.Filter || got.ViewAfter.Selected != got.ViewBefore.Selected ||
+		got.ViewAfter.Detail != got.ViewBefore.Detail ||
+		!slices.Equal(got.ViewAfter.Groups, got.ViewBefore.Groups) || !slices.Equal(got.ViewAfter.Pkgs, got.ViewBefore.Pkgs) {
+		t.Errorf("pressing the toggle changed the view:\nbefore %+v\nafter  %+v", got.ViewBefore, got.ViewAfter)
 	}
 }

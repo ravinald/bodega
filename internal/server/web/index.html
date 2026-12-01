@@ -147,6 +147,7 @@ body.resizing { cursor: col-resize; user-select: none; }
   cursor: pointer;
 }
 .tree-action-btn:hover { color: var(--accent); border-color: var(--accent); }
+.tree-action-btn.active { color: var(--accent); border-color: var(--accent); }
 
 /* Tree */
 .group {
@@ -400,6 +401,7 @@ details.notes { margin: 2px 0 6px; font-size: 12px; }
   <div class="tree-actions">
     <button class="tree-action-btn" onclick="expandAll()" title="Expand all">&#9660; all</button>
     <button class="tree-action-btn" onclick="collapseAll()" title="Collapse all">&#9654; all</button>
+    <button class="tree-action-btn active" id="badge-toggle" onclick="toggleBadges()" aria-pressed="true" title="Hide advisory counts">! counts</button>
   </div>
   </div>
   <div id="tree"></div>
@@ -658,7 +660,7 @@ function render() {
         pkgHeader.innerHTML =
           '<span class="arrow">' + (pkgExpanded ? '\u25BC' : '\u25B6') + '</span>' +
           '<span class="tree-name" title="' + escapeHtml(name) + '">' + escapeHtml(name) + '</span>' +
-          '<span class="count">(' + versions.length + ')</span>' + flagBadge(versions.filter(v => advisoryCount(v) > 0).length, 'flagged version', 'flagged versions');
+          '<span class="count">(' + versions.length + ')</span>' + treeBadge(versions.filter(v => advisoryCount(v) > 0).length, 'flagged version', 'flagged versions');
         pkgHeader.onclick = () => {
           // Toggle expansion and show the full PackageManifest in the
           // detail pane — complements the per-version view from clicking
@@ -682,7 +684,7 @@ function render() {
               (entryVersion(type, e) === '*'
                 ? '<span class="tree-name" style="color:var(--fg-dim)" title="' + escapeHtml(e.name) + '@*">' + escapeHtml(e.name) + '@*</span>'
                 : '<span class="tree-name" title="' + escapeHtml(entryVersion(type, e) || e.name) + '">' + escapeHtml(entryVersion(type, e) || e.name) + '</span>');
-            row.innerHTML += flagBadge(advisoryCount(e), 'OSV advisory', 'OSV advisories');
+            row.innerHTML += treeBadge(advisoryCount(e), 'OSV advisory', 'OSV advisories');
             row.onclick = () => { selectedKey = key; render(); showDetail(type, e); };
             group.appendChild(row);
           }
@@ -1376,6 +1378,28 @@ function collapseAll() {
   render();
 }
 
+// showBadges hides only the tree's advisory counts. The counts themselves, the
+// is:flagged filter and the detail pane's advisory table never consult it, so
+// hiding the noise cannot hide which versions are flagged.
+var showBadges = true;
+
+function treeBadge(n, one, many) {
+  return showBadges ? flagBadge(n, one, many) : '';
+}
+
+function syncBadgeToggle() {
+  var btn = document.getElementById('badge-toggle');
+  btn.classList.toggle('active', showBadges);
+  btn.setAttribute('aria-pressed', String(showBadges));
+  btn.title = showBadges ? 'Hide advisory counts' : 'Show advisory counts';
+}
+
+function toggleBadges() {
+  showBadges = !showBadges;
+  syncBadgeToggle();
+  render();
+}
+
 // Delegated click handler for copy-link spans.
 document.addEventListener('click', function(e) {
   var el = e.target.closest('.copy-link');
@@ -1423,6 +1447,7 @@ function setTheme(theme) {
   setTheme(saved);
 })();
 
+syncBadgeToggle();
 document.getElementById('filter').addEventListener('input', render);
 
 // The width is a per-browser convenience: storage can be absent or throw (a
