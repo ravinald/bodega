@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1221,9 +1222,10 @@ func TestRpmProfileBuildFailureIsLoggedOnceWithItsCause(t *testing.T) {
 	f := newRpmBuildFixture(t)
 	var logs syncBuffer
 	f.s.logger = slog.New(slog.NewTextHandler(&logs, nil))
-	f.s.rpmProfileBuilds.timeout = 200 * time.Millisecond
-	f.s.rpmProfileBuilds.wait = time.Minute
-	release := f.m.stall(t, f.filelistsHref(t))
+	fhref := f.filelistsHref(t)
+	release := f.m.stall(t, fhref)
+	_, p := f.slot(t)
+	expire := f.buildUntil(t, p)
 	var wg sync.WaitGroup
 	codes := make([]int, 5)
 	for i := range codes {
@@ -1233,6 +1235,8 @@ func TestRpmProfileBuildFailureIsLoggedOnceWithItsCause(t *testing.T) {
 			}
 		})
 	}
+	pollUntil(func() bool { return f.m.hitsFor(fhref) > 0 && rpmBuildWaiters() == len(codes) })
+	expire()
 	wg.Wait()
 	f.s.rpmProfileBuilds.running.Wait()
 	for i, c := range codes {
@@ -1364,7 +1368,6 @@ func TestRpmProfileBuildBlockedInTheStoreIsRetiredAtItsDeadline(t *testing.T) {
 			// build waiting on a release the test never hands out.
 			hold, holds := tc.hold(filelistsSum), atomic.Int32{}
 			st := stepStore(t, f.s, func(op, key string) bool { return hold(op, key) && holds.Add(1) <= 2 })
-			f.s.rpmProfileBuilds.timeout = 200 * time.Millisecond
 			f.s.rpmProfileBuilds.wait = time.Minute
 			build := func() <-chan error {
 				done := make(chan error, 1)
@@ -1375,8 +1378,11 @@ func TestRpmProfileBuildBlockedInTheStoreIsRetiredAtItsDeadline(t *testing.T) {
 				return done
 			}
 
-			first := build()
+			expire := f.buildUntil(t, p)
 			releaseFirst := <-st.calls
+			first := build()
+			pollUntil(func() bool { return rpmBuildWaiters() == 1 })
+			expire()
 			var err error
 			select {
 			case err = <-first:
@@ -1439,6 +1445,92 @@ func TestRpmProfileBuildBlockedInTheStoreIsRetiredAtItsDeadline(t *testing.T) {
 				t.Errorf("error records = %d, want 1 naming the build timeout:\n%s", len(errs), strings.Join(errs, "\n"))
 			}
 		})
+	}
+}
+
+// rpmDeadline is a context whose deadline passes when expire runs. A build a
+// request starts runs under the request's values without its cancellation,
+// so its timeout is a wall-clock timer no test can move, and under the race
+// detector on a loaded host a 200ms timer can pass while the build is still
+// on primary or before every request has joined it.
+type rpmDeadline struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func (d *rpmDeadline) Done() <-chan struct{} { return d.done }
+
+func (d *rpmDeadline) Err() error {
+	select {
+	case <-d.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (d *rpmDeadline) expire() { d.once.Do(func() { close(d.done) }) }
+
+// buildUntil starts p's build of the fixture's tree the way a profile change
+// does, under a deadline that passes only when the returned expire runs, and
+// lets requests wait on it for as long as it runs.
+func (f *rpmBuildFixture) buildUntil(t *testing.T, p *entitle.Profile) (expire func()) {
+	t.Helper()
+	d := &rpmDeadline{Context: context.Background(), done: make(chan struct{})}
+	t.Cleanup(d.expire)
+	f.s.rpmProfileBuilds.timeout = time.Hour
+	f.s.rpmProfileBuilds.coldWait = time.Hour
+	prev := f.s.rpmProfileBuilds.serverContext()
+	f.s.rpmProfileBuilds.setContext(d)
+	f.s.prebuildRpmProfile(p, f.tree())
+	f.s.rpmProfileBuilds.setContext(prev)
+	if !f.s.rpmProfileBuilds.building(rpmProfileView(f.tree(), p)) {
+		t.Fatal("the profile-change build did not start")
+	}
+	return d.expire
+}
+
+// rpmBuildWaiters counts the goroutines parked in rpmProfileFiles on a running
+// build. The server marks no request as having joined a build, and one that
+// reaches the slot after the build failed starts another.
+func rpmBuildWaiters() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	waiting := 0
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		lines := strings.Split(g, "\n")
+		if !strings.Contains(lines[0], "[select") {
+			continue
+		}
+		for _, l := range lines[1:] {
+			if strings.HasPrefix(l, "\t") || strings.HasPrefix(l, "runtime.") {
+				continue
+			}
+			if strings.Contains(l, ".(*Server).rpmProfileFiles(") {
+				waiting++
+			}
+			break
+		}
+	}
+	return waiting
+}
+
+// pollUntil returns once cond holds, with no deadline of its own: the state
+// it waits for is the test's precondition, so the go test timeout bounds it
+// rather than a guess at how slow the host is. The tick only paces re-checks.
+func pollUntil(cond func() bool) {
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for !cond() {
+		<-tick.C
 	}
 }
 
