@@ -205,6 +205,32 @@ func (p *Profile) Fingerprint(typ string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// Widens reports whether p permits every package of typ, at every version,
+// that old permits, as far as the two profiles' rules show without a package
+// in hand: both are the same profile with the same rule for typ, every entry
+// old lists p lists unchanged, and any entry p adds names a package old
+// refused outright, which only a closed type that blocks what it does not
+// list does. Under any other rule an added entry can hold a package old
+// permitted at every version to one, so the answer is false; false is also
+// the answer for any edit these rules cannot show only widens.
+func (p *Profile) Widens(typ string, old *Profile) bool {
+	if p == nil || old == nil || p.name != old.name {
+		return false
+	}
+	r, ok := p.types[typ]
+	was, wasOK := old.types[typ]
+	if !ok || !wasOK || r.Membership != was.Membership || r.VersionDefault != was.VersionDefault || r.Expansion != was.Expansion {
+		return false
+	}
+	for k, e := range old.entries[typ] {
+		if ne, ok := p.entries[typ][k]; !ok || ne.Constraint != e.Constraint || ne.Version != e.Version {
+			return false
+		}
+	}
+	added := len(p.entries[typ]) > len(old.entries[typ])
+	return !added || (r.Membership == audit.MembershipClosed && r.Expansion == audit.ExpansionBlock)
+}
+
 // Governs reports whether the profile states a rule for typ at all.
 //
 // It is the question the apt pool route asks before deciding whether it is the

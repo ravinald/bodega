@@ -87,8 +87,11 @@ type rpmFilteredFile struct {
 // files, identified by the profile's fingerprint and the upstream checksums.
 type rpmProfileBuild struct {
 	key, fingerprint string
-	files            map[string]rpmFilteredFile
-	kept             int
+	// profile is the profile the build filtered under, which decides whether
+	// it can stand in for a build under a later version of that profile.
+	profile *entitle.Profile
+	files   map[string]rpmFilteredFile
+	kept    int
 }
 
 // rpmProfileBuilds holds each profile view's recent builds and the builds
@@ -173,6 +176,13 @@ type rpmProfileSlot struct {
 	// generation it checked against still stands: a build that finished in
 	// between is checked first, or the same key is built twice.
 	gen uint64
+	// changing is set while a profile change's build of this view is in
+	// flight, from its read of the upstream repomd.xml to the build's end.
+	// changes counts the profile changes made since, which the one build
+	// queued behind it picks up together: a burst of `bodega profile add`
+	// otherwise starts one build per add, each slowed by the rest.
+	changing bool
+	changes  int
 }
 
 // rpmProfileJob is one build in progress. b and err are set before done is
@@ -485,13 +495,17 @@ func (s *Server) rpmProfileFiles(r *http.Request, t rpmTree, p *entitle.Profile,
 	}
 
 	// A previous build under this fingerprint lists what the profile grants
-	// today over an older upstream; one under another fingerprint would list
-	// what an edited profile no longer grants, so it is never served. It
-	// stands in only for a document naming the same filtered types it built:
-	// rpmRewriteRepomd leaves an entry the build has no file for as the
-	// upstream's, which would list the unfiltered file, and cannot add one
-	// the document lacks.
-	stands := func(b *rpmProfileBuild) bool { return b.fingerprint == fingerprint && b.coversTypes(entries) }
+	// today over an older upstream. One under an earlier version of the
+	// profile stands in only when the edit widened the set, so every package
+	// it lists the profile still grants; one made under a profile that
+	// granted anything today's refuses would list what the edit withdrew, so
+	// it is never served. It stands in only for a document naming the same
+	// filtered types it built: rpmRewriteRepomd leaves an entry the build
+	// has no file for as the upstream's, which would list the unfiltered
+	// file, and cannot add one the document lacks.
+	stands := func(b *rpmProfileBuild) bool {
+		return (b.fingerprint == fingerprint || p.Widens(manifest.TypeRpm, b.profile)) && b.coversTypes(entries)
+	}
 	// The warm wait is for a request that has an answer if the build is late:
 	// a build that stands in and whose files are all still stored. A record
 	// of one whose files are gone serves nothing, so it counts as none.
@@ -575,9 +589,9 @@ func rpmProfileBuildKey(p *entitle.Profile, data []rpmRepomdData) (entries map[s
 	return entries, stamps, key
 }
 
-// prebuildRpmProfiles starts a build for every remembered tree of each
-// profile set holds whose rpm fingerprint old did not, so the first host to
-// ask after an edit is not the one that waits on it. old is nil before the
+// prebuildRpmProfiles starts or queues a build for every remembered tree of
+// each profile set holds whose rpm fingerprint old did not, so the first host
+// to ask after an edit is not the one that waits on it. old is nil before the
 // bindings were first read, when nothing is remembered yet.
 func (s *Server) prebuildRpmProfiles(old, set *profileSet) {
 	if set == nil || old == set {
@@ -601,51 +615,112 @@ func (s *Server) prebuildRpmProfiles(old, set *profileSet) {
 			continue
 		}
 		for _, t := range s.rpmProfileBuilds.treesFor(p.Name()) {
-			s.rpmProfileBuilds.running.Add(1)
-			go func() {
-				defer s.rpmProfileBuilds.running.Done()
-				s.prebuildRpmProfile(p, t)
-			}()
+			s.queueRpmProfilePrebuild(p, t)
 		}
 	}
 }
 
+// queueRpmProfilePrebuild builds t for the profile p is a version of, one
+// profile change at a time: with a change's build in flight for the view, it
+// only counts the change, and when that build ends one more is made under the
+// profile as it stands then, which covers every change counted. A build
+// running is never canceled for a newer change; its result is kept under its
+// own key. The goroutine is counted in running from the first change to the
+// last build's end, so a queued build is waited for from the moment it is
+// queued.
+func (s *Server) queueRpmProfilePrebuild(p *entitle.Profile, t rpmTree) {
+	name := p.Name()
+	sl := s.rpmProfileBuilds.slot(rpmProfileView(t, p))
+	sl.mu.Lock()
+	defer sl.mu.Unlock()
+	if sl.changing {
+		sl.changes++
+		return
+	}
+	sl.changing = true
+	s.rpmProfileBuilds.running.Add(1)
+	go func() {
+		defer s.rpmProfileBuilds.running.Done()
+		for {
+			if p != nil && rpmFilters(p) {
+				if job := s.prebuildRpmProfile(p, t); job != nil {
+					<-job.done
+				}
+			}
+			sl.mu.Lock()
+			n := sl.changes
+			sl.changes = 0
+			if n == 0 {
+				sl.changing = false
+			}
+			sl.mu.Unlock()
+			if n == 0 {
+				return
+			}
+			p = s.rpmProfileNamed(name)
+			if n > 1 {
+				s.logger.Info("rpm profile changes made during a build are rebuilt together",
+					"profile", name, "repository", t.id(), "cause", rpmBuildByProfileChange, "changes", n)
+			}
+		}
+	}()
+}
+
+// rpmProfileNamed is the profile called name in the live binding set, nil
+// when no host is bound to it any longer.
+func (s *Server) rpmProfileNamed(name string) *entitle.Profile {
+	set := s.profiles.Load()
+	if set == nil {
+		return nil
+	}
+	for _, p := range set.byIdentity {
+		if p != nil && p.Name() == name {
+			return p
+		}
+	}
+	return nil
+}
+
 // prebuildRpmProfile starts p's build of t over the upstream repomd.xml as
 // bodega reads it now, under the server's context, unless one for the same
-// key is running or held.
-func (s *Server) prebuildRpmProfile(p *entitle.Profile, t rpmTree) {
+// key is running or held. It returns the build for that key that is running,
+// nil when none is.
+func (s *Server) prebuildRpmProfile(p *entitle.Profile, t rpmTree) *rpmProfileJob {
 	ctx := s.rpmProfileBuilds.serverContext()
 	if ctx.Err() != nil || s.typeStore(manifest.TypeRpm) == nil {
-		return
+		return nil
 	}
 	r, err := http.NewRequestWithContext(ctx, http.MethodGet, "/rpm/"+t.id()+"/repodata/repomd.xml", nil)
 	if err != nil {
-		return
+		return nil
 	}
 	doc, err := s.rpmRead(r, t, "repomd.xml", func(w http.ResponseWriter, req *http.Request) { s.handleRpmRepomd(w, req, t) })
 	if err == nil {
 		var data []rpmRepomdData
 		if data, err = parseRpmRepomd(doc); err == nil {
-			s.startRpmProfilePrebuild(ctx, r, p, t, data)
-			return
+			return s.startRpmProfilePrebuild(ctx, r, p, t, data)
 		}
 	}
 	s.logger.Warn("could not read the upstream repomd.xml to rebuild a changed profile's filtered rpm metadata; the next request for it builds it",
 		"profile", p.Name(), "repository", t.id(), "error", err)
+	return nil
 }
 
-func (s *Server) startRpmProfilePrebuild(ctx context.Context, r *http.Request, p *entitle.Profile, t rpmTree, data []rpmRepomdData) {
+func (s *Server) startRpmProfilePrebuild(ctx context.Context, r *http.Request, p *entitle.Profile, t rpmTree, data []rpmRepomdData) *rpmProfileJob {
 	entries, stamps, key := rpmProfileBuildKey(p, data)
 	if _, ok := entries["primary"]; !ok {
-		return
+		return nil
 	}
 	sl := s.rpmProfileBuilds.slot(rpmProfileView(t, p))
 	sl.mu.Lock()
 	defer sl.mu.Unlock()
-	if sl.running[key] != nil || slices.ContainsFunc(sl.recent, func(b *rpmProfileBuild) bool { return b.key == key }) {
-		return
+	if job := sl.running[key]; job != nil {
+		return job
 	}
-	s.startRpmProfileBuild(ctx, r, rpmBuildByProfileChange, sl, t, p, key, p.Fingerprint(manifest.TypeRpm), entries, stamps)
+	if slices.ContainsFunc(sl.recent, func(b *rpmProfileBuild) bool { return b.key == key }) {
+		return nil
+	}
+	return s.startRpmProfileBuild(ctx, r, rpmBuildByProfileChange, sl, t, p, key, p.Fingerprint(manifest.TypeRpm), entries, stamps)
 }
 
 // coversTypes reports whether b filtered exactly the types entries names.
@@ -818,7 +893,7 @@ func (s *Server) rpmBuildProfileFiles(r *http.Request, t rpmTree, p *entitle.Pro
 	if err != nil {
 		return nil, fmt.Errorf("primary %s of %s: %w", primary.Location.Href, t.id(), err)
 	}
-	b = &rpmProfileBuild{key: key, fingerprint: fingerprint, files: map[string]rpmFilteredFile{}, kept: len(kept)}
+	b = &rpmProfileBuild{key: key, fingerprint: fingerprint, profile: p, files: map[string]rpmFilteredFile{}, kept: len(kept)}
 	for _, typ := range rpmFilteredTypes {
 		e, ok := entries[typ]
 		if !ok {

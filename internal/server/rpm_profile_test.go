@@ -2177,3 +2177,192 @@ func TestReviewB210BuildUntilCleansUpHeldStore(t *testing.T) {
 		<-st.calls
 	})
 }
+
+// moveFilelists republishes the upstream filelists under a new checksum and
+// lets the next repomd.xml read see it, so the next build of the fixture's
+// tree has an uncached upstream file to fetch, which stall can hold.
+func (f *rpmBuildFixture) moveFilelists(t *testing.T) (newHref string) {
+	t.Helper()
+	fhref := f.filelistsHref(t)
+	f.m.mu.Lock()
+	oldGz := f.m.override[rpmUpstreamTree+fhref]
+	f.m.mu.Unlock()
+	oldOpen := rpmGunzip(t, oldGz)
+	newOpen := append(bytes.Clone(oldOpen), "<!-- republished -->\n"...)
+	newGz := rpmGzip(t, newOpen)
+	newHref = "repodata/" + rpmSHA256(newGz) + "-filelists.xml.gz"
+	f.m.set(newHref, newGz)
+	moved := strings.Replace(string(f.upstream), rpmDataEntry("filelists", fhref, oldGz, oldOpen), rpmDataEntry("filelists", newHref, newGz, newOpen), 1)
+	if moved == string(f.upstream) {
+		t.Fatal("the fixture's filelists entry was not replaced")
+	}
+	f.m.set("repodata/repomd.xml", []byte(moved))
+	f.s.cache.MetadataTTL = time.Nanosecond
+	return newHref
+}
+
+// grant adds name to the web profile's rpm entries and reloads the profiles,
+// as `bodega profile add` and the SIGHUP it sends do.
+func (f *rpmBuildFixture) grant(t *testing.T, name string) {
+	t.Helper()
+	if _, err := f.s.auditDB.PutProfileEntry(context.Background(), audit.ProfileEntry{Profile: "web", Type: manifest.TypeRpm, Name: name}); err != nil {
+		t.Fatal(err)
+	}
+	f.s.refreshProfiles(context.Background())
+}
+
+// changeBurst stalls the first profile-change build after a warm one, then
+// makes 20 more widening edits while it is held, and returns the release.
+func (f *rpmBuildFixture) changeBurst(t *testing.T) (release func()) {
+	t.Helper()
+	newHref := f.moveFilelists(t)
+	release = f.m.stall(t, newHref)
+	f.grant(t, "httpd")
+	pollUntil(func() bool { return f.m.hitsFor(newHref) > 0 })
+	for i := range 20 {
+		f.grant(t, fmt.Sprintf("burst%02d", i))
+	}
+	return release
+}
+
+func rpmLogLines(logs, substr string) []string {
+	var out []string
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, substr) {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// Twenty edits made while a profile change's build runs start no build of
+// their own; once it ends, one more build runs, under the profile as the last
+// edit left it, and says how many changes it covers.
+func TestRpmProfileChangeBurstQueuesOneBuild(t *testing.T) {
+	f := newRpmBuildFixture(t)
+	f.warm(t)
+	logs := &syncBuffer{}
+	f.s.logger = slog.New(slog.NewTextHandler(logs, nil))
+	before := f.s.rpmProfileBuilds.count()
+
+	release := f.changeBurst(t)
+	sl, p := f.slot(t)
+	sl.mu.Lock()
+	running := len(sl.running)
+	sl.mu.Unlock()
+	if running != 1 {
+		t.Errorf("builds running during the burst = %d, want 1", running)
+	}
+	if got := rpmLogLines(logs.String(), `msg="rpm profile build started"`); len(got) != 1 {
+		t.Errorf("builds started during the burst = %d, want 1:\n%s", len(got), logs.String())
+	}
+
+	release()
+	f.s.rpmProfileBuilds.running.Wait()
+	if got := f.s.rpmProfileBuilds.count() - before; got != 2 {
+		t.Errorf("builds after the burst = %d, want 2: the held one and one queued", got)
+	}
+	sl.mu.Lock()
+	last := sl.recent[0]
+	sl.mu.Unlock()
+	if last.fingerprint != p.Fingerprint(manifest.TypeRpm) {
+		t.Error("the queued build was not made under the profile as the last edit left it")
+	}
+	for _, msg := range []string{`msg="rpm profile build started"`, `msg="rpm profile build ended"`} {
+		got := rpmLogLines(logs.String(), msg)
+		if len(got) != 2 {
+			t.Errorf("%s records = %d, want 2:\n%s", msg, len(got), logs.String())
+		}
+		for _, line := range got {
+			if !strings.Contains(line, `cause="profile change"`) {
+				t.Errorf("record without the profile change cause: %s", line)
+			}
+		}
+	}
+	coalesced := rpmLogLines(logs.String(), `msg="rpm profile changes made during a build are rebuilt together"`)
+	if len(coalesced) != 1 || !strings.Contains(coalesced[0], "level=INFO") || !strings.Contains(coalesced[0], "changes=20") {
+		t.Errorf("want one info record counting 20 changes, got:\n%s", strings.Join(coalesced, "\n"))
+	}
+}
+
+// While a burst of widening edits is rebuilding, a host on the profile is
+// answered from the build stored before the burst rather than held to a 503:
+// everything that build lists, the edited profile still grants.
+func TestRpmProfileWideningEditServesThePreviousBuildDuringTheRebuild(t *testing.T) {
+	f := newRpmBuildFixture(t)
+	f.s.rpmProfileBuilds.wait = 200 * time.Millisecond
+	f.s.rpmProfileBuilds.coldWait = time.Second
+	first := f.warm(t)
+	f.changeBurst(t)
+
+	resp, doc, took, err := f.get(context.Background(), f.web01, rpmRepoPath+"repodata/repomd.xml")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("repomd.xml during the rebuild: %v %v %s", err, resp, doc)
+	}
+	if took >= 5*time.Second {
+		t.Errorf("answered after %s, want under 5s", took)
+	}
+	for _, typ := range rpmFilteredTypes {
+		if got, want := rpmEntryHref(t, doc, typ), rpmEntryHref(t, first, typ); got != want {
+			t.Errorf("%s during the rebuild = %s, want the previous build's %s", typ, got, want)
+		}
+	}
+	if resp, _, _, err := f.get(context.Background(), f.web01, rpmRepoPath+rpmEntryHref(t, doc, "primary")); err != nil || resp.StatusCode != http.StatusOK {
+		t.Errorf("the previous build's primary during the rebuild: %v %v", err, resp)
+	}
+}
+
+// An edit that withdraws a package is never answered from a build made
+// before it, even while its own build runs and even when the same edit also
+// grants something new.
+func TestRpmProfileNarrowingEditIsNotServedThePreviousBuild(t *testing.T) {
+	f := newRpmBuildFixture(t)
+	f.s.rpmProfileBuilds.wait = 200 * time.Millisecond
+	f.s.rpmProfileBuilds.coldWait = time.Second
+	first := f.warm(t)
+	newHref := f.moveFilelists(t)
+	f.m.stall(t, newHref)
+	if _, err := f.s.auditDB.RemoveProfileEntry(context.Background(), "web", manifest.TypeRpm, "nginx"); err != nil {
+		t.Fatal(err)
+	}
+	f.grant(t, "httpd")
+	pollUntil(func() bool { return f.m.hitsFor(newHref) > 0 })
+
+	resp, doc, _, err := f.get(context.Background(), f.web01, rpmRepoPath+"repodata/repomd.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("repomd.xml during the rebuild: %d, want 503\n%s", resp.StatusCode, doc)
+	}
+	if strings.Contains(doc, rpmEntryHref(t, first, "primary")) {
+		t.Errorf("the host was handed the build made before nginx was withdrawn:\n%s", doc)
+	}
+}
+
+// running.Wait, which server shutdown and the fixture's cleanup rely on,
+// returns only once the build queued behind a profile change has ended.
+func TestRpmProfileQueuedChangeBuildIsAwaited(t *testing.T) {
+	f := newRpmBuildFixture(t)
+	f.warm(t)
+	logs := &syncBuffer{}
+	f.s.logger = slog.New(slog.NewTextHandler(logs, nil))
+	newHref := f.moveFilelists(t)
+	release := f.m.stall(t, newHref)
+	f.grant(t, "httpd")
+	pollUntil(func() bool { return f.m.hitsFor(newHref) > 0 })
+	f.grant(t, "burst00")
+
+	// The queued build's first act is a fresh read of the upstream repomd.xml,
+	// which this holds, so it is still in flight when running.Wait starts.
+	reads := f.m.hitsFor("repodata/repomd.xml")
+	releaseRepomd := f.m.stall(t, "repodata/repomd.xml")
+	release()
+	pollUntil(func() bool { return f.m.hitsFor("repodata/repomd.xml") > reads })
+	go releaseRepomd()
+	f.s.rpmProfileBuilds.running.Wait()
+
+	if got := rpmLogLines(logs.String(), `msg="rpm profile build ended"`); len(got) != 2 {
+		t.Errorf("running.Wait returned with %d builds ended, want 2, the queued one included:\n%s", len(got), logs.String())
+	}
+}

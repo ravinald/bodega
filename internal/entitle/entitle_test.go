@@ -572,3 +572,37 @@ func TestOCIPermitsOneOf(t *testing.T) {
 		t.Errorf("an open type pinning every version, no candidate: permitted=%v: %s", d.Permitted, d.Reason)
 	}
 }
+
+// TestWidens holds the answer to edits that only add to what a profile
+// grants, and to every edit that could take a package or a version away.
+func TestWidens(t *testing.T) {
+	closedBlock := []audit.ProfileTypeRule{blocking(rule(manifest.TypeRpm, audit.MembershipClosed, audit.VersionFloating))}
+	closedWarn := []audit.ProfileTypeRule{rule(manifest.TypeRpm, audit.MembershipClosed, audit.VersionFloating)}
+	open := []audit.ProfileTypeRule{rule(manifest.TypeRpm, audit.MembershipOpen, audit.VersionFloating)}
+	nginx := audit.ProfileEntry{Type: manifest.TypeRpm, Name: "nginx"}
+	httpd := audit.ProfileEntry{Type: manifest.TypeRpm, Name: "httpd"}
+	pinned := audit.ProfileEntry{Type: manifest.TypeRpm, Name: "httpd", Constraint: manifest.ConstraintExact, Version: "2.4"}
+	nginxPinned := audit.ProfileEntry{Type: manifest.TypeRpm, Name: "nginx", Constraint: manifest.ConstraintExact, Version: "1.20"}
+	for _, tc := range []struct {
+		name       string
+		old, now   *Profile
+		wantWidens bool
+	}{
+		{"unchanged", profile("web", closedBlock, []audit.ProfileEntry{nginx}), profile("web", closedBlock, []audit.ProfileEntry{nginx}), true},
+		{"added under block", profile("web", closedBlock, []audit.ProfileEntry{nginx}), profile("web", closedBlock, []audit.ProfileEntry{nginx, httpd}), true},
+		{"added pinned under block", profile("web", closedBlock, []audit.ProfileEntry{nginx}), profile("web", closedBlock, []audit.ProfileEntry{nginx, pinned}), true},
+		{"removed", profile("web", closedBlock, []audit.ProfileEntry{nginx, httpd}), profile("web", closedBlock, []audit.ProfileEntry{nginx}), false},
+		{"pin changed", profile("web", closedBlock, []audit.ProfileEntry{nginx}), profile("web", closedBlock, []audit.ProfileEntry{nginxPinned}), false},
+		{"added under warn", profile("web", closedWarn, []audit.ProfileEntry{nginx}), profile("web", closedWarn, []audit.ProfileEntry{nginx, pinned}), false},
+		{"added under open", profile("web", open, nil), profile("web", open, []audit.ProfileEntry{pinned}), false},
+		{"rule changed", profile("web", closedBlock, []audit.ProfileEntry{nginx}), profile("web", closedWarn, []audit.ProfileEntry{nginx}), false},
+		{"another profile", profile("db", closedBlock, []audit.ProfileEntry{nginx}), profile("web", closedBlock, []audit.ProfileEntry{nginx, httpd}), false},
+		{"type newly governed", profile("web", nil, nil), profile("web", closedBlock, []audit.ProfileEntry{nginx}), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.now.Widens(manifest.TypeRpm, tc.old); got != tc.wantWidens {
+				t.Errorf("Widens = %v, want %v", got, tc.wantWidens)
+			}
+		})
+	}
+}
