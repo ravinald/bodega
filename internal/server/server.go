@@ -219,6 +219,12 @@ type Server struct {
 	// aptSnap is the generated apt index. Held whole so Release and the
 	// Packages bodies it digests are always served from one generation.
 	aptSnap atomic.Pointer[aptSnapshot]
+	// aptPoolHides is the mirrored apt hides the pool refuses, installed by
+	// refreshAptPoolHides rather than with the snapshot: a hide is the control
+	// an operator reaches for on a known-bad build, and the rebuild that drops
+	// it from the index can take a minute and a half.
+	aptPoolHides   atomic.Pointer[aptHidesByArchive]
+	aptPoolHidesMu sync.Mutex
 	// aptRebuild serializes rebuildAptSnapshot from its first read through
 	// publication. A mirrored codename's recorded rewrite Date is read, then
 	// upserted or cleared, across upstream I/O; two overlapping rebuilds would
@@ -509,6 +515,7 @@ func newServer(cfg *config.Config, store *manifest.Store, stores storage.Resolve
 	s.seedACLs(context.Background())
 	s.refreshACLs(context.Background())
 	s.refreshIdentities(context.Background())
+	s.refreshAptPoolHides(context.Background())
 	s.setupInventory()
 
 	// Resolve the git toolchain before routes are registered: whether
@@ -989,6 +996,7 @@ func (s *Server) refreshAdmission(ctx context.Context) {
 	s.refreshACLs(ctx)
 	s.refreshIdentities(ctx)
 	s.refreshProfiles(ctx)
+	s.refreshAptPoolHides(ctx)
 }
 
 // reloadIndex is the slow half of a reload: the manifests, the signing keys

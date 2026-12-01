@@ -126,6 +126,7 @@ func TestQualifiedAptSuiteHideStaysInItsArchive(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("record the hide: %v", err)
 	}
+	s.refreshAdmission(ctx)
 	s.rebuildAptSnapshot(context.Background())
 
 	if code, body := mirrorGet(t, s, "/apt/vendor/dists/noble/"+packagesPath); code != http.StatusOK || strings.Contains(string(body), "Package: nginx") {
@@ -390,6 +391,7 @@ func TestReviewF122HideInSeparateSecurityArchive(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	s.refreshAdmission(t.Context())
 	s.rebuildAptSnapshot(context.Background())
 	path := "/apt/security/dists/noble-security/" + packagesPath
 	if code, body := mirrorGet(t, s, path); code != http.StatusOK || strings.Contains(string(body), "Package: nginx\n") {

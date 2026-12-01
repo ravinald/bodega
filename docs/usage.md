@@ -456,7 +456,13 @@ sudo bodega pkg hide apt php8.5-fpm 8.5.4-0ubuntu1   # hide one mirrored build
 sudo bodega pkg hide apt php8.5-fpm 8.5.4-0ubuntu1   # remove the hide (toggle)
 ```
 
-Before it records anything, the command reads each mirrored codename's upstream `Packages` and refuses a version none of them lists, naming the codenames it searched. A typo in the version is refused there rather than recorded as a hide that drops nothing. The hide lives in the audit store (`audit_db`, or `audit.db` under `log_dir`), and the server reads it at every index rebuild, so it survives a restart. The command signals the running server, which rebuilds at once.
+Before it records anything, the command reads each mirrored codename's upstream `Packages` and refuses a version none of them lists, naming the codenames it searched. A typo in the version is refused there rather than recorded as a hide that drops nothing. The hide lives in the audit store (`audit_db`, or `audit.db` under `log_dir`), and the server reads it at startup, at every reload and at every index rebuild, so it survives a restart.
+The command signals the running server, and the two halves of the hide land at different times:
+
+- The pool refuses the hidden version as soon as the server has taken the reload, before any index is rebuilt.
+- Every index stops listing it when the rebuild the hide starts has finished, which takes tens of seconds on a server mirroring several components.
+
+Removing a hide follows the same order: the pool serves the version again once the reload is taken, and the index lists it again after the rebuild.
 
 With the hide in place:
 
