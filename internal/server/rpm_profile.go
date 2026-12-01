@@ -473,33 +473,48 @@ func (c *rpmProfileBuilds) count() int {
 	return c.built
 }
 
-// rpmProfileRepomd is the repomd.xml a host on p is served in place of doc.
-// A doc naming no primary lists no package, so it is served as it came.
-func (s *Server) rpmProfileRepomd(r *http.Request, t rpmTree, p *entitle.Profile, doc []byte) ([]byte, error) {
+// rpmProfileRepomd is the repomd.xml a host on p is served in place of doc,
+// and the version of p that grants it, which the caller publishes the
+// document under. That is p itself unless the request waited on the view's
+// queued build and the profile was edited meanwhile: the document then lists
+// what the edited profile grants, and held under p's fingerprint it would be
+// served as p's once an operator restored p. A doc naming no primary lists no
+// package, so it is served as it came.
+func (s *Server) rpmProfileRepomd(r *http.Request, t rpmTree, p *entitle.Profile, doc []byte) ([]byte, *entitle.Profile, error) {
 	data, err := parseRpmRepomd(doc)
 	if err != nil {
-		return nil, err
+		return nil, p, err
 	}
-	b, err := s.rpmProfileFiles(r, t, p, data)
+	b, granted, err := s.rpmProfileFilesFor(r, t, p, data)
 	if err != nil || b == nil {
-		return doc, err
+		return doc, granted, err
 	}
-	return rpmRewriteRepomd(doc, b)
+	doc, err = rpmRewriteRepomd(doc, b)
+	return doc, granted, err
 }
 
-// rpmProfileFiles is p's build over the upstream files data names, made when
-// no build for this fingerprint and these checksums is held or one of its
-// files has gone from the store. It answers within r's budget: with the
-// build, with the previous build when that one can stand in for it, or with
-// errRpmProfileBuilding or errRpmProfileSlow.
+// rpmProfileFiles is rpmProfileFilesFor without the profile that grants the
+// build.
 func (s *Server) rpmProfileFiles(r *http.Request, t rpmTree, p *entitle.Profile, data []rpmRepomdData) (*rpmProfileBuild, error) {
+	b, _, err := s.rpmProfileFilesFor(r, t, p, data)
+	return b, err
+}
+
+// rpmProfileFilesFor is p's build over the upstream files data names, made
+// when no build for this fingerprint and these checksums is held or one of
+// its files has gone from the store. It answers within r's budget: with the
+// build, with the previous build when that one can stand in for it, or with
+// errRpmProfileBuilding or errRpmProfileSlow. It returns too the version of
+// p the answer stands for, the live one when the request joined the view's
+// queued work and adopted it.
+func (s *Server) rpmProfileFilesFor(r *http.Request, t rpmTree, p *entitle.Profile, data []rpmRepomdData) (*rpmProfileBuild, *entitle.Profile, error) {
 	end := rpmBudgetEnd(r)
 	entries, stamps, key := rpmProfileBuildKey(p, data)
 	if _, ok := entries["primary"]; !ok {
-		return nil, nil
+		return nil, p, nil
 	}
 	if s.typeStore(manifest.TypeRpm) == nil {
-		return nil, errors.New("no storage backend holds the rpm type, so a filtered metadata file has nowhere to live")
+		return nil, p, errors.New("no storage backend holds the rpm type, so a filtered metadata file has nowhere to live")
 	}
 
 	fingerprint := p.Fingerprint(manifest.TypeRpm)
@@ -547,12 +562,18 @@ func (s *Server) rpmProfileFiles(r *http.Request, t rpmTree, p *entitle.Profile,
 		// since, and building that version once a slot opens would replay a
 		// fingerprint the queued build already superseded. It looks again
 		// under the profile as it stands, which is what the queued build
-		// makes, so every such request converges on that one key.
+		// makes, so every such request converges on that one key. With no
+		// live version left that governs rpm, the queued build makes nothing,
+		// and the request may start nothing either: it waits out the builds
+		// running and answers from what they and earlier builds stored.
+		mayStart := true
 		if joined {
 			if live := s.rpmProfileNamed(p.Name()); live != nil && rpmFilters(live) {
 				p = live
 				entries, stamps, key = rpmProfileBuildKey(p, data)
 				fingerprint = p.Fingerprint(manifest.TypeRpm)
+			} else {
+				mayStart = false
 			}
 		}
 		sl.mu.Lock()
@@ -564,21 +585,26 @@ func (s *Server) rpmProfileFiles(r *http.Request, t rpmTree, p *entitle.Profile,
 			}
 			stored, ok := s.rpmProfileBuildStored(end, r, t, b)
 			if !ok {
-				return nil, errRpmProfileSlow
+				return nil, p, errRpmProfileSlow
 			}
 			if stored {
-				return b, nil
+				return b, p, nil
 			}
 		}
 		// With the view at its limit the request's work joins the queued
 		// build, which reads the profile when it starts, and the request
 		// waits on whichever running build ends first before looking again.
 		var job, other *rpmProfileJob
+		exhausted := false
 		sl.mu.Lock()
 		if job = sl.running[key]; job == nil && sl.gen == gen {
-			if len(sl.running) < rpmProfileBuildsRunning {
+			switch {
+			case !mayStart:
+				other = anyRpmProfileJob(sl.running)
+				exhausted = other == nil
+			case len(sl.running) < rpmProfileBuildsRunning:
 				job = s.startRpmProfileBuild(context.WithoutCancel(r.Context()), r, rpmBuildByRequest, sl, t, p, key, fingerprint, entries, stamps)
-			} else {
+			default:
 				other = anyRpmProfileJob(sl.running)
 				s.queueRpmProfileWorkLocked(sl, p, t, false)
 				joined = true
@@ -586,6 +612,12 @@ func (s *Server) rpmProfileFiles(r *http.Request, t rpmTree, p *entitle.Profile,
 		}
 		sl.mu.Unlock()
 		if job == nil && other == nil {
+			if exhausted {
+				if b := servable(); b != nil {
+					return b, p, nil
+				}
+				return nil, p, errRpmProfileBuilding
+			}
 			continue
 		}
 
@@ -601,17 +633,17 @@ func (s *Server) rpmProfileFiles(r *http.Request, t rpmTree, p *entitle.Profile,
 		select {
 		case <-wait:
 			if job != nil {
-				return job.b, job.err
+				return job.b, p, job.err
 			}
 			continue
 		case <-r.Context().Done():
-			return nil, r.Context().Err()
+			return nil, p, r.Context().Err()
 		case <-timer.C:
 		}
 		if b := servable(); b != nil {
-			return b, nil
+			return b, p, nil
 		}
-		return nil, errRpmProfileBuilding
+		return nil, p, errRpmProfileBuilding
 	}
 }
 
@@ -1321,7 +1353,7 @@ func (s *Server) handleRpmProfileMetadata(w http.ResponseWriter, r *http.Request
 			err = errRpmProfileSlow
 		}
 		if err == nil {
-			doc, err = s.rpmProfileRepomd(r, t, p, doc)
+			doc, _, err = s.rpmProfileRepomd(r, t, p, doc)
 		}
 		if err == nil {
 			entry, err = rpmEntryIn(doc, match)

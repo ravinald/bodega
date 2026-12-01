@@ -202,12 +202,12 @@ func (s *Server) handleRpmRepomd(w http.ResponseWriter, r *http.Request, t rpmTr
 	if status == http.StatusOK {
 		served := body
 		if governed {
-			filtered, err := s.rpmProfileRepomd(r, t, p, body)
+			filtered, granted, err := s.rpmProfileRepomd(r, t, p, body)
 			if err != nil {
 				s.writeRpmProfileError(w, t, p, err)
 				return
 			}
-			served = filtered
+			served, p = filtered, granted
 			s.rpmServed.retire(rpmProfileView(t, p), rpmViewID(t, p))
 		}
 		if held := s.rpmServed.publish(rpmViewID(t, p), rpmClientKey(r), served, s.rpmServed.now()); !bytes.Equal(held, body) {
@@ -261,7 +261,7 @@ func (s *Server) handleRpmRepomdSignature(w http.ResponseWriter, r *http.Request
 			return
 		}
 		if rpmFilters(p) {
-			if doc, err = s.rpmProfileRepomd(r, t, p, doc); err != nil {
+			if doc, _, err = s.rpmProfileRepomd(r, t, p, doc); err != nil {
 				s.writeRpmProfileError(w, t, p, err)
 				return
 			}
