@@ -702,7 +702,13 @@ func tlsPort(addr string) bool {
 // done it initiates a graceful shutdown, giving in-flight requests up to 30
 // seconds to complete.
 func (s *Server) Start(ctx context.Context) error {
-	s.rpmProfileBuilds.setContext(ctx)
+	// Every rpm profile build, and the build queued behind one, ends before
+	// Start returns, on a serve error as on shutdown; canceling their context
+	// first ends each at its next read or write.
+	buildCtx, stopBuilds := context.WithCancel(ctx)
+	defer s.rpmProfileBuilds.stop()
+	defer stopBuilds()
+	s.rpmProfileBuilds.setContext(buildCtx)
 	srv := &http.Server{
 		Addr:              s.addr,
 		Handler:           s.handler(),

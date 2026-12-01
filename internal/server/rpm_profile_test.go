@@ -1505,7 +1505,7 @@ func (f *rpmBuildFixture) buildUntil(t *testing.T, p *entitle.Profile) (expire f
 	f.s.rpmProfileBuilds.coldWait = time.Hour
 	prev := f.s.rpmProfileBuilds.serverContext()
 	f.s.rpmProfileBuilds.setContext(d)
-	f.s.prebuildRpmProfile(p, f.tree())
+	f.s.prebuildRpmProfile(p, f.tree(), rpmBuildByProfileChange)
 	f.s.rpmProfileBuilds.setContext(prev)
 	if !f.s.rpmProfileBuilds.building(rpmProfileView(f.tree(), p)) {
 		t.Fatal("the profile-change build did not start")
@@ -2364,5 +2364,229 @@ func TestRpmProfileQueuedChangeBuildIsAwaited(t *testing.T) {
 
 	if got := rpmLogLines(logs.String(), `msg="rpm profile build ended"`); len(got) != 2 {
 		t.Errorf("running.Wait returned with %d builds ended, want 2, the queued one included:\n%s", len(got), logs.String())
+	}
+}
+
+func TestReviewB209RequestsDuringEditsRespectTwoBuildLimit(t *testing.T) {
+	f := newRpmBuildFixture(t)
+	f.s.rpmProfileBuilds.wait = time.Millisecond
+	f.warm(t)
+	href := f.moveFilelists(t)
+	f.m.stall(t, href)
+	f.grant(t, "httpd")
+	pollUntil(func() bool { return f.m.hitsFor(href) > 0 })
+	for i := range 2 {
+		f.grant(t, fmt.Sprintf("requested%02d", i))
+		resp, _, _, err := f.get(context.Background(), f.web01, rpmRepoPath+"repodata/repomd.xml")
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("request after edit %d: %v %v", i, resp, err)
+		}
+	}
+	sl, _ := f.slot(t)
+	sl.mu.Lock()
+	n := len(sl.running)
+	sl.mu.Unlock()
+	if n > 2 {
+		t.Errorf("builds running for one view = %d, want at most 2", n)
+	}
+}
+
+func TestReviewB209ShutdownWaitsForQueuedBuild(t *testing.T) {
+	f := newRpmBuildFixture(t)
+	logs := &syncBuffer{}
+	f.s.logger = slog.New(slog.NewTextHandler(logs, nil))
+	f.s.addr = "127.0.0.1:0"
+	f.s.cfg.AllowPlaintext = true
+	f.s.quiet = true
+	f.s.reloadSignals = make(chan os.Signal, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- f.s.Start(ctx) }()
+	pollUntil(func() bool { return strings.Contains(logs.String(), "bodega server listening") })
+	f.warm(t)
+	href := f.moveFilelists(t)
+	release := f.m.stall(t, href)
+	f.grant(t, "httpd")
+	pollUntil(func() bool { return f.m.hitsFor(href) > 0 })
+	f.grant(t, "queued")
+	sl, _ := f.slot(t)
+	sl.mu.Lock()
+	if !sl.changing || sl.changes != 1 {
+		sl.mu.Unlock()
+		t.Fatal("fixture has no queued build")
+	}
+	cancel()
+	returned := false
+	var startErr error
+	pollUntil(func() bool {
+		select {
+		case startErr = <-done:
+			returned = true
+			return true
+		default:
+		}
+		buf := make([]byte, 4<<20)
+		n := runtime.Stack(buf, true)
+		for _, g := range strings.Split(string(buf[:n]), "\n\n") {
+			if strings.Contains(g, fmt.Sprintf("sync.(*WaitGroup).Wait(%p", &f.s.rpmProfileBuilds.running)) {
+				return true
+			}
+		}
+		return false
+	})
+	sl.mu.Unlock()
+	release()
+	if returned {
+		t.Errorf("Server.Start returned %v while the profile-change worker still had a queued build", startErr)
+	} else if err := <-done; err != nil {
+		t.Errorf("Server.Start: %v", err)
+	}
+	f.s.rpmProfileBuilds.running.Wait()
+}
+
+// docs/usage.md tells an operator loading a profile one `bodega profile add`
+// at a time what that costs in builds and what a host sees meanwhile. Each
+// promise is pinned to the paragraph that makes it, so a rewrite that drops
+// one fails here rather than in a review.
+func TestRpmProfileUsageDocDescribesCoalescedBuilds(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	paragraph := func(opening string) string {
+		for _, p := range strings.Split(string(raw), "\n\n") {
+			if strings.HasPrefix(p, opening) {
+				return p
+			}
+		}
+		t.Fatalf("docs/usage.md has no paragraph opening %q; the rpm profile build passage moved", opening)
+		return ""
+	}
+	wait := paragraph("A build runs apart from the request that started it")
+	change := paragraph("When a reload or the profile cache's refresh changes a profile's rpm rules")
+
+	for _, c := range []struct{ where, text, promise string }{
+		{change, "Profile changes coalesce per profile and repository tree", "profile changes coalesce per profile and repository"},
+		{change, "at most one running and one queued build per tree", "one running and one queued build"},
+		{change, "rpm profile changes made during a build are rebuilt together", "the record a coalesced build writes"},
+		{change, "runs at most two builds at once", "the two-build limit a request shares"},
+		{change, "Stopping the server waits for every running and queued build", "shutdown waits for the queued build"},
+		{wait, "the host keeps the previous listing while a `bodega profile add` rebuilds", "a widening edit keeps the previous listing"},
+		{wait, "An edit that removes a package, changes a constraint or changes the type rule never serves the earlier build", "a narrowing edit takes the cold path"},
+	} {
+		if !strings.Contains(c.where, c.text) {
+			t.Errorf("docs/usage.md no longer says %s: want %q", c.promise, c.text)
+		}
+	}
+}
+
+// A queued build whose key is already running starts nothing: a host's
+// request built the current rules beside the held change build, and the
+// queued build behind that change reads the same rules when it starts.
+func TestRpmProfileQueuedBuildSkipsAKeyAlreadyRunning(t *testing.T) {
+	f := newRpmBuildFixture(t)
+	f.s.rpmProfileBuilds.wait = time.Millisecond
+	f.warm(t)
+	logs := &syncBuffer{}
+	f.s.logger = slog.New(slog.NewTextHandler(logs, nil))
+	href := f.moveFilelists(t)
+	release := f.m.stall(t, href)
+	f.grant(t, "httpd")
+	pollUntil(func() bool { return f.m.hitsFor(href) > 0 })
+	f.grant(t, "queued")
+	if resp, _, _, err := f.get(context.Background(), f.web01, rpmRepoPath+"repodata/repomd.xml"); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("repomd.xml during the rebuild: %v %v", resp, err)
+	}
+	sl, p := f.slot(t)
+	sl.mu.Lock()
+	var current *rpmProfileJob
+	for key, job := range sl.running {
+		if strings.HasPrefix(key, p.Fingerprint(manifest.TypeRpm)+"\x00") {
+			current = job
+		}
+	}
+	sl.mu.Unlock()
+	if current == nil {
+		t.Fatal("the request did not start the build of the current rules")
+	}
+	// What the queued build does when it starts, with the request's build
+	// of the same key still held.
+	if job, busy := f.s.prebuildRpmProfile(p, f.tree(), rpmBuildByProfileChange); job != current || busy != nil {
+		t.Errorf("the queued build's start = (%p, %p), want the running build %p to wait on", job, busy, current)
+	}
+
+	release()
+	f.s.rpmProfileBuilds.running.Wait()
+	if got := rpmLogLines(logs.String(), `msg="rpm profile build started"`); len(got) != 2 {
+		t.Errorf("builds started = %d, want 2: the change's and the request's, none for the queued key:\n%s", len(got), logs.String())
+	}
+}
+
+// A queued build whose key is already held starts nothing: an edit made and
+// undone while a change's build runs leaves the profile as that build saw it.
+func TestRpmProfileQueuedBuildSkipsAKeyAlreadyHeld(t *testing.T) {
+	f := newRpmBuildFixture(t)
+	f.warm(t)
+	logs := &syncBuffer{}
+	f.s.logger = slog.New(slog.NewTextHandler(logs, nil))
+	href := f.moveFilelists(t)
+	release := f.m.stall(t, href)
+	f.grant(t, "httpd")
+	pollUntil(func() bool { return f.m.hitsFor(href) > 0 })
+	f.grant(t, "undone")
+	if _, err := f.s.auditDB.RemoveProfileEntry(context.Background(), "web", manifest.TypeRpm, "undone"); err != nil {
+		t.Fatal(err)
+	}
+	f.s.refreshProfiles(context.Background())
+	sl, p := f.slot(t)
+	sl.mu.Lock()
+	changes := sl.changes
+	sl.mu.Unlock()
+	if changes != 2 {
+		t.Fatalf("changes queued = %d, want 2", changes)
+	}
+
+	release()
+	f.s.rpmProfileBuilds.running.Wait()
+	if got := rpmLogLines(logs.String(), `msg="rpm profile build started"`); len(got) != 1 {
+		t.Errorf("builds started = %d, want 1: the queued key was already held:\n%s", len(got), logs.String())
+	}
+	sl.mu.Lock()
+	last := sl.recent[0]
+	sl.mu.Unlock()
+	if last.fingerprint != p.Fingerprint(manifest.TypeRpm) {
+		t.Error("the held build is not the profile as the undo left it")
+	}
+}
+
+// A host's request for the current rules starts its build at once beside an
+// older profile change's build, rather than wait behind it.
+func TestRpmProfileRequestBuildsBesideAnOlderChangeBuild(t *testing.T) {
+	f := newRpmBuildFixture(t)
+	f.s.rpmProfileBuilds.wait = time.Millisecond
+	f.warm(t)
+	href := f.moveFilelists(t)
+	f.m.stall(t, href)
+	f.grant(t, "httpd")
+	pollUntil(func() bool { return f.m.hitsFor(href) > 0 })
+	hits := f.m.hitsFor(href)
+	f.grant(t, "newer")
+	if resp, _, _, err := f.get(context.Background(), f.web01, rpmRepoPath+"repodata/repomd.xml"); err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("repomd.xml during the rebuild: %v %v", resp, err)
+	}
+	pollUntil(func() bool { return f.m.hitsFor(href) > hits })
+	sl, p := f.slot(t)
+	sl.mu.Lock()
+	defer sl.mu.Unlock()
+	if len(sl.running) != 2 {
+		t.Fatalf("builds running = %d, want 2: the change's and the request's", len(sl.running))
+	}
+	var current bool
+	for key := range sl.running {
+		current = current || strings.HasPrefix(key, p.Fingerprint(manifest.TypeRpm)+"\x00")
+	}
+	if !current {
+		t.Error("no running build is for the profile's current rules")
 	}
 }
