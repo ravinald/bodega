@@ -182,13 +182,26 @@ class El {
   constructor(tag) {
     this.tagName = tag; this.className = ''; this.style = { setProperty() {} }; this.childNodes = [];
     this.textContent = ''; this.title = ''; this.value = ''; this._html = '';
-    this.classList = { add() {}, remove() {}, toggle() {} };
+    this._attrs = {};
+    const el = this;
+    const names = () => el.className.split(/\s+/).filter(Boolean);
+    this.classList = {
+      contains(c) { return names().includes(c); },
+      add(c) { if (!this.contains(c)) el.className = names().concat(c).join(' '); },
+      remove(c) { el.className = names().filter(n => n !== c).join(' '); },
+      toggle(c, force) {
+        const on = force === undefined ? !this.contains(c) : !!force;
+        if (on) this.add(c); else this.remove(c);
+        return on;
+      },
+    };
   }
   get innerHTML() { return this._html; }
   set innerHTML(v) { this._html = v; if (v === '') this.childNodes = []; }
   appendChild(c) { this.childNodes.push(c); return c; }
   addEventListener() {}
-  setAttribute() {}
+  setAttribute(k, v) { this._attrs[k] = String(v); }
+  getAttribute(k) { return k in this._attrs ? this._attrs[k] : null; }
   querySelector() { return null; }
   closest() { return null; }
   getBoundingClientRect() { return { left: 0, width: 300 }; }
@@ -1049,5 +1062,386 @@ func TestWebHostPageVersionTableAndEscaping(t *testing.T) {
 	}
 	if strings.Contains(got.Host, "onclick") || strings.Contains(got.Evil, "onclick") {
 		t.Error("host views put a name into an onclick handler")
+	}
+}
+
+// severityProbe opens a flagged version from a summary catalog and answers
+// the version-scoped request as HARNESS_SCOPED says: "ok" with the severity
+// record, "fail" with a 500, or "late" after a second selection was made.
+const severityProbe = `
+const __d = document.getElementById('detail');
+const __adv = {innerHTML: ''};
+__d.querySelector = s => s === '.advisories-pane' ? __adv : null;
+const __mode = process.env.HARNESS_SCOPED;
+const __scoped = JSON.parse(process.env.HARNESS_SCOPED_BODY);
+let __releaseScoped;
+const __held = new Promise(r => { __releaseScoped = r; });
+globalThis.fetch = async url => {
+  if (url === '/api/v1/packages/apt/openssl/1.29') {
+    if (__mode === 'fail') return {ok: false, status: 500, json: async () => null};
+    if (__mode === 'late') await __held;
+    return {ok: true, json: async () => __scoped};
+  }
+  return {ok: false, status: 404, json: async () => null};
+};
+const __flush = () => new Promise(setImmediate);
+(async () => {
+  const entry = JSON.parse(process.env.HARNESS_ENTRY);
+  showDetail('apt', entry);
+  const initial = __d._html;
+  if (__mode === 'late') {
+    showDetail('apt', {name: 'curl', version: '8.5'});
+    __adv.innerHTML = '';
+    __releaseScoped();
+  }
+  for (let i = 0; i < 5; i++) await __flush();
+  console.log(JSON.stringify({initial: initial, pane: __adv.innerHTML}));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+// TestWebAdvisorySeverityFromScopedManifest covers the version-scoped fill of
+// the advisory table: the summary catalog drops vetting.osv.severity, so
+// Priority and CVSS come only from /api/v1/packages/{type}/{name}/{version}.
+func TestWebAdvisorySeverityFromScopedManifest(t *testing.T) {
+	const vector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+	entry := map[string]any{"name": "openssl", "version": "1.29", "metadata": map[string]string{
+		"_origin": "ns0", "vetting.osv.vulns": "UBUNTU-CVE-2026-1",
+	}}
+	severity := `{"UBUNTU-CVE-2026-1":[{"type":"Ubuntu","score":"high"},{"type":"CVSS_V3","score":"` + vector + `"}]}`
+	scoped := map[string]any{"name": "openssl", "type": "apt", "versions": []any{map[string]any{
+		"version": "1.29", "metadata": map[string]string{
+			"_origin": "ns0", "vetting.osv.vulns": "UBUNTU-CVE-2026-1", "vetting.osv.severity": severity,
+		},
+	}}}
+	entryJSON, _ := json.Marshal(entry)
+	scopedJSON, _ := json.Marshal(scoped)
+	run := func(t *testing.T, mode string) (initial, pane string) {
+		out := runScript(t, severityProbe, "HARNESS_SCOPED="+mode, "HARNESS_ENTRY="+string(entryJSON), "HARNESS_SCOPED_BODY="+string(scopedJSON))
+		var got struct{ Initial, Pane string }
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatalf("decode %q: %v", out, err)
+		}
+		return got.Initial, got.Pane
+	}
+
+	t.Run("scoped response fills priority and cvss", func(t *testing.T) {
+		initial, pane := run(t, "ok")
+		if !strings.Contains(initial, `<div class="advisories-pane">`) || !strings.Contains(initial, "UBUNTU-CVE-2026-1") {
+			t.Fatalf("detail pane rendered no advisory table to fill: %q", initial)
+		}
+		if strings.Contains(initial, "9.8 Critical") {
+			t.Fatalf("the summary entry has no severity record, yet the first render scored it: %q", initial)
+		}
+		for _, want := range []string{"<td>high</td>", "9.8 Critical", "UBUNTU-CVE-2026-1"} {
+			if !strings.Contains(pane, want) {
+				t.Errorf("advisory table after the scoped response lacks %q: %q", want, pane)
+			}
+		}
+	})
+	t.Run("failed scoped response keeps the table of ids", func(t *testing.T) {
+		initial, pane := run(t, "fail")
+		if !strings.Contains(initial, "UBUNTU-CVE-2026-1") || !strings.Contains(initial, "<td></td><td></td>") {
+			t.Errorf("table of ids with empty Priority and CVSS missing: %q", initial)
+		}
+		if pane != "" {
+			t.Errorf("a failed scoped request rewrote the advisory table: %q", pane)
+		}
+	})
+	t.Run("late scoped response for a left selection writes nothing", func(t *testing.T) {
+		_, pane := run(t, "late")
+		if pane != "" {
+			t.Errorf("a scoped response for a selection the operator left was written: %q", pane)
+		}
+	})
+}
+
+// filterExpandProbe drives the tree's expand state under a standing filter,
+// reporting expandedGroups and expandedPkgs after each step.
+const filterExpandProbe = `
+(async () => {
+  await init();
+  const snap = () => ({groups: Array.from(expandedGroups).sort(), pkgs: Array.from(expandedPkgs).sort()});
+  const header = (type, name) => {
+    for (const g of document.getElementById('tree').childNodes) {
+      const h = g.childNodes[0];
+      if (!h._html.includes('<span>' + type + '/</span>')) continue;
+      if (!name) return h;
+      return g.childNodes.find(c => c.className.startsWith('group-header') && c._html.includes('title="' + name + '"'));
+    }
+    throw new Error('no header for ' + type + '/' + (name || ''));
+  };
+  const out = {};
+  expandedGroups.clear(); expandedPkgs.clear();
+  expandedGroups.add('npm'); expandedPkgs.add('npm/left-pad'); render();
+  out.before = snap();
+  setFilter('is:flagged');
+  out.filtered = snap();
+  header('apt').onclick();
+  out.typeClicked = snap();
+  render();
+  out.typeRerendered = snap();
+  header('apt').onclick();
+  header('apt', 'openssl').onclick();
+  out.pkgClicked = snap();
+  render();
+  out.pkgRerendered = snap();
+  collapseAll();
+  out.collapsed = snap();
+  expandAll();
+  out.expanded = snap();
+  collapseAll();
+  setFilter('curl');
+  out.changed = snap();
+  setFilter('');
+  out.cleared = snap();
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+// TestWebFilterExpandsOnceAndCollapses: a filter expands its matches when its
+// text changes and never again, so the tree stays collapsible under it.
+func TestWebFilterExpandsOnceAndCollapses(t *testing.T) {
+	v := func(version, vulns string) map[string]any {
+		md := map[string]string{"_origin": "web"}
+		if vulns != "" {
+			md["vetting.osv.vulns"] = vulns
+		}
+		return map[string]any{"version": version, "metadata": md}
+	}
+	canned, _ := json.Marshal(map[string]any{
+		"/api/v1/status": map[string]any{"entry_count": map[string]int{"apt": 2, "npm": 1}},
+		"/api/v1/packages": map[string]any{
+			"apt": []map[string]any{
+				{"name": "openssl", "type": "apt", "versions": []any{v("1.29", "UBUNTU-CVE-2026-1"), v("3.12", "")}},
+				{"name": "curl", "type": "apt", "versions": []any{v("8.5", "")}},
+			},
+			"npm": []map[string]any{{"name": "left-pad", "type": "npm", "versions": []any{v("1.0.0", "")}}},
+		},
+	})
+	out := runScript(t, filterExpandProbe, "HARNESS_HASH=", "HARNESS_CANNED="+string(canned))
+	type state struct{ Groups, Pkgs []string }
+	var got struct {
+		Before, Filtered, TypeClicked, TypeRerendered, PkgClicked, PkgRerendered state
+		Collapsed, Expanded, Changed, Cleared                                    state
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode %q: %v", out, err)
+	}
+	has := func(s []string, k string) bool { return slices.Contains(s, k) }
+
+	if !has(got.Filtered.Groups, "apt") || !has(got.Filtered.Pkgs, "apt/openssl") || has(got.Filtered.Pkgs, "apt/curl") {
+		t.Errorf("setFilter('is:flagged') did not expand exactly its matches: %+v", got.Filtered)
+	}
+	if has(got.TypeClicked.Groups, "apt") {
+		t.Errorf("clicking the apt header under a filter left it expanded: %+v", got.TypeClicked)
+	}
+	if has(got.TypeRerendered.Groups, "apt") {
+		t.Errorf("a later render re-expanded the collapsed apt header: %+v", got.TypeRerendered)
+	}
+	if has(got.PkgClicked.Pkgs, "apt/openssl") {
+		t.Errorf("clicking the openssl header under a filter left it expanded: %+v", got.PkgClicked)
+	}
+	if has(got.PkgRerendered.Pkgs, "apt/openssl") {
+		t.Errorf("a later render re-expanded the collapsed openssl header: %+v", got.PkgRerendered)
+	}
+	if len(got.Collapsed.Groups) != 0 || len(got.Collapsed.Pkgs) != 0 {
+		t.Errorf("collapseAll under a filter left %+v expanded", got.Collapsed)
+	}
+	for _, k := range []string{"apt", "npm"} {
+		if !has(got.Expanded.Groups, k) {
+			t.Errorf("expandAll left %s collapsed: %+v", k, got.Expanded)
+		}
+	}
+	for _, k := range []string{"apt/openssl", "apt/curl", "npm/left-pad"} {
+		if !has(got.Expanded.Pkgs, k) {
+			t.Errorf("expandAll left %s collapsed: %+v", k, got.Expanded)
+		}
+	}
+	if !has(got.Changed.Groups, "apt") || !has(got.Changed.Pkgs, "apt/curl") || has(got.Changed.Pkgs, "apt/openssl") {
+		t.Errorf("changing the filter to curl did not expand its new matches: %+v", got.Changed)
+	}
+	if len(got.Cleared.Groups) != len(got.Before.Groups) || len(got.Cleared.Pkgs) != len(got.Before.Pkgs) ||
+		!slices.Equal(got.Cleared.Groups, got.Before.Groups) || !slices.Equal(got.Cleared.Pkgs, got.Before.Pkgs) {
+		t.Errorf("clearing the filter left %+v, want the state from before it, %+v", got.Cleared, got.Before)
+	}
+}
+
+func TestWebAdvisoryBadgeToggleFollowsCollapse(t *testing.T) {
+	page := webIndex(t)
+	row := regexp.MustCompile(`(?s)<div class="tree-actions">(.*?)</div>`).FindStringSubmatch(page)
+	if row == nil {
+		t.Fatal("missing tree-actions row")
+	}
+	buttons := regexp.MustCompile(`(?s)<button\b[^>]*>.*?</button>`).FindAllString(row[1], -1)
+	if len(buttons) != 3 {
+		t.Fatalf("tree-actions has %d buttons; want expand, collapse, and advisory badge toggle", len(buttons))
+	}
+	if !strings.Contains(buttons[1], `onclick="collapseAll()"`) {
+		t.Fatalf("second tree action is not collapse: %s", buttons[1])
+	}
+}
+
+// badgeToggleProbe presses the badge toggle by evaluating the onclick text the
+// page's own button carries, and reports the tree's badges, the button's state
+// and the view state around each press.
+const badgeToggleProbe = `
+(async () => {
+  await init();
+  const press = () => eval(process.env.BADGE_ONCLICK);
+  const settle = () => new Promise(r => setTimeout(r, 20));
+  const nodes = (n) => [n].concat(...n.childNodes.map(nodes));
+  const tree = () => nodes(document.getElementById('tree')).slice(1);
+  const btn = document.getElementById('badge-toggle');
+  const snap = () => {
+    const all = tree();
+    const pkg = all.find(n => n.className.startsWith('group-header') && n._html.includes('title="openssl"'));
+    const ver = all.find(n => n.className.startsWith('entry') && n._html.includes('title="1.29"'));
+    return {
+      flags: all.filter(n => n._html.includes('class="flag"')).length,
+      pkgFlag: !!pkg && pkg._html.includes('class="flag"'),
+      verFlag: !!ver && ver._html.includes('class="flag"'),
+      verShown: !!ver,
+      cleanShown: all.some(n => n.className.startsWith('entry') && n._html.includes('title="3.12"')),
+      active: btn.classList.contains('active'),
+      pressed: btn.getAttribute('aria-pressed'),
+      title: btn.title,
+    };
+  };
+  const view = () => ({
+    filter: document.getElementById('filter').value,
+    groups: Array.from(expandedGroups).sort(),
+    pkgs: Array.from(expandedPkgs).sort(),
+    selected: selectedKey,
+    detail: document.getElementById('detail')._html,
+  });
+  const out = {};
+  setFilter('openssl');
+  tree().find(n => n.className.startsWith('entry') && n._html.includes('title="1.29"')).onclick();
+  await settle();
+  out.onLoad = snap();
+  out.viewBefore = view();
+  press();
+  await settle();
+  out.viewAfter = view();
+  out.pressed = snap();
+  render();
+  out.rendered = snap();
+  setFilter('is:flagged');
+  out.flagged = snap();
+  await refresh();
+  render();
+  out.refreshed = snap();
+  press();
+  out.restored = snap();
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+// TestWebAdvisoryBadgeToggleHidesTreeCounts: the tree-actions toggle hides the
+// package and version advisory counts and nothing else, and the choice holds
+// through render, a filter change and refresh.
+func TestWebAdvisoryBadgeToggleHidesTreeCounts(t *testing.T) {
+	row := regexp.MustCompile(`(?s)<div class="tree-actions">(.*?)</div>`).FindStringSubmatch(webIndex(t))
+	if row == nil {
+		t.Fatal("missing tree-actions row")
+	}
+	buttons := regexp.MustCompile(`(?s)<button\b[^>]*>.*?</button>`).FindAllString(row[1], -1)
+	if len(buttons) < 3 || !strings.Contains(buttons[2], `id="badge-toggle"`) {
+		t.Fatalf("third tree action is not the badge toggle: %q", buttons)
+	}
+	onclick := regexp.MustCompile(`onclick="([^"]*)"`).FindStringSubmatch(buttons[2])
+	if onclick == nil {
+		t.Fatalf("badge toggle has no onclick: %s", buttons[2])
+	}
+
+	v := func(version, vulns string) map[string]any {
+		md := map[string]string{"_origin": "web"}
+		if vulns != "" {
+			md["vetting.osv.vulns"] = vulns
+		}
+		return map[string]any{"version": version, "metadata": md}
+	}
+	canned, _ := json.Marshal(map[string]any{
+		"/api/v1/status": map[string]any{"entry_count": map[string]int{"apt": 1}},
+		"/api/v1/packages": map[string]any{
+			"apt": []map[string]any{
+				{"name": "openssl", "type": "apt", "versions": []any{v("1.29", "UBUNTU-CVE-2026-1,UBUNTU-CVE-2026-2"), v("3.12", "")}},
+			},
+		},
+	})
+	out := runScript(t, badgeToggleProbe, "HARNESS_HASH=", "HARNESS_CANNED="+string(canned), "BADGE_ONCLICK="+onclick[1])
+
+	type badges struct {
+		Flags                    int
+		PkgFlag, VerFlag, Active bool
+		VerShown, CleanShown     bool
+		Pressed, Title           string
+	}
+	type view struct {
+		Filter, Selected, Detail string
+		Groups, Pkgs             []string
+	}
+	var got struct {
+		OnLoad, Pressed, Rendered, Flagged, Refreshed, Restored badges
+		ViewBefore, ViewAfter                                   view
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode %q: %v", out, err)
+	}
+
+	if !got.OnLoad.PkgFlag || !got.OnLoad.VerFlag {
+		t.Errorf("on load the package header or version row has no advisory badge: %+v", got.OnLoad)
+	}
+	if !got.OnLoad.Active || got.OnLoad.Pressed != "true" || !strings.Contains(got.OnLoad.Title, "Hide") {
+		t.Errorf("on load the toggle does not read as active: %+v", got.OnLoad)
+	}
+	for name, s := range map[string]badges{"press": got.Pressed, "render": got.Rendered, "setFilter('is:flagged')": got.Flagged, "refresh": got.Refreshed} {
+		if s.Flags != 0 {
+			t.Errorf("after %s the tree holds %d .flag elements, want 0", name, s.Flags)
+		}
+		if s.Active || s.Pressed != "false" || !strings.Contains(s.Title, "Show") {
+			t.Errorf("after %s the toggle still reads as active: %+v", name, s)
+		}
+	}
+	if !got.Flagged.VerShown || got.Flagged.CleanShown {
+		t.Errorf("is:flagged with badges hidden did not list exactly the flagged version: %+v", got.Flagged)
+	}
+	if !got.Restored.PkgFlag || !got.Restored.VerFlag || !got.Restored.Active || got.Restored.Pressed != "true" {
+		t.Errorf("a second press did not restore both badges and the active state: %+v", got.Restored)
+	}
+	if got.ViewBefore.Selected == "" || !strings.Contains(got.ViewBefore.Detail, "UBUNTU-CVE-2026-1") {
+		t.Fatalf("setup did not select the flagged version: %+v", got.ViewBefore)
+	}
+	if got.ViewAfter.Filter != got.ViewBefore.Filter || got.ViewAfter.Selected != got.ViewBefore.Selected ||
+		got.ViewAfter.Detail != got.ViewBefore.Detail ||
+		!slices.Equal(got.ViewAfter.Groups, got.ViewBefore.Groups) || !slices.Equal(got.ViewAfter.Pkgs, got.ViewBefore.Pkgs) {
+		t.Errorf("pressing the toggle changed the view:\nbefore %+v\nafter  %+v", got.ViewBefore, got.ViewAfter)
+	}
+}
+
+// TestUsageFilterPassageDescribesExpansionAndBadgeToggle holds the filter
+// paragraph of docs/usage.md to what render and the tree-actions toggle do: a
+// filter expands its matches once, the tree still collapses under a filter,
+// and the counts button hides the advisory badges without changing matches.
+func TestUsageFilterPassageDescribesExpansionAndBadgeToggle(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatalf("read usage.md: %v", err)
+	}
+	_, after, ok := strings.Cut(string(raw), "\nThe filter box takes space-separated terms")
+	if !ok {
+		t.Fatal("usage.md has no paragraph opening \"The filter box takes space-separated terms\"")
+	}
+	paragraph, _, _ := strings.Cut(after, "\n")
+	for _, want := range []string{
+		"Setting or changing the filter, by typing or through a link such as an advisory's version count, expands every type and package that matches it once",
+		"the tree can be collapsed while a filter is in place",
+		"Clearing the filter restores the expansion the tree had before filtering began.",
+		"The **! counts** button beside expand and collapse hides those red counts and shows them again",
+		"`is:flagged` still finds flagged versions while the counts are hidden",
+	} {
+		if !strings.Contains(paragraph, want) {
+			t.Errorf("the filter paragraph of usage.md does not say %q", want)
+		}
 	}
 }
