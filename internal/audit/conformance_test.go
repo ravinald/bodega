@@ -1021,11 +1021,18 @@ func TestSyslogWriterCancelEndsBlockedSendAndKeepsFraming(t *testing.T) {
 	_ = peer.(*net.TCPConn).SetReadBuffer(1024)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	// No signal says a socket write is blocked, so the cancel is timed; an
-	// 8 MiB line cannot fit in the send and receive buffers of a peer that
-	// reads nothing, so the write is still in progress when it fires.
-	time.AfterFunc(100*time.Millisecond, cancel)
+	// The cancel waits for the line's first byte: a timer alone can fire
+	// before the write starts on a slow host, and info then returns Canceled
+	// having sent nothing. An 8 MiB line cannot fit in the send and receive
+	// buffers of a peer that reads no further, so the write is still in
+	// progress when the cancel lands.
 	big := strings.Repeat("x", 8<<20)
+	go func() {
+		defer cancel()
+		if _, err := peer.Read(make([]byte, 1)); err == nil {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}()
 	if err := w.info(ctx, big); !errors.Is(err, context.Canceled) {
 		t.Fatalf("blocked send after cancel = %v, want Canceled", err)
 	}
