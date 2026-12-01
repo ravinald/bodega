@@ -456,7 +456,13 @@ sudo bodega pkg hide apt php8.5-fpm 8.5.4-0ubuntu1   # hide one mirrored build
 sudo bodega pkg hide apt php8.5-fpm 8.5.4-0ubuntu1   # remove the hide (toggle)
 ```
 
-Before it records anything, the command reads each mirrored codename's upstream `Packages` and refuses a version none of them lists, naming the codenames it searched. A typo in the version is refused there rather than recorded as a hide that drops nothing. The hide lives in the audit store (`audit_db`, or `audit.db` under `log_dir`), and the server reads it at every index rebuild, so it survives a restart. The command signals the running server, which rebuilds at once.
+Before it records anything, the command reads each mirrored codename's upstream `Packages` and refuses a version none of them lists, naming the codenames it searched. A typo in the version is refused there rather than recorded as a hide that drops nothing. The hide lives in the audit store (`audit_db`, or `audit.db` under `log_dir`), and the server reads it at startup, at every reload and at every index rebuild, so it survives a restart.
+The command signals the running server, and the two halves of the hide land at different times:
+
+- The pool refuses the hidden version as soon as the server has taken the reload, before any index is rebuilt.
+- Every index stops listing it when the rebuild the hide starts has finished, which takes tens of seconds on a server mirroring several components.
+
+Removing a hide follows the same order: the pool serves the version again once the reload is taken, and the index lists it again after the rebuild.
 
 With the hide in place:
 
@@ -9689,7 +9695,7 @@ The wordmark, the filter box and the expand and collapse buttons stay at the top
 
 The separator between the tree and the detail pane moves. Drag it, or focus it with Tab and use the arrow keys (Shift for larger steps, Home and End for the limits); a double-click returns it to 300 pixels. The tree keeps between 200 pixels and 70% of the window, and the browser remembers the width across reloads. A name wider than the tree is cut with an ellipsis inside its row, and hovering it shows the whole name.
 
-The filter box takes space-separated terms that must all match. Plain text matches the package name and version; `is:flagged`, `is:hidden` and `is:frozen` match a version's state; `host:{name}` (or `capture:{name}`) matches a host in the version's `_origin`; `adv:{id}` (or `cve:{id}`) matches part of an advisory id. `is:flagged host:web openssl` lists the flagged openssl versions captured on web. A version with OSV advisories carries a red count in the tree, and its package carries the count of its flagged versions.
+The filter box takes space-separated terms that must all match. Plain text matches the package name and version; `is:flagged`, `is:hidden` and `is:frozen` match a version's state; `host:{name}` (or `capture:{name}`) matches a host in the version's `_origin`; `adv:{id}` (or `cve:{id}`) matches part of an advisory id. `is:flagged host:web openssl` lists the flagged openssl versions captured on web. A version with OSV advisories carries a red count in the tree, and its package carries the count of its flagged versions. Setting or changing the filter, by typing or through a link such as an advisory's version count, expands every type and package that matches it once; after that the headers and the collapse button work as they do with no filter, so the tree can be collapsed while a filter is in place. Clearing the filter restores the expansion the tree had before filtering began. The **! counts** button beside expand and collapse hides those red counts and shows them again; the choice holds through filter changes and a reload from the wordmark, and `is:flagged` still finds flagged versions while the counts are hidden.
 
 A version's `_origin` shows as "Captured on", with the hosts whose imports recorded it. Up to three hosts are listed inline; more are behind a disclosure, sorted, so a version a few hundred machines report is one line until it is opened.
 
