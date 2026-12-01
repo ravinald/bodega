@@ -2590,3 +2590,49 @@ func TestRpmProfileRequestBuildsBesideAnOlderChangeBuild(t *testing.T) {
 		t.Error("no running build is for the profile's current rules")
 	}
 }
+
+func TestReviewB209CappedRequestsCoalesceTheirFingerprints(t *testing.T) {
+	f := newRpmBuildFixture(t)
+	f.s.rpmProfileBuilds.coldWait = time.Minute
+	release := f.m.stall(t, f.filelistsHref(t))
+	type answer struct {
+		code int
+		err  error
+	}
+	answers := make(chan answer, 6)
+	request := func() {
+		resp, _, _, err := f.get(context.Background(), f.web01, rpmRepoPath+"repodata/repomd.xml")
+		code := 0
+		if resp != nil {
+			code = resp.StatusCode
+		}
+		answers <- answer{code, err}
+	}
+	go request()
+	pollUntil(func() bool { return f.m.hitsFor(f.filelistsHref(t)) > 0 && rpmBuildWaiters() == 1 })
+	f.grant(t, "httpd")
+	sl, _ := f.slot(t)
+	pollUntil(func() bool { sl.mu.Lock(); defer sl.mu.Unlock(); return len(sl.running) == 2 })
+	for i := range 5 {
+		f.grant(t, fmt.Sprintf("queued%02d", i))
+		go request()
+		pollUntil(func() bool { return rpmBuildWaiters() == i+2 })
+	}
+	sl.mu.Lock()
+	running := len(sl.running)
+	sl.mu.Unlock()
+	if running != 2 {
+		t.Fatalf("running before release = %d, want 2", running)
+	}
+	release()
+	for range 6 {
+		a := <-answers
+		if a.err != nil || a.code != http.StatusOK {
+			t.Errorf("request: code=%d err=%v", a.code, a.err)
+		}
+	}
+	f.s.rpmProfileBuilds.running.Wait()
+	if got := f.s.rpmProfileBuilds.count(); got != 3 {
+		t.Errorf("builds after draining five capped request fingerprints = %d, want 3: two already running and one coalesced build of the latest profile", got)
+	}
+}

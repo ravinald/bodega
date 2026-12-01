@@ -540,7 +540,21 @@ func (s *Server) rpmProfileFiles(r *http.Request, t rpmTree, p *entitle.Profile,
 			timer.Stop()
 		}
 	}()
+	joined := false
 	for {
+		// A request that joined the view's queued work carries no build of
+		// its own: the profile it was asked under may have been edited
+		// since, and building that version once a slot opens would replay a
+		// fingerprint the queued build already superseded. It looks again
+		// under the profile as it stands, which is what the queued build
+		// makes, so every such request converges on that one key.
+		if joined {
+			if live := s.rpmProfileNamed(p.Name()); live != nil && rpmFilters(live) {
+				p = live
+				entries, stamps, key = rpmProfileBuildKey(p, data)
+				fingerprint = p.Fingerprint(manifest.TypeRpm)
+			}
+		}
 		sl.mu.Lock()
 		recent, gen := slices.Clone(sl.recent), sl.gen
 		sl.mu.Unlock()
@@ -567,6 +581,7 @@ func (s *Server) rpmProfileFiles(r *http.Request, t rpmTree, p *entitle.Profile,
 			} else {
 				other = anyRpmProfileJob(sl.running)
 				s.queueRpmProfileWorkLocked(sl, p, t, false)
+				joined = true
 			}
 		}
 		sl.mu.Unlock()
