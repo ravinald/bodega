@@ -936,6 +936,35 @@ func TestUsageDocumentsWhenAnUnhiddenCodenameReturnsToProxy(t *testing.T) {
 	}
 }
 
+// TestUsageDocumentsMirroredHideTiming holds the mirrored-hide passage of
+// docs/usage.md to the order the server enforces a hide in: refreshAdmission
+// installs the pool's hide set when the reload is taken, and the indexes drop
+// the version only when rebuildAptSnapshot publishes.
+func TestUsageDocumentsMirroredHideTiming(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatalf("read usage.md: %v", err)
+	}
+	_, after, ok := strings.Cut(string(raw), "\n#### Mirrored apt versions\n")
+	if !ok {
+		t.Fatal("usage.md has no `Mirrored apt versions` passage")
+	}
+	passage, _, _ := strings.Cut(after, "\nWith the hide in place:")
+	for _, want := range []string{
+		"the server reads it at startup, at every reload and at every index rebuild",
+		"The pool refuses the hidden version as soon as the server has taken the reload, before any index is rebuilt.",
+		"Every index stops listing it when the rebuild the hide starts has finished",
+		"Removing a hide follows the same order: the pool serves the version again once the reload is taken, and the index lists it again after the rebuild.",
+	} {
+		if !strings.Contains(passage, want) {
+			t.Errorf("the mirrored-hide passage of usage.md does not say %q", want)
+		}
+	}
+	if strings.Contains(passage, "which rebuilds at once.") {
+		t.Error("the mirrored-hide passage of usage.md still ties enforcement to the rebuild alone")
+	}
+}
+
 func TestReviewE30DelayedReadKeepsSnapshotEvidence(t *testing.T) {
 	s, archive := hideGroupServer(t, map[string]map[string]string{
 		hideGroupBase: {"amd64": hideStanza("htop", "1.0-1", "amd64")},
