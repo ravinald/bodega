@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/ravinald/bodega/internal/plannedfs"
@@ -176,7 +178,8 @@ func npmBuiltin(path string) map[string]string {
 }
 
 // npmPath ports parse-field.js for a path option: trimmed, ${NAME} replaced
-// from the environment, ~/ under HOME, then Node's path.resolve. That
+// from the environment, ~/ under npm's home (npmHome), then Node's
+// path.resolve. That
 // resolves a relative path against process.cwd(), which is getcwd(3) and so
 // the physical directory; os.Getwd and filepath.Abs return PWD when it names
 // the same directory through a symlink, whose parent is another directory.
@@ -184,7 +187,11 @@ func npmBuiltin(path string) map[string]string {
 // resolves links in the file it names, which need not exist yet.
 func (h NpmHost) npmPath(v string) (string, error) {
 	v = npmEnvReplace(strings.TrimFunc(v, isJSSpace), h.lookupEnv)
-	if home := h.getenv("HOME"); strings.HasPrefix(v, "~/") && home != "" {
+	if strings.HasPrefix(v, "~/") {
+		home, err := h.npmHome()
+		if err != nil {
+			return "", fmt.Errorf("npm resolves %s under its home directory, which cannot be told: %w; set HOME, or set npm_config_globalconfig to the file npm should read", v, err)
+		}
 		v = filepath.Join(home, v[2:])
 	}
 	if filepath.IsAbs(v) {
@@ -198,6 +205,32 @@ func (h NpmHost) npmPath(v string) (string, error) {
 		return "", fmt.Errorf("npm resolves %s against its working directory, which cannot be found: %w", v, err)
 	}
 	return filepath.Join(wd, v), nil
+}
+
+// npmHome is the home Config.loadHome gives npm: HOME, else os.homedir(),
+// which libuv answers from the effective uid's passwd entry once HOME is
+// unset. A HOME set but empty is refused rather than ported: libuv then
+// returns "", and npm leaves ~ for path.resolve to put under the cwd, a
+// directory named ~ no operator means. Under Root the account database is
+// the fixture's, which this does not read.
+func (h NpmHost) npmHome() (string, error) {
+	home, set := h.lookupEnv("HOME")
+	switch {
+	case home != "":
+		return home, nil
+	case set:
+		return "", errors.New("HOME is set but empty")
+	case h.Root != "":
+		return "", errors.New("HOME is unset and the account's home is not read under a root")
+	}
+	u, err := user.LookupId(strconv.Itoa(os.Geteuid()))
+	if err != nil {
+		return "", fmt.Errorf("HOME is unset and the account's home cannot be read (%v)", err)
+	}
+	if u.HomeDir == "" || !filepath.IsAbs(u.HomeDir) {
+		return "", fmt.Errorf("HOME is unset and the account's home %q is not an absolute path", u.HomeDir)
+	}
+	return u.HomeDir, nil
 }
 
 var npmEnvExpr = regexp.MustCompile(`(\\*)\$\{([^${}?]+)(\?)?\}`)

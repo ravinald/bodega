@@ -539,3 +539,41 @@ func TestB207AuditGlobalCAUsesOnlyNativeResolvedOverride(t *testing.T) {
 		}
 	}
 }
+
+func TestB207AuditGlobalConfigWithoutHOMEUsesNpmHome(t *testing.T) {
+	npm := oracletest.Npm(t)
+	d := realDir(t)
+	t.Chdir(d)
+	for _, k := range []string{"HOME", "NPM_CONFIG_GLOBALCONFIG", "NPM_CONFIG_USERCONFIG"} {
+		old, set := os.LookupEnv(k)
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if set {
+				_ = os.Setenv(k, old)
+			} else {
+				_ = os.Unsetenv(k)
+			}
+		})
+	}
+	t.Setenv("npm_config_globalconfig", "~/.b207-npmrc")
+	t.Setenv("npm_config_userconfig", filepath.Join(d, "user.npmrc"))
+	t.Setenv("npm_config_cache", filepath.Join(d, "cache"))
+	out, err := exec.Command(npm, "config", "get", "globalconfig").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.TrimSpace(string(out))
+	content := []byte(Npm(testBase, nil).Content)
+	c, err := NewChange(PlanRecord{System: "npm", Action: PlanInstall, Path: NpmGlobalConfigPath, SHA256: sha256Hex(content)}, content, d)
+	if err != nil {
+		if !strings.Contains(err.Error(), "HOME") || !strings.Contains(err.Error(), "npm_config_globalconfig") {
+			t.Fatalf("refusal lacks the reason and override hint: %v", err)
+		}
+		return
+	}
+	if c.Target != want {
+		t.Fatalf("HOME unset: doctor plans %q; npm %s reads %q", c.Target, oracletest.NpmVersion, want)
+	}
+}

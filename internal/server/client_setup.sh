@@ -512,11 +512,12 @@ composer_home() {
 # npm_value prints the npm path option NGC_V as npm 11.20.0's parse-field.js
 # reads it: trimmed, each ${NAME} or ${NAME?} replaced from the environment
 # unless NGC_RAW is set (a set variable even when empty, an unset one left
-# written unless optional), ~/ under HOME, anything else made absolute
+# written unless optional), ~/ under NGC_HOME (npm_home), anything else made absolute
 # against the physical working directory, as Node's process.cwd() reports it
 # (PWD can name it through a symlink whose parent is another directory), then
 # cleaned lexically as Node's path.resolve cleans it. A backslash before ${ is an escape this port does not carry, and is
-# refused.
+# refused (exit 2); so is ~/ with no NGC_HOME (exit 5) and a relative path
+# with no working directory (exit 4).
 npm_value() {
 	LC_ALL=C awk -v ws="$npm_ws" '
 	function clean(p,    n, i, parts, out, k) {
@@ -550,13 +551,50 @@ npm_value() {
 			}
 			v = r v
 		}
-		if (substr(v, 1, 2) == "~/" && ENVIRON["HOME"] != "") v = ENVIRON["HOME"] "/" substr(v, 3)
+		if (substr(v, 1, 2) == "~/") {
+			if (ENVIRON["NGC_HOME"] == "") exit 5
+			v = ENVIRON["NGC_HOME"] "/" substr(v, 3)
+		}
 		if (substr(v, 1, 1) != "/") {
 			if (ARGV[1] == "") exit 4
 			v = ARGV[1] "/" v
 		}
 		print clean(v)
 	}' "$(pwd -P 2>/dev/null)"
+}
+
+# npm_home sets ngc_home to the home @npmcli/config's Config.loadHome gives
+# npm: HOME, else os.homedir(), which libuv answers from the effective uid's
+# passwd entry once HOME is unset. Where that cannot be read, or HOME is set
+# but empty (libuv then returns "" and npm resolves ~ under the cwd, a
+# directory no operator means), ngc_home is empty and ngc_why says why, as
+# internal/clientconf npmHome does.
+npm_home() {
+	ngc_home='' ngc_why=''
+	if [ -n "${HOME:-}" ]; then
+		ngc_home=$HOME
+	elif [ "${HOME+set}" = set ]; then
+		ngc_why="HOME is set but empty"
+	else
+		ngc_home=$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)
+		case $ngc_home in
+		/*) ;;
+		*) ngc_home='' ngc_why="HOME is unset and the account's home cannot be read" ;;
+		esac
+	fi
+}
+
+# npm_path <what> prints npm_value's answer for the path option NGC_V, which
+# <what> names, or dies saying why npm's resolution of it cannot be followed.
+npm_path() {
+	npm_home
+	ngc_out=$(NGC_HOME=$ngc_home npm_value)
+	case $? in
+	0) printf '%s\n' "$ngc_out" ;;
+	5) die "npm: $1 is under npm's home directory, which cannot be told: $ngc_why; set HOME, or $ngc_fix" ;;
+	4) die "npm: $1 is relative and the working directory cannot be found; $ngc_fix" ;;
+	*) die "npm: $1 escapes a \${NAME} reference, which this script does not resolve; $ngc_fix" ;;
+	esac
 }
 
 # npm_ws is the ERE for one character JavaScript's String.prototype.trim
@@ -647,7 +685,7 @@ npm_globalconfig() {
 	ngc_fix="set npm_config_globalconfig to the file npm should read, then re-run. Nothing was written"
 	ngc_v=$(npm_env globalconfig GLOBALCONFIG) || exit 1
 	if [ -n "$ngc_v" ]; then
-		NGC_V=$ngc_v npm_value || die "npm: npm_config_globalconfig escapes a \${NAME} reference, which this script does not resolve; $ngc_fix"
+		NGC_V=$ngc_v npm_path npm_config_globalconfig || exit 1
 		return
 	fi
 	ngc_npm=$(command -v npm 2>/dev/null) || die "npm: npm's global config file cannot be found: npm is not on PATH; $ngc_fix"
@@ -660,7 +698,7 @@ npm_globalconfig() {
 	ngc_exec=$(readlink -f "$ngc_node") || die "npm: npm's global config file cannot be found: $ngc_node on PATH does not resolve; $ngc_fix"
 	ngc_v=$(npm_builtin "$ngc_root/npmrc" globalconfig) || die "npm: $ngc_root/npmrc quotes a name or value with a JSON escape, which this script does not decode; $ngc_fix"
 	if [ -n "$ngc_v" ]; then
-		NGC_V=$ngc_v npm_value || die "npm: $ngc_root/npmrc escapes a \${NAME} reference in globalconfig, which this script does not resolve; $ngc_fix"
+		NGC_V=$ngc_v npm_path "globalconfig in $ngc_root/npmrc" || exit 1
 		return
 	fi
 	ngc_p=$(npm_env prefix PREFIX) || exit 1
@@ -673,7 +711,7 @@ npm_globalconfig() {
 		ngc_p=${ngc_p%/*}
 		[ -z "${DESTDIR:-}" ] || ngc_p=$DESTDIR/$ngc_p
 	fi
-	ngc_p=$(NGC_V=$ngc_p npm_value) || die "npm: the prefix $ngc_p escapes a \${NAME} reference, which this script does not resolve; $ngc_fix"
+	ngc_p=$(NGC_V=$ngc_p npm_path "the prefix $ngc_p") || exit 1
 	NGC_RAW=1 NGC_V=$ngc_p/etc/npmrc npm_value
 }
 

@@ -24,6 +24,7 @@ import (
 	"github.com/ravinald/bodega/internal/clientconf"
 	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/oracletest"
 	"github.com/ravinald/bodega/internal/pkgrepos"
 	"github.com/ravinald/bodega/internal/pkgsign"
 )
@@ -2327,5 +2328,35 @@ func TestB207AuditShellRelativeGlobalConfigFromSymlinkedCWD(t *testing.T) {
 	want := filepath.Join(d, "physical", "npmrc")
 	if got := strings.TrimSpace(string(out)); err != nil || got != want {
 		t.Fatalf("shell = %q, %v; npm resolves ../npmrc against its physical cwd to %q", got, err, want)
+	}
+}
+
+func TestB207AuditShellGlobalConfigWithoutHOMEUsesNpmHome(t *testing.T) {
+	npm := oracletest.Npm(t)
+	d, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"PATH=" + os.Getenv("PATH"), "npm_config_globalconfig=~/.b207-npmrc", "npm_config_userconfig=" + filepath.Join(d, "user.npmrc"), "npm_config_cache=" + filepath.Join(d, "cache")}
+	native := exec.Command(npm, "config", "get", "globalconfig")
+	native.Env, native.Dir = env, d
+	out, err := native.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.TrimSpace(string(out))
+	cmd := exec.Command("sh", "-c", `. "$1"; npm_globalconfig`, "sh", scriptFunctions(t))
+	cmd.Env, cmd.Dir = env, d
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err = cmd.Output()
+	if err != nil {
+		if !strings.Contains(stderr.String(), "HOME") || !strings.Contains(stderr.String(), "npm_config_globalconfig") {
+			t.Fatalf("refusal lacks the reason and override hint: %v: %s", err, stderr.String())
+		}
+		return
+	}
+	if got := strings.TrimSpace(string(out)); got != want {
+		t.Fatalf("HOME unset: setup script selects %q; npm %s reads %q", got, oracletest.NpmVersion, want)
 	}
 }

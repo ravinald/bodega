@@ -623,22 +623,20 @@ func NpmEnvConflict(getenv func(string) string) string {
 // home, or the file npm_config_userconfig names in its place, resolved as
 // npm resolves a path option. Every entry is the file the writer, through
 // TargetPath, would write. A host whose global file cannot be resolved has
-// no npm to read one, and the list leaves it out. A project's own .npmrc is
-// not listed.
+// no npm to read one, and the list leaves it out; so does a userconfig whose
+// path cannot be resolved, rather than naming its raw text against the cwd.
+// A project's own .npmrc is not listed.
 func NpmConfigFiles(h NpmHost, home string) []string {
 	var files []string
 	if global, err := NpmGlobalConfig(h); err == nil {
 		files = []string{filepath.Join(h.Root, global)}
 	}
 	v, _ := NpmEnv(h.Getenv, "userconfig")
-	if v != "" {
-		if p, err := h.npmPath(v); err == nil {
-			v = p
-		}
-	}
 	switch {
 	case v != "":
-		files = append(files, v)
+		if p, err := h.npmPath(v); err == nil {
+			files = append(files, p)
+		}
 	case home != "":
 		files = append(files, filepath.Join(home, ".npmrc"))
 	}
