@@ -508,7 +508,8 @@ type aptSnapshot struct {
 	profileViews map[string]map[string]*aptSuiteIndex
 
 	// hidden is every mirrored version an operator hid, as this rebuild read
-	// it, and the pool refuses each. mirrorRewritten names the mirrored
+	// it, and what the index drops; the pool refuses from aptPoolHides, which
+	// a reload installs before this rebuild starts. mirrorRewritten names the mirrored
 	// codenames whose index in suites is bodega's rewrite rather than absent:
 	// those are served from the snapshot and signed with bodega's key.
 	hidden          aptHidesByArchive
@@ -558,6 +559,7 @@ func (s *Server) aptRefreshLoopClock(ctx context.Context, after func(time.Durati
 			return
 		case <-after(interval):
 			s.reloadManifests(ctx)
+			s.refreshAptPoolHides(ctx)
 			s.rebuildAptSnapshot(ctx)
 			if want := s.aptNextInterval(interval); want != interval {
 				interval = want
@@ -649,7 +651,15 @@ func (s *Server) buildAptSnapshot(ctx context.Context) (*aptSnapshot, error) {
 	// them unchanged and one snapshot retires as a unit. A profile's Release
 	// and its Packages have to be generated together for the reason every
 	// suite's do: the first carries the digests of the second.
-	snap.hidden = s.aptMirrorHidesFrom(ctx)
+	hidden, err := s.aptMirrorHidesFrom(ctx)
+	if err != nil {
+		if prev := s.aptSnap.Load(); prev != nil {
+			hidden = prev.hidden
+		}
+		s.logger.Error("could not read the mirrored apt hides, so this rebuild keeps the previous set",
+			"error", err, "kept", hidden.count())
+	}
+	snap.hidden = hidden
 	for _, ps := range s.aptProfileIndexes(ctx, views, snap.hidden, date, snap.validUntil) {
 		snap.suites[ps.key] = ps.index
 		if snap.profileSuites == nil {
