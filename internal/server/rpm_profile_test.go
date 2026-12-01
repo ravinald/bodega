@@ -14,6 +14,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -601,6 +602,9 @@ type rpmBuildFixture struct {
 	ts       *httptest.Server
 	web01    *profileFixture
 	upstream []byte
+	// client is the upstream client buildUntil replaced, put back once the
+	// last build has stopped reading it.
+	client *http.Client
 }
 
 func newRpmBuildFixture(t *testing.T) *rpmBuildFixture {
@@ -608,9 +612,15 @@ func newRpmBuildFixture(t *testing.T) *rpmBuildFixture {
 	f := &rpmBuildFixture{m: newRPMMirror(t)}
 	f.upstream, _ = rpmFullRepo(t, f.m)
 	f.s, _ = rpmServer(t, f.m)
-	// Registered before any stall, so it runs after the stall is released:
-	// a build still writing when the test's store is removed fails cleanup.
-	t.Cleanup(f.s.rpmProfileBuilds.running.Wait)
+	// Registered before any stall, store gate or deadline, so it runs after
+	// all of them are released: a build still writing when the test's store
+	// is removed fails cleanup, and one still fetching reads upstreamClient.
+	t.Cleanup(func() {
+		f.s.rpmProfileBuilds.running.Wait()
+		if f.client != nil {
+			upstreamClient = f.client
+		}
+	})
 	f.web01 = bindProfile(t, f.s, "web", "web01",
 		[]audit.ProfileTypeRule{closedRule(manifest.TypeRpm, audit.VersionFloating, audit.ExpansionBlock)},
 		[]audit.ProfileEntry{{Type: manifest.TypeRpm, Name: "nginx"}})
@@ -1221,9 +1231,10 @@ func TestRpmProfileBuildFailureIsLoggedOnceWithItsCause(t *testing.T) {
 	f := newRpmBuildFixture(t)
 	var logs syncBuffer
 	f.s.logger = slog.New(slog.NewTextHandler(&logs, nil))
-	f.s.rpmProfileBuilds.timeout = 200 * time.Millisecond
-	f.s.rpmProfileBuilds.wait = time.Minute
-	release := f.m.stall(t, f.filelistsHref(t))
+	fhref := f.filelistsHref(t)
+	release := f.m.stall(t, fhref)
+	_, p := f.slot(t)
+	expire := f.buildUntil(t, p)
 	var wg sync.WaitGroup
 	codes := make([]int, 5)
 	for i := range codes {
@@ -1233,6 +1244,8 @@ func TestRpmProfileBuildFailureIsLoggedOnceWithItsCause(t *testing.T) {
 			}
 		})
 	}
+	pollUntil(func() bool { return f.m.hitsFor(fhref) > 0 && rpmBuildWaiters() == len(codes) })
+	expire()
 	wg.Wait()
 	f.s.rpmProfileBuilds.running.Wait()
 	for i, c := range codes {
@@ -1269,25 +1282,18 @@ type rpmStepStore struct {
 	hold     func(op, key string) bool
 	calls    chan func()
 	returned chan string
-	mu       sync.Mutex
-	gates    []chan struct{}
+	released chan struct{}
 }
 
 func stepStore(t *testing.T, s *Server, hold func(op, key string) bool) *rpmStepStore {
 	t.Helper()
-	st := &rpmStepStore{ObjectStore: s.typeStore(manifest.TypeRpm), hold: hold, calls: make(chan func(), 16), returned: make(chan string, 16)}
+	st := &rpmStepStore{ObjectStore: s.typeStore(manifest.TypeRpm), hold: hold, calls: make(chan func(), 16),
+		returned: make(chan string, 16), released: make(chan struct{})}
 	s.stores = rpmOneStore{Resolver: s.stores, store: st}
-	t.Cleanup(func() {
-		st.mu.Lock()
-		defer st.mu.Unlock()
-		for _, g := range st.gates {
-			select {
-			case <-g:
-			default:
-				close(g)
-			}
-		}
-	})
+	// Release stays in force: a worker that reaches a held call after the
+	// test has stopped handing out releases would otherwise park the
+	// fixture's final wait for the builds.
+	t.Cleanup(func() { close(st.released) })
 	return st
 }
 
@@ -1296,13 +1302,22 @@ func (st *rpmStepStore) step(op, key string) func() {
 		return func() {}
 	}
 	g := make(chan struct{})
-	st.mu.Lock()
-	st.gates = append(st.gates, g)
-	st.mu.Unlock()
 	var once sync.Once
-	st.calls <- func() { once.Do(func() { close(g) }) }
-	<-g
-	return func() { st.returned <- op + " " + key }
+	select {
+	case st.calls <- func() { once.Do(func() { close(g) }) }:
+	case <-st.released:
+		return func() {}
+	}
+	select {
+	case <-g:
+	case <-st.released:
+	}
+	return func() {
+		select {
+		case st.returned <- op + " " + key:
+		case <-st.released:
+		}
+	}
 }
 
 func (st *rpmStepStore) Get(ctx context.Context, key string) ([]byte, error) {
@@ -1364,7 +1379,6 @@ func TestRpmProfileBuildBlockedInTheStoreIsRetiredAtItsDeadline(t *testing.T) {
 			// build waiting on a release the test never hands out.
 			hold, holds := tc.hold(filelistsSum), atomic.Int32{}
 			st := stepStore(t, f.s, func(op, key string) bool { return hold(op, key) && holds.Add(1) <= 2 })
-			f.s.rpmProfileBuilds.timeout = 200 * time.Millisecond
 			f.s.rpmProfileBuilds.wait = time.Minute
 			build := func() <-chan error {
 				done := make(chan error, 1)
@@ -1375,8 +1389,11 @@ func TestRpmProfileBuildBlockedInTheStoreIsRetiredAtItsDeadline(t *testing.T) {
 				return done
 			}
 
-			first := build()
+			expire := f.buildUntil(t, p)
 			releaseFirst := <-st.calls
+			first := build()
+			pollUntil(func() bool { return rpmBuildWaiters() == 1 })
+			expire()
 			var err error
 			select {
 			case err = <-first:
@@ -1439,6 +1456,103 @@ func TestRpmProfileBuildBlockedInTheStoreIsRetiredAtItsDeadline(t *testing.T) {
 				t.Errorf("error records = %d, want 1 naming the build timeout:\n%s", len(errs), strings.Join(errs, "\n"))
 			}
 		})
+	}
+}
+
+// rpmDeadline is a context whose deadline passes when expire runs. A build a
+// request starts runs under the request's values without its cancellation,
+// so its timeout is a wall-clock timer no test can move, and under the race
+// detector on a loaded host a 200ms timer can pass while the build is still
+// on primary or before every request has joined it.
+type rpmDeadline struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func (d *rpmDeadline) Done() <-chan struct{} { return d.done }
+
+func (d *rpmDeadline) Err() error {
+	select {
+	case <-d.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (d *rpmDeadline) expire() { d.once.Do(func() { close(d.done) }) }
+
+// buildUntil starts p's build of the fixture's tree the way a profile change
+// does, under a deadline that passes only when the returned expire runs, and
+// lets requests wait on it for as long as it runs. The upstream client's own
+// timeout is lifted for the test too: a stalled fetch would otherwise end the
+// build on that clock, before every request has joined it.
+func (f *rpmBuildFixture) buildUntil(t *testing.T, p *entitle.Profile) (expire func()) {
+	t.Helper()
+	d := &rpmDeadline{Context: context.Background(), done: make(chan struct{})}
+	if f.client == nil {
+		f.client = upstreamClient
+	}
+	client := *upstreamClient
+	client.Timeout = 0
+	upstreamClient = &client
+	// Waiting for the builds here would run ahead of the cleanups that
+	// release a store gate registered earlier, and a worker held in one
+	// ignores its context; the fixture's own cleanup waits and restores.
+	t.Cleanup(d.expire)
+	f.s.rpmProfileBuilds.timeout = time.Hour
+	f.s.rpmProfileBuilds.coldWait = time.Hour
+	prev := f.s.rpmProfileBuilds.serverContext()
+	f.s.rpmProfileBuilds.setContext(d)
+	f.s.prebuildRpmProfile(p, f.tree())
+	f.s.rpmProfileBuilds.setContext(prev)
+	if !f.s.rpmProfileBuilds.building(rpmProfileView(f.tree(), p)) {
+		t.Fatal("the profile-change build did not start")
+	}
+	return d.expire
+}
+
+// rpmBuildWaiters counts the goroutines parked in rpmProfileFiles on a running
+// build. The server marks no request as having joined a build, and one that
+// reaches the slot after the build failed starts another.
+func rpmBuildWaiters() int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	waiting := 0
+	for _, g := range strings.Split(string(buf), "\n\n") {
+		lines := strings.Split(g, "\n")
+		if !strings.Contains(lines[0], "[select") {
+			continue
+		}
+		for _, l := range lines[1:] {
+			if strings.HasPrefix(l, "\t") || strings.HasPrefix(l, "runtime.") {
+				continue
+			}
+			if strings.Contains(l, ".(*Server).rpmProfileFiles(") {
+				waiting++
+			}
+			break
+		}
+	}
+	return waiting
+}
+
+// pollUntil returns once cond holds, with no deadline of its own: the state
+// it waits for is the test's precondition, so the go test timeout bounds it
+// rather than a guess at how slow the host is. The tick only paces re-checks.
+func pollUntil(cond func() bool) {
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for !cond() {
+		<-tick.C
 	}
 }
 
@@ -2029,4 +2143,37 @@ func TestReviewB187MetadataRequestRemembersTreeForFirstRule(t *testing.T) {
 	if got := f.s.rpmProfileBuilds.count(); got != 1 {
 		t.Fatalf("builds after a metadata request and first rpm rule = %d, want 1 without another request", got)
 	}
+}
+
+func TestReviewB210BuildWaitsForExplicitExpiration(t *testing.T) {
+	f := newRpmBuildFixture(t)
+	release := f.m.stall(t, f.filelistsHref(t))
+	defer release()
+	sl, p := f.slot(t)
+	expire := f.buildUntil(t, p)
+	defer expire()
+	pollUntil(func() bool { return f.m.hitsFor(f.filelistsHref(t)) > 0 })
+	sl.mu.Lock()
+	job := sl.running[sl.runningKey()]
+	sl.mu.Unlock()
+	if job == nil {
+		t.Fatal("build ended before any request joined")
+	}
+	select {
+	case <-job.done:
+		t.Fatalf("build ended before expire() and before any waiter joined: %v", job.err)
+	case <-time.After(91 * time.Second):
+	}
+}
+
+func TestReviewB210BuildUntilCleansUpHeldStore(t *testing.T) {
+	t.Run("return with a held store call", func(t *testing.T) {
+		f := newRpmBuildFixture(t)
+		st := stepStore(t, f.s, func(op, key string) bool {
+			return op == "Put" && strings.HasSuffix(key, "-primary.xml.gz")
+		})
+		_, p := f.slot(t)
+		f.buildUntil(t, p)
+		<-st.calls
+	})
 }
