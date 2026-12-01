@@ -1474,11 +1474,23 @@ func (d *rpmDeadline) expire() { d.once.Do(func() { close(d.done) }) }
 
 // buildUntil starts p's build of the fixture's tree the way a profile change
 // does, under a deadline that passes only when the returned expire runs, and
-// lets requests wait on it for as long as it runs.
+// lets requests wait on it for as long as it runs. The upstream client's own
+// timeout is lifted for the test too: a stalled fetch would otherwise end the
+// build on that clock, before every request has joined it.
 func (f *rpmBuildFixture) buildUntil(t *testing.T, p *entitle.Profile) (expire func()) {
 	t.Helper()
 	d := &rpmDeadline{Context: context.Background(), done: make(chan struct{})}
-	t.Cleanup(d.expire)
+	saved := upstreamClient
+	client := *saved
+	client.Timeout = 0
+	upstreamClient = &client
+	// openUpstream reads upstreamClient on every fetch, so it is restored
+	// only once no build is left to read it.
+	t.Cleanup(func() {
+		d.expire()
+		f.s.rpmProfileBuilds.running.Wait()
+		upstreamClient = saved
+	})
 	f.s.rpmProfileBuilds.timeout = time.Hour
 	f.s.rpmProfileBuilds.coldWait = time.Hour
 	prev := f.s.rpmProfileBuilds.serverContext()
@@ -2120,5 +2132,26 @@ func TestReviewB187MetadataRequestRemembersTreeForFirstRule(t *testing.T) {
 	f.s.rpmProfileBuilds.running.Wait()
 	if got := f.s.rpmProfileBuilds.count(); got != 1 {
 		t.Fatalf("builds after a metadata request and first rpm rule = %d, want 1 without another request", got)
+	}
+}
+
+func TestReviewB210BuildWaitsForExplicitExpiration(t *testing.T) {
+	f := newRpmBuildFixture(t)
+	release := f.m.stall(t, f.filelistsHref(t))
+	defer release()
+	sl, p := f.slot(t)
+	expire := f.buildUntil(t, p)
+	defer expire()
+	pollUntil(func() bool { return f.m.hitsFor(f.filelistsHref(t)) > 0 })
+	sl.mu.Lock()
+	job := sl.running[sl.runningKey()]
+	sl.mu.Unlock()
+	if job == nil {
+		t.Fatal("build ended before any request joined")
+	}
+	select {
+	case <-job.done:
+		t.Fatalf("build ended before expire() and before any waiter joined: %v", job.err)
+	case <-time.After(91 * time.Second):
 	}
 }
