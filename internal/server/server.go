@@ -80,7 +80,10 @@ type Server struct {
 	logger        *slog.Logger
 	cache         CacheConfig
 	auditDB       *audit.DB
-	policy        *policy.Checker
+	// auditQueue writes the cache and serve_fetch rows off the response
+	// path. newServer sets it whenever it opens auditDB.
+	auditQueue *auditQueue
+	policy     *policy.Checker
 	// indexFilter decides which versions a proxied index withholds; nil with
 	// no audit database, which holds its switch. publishTimes caches the
 	// upstream publish times it decides by.
@@ -491,6 +494,7 @@ func newServer(cfg *config.Config, store *manifest.Store, stores storage.Resolve
 					dbPath, os.Getuid())
 			}
 			s.auditDB = db
+			s.auditQueue = newAuditQueue(db, logger, auditQueueSize)
 			s.policy = policy.NewChecker(db)
 			s.indexFilter = policy.NewIndexFilter(db, admit.OSVChecker(cfg, db))
 			logger.Info("audit store opened", "path", dbPath, "sink", db.SinkName(), "queryable", db.EventsQueryable())
@@ -513,9 +517,9 @@ func newServer(cfg *config.Config, store *manifest.Store, stores storage.Resolve
 	// Access control lists: copy the config file's values into the audit DB on
 	// first sight, then resolve the live set the middleware chain reads.
 	s.seedACLs(context.Background())
-	s.refreshACLs(context.Background())
-	s.refreshIdentities(context.Background())
-	s.refreshAptPoolHides(context.Background())
+	_ = s.refreshACLs(context.Background())
+	_ = s.refreshIdentities(context.Background())
+	_ = s.refreshAptPoolHides(context.Background())
 	s.setupInventory()
 
 	// Resolve the git toolchain before routes are registered: whether
@@ -608,7 +612,7 @@ func (s *Server) Handler() http.Handler {
 // handler builds the middleware chain around the mux.
 func (s *Server) handler() http.Handler {
 	h := apiCompression(s.mux)
-	h = AuditMiddleware(s.auditDB)(h)
+	h = AuditMiddleware(s.auditQueue)(h)
 	tokens := &tokenCache{db: s.auditDB, logger: s.logger}
 	h = mutationAuth(s.adminNetsFunc(), tokens, s.auditDB, s.pepper, s.logger, s.selfAuthenticated)(h)
 	h = s.clientMiddleware(h)
@@ -796,11 +800,25 @@ func (s *Server) Start(ctx context.Context) error {
 		signal.Stop(sighupCh)
 		close(stopReloads)
 	}()
+	// The acknowledgment goes down before the PID file: a command that finds
+	// the PID file and no acknowledgment takes it for a server that does not
+	// confirm reloads, and warns that the change is unconfirmed.
+	pidPath := filepath.Join(s.cfg.LogDir, pidFileName)
+	ackPath := ""
+	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err == nil {
+		ackPath = filepath.Join(s.cfg.LogDir, reloadAckFileName)
+		if err := writeReloadAck(ackPath, time.Now(), nil); err != nil {
+			s.logger.Warn("could not write the reload acknowledgment; every CLI write will warn that this server has not confirmed reading it",
+				"path", ackPath, "error", err)
+			ackPath = ""
+		} else {
+			defer func() { _ = os.Remove(ackPath) }()
+		}
+	}
 	//nolint:gosec // G118: signal handler is server-lifecycle, intentionally decoupled from any request context.
-	go s.serveReloads(sighupCh, stopReloads)
+	go s.serveReloads(sighupCh, stopReloads, ackPath)
 
 	// Write PID file so CLI commands can signal us to reload.
-	pidPath := filepath.Join(s.cfg.LogDir, "bodega.pid")
 	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err == nil {
 		if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o644); err == nil {
 			s.logger.Info("PID file written", "path", pidPath)
@@ -854,6 +872,10 @@ func (s *Server) Start(ctx context.Context) error {
 	// including the one where Serve returns an error.
 	s.recordLifecycle(audit.EventServeStart, boundAddr, tlsMode)
 	defer s.recordLifecycle(audit.EventServeStop, boundAddr, tlsMode)
+	// Deferred after the stop row so it runs before it: srv.Shutdown has
+	// returned by then, so every handler that queued a row has, and the stop
+	// row still follows every row the run served.
+	defer s.drainAuditQueue()
 
 	// Apt index refresh. Valid-Until is stamped when a snapshot is built and
 	// does not move, so without this loop a long-running server eventually
@@ -906,6 +928,18 @@ func (s *Server) Start(ctx context.Context) error {
 		s.logger.Info("server stopped")
 		return nil
 	}
+}
+
+// drainAuditQueue writes every queued audit row. The process exits after
+// Start returns without closing the audit database, so this is the only
+// point the queue is emptied on a clean stop. It has no total deadline: the
+// queue bounds each batch's write and holds at most its capacity, so it
+// returns once every accepted row is stored or reported lost.
+func (s *Server) drainAuditQueue() {
+	if s.auditQueue == nil {
+		return
+	}
+	_ = s.auditQueue.flush(context.Background())
 }
 
 // recordLifecycle writes a serve_start or serve_stop row. The context is
@@ -977,7 +1011,7 @@ const reloadRequested = "reload requested, re-reading manifests, the apt, pkg an
 func (s *Server) reload(ctx context.Context) {
 	s.logger.Info(reloadRequested)
 	s.reloadCertificate()
-	s.refreshAdmission(ctx)
+	_ = s.refreshAdmission(ctx)
 	s.reloadIndex(ctx)
 }
 
@@ -991,12 +1025,16 @@ func (s *Server) reloadCertificate() {
 	}
 }
 
-// refreshAdmission installs the state that decides who is served what.
-func (s *Server) refreshAdmission(ctx context.Context) {
-	s.refreshACLs(ctx)
-	s.refreshIdentities(ctx)
-	s.refreshProfiles(ctx)
-	s.refreshAptPoolHides(ctx)
+// refreshAdmission installs the state that decides who is served what. Every
+// part is refreshed even when one fails; the error names each read that left
+// a part holding what it held before.
+func (s *Server) refreshAdmission(ctx context.Context) error {
+	return errors.Join(
+		s.refreshACLs(ctx),
+		s.refreshIdentities(ctx),
+		s.refreshProfiles(ctx),
+		s.refreshAptPoolHides(ctx),
+	)
 }
 
 // reloadIndex is the slow half of a reload: the manifests, the signing keys
@@ -1021,7 +1059,15 @@ func (s *Server) reloadIndex(ctx context.Context) {
 // operator scripting create, set and bind sent three SIGHUPs, and the
 // `systemctl reload` after them queued behind the first one's rebuild: its
 // refreshIdentities ran only once that rebuild returned.
-func (s *Server) serveReloads(sig <-chan os.Signal, stop <-chan struct{}) {
+//
+// After admission state is installed it records, at ackPath, when that
+// refresh began and whether every read in it succeeded. NotifyReload waits for
+// a time after its own signal, which is how `identity bind` returns only once
+// the next request will see the binding. The time is taken before the first
+// read, so a write committed before the signal is inside the state it
+// describes. A refresh that kept any part's previous state is recorded as
+// failed, so the command warns instead of vouching for state never read.
+func (s *Server) serveReloads(sig <-chan os.Signal, stop <-chan struct{}, ackPath string) {
 	ctx := context.Background()
 	rebuild := make(chan struct{}, 1)
 	go func() {
@@ -1040,8 +1086,15 @@ func (s *Server) serveReloads(sig <-chan os.Signal, stop <-chan struct{}) {
 			return
 		case <-sig:
 			s.logger.Info(reloadRequested)
+			started := time.Now()
 			s.reloadCertificate()
-			s.refreshAdmission(ctx)
+			failed := s.refreshAdmission(ctx)
+			if ackPath != "" {
+				if err := writeReloadAck(ackPath, started, failed); err != nil {
+					s.logger.Warn("could not acknowledge the reload; the command that sent it will warn after its wait",
+						"path", ackPath, "error", err)
+				}
+			}
 			select {
 			case rebuild <- struct{}{}:
 			default:

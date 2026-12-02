@@ -3,8 +3,11 @@ package audit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/syslog"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -207,7 +210,7 @@ func encodeDiscoveryBatch(rows []DiscoveryRow) ([][]byte, error) {
 // for the operator who already runs a SIEM and wants bodega's trail in it
 // rather than in a second store they have to back up separately.
 type syslogSink struct {
-	w *syslog.Writer
+	w *syslogWriter
 }
 
 // newSyslogSink dials the daemon. An empty dsn uses the local socket the
@@ -220,8 +223,8 @@ type syslogSink struct {
 // this design exists to prevent.
 func newSyslogSink(dsn string) (EventSink, error) {
 	if dsn == "" {
-		w, err := syslog.New(syslogFacility, syslogTag)
-		if err != nil {
+		w := newSyslogWriter("", "")
+		if err := w.dialLocked(context.Background()); err != nil {
 			return nil, fmt.Errorf("connect audit sink %q (local daemon): %w", SinkSyslog, err)
 		}
 		return &syslogSink{w: w}, nil
@@ -230,11 +233,209 @@ func newSyslogSink(dsn string) (EventSink, error) {
 	if err != nil {
 		return nil, err
 	}
-	w, err := syslog.Dial(network, addr, syslogFacility, syslogTag)
-	if err != nil {
+	w := newSyslogWriter(network, addr)
+	if err := w.dialLocked(context.Background()); err != nil {
 		return nil, fmt.Errorf("connect audit sink %q at %s://%s: %w", SinkSyslog, network, addr, err)
 	}
 	return &syslogSink{w: w}, nil
+}
+
+// syslogWriter is log/syslog.Writer's connect, retry and wire format, ported
+// so that every blocking step answers to the caller's context. The standard
+// writer takes no context: its mutex wait, its redial and its socket write
+// have no deadline, so a TCP collector that stops reading holds the audit
+// queue's only consumer forever, and wrapping the call in a select would
+// leave that send running behind a timeout that reported the row lost.
+//
+// The bytes on the wire match log/syslog's for the same message; the
+// conformance test compares the two.
+type syslogWriter struct {
+	network, raddr string // network "" is the local daemon, found the way log/syslog finds it
+	tag            string
+	hostname       string
+	pid            int
+
+	// sem serializes whole sends, the way log/syslog's mutex does, as a
+	// one-slot channel so that a waiter can give up when its context ends.
+	sem chan struct{}
+
+	// owesNewline is set when a timed-out send left part of a line on a
+	// stream. Only the holder of sem reads or writes it.
+	owesNewline bool
+
+	// mu guards conn and closed. It is held only to read or swap them, never
+	// across I/O, so Close can tear a blocked send's connection down.
+	mu     sync.Mutex
+	conn   net.Conn
+	local  bool
+	closed bool
+}
+
+func newSyslogWriter(network, raddr string) *syslogWriter {
+	hostname, _ := os.Hostname()
+	return &syslogWriter{
+		network: network, raddr: raddr, tag: syslogTag, hostname: hostname,
+		pid: os.Getpid(), sem: make(chan struct{}, 1),
+	}
+}
+
+var errSyslogClosed = errors.New("syslog audit sink is closed")
+
+// dialLocked replaces the connection. The caller holds sem, or is the
+// constructor and nothing else can reach w yet.
+func (w *syslogWriter) dialLocked(ctx context.Context) error {
+	w.dropConn()
+	var d net.Dialer
+	var c net.Conn
+	var err error
+	local := true
+	if w.network == "" {
+		c, err = dialLocalSyslog(ctx, &d)
+		if w.hostname == "" {
+			w.hostname = "localhost"
+		}
+	} else {
+		c, err = d.DialContext(ctx, w.network, w.raddr)
+		local = w.network == "unixgram" || w.network == "unix"
+		if err == nil && w.hostname == "" {
+			w.hostname = c.LocalAddr().String()
+		}
+	}
+	if err != nil {
+		return err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		_ = c.Close()
+		return errSyslogClosed
+	}
+	w.conn, w.local = c, local
+	return nil
+}
+
+// dialLocalSyslog tries the sockets log/syslog's unixSyslog tries, in its
+// order.
+func dialLocalSyslog(ctx context.Context, d *net.Dialer) (net.Conn, error) {
+	for _, network := range []string{"unixgram", "unix"} {
+		for _, path := range []string{"/dev/log", "/var/run/syslog", "/var/run/log"} {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if c, err := d.DialContext(ctx, network, path); err == nil {
+				return c, nil
+			}
+		}
+	}
+	return nil, errors.New("unix syslog delivery error")
+}
+
+func (w *syslogWriter) dropConn() {
+	w.owesNewline = false
+	w.mu.Lock()
+	c := w.conn
+	w.conn = nil
+	w.mu.Unlock()
+	if c != nil {
+		_ = c.Close()
+	}
+}
+
+// info sends msg at syslogFacility, retrying once on a fresh connection as
+// log/syslog does. It returns when ctx ends, whichever step it is in, and a
+// send it abandons closes its connection rather than leaving a write behind
+// it or half a line at the head of the next one.
+func (w *syslogWriter) info(ctx context.Context, msg string) error {
+	select {
+	case w.sem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-w.sem }()
+
+	err := w.send(ctx, msg)
+	if err == nil || errors.Is(err, errSyslogClosed) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+		return err
+	}
+	if err := w.dialLocked(ctx); err != nil {
+		return err
+	}
+	return w.send(ctx, msg)
+}
+
+func (w *syslogWriter) send(ctx context.Context, msg string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	w.mu.Lock()
+	c, local, closed := w.conn, w.local, w.closed
+	w.mu.Unlock()
+	if closed {
+		return errSyslogClosed
+	}
+	if c == nil {
+		return errors.New("syslog audit sink has no connection")
+	}
+	nl := ""
+	if !strings.HasSuffix(msg, "\n") {
+		nl = "\n"
+	}
+	var line string
+	if local {
+		line = fmt.Sprintf("<%d>%s %s[%d]: %s%s", syslogFacility, time.Now().Format(time.Stamp), w.tag, w.pid, msg, nl)
+	} else {
+		line = fmt.Sprintf("<%d>%s %s %s[%d]: %s%s", syslogFacility, time.Now().Format(time.RFC3339), w.hostname, w.tag, w.pid, msg, nl)
+	}
+	if w.owesNewline {
+		line = "\n" + line
+	}
+
+	deadline, _ := ctx.Deadline()
+	if err := c.SetWriteDeadline(deadline); err != nil {
+		w.dropConn()
+		return err
+	}
+	// A context canceled without a deadline interrupts the write the same
+	// way. Waiting for the callback once it has started keeps it from moving
+	// the deadline of the next send.
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = c.SetWriteDeadline(time.Unix(1, 0))
+		close(interrupted)
+	})
+	n, err := io.WriteString(c, line)
+	if !stop() {
+		<-interrupted
+	}
+	if n > 0 {
+		w.owesNewline = n < len(line)
+	}
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		// The connection is still sound, only slow. Keeping it means the
+		// next batch reaches the same collector once it reads again rather
+		// than a fresh socket queued behind it; a line cut off here is
+		// terminated by the next send so it cannot swallow the one after.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return errors.Join(ctxErr, err)
+		}
+		return errors.Join(context.DeadlineExceeded, err)
+	}
+	w.dropConn()
+	return err
+}
+
+func (w *syslogWriter) Close() error {
+	w.mu.Lock()
+	c := w.conn
+	w.conn, w.closed = nil, true
+	w.mu.Unlock()
+	if c == nil {
+		return nil
+	}
+	return c.Close()
 }
 
 // parseSyslogDSN splits scheme://address. The scheme is the network name
@@ -265,45 +466,45 @@ func (s *syslogSink) Name() string { return SinkSyslog }
 
 func (s *syslogSink) Close() error { return s.w.Close() }
 
-func (s *syslogSink) Record(_ context.Context, ev Event) error {
+func (s *syslogSink) Record(ctx context.Context, ev Event) error {
 	line, err := encodeEvent(ev)
 	if err != nil {
 		return fmt.Errorf("encode audit event for %q: %w", SinkSyslog, err)
 	}
-	return s.w.Info(string(line))
+	return s.w.info(ctx, string(line))
 }
 
 // RecordDiscovery emits one line per observation, since a write-only sink has
 // no upsert key to collapse on. The writer is line-oriented, so a batch is a
 // loop and a failure part-way through returns where it stopped: the caller
 // counts only the lines that did not go out.
-func (s *syslogSink) RecordDiscovery(_ context.Context, rows ...DiscoveryRow) (int, error) {
+func (s *syslogSink) RecordDiscovery(ctx context.Context, rows ...DiscoveryRow) (int, error) {
 	lines, err := encodeDiscoveryBatch(rows)
 	if err != nil {
 		return 0, fmt.Errorf("encode discovery row for %q: %w", SinkSyslog, err)
 	}
 	for i, line := range lines {
-		if err := s.w.Info(string(line)); err != nil {
+		if err := s.w.info(ctx, string(line)); err != nil {
 			return i, err
 		}
 	}
 	return len(rows), nil
 }
 
-func (s *syslogSink) RecordAdmission(_ context.Context, a Admission) error {
+func (s *syslogSink) RecordAdmission(ctx context.Context, a Admission) error {
 	line, err := encodeAdmission(a)
 	if err != nil {
 		return fmt.Errorf("encode admission for %q: %w", SinkSyslog, err)
 	}
-	return s.w.Info(string(line))
+	return s.w.info(ctx, string(line))
 }
 
-func (s *syslogSink) PinAdmission(_ context.Context, p AdmissionPin) error {
+func (s *syslogSink) PinAdmission(ctx context.Context, p AdmissionPin) error {
 	line, err := encodeAdmissionPin(p)
 	if err != nil {
 		return fmt.Errorf("encode admission pin for %q: %w", SinkSyslog, err)
 	}
-	return s.w.Info(string(line))
+	return s.w.info(ctx, string(line))
 }
 
 // ---- jsonl ------------------------------------------------------------------

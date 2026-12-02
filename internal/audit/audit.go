@@ -326,7 +326,36 @@ type DB struct {
 	// of token hashes in the same process can tell it is stale without
 	// waiting out its TTL. See TokenGeneration.
 	tokenGen atomic.Uint64
+	// pending stores the rows a writer in this process accepted and has not
+	// yet written. Nil when nothing queues rows for this handle. See
+	// SetPending.
+	pending func(context.Context) error
 }
+
+// SetPending registers flush as the way to store every row a queue in this
+// process has accepted for this handle and not yet written. Set it before the
+// handle is shared; it is read without a lock.
+//
+// Event reads and Close call it first. A read that ran ahead of the queue
+// would answer "not served" about an artifact the caller watched being
+// served, and a Close that ran ahead of it would lose the rows outright.
+func (a *DB) SetPending(flush func(context.Context) error) { a.pending = flush }
+
+// awaitPending runs the registered flush, if any, for at most
+// pendingReadWait. A flush that cannot finish in time leaves the read to
+// answer from what is stored, which is what it answered before rows were
+// queued; a wedged writer must not hold every dashboard query with it.
+func (a *DB) awaitPending(ctx context.Context) {
+	if a.pending == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, pendingReadWait)
+	defer cancel()
+	_ = a.pending(ctx)
+}
+
+// pendingReadWait bounds how long an event read waits for queued rows.
+const pendingReadWait = 10 * time.Second
 
 // TokenGeneration changes whenever this process inserts or deletes a token. A
 // token minted by an exchange is presented by the next request its CI job
@@ -665,9 +694,21 @@ func openStore(path string, sc SinkConfig, forceReadOnly bool) (*DB, error) {
 // no-ops on a read-only handle; Query keeps working.
 func (a *DB) ReadOnly() bool { return a.readOnly }
 
-// Close closes the sink and then both embedded handles. The sqlite sink shares
-// them and its Close is a no-op, so each is closed once.
+// Close stores every row a queue registered through SetPending has accepted,
+// then closes the sink and both embedded handles. The sqlite sink shares them
+// and its Close is a no-op, so each is closed once.
+//
+// The drain has no deadline of its own: the queue bounds each batch's write,
+// and a backlog of many batches needs as long as those batches take. A drain
+// that fails leaves the handles open and returns its error, because closing
+// them would turn every row still queued into a write against a closed
+// database.
 func (a *DB) Close() error {
+	if a.pending != nil {
+		if err := a.pending(context.Background()); err != nil {
+			return fmt.Errorf("audit queue not drained, database left open: %w", err)
+		}
+	}
 	sinkErr := a.sink.Close()
 	var wErr error
 	if a.wdb != nil {
@@ -691,19 +732,71 @@ func (a *DB) Close() error {
 // ctx, and every row it writes names the subject as actor and the issuer as
 // identity whatever the caller filled in.
 func (a *DB) Record(ctx context.Context, ev Event) error {
-	if !a.ShouldRecord(ev.EventType) {
+	ev, ok := a.Attribute(ctx, ev)
+	if !ok {
 		return nil
+	}
+	return a.sink.Record(ctx, ev)
+}
+
+// Attribute is the half of Record that reads ctx: it reports false for an
+// event the filter drops, and otherwise returns ev with the request's
+// principal applied. A caller that writes the row later, through RecordBatch,
+// calls it while ctx still belongs to the request the row describes.
+func (a *DB) Attribute(ctx context.Context, ev Event) (Event, bool) {
+	if !a.ShouldRecord(ev.EventType) {
+		return ev, false
 	}
 	if p, ok := PrincipalFrom(ctx); ok {
 		ev.Actor, ev.Identity = p.Subject, p.Issuer
 	}
-	return a.sink.Record(ctx, ev)
+	return ev, true
+}
+
+// RecordBatch writes events that already went through Attribute and reports
+// how many of them, counted from the front, the sink acknowledged. The SQLite
+// sink writes them in one transaction, so the batch costs one commit and lands
+// whole or not at all: stored is len(evs) or 0. The other sinks commit one row
+// per Record, so a failure leaves evs[:stored] written, and a caller retrying
+// must resend only evs[stored:] or it duplicates acknowledged rows. It is
+// silent on a read-only SQLite handle, as Record is.
+func (a *DB) RecordBatch(ctx context.Context, evs []Event) (stored int, err error) {
+	if len(evs) == 0 {
+		return 0, nil
+	}
+	if b, ok := a.sink.(eventBatcher); ok {
+		if err := b.recordEvents(ctx, evs); err != nil {
+			return 0, err
+		}
+		return len(evs), nil
+	}
+	for i, ev := range evs {
+		if err := a.sink.Record(ctx, ev); err != nil {
+			return i, err
+		}
+	}
+	return len(evs), nil
+}
+
+// eventBatcher is a sink that writes several events in one transaction.
+type eventBatcher interface {
+	recordEvents(ctx context.Context, evs []Event) error
+}
+
+// BeginWrite opens a transaction on the write connection. Every other write
+// this process makes through the handle waits until it commits or rolls back.
+func (a *DB) BeginWrite(ctx context.Context) (*sql.Tx, error) {
+	if a.readOnly {
+		return nil, errors.New("audit db is read-only")
+	}
+	return a.writer().BeginTx(ctx, nil)
 }
 
 // Query returns events matching the filter, ordered by timestamp descending,
 // with timestamps rendered in the display timezone. It refuses rather than
 // returning an empty page when the configured sink keeps no table.
 func (a *DB) Query(ctx context.Context, f Filter) ([]StoredEvent, error) {
+	a.awaitPending(ctx)
 	r, err := a.reader("audit events")
 	if err != nil {
 		return nil, err
@@ -726,6 +819,7 @@ func (a *DB) Query(ctx context.Context, f Filter) ([]StoredEvent, error) {
 // artifact, and a row written before the key was recorded cannot say which
 // bytes it was.
 func (a *DB) Served(ctx context.Context, identity string, since time.Time) ([]ServedArtifact, error) {
+	a.awaitPending(ctx)
 	if identity == "" {
 		return nil, errors.New("served set needs an identity")
 	}
@@ -742,6 +836,7 @@ func (a *DB) Served(ctx context.Context, identity string, since time.Time) ([]Se
 // because apt and FreeBSD rows name a pool path or a repository there and only
 // the key says which package the bytes were.
 func (a *DB) ServedObjects(ctx context.Context, identity string) ([]ServedObject, error) {
+	a.awaitPending(ctx)
 	r, err := a.reader("served objects")
 	if err != nil {
 		return nil, err
@@ -775,6 +870,7 @@ type ServeHistory struct {
 // fold away, because attributing a serve to a host means asking which binding
 // the address belonged to.
 func (a *DB) ServeHistory(ctx context.Context) (ServeHistory, error) {
+	a.awaitPending(ctx)
 	r, err := a.reader("serve history")
 	if err != nil {
 		return ServeHistory{}, err
@@ -784,6 +880,7 @@ func (a *DB) ServeHistory(ctx context.Context) (ServeHistory, error) {
 
 // Count returns the total number of events matching the filter.
 func (a *DB) Count(ctx context.Context, f Filter) (int64, error) {
+	a.awaitPending(ctx)
 	r, err := a.reader("audit events")
 	if err != nil {
 		return 0, err

@@ -71,8 +71,8 @@ func bindProfileTo(t *testing.T, s *Server, profile, identity string) {
 	if _, err := s.auditDB.BindProfile(ctx, audit.ProfileBinding{Identity: identity, Profile: profile}); err != nil {
 		t.Fatalf("bind profile %s to %s: %v", profile, identity, err)
 	}
-	s.refreshIdentities(ctx)
-	s.refreshProfiles(ctx)
+	_ = s.refreshIdentities(ctx)
+	_ = s.refreshProfiles(ctx)
 }
 
 // bindProfileByCIDR binds through the other half of the identity table: the

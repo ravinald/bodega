@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log/syslog"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -877,4 +880,191 @@ func parseWireLines(t *testing.T, lines []string) []wireRecord {
 		out = append(out, rec)
 	}
 	return out
+}
+
+// syslogWireBody drops the timestamp, the one field two writers cannot agree
+// on, from a line in either of log/syslog's forms.
+var syslogWireStamp = regexp.MustCompile(`^(<\d+>)(?:\w{3} [ \d]\d \d\d:\d\d:\d\d|\S+) `)
+
+func syslogWireBody(line string) string { return syslogWireStamp.ReplaceAllString(line, "$1") }
+
+// The ported writer has to put the bytes on the wire that log/syslog does, or
+// a collector rule written against the old stream stops matching. log/syslog
+// is the oracle: both send the same message to the same kind of listener.
+func TestSyslogWriterMatchesStdlibWire(t *testing.T) {
+	read := func(t *testing.T, c net.Conn) string {
+		t.Helper()
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		buf := make([]byte, 64*1024)
+		n, err := c.Read(buf)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		return string(buf[:n])
+	}
+	const msg = `{"kind":"event","note":"wire"}`
+
+	t.Run("tcp", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		addr := ln.Addr().String()
+		accept := func() net.Conn {
+			c, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = c.Close() })
+			return c
+		}
+		std, err := syslog.Dial("tcp", addr, syslogFacility, syslogTag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = std.Close() })
+		stdConn := accept()
+		ours := newSyslogWriter("tcp", addr)
+		if err := ours.dialLocked(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ours.Close() })
+		ourConn := accept()
+
+		if err := std.Info(msg); err != nil {
+			t.Fatal(err)
+		}
+		if err := ours.info(context.Background(), msg); err != nil {
+			t.Fatal(err)
+		}
+		want, got := syslogWireBody(read(t, stdConn)), syslogWireBody(read(t, ourConn))
+		if got != want || !strings.HasSuffix(got, ": "+msg+"\n") {
+			t.Fatalf("wire mismatch:\n got %q\nwant %q", got, want)
+		}
+	})
+
+	t.Run("unixgram", func(t *testing.T) {
+		// os.MkdirTemp rather than t.TempDir: a socket path has a ~104 byte
+		// limit on darwin, and the test name in t.TempDir's path exceeds it.
+		dir, err := os.MkdirTemp("", "sl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		listen := func(name string) (string, net.Conn) {
+			p := filepath.Join(dir, name)
+			c, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: p, Net: "unixgram"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = c.Close() })
+			return p, c
+		}
+		stdPath, stdConn := listen("a")
+		ourPath, ourConn := listen("b")
+		std, err := syslog.Dial("unixgram", stdPath, syslogFacility, syslogTag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = std.Close() })
+		ours := newSyslogWriter("unixgram", ourPath)
+		if err := ours.dialLocked(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ours.Close() })
+
+		if err := std.Info(msg); err != nil {
+			t.Fatal(err)
+		}
+		if err := ours.info(context.Background(), msg); err != nil {
+			t.Fatal(err)
+		}
+		want, got := syslogWireBody(read(t, stdConn)), syslogWireBody(read(t, ourConn))
+		if got != want || !strings.HasPrefix(got, fmt.Sprintf("<%d>%s[", syslogFacility, syslogTag)) {
+			t.Fatalf("wire mismatch:\n got %q\nwant %q", got, want)
+		}
+	})
+}
+
+// A send waiting behind another for the writer gives up when its context
+// does, instead of queuing behind a write that may never finish.
+func TestSyslogWriterLockWaitHonorsContext(t *testing.T) {
+	w := newSyslogWriter("tcp", "127.0.0.1:1")
+	w.sem <- struct{}{} // another send holds the writer
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if err := w.info(ctx, "queued"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("info behind a held writer = %v, want DeadlineExceeded", err)
+	}
+}
+
+// A context canceled with no deadline still ends a send blocked on a
+// collector that stopped reading, and the line it cut off is terminated so
+// the next one reaches the collector whole on the same connection.
+func TestSyslogWriterCancelEndsBlockedSendAndKeepsFraming(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	w := newSyslogWriter("tcp", ln.Addr().String())
+	if err := w.dialLocked(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	peer, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = peer.Close() })
+	_ = peer.(*net.TCPConn).SetReadBuffer(1024)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	// The cancel waits for the line's first byte: a timer alone can fire
+	// before the write starts on a slow host, and info then returns Canceled
+	// having sent nothing. An 8 MiB line cannot fit in the send and receive
+	// buffers of a peer that reads no further, so the write is still in
+	// progress when the cancel lands.
+	big := strings.Repeat("x", 8<<20)
+	go func() {
+		defer cancel()
+		if _, err := peer.Read(make([]byte, 1)); err == nil {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}()
+	if err := w.info(ctx, big); !errors.Is(err, context.Canceled) {
+		t.Fatalf("blocked send after cancel = %v, want Canceled", err)
+	}
+	if !w.owesNewline {
+		t.Fatal("the canceled send left no partial line; the fixture did not block")
+	}
+
+	lines := make(chan []string, 1)
+	go func() {
+		var got []string
+		r := bufio.NewReaderSize(peer, 64*1024)
+		for {
+			s, err := r.ReadString('\n')
+			if err != nil {
+				lines <- got
+				return
+			}
+			got = append(got, s)
+		}
+	}()
+	if err := w.info(context.Background(), "after-cut"); err != nil {
+		t.Fatalf("send after the cut: %v", err)
+	}
+	_ = w.Close()
+	got := <-lines
+	if len(got) != 2 {
+		t.Fatalf("collector read %d lines, want the cut-off line and the next one", len(got))
+	}
+	if strings.HasSuffix(got[0], big+"\n") {
+		t.Fatal("the canceled line arrived whole; it should have been cut off")
+	}
+	if !strings.HasSuffix(got[1], ": after-cut\n") || !strings.HasPrefix(got[1], "<") {
+		t.Fatalf("line after the cut = %q, want a whole syslog line", got[1])
+	}
 }
