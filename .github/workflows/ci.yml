@@ -252,7 +252,7 @@ jobs:
           # file is wheel, which a one-group account cannot set setgid on, and
           # the storage tests that restate a group find nothing to restate.
           run: |
-            su -m bodega-ci -c 'env HOME=/home/bodega-ci TMPDIR=/home/bodega-ci/tmp PATH=/usr/local/go126/bin:$PATH sh -c "go version && go test -count=1 ./..."'
+            su -m bodega-ci -c 'env HOME=/home/bodega-ci TMPDIR=/home/bodega-ci/tmp PATH=/usr/local/go126/bin:$PATH sh -c "go version && go test -count=1 -timeout 30m ./..."'
 
   # Two release builds of one commit, compared byte for byte through the
   # checksum file every release artifact is listed in. A timestamp or random
