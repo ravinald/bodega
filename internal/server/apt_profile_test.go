@@ -431,7 +431,7 @@ func TestAGatedPoolRouteLosesTheSharedCacheGrant(t *testing.T) {
 			[]audit.ProfileEntry{{Profile: "unbound", Type: manifest.TypeApt, Name: "nginx"}}); err != nil {
 			t.Fatalf("create the unbound profile: %v", err)
 		}
-		s.refreshProfiles(context.Background())
+		_ = s.refreshProfiles(context.Background())
 		s.rebuildAptSnapshot(context.Background())
 
 		if got := poolCacheControl(t, s, "", profileHtopDeb); strings.Contains(got, "public") {

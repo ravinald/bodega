@@ -436,7 +436,7 @@ func TestRpmProfileEditMovesTheHostToTheNewListing(t *testing.T) {
 			oldPrimary := rpmEntryHref(t, before, "primary")
 
 			tc.edit(t, s)
-			s.refreshProfiles(ctx)
+			_ = s.refreshProfiles(ctx)
 
 			status, after := pf.get(t, rpmRepoPath+"repodata/repomd.xml")
 			if status != http.StatusOK {
@@ -474,7 +474,7 @@ func TestRpmProfileUnchangedHoldsItsRevisionAcrossAnUpstreamMove(t *testing.T) {
 
 	_, first := pf.get(t, rpmRepoPath+"repodata/repomd.xml")
 	m.set("repodata/repomd.xml", append(bytes.Clone(upstream), "<!-- moved -->\n"...))
-	s.refreshProfiles(context.Background())
+	_ = s.refreshProfiles(context.Background())
 	_, second := pf.get(t, rpmRepoPath+"repodata/repomd.xml")
 	if second != first {
 		t.Errorf("a key inside rpmSignatureWait was moved to the upstream's next revision:\n%s\n---\n%s", second, first)
@@ -770,7 +770,7 @@ func TestRpmProfileChangePrebuildsTheTreesItsHostsAsked(t *testing.T) {
 	if _, err := f.s.auditDB.PutProfileEntry(context.Background(), audit.ProfileEntry{Profile: "web", Type: manifest.TypeRpm, Name: "httpd"}); err != nil {
 		t.Fatal(err)
 	}
-	f.s.refreshProfiles(context.Background())
+	_ = f.s.refreshProfiles(context.Background())
 	waitFor(t, func() bool { return f.s.rpmProfileBuilds.count() > before })
 	f.s.rpmProfileBuilds.running.Wait()
 	if got := f.s.rpmProfileBuilds.count() - before; got != 1 {
@@ -2030,7 +2030,7 @@ func TestReviewB187FirstRpmRulePrebuildsRequestedTree(t *testing.T) {
 	if err := f.s.auditDB.SetProfileTypeRule(context.Background(), rule); err != nil {
 		t.Fatal(err)
 	}
-	f.s.refreshProfiles(context.Background())
+	_ = f.s.refreshProfiles(context.Background())
 	f.s.rpmProfileBuilds.running.Wait()
 	if got := f.s.rpmProfileBuilds.count(); got != 1 {
 		t.Fatalf("builds after first rpm rule = %d, want 1 without another request", got)
@@ -2138,7 +2138,7 @@ func TestReviewB187MetadataRequestRemembersTreeForFirstRule(t *testing.T) {
 	if err := f.s.auditDB.SetProfileTypeRule(context.Background(), rule); err != nil {
 		t.Fatal(err)
 	}
-	f.s.refreshProfiles(context.Background())
+	_ = f.s.refreshProfiles(context.Background())
 	f.s.rpmProfileBuilds.running.Wait()
 	if got := f.s.rpmProfileBuilds.count(); got != 1 {
 		t.Fatalf("builds after a metadata request and first rpm rule = %d, want 1 without another request", got)

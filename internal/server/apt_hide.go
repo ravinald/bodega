@@ -310,7 +310,7 @@ func (s *Server) aptMirrorHidesFrom(ctx context.Context) (aptHidesByArchive, err
 //
 // The lock spans read and store, so of two concurrent refreshes the later
 // read is the one left installed.
-func (s *Server) refreshAptPoolHides(ctx context.Context) {
+func (s *Server) refreshAptPoolHides(ctx context.Context) error {
 	s.aptPoolHidesMu.Lock()
 	defer s.aptPoolHidesMu.Unlock()
 	hidden, err := s.aptMirrorHidesFrom(ctx)
@@ -321,9 +321,10 @@ func (s *Server) refreshAptPoolHides(ctx context.Context) {
 		}
 		s.logger.Error("could not read the mirrored apt hides, so the pool keeps refusing the previous set",
 			"error", err, "kept", kept.count())
-		return
+		return fmt.Errorf("read mirrored apt hides: %w", err)
 	}
 	s.aptPoolHides.Store(&hidden)
+	return nil
 }
 
 // aptMirrorGroups lists every mirrored base with the pockets of it this server

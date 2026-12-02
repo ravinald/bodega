@@ -73,7 +73,7 @@ func newOverrideServer(t *testing.T) *Server {
 			t.Fatal(err)
 		}
 	}
-	s.refreshIdentities(ctx)
+	_ = s.refreshIdentities(ctx)
 	return s
 }
 
@@ -261,7 +261,7 @@ func TestOverrideAPIWriteRequesterNeedsTwoApprovers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	s.refreshIdentities(ctx)
+	_ = s.refreshIdentities(ctx)
 
 	rec := send(s, http.MethodPost, "/api/v1/overrides", localAddr, writerToken, overrideBody)
 	if rec.Code != http.StatusCreated {

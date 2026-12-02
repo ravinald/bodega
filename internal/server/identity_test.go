@@ -164,7 +164,7 @@ func TestUnidentifiedRequestIsStillServedAndStillRecorded(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("bind: %v", err)
 	}
-	s.refreshIdentities(ctx)
+	_ = s.refreshIdentities(ctx)
 
 	var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Seen-Identity", Identity(r))
@@ -493,7 +493,7 @@ func TestACIDRBindingResolvesAConnectionAndNotAForgedHeader(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("bind cidr: %v", err)
 		}
-		s.refreshIdentities(ctx)
+		_ = s.refreshIdentities(ctx)
 		return s
 	}
 
@@ -560,7 +560,7 @@ func TestACIDRBindingResolvesAConnectionAndNotAForgedHeader(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("bind token: %v", err)
 		}
-		s.refreshIdentities(ctx)
+		_ = s.refreshIdentities(ctx)
 
 		for i := range 20 {
 			if _, got := serve(t, s, "10.20.0.9:5000", "", "Bearer "+tok); got != "build-07" {
@@ -592,7 +592,7 @@ func TestCIDRForwardedTrustUsesRealIPSnapshot(t *testing.T) {
 				if _, err := s.auditDB.SeedACL(ctx, audit.ACLProxies, betweenACLs, "ravi"); err != nil {
 					t.Errorf("seed proxies mid-chain: %v", err)
 				}
-				s.refreshACLs(ctx)
+				_ = s.refreshACLs(ctx)
 				next.ServeHTTP(w, r)
 			})
 		}
@@ -620,8 +620,8 @@ func TestCIDRForwardedTrustUsesRealIPSnapshot(t *testing.T) {
 				t.Fatalf("seed proxies: %v", err)
 			}
 		}
-		s.refreshACLs(ctx)
-		s.refreshIdentities(ctx)
+		_ = s.refreshACLs(ctx)
+		_ = s.refreshIdentities(ctx)
 		return s
 	}
 

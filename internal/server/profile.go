@@ -64,7 +64,8 @@ func (s *Server) profileNow() *profileSet {
 	if set := s.profileCached(); set != nil {
 		return set
 	}
-	return s.storeProfiles(s.resolveProfiles(context.Background()))
+	set, _ := s.resolveProfiles(context.Background())
+	return s.storeProfiles(set)
 }
 
 func (s *Server) profileCached() *profileSet {
@@ -87,10 +88,12 @@ func (s *Server) storeProfiles(set *profileSet) *profileSet {
 
 // refreshProfiles re-reads the bindings regardless of cache age, so SIGHUP
 // lands a profile change at once rather than within the TTL.
-func (s *Server) refreshProfiles(ctx context.Context) {
+func (s *Server) refreshProfiles(ctx context.Context) error {
 	s.profileMu.Lock()
 	defer s.profileMu.Unlock()
-	s.storeProfiles(s.resolveProfiles(ctx))
+	set, err := s.resolveProfiles(ctx)
+	s.storeProfiles(set)
+	return err
 }
 
 // resolveProfiles reads every binding and the profiles they name.
@@ -99,19 +102,25 @@ func (s *Server) refreshProfiles(ctx context.Context) {
 // would unprofile the fleet on one query timeout, which is the same failure
 // the identity table's read guards against and is worse here: this set decides
 // admission, so losing it silently relaxes every control it carries.
-func (s *Server) resolveProfiles(ctx context.Context) *profileSet {
+//
+// The error reports a read that failed, so the set is not the table's. A
+// binding naming a profile that no longer exists is not one: that host is
+// served unprofiled because that is what the table says.
+func (s *Server) resolveProfiles(ctx context.Context) (*profileSet, error) {
 	empty := &profileSet{byIdentity: map[string]*entitle.Profile{}}
 	if s.auditDB == nil {
-		return empty
+		return empty, nil
 	}
 	bindings, err := s.auditDB.ListProfileBindings(ctx, "")
 	if err != nil {
 		s.logger.Error("could not read the profile bindings; keeping the last set", "error", err)
+		err = fmt.Errorf("read profile bindings: %w", err)
 		if set := s.profiles.Load(); set != nil {
-			return set
+			return set, err
 		}
-		return empty
+		return empty, err
 	}
+	var failed []error
 	set := &profileSet{byIdentity: make(map[string]*entitle.Profile, len(bindings))}
 	resolved := map[string]*entitle.Profile{}
 	for _, b := range bindings {
@@ -124,6 +133,9 @@ func (s *Server) resolveProfiles(ctx context.Context) *profileSet {
 				// was in before anyone bound it.
 				s.logger.Error("a profile binding names a profile that could not be read; the host is served unprofiled",
 					"identity", b.Identity, "profile", b.Profile, "error", err)
+				if !errors.Is(err, audit.ErrNoProfile) {
+					failed = append(failed, fmt.Errorf("read profile %q: %w", b.Profile, err))
+				}
 				resolved[b.Profile] = nil
 				continue
 			}
@@ -137,7 +149,7 @@ func (s *Server) resolveProfiles(ctx context.Context) *profileSet {
 			}
 		}
 	}
-	return set
+	return set, errors.Join(failed...)
 }
 
 // handleAPIProfilePins answers what one profile holds still, and what bodega
