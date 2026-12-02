@@ -950,6 +950,23 @@ t_ok "mirror groups: an empty component name takes the default" \
 	"Suites: noble resolute / Components: main restricted universe multiverse" \
 	"$(stanza_lines '{"resolute":[{"url":"u","components":[""]}],"noble":[{"url":"u"}]}')"
 
+# rewritten_group_comment <bodega.sh text> — "set+release" when the comment
+# above e2e_apt_mirror_groups says a rewritten group's components compare as a
+# set because the banner takes their order from the upstream Release.
+rewritten_group_comment() {
+	printf '%s\n' "$1" | awk '
+		/^#/ { block = block " " substr($0, 2); next }
+		/^e2e_apt_mirror_groups\(\)/ { print block; exit }
+		{ block = "" }' | tr -s '[:space:]' ' ' |
+		awk '/rewrit/ && /as a set/ && /upstream Release/ { print "set+release"; exit }'
+}
+t_ok "mirror groups: the comment says a rewritten group compares as a set in Release order" \
+	"set+release" "$(rewritten_group_comment "$(cat "$E2E_DIR/lib/bodega.sh")")"
+t_ok "mirror groups: a comment saying rewritten groups are not modeled is rejected" "" \
+	"$(rewritten_group_comment '# Codenames bodega rewrites to drop a hidden version are not modeled: their
+# stanza depends on the loaded snapshot, which this config read cannot see.
+e2e_apt_mirror_groups() {')"
+
 banner='Oct 24 bodega[1]: bodega.sources
 Oct 24 bodega[1]: Suites: resolute resolute-backports resolute-security resolute-updates trixie
 Oct 24 bodega[1]: Components: main
@@ -959,6 +976,64 @@ t_ok "stanza components: read under a journal prefix" "main contrib non-free non
 	"$(e2e_apt_stanza_components "$banner" "trixie trixie-security trixie-updates")"
 t_ok "stanza components: a Suites: line naming one more codename is not this stanza" 1 \
 	"$(e2e_apt_stanza_components "$banner" "resolute resolute-backports resolute-security resolute-updates" >/dev/null && echo 0 || echo 1)"
+
+# SHIP-APT-02 compares components as a set: a group bodega rewrites prints
+# them in the upstream Release's order, which for Debian is not the config's.
+debian_comps="main contrib non-free non-free-firmware"
+# Each case asserts the helper's own exit status, so a missing helper (127)
+# fails rather than reading as "unequal".
+t_ok "stanza components: the same set in Release order compares equal" 0 \
+	"$(
+		e2e_apt_components_equal "main contrib non-free-firmware non-free" "$debian_comps"
+		echo $?
+	)"
+t_ok "stanza components: a missing component compares unequal" 1 \
+	"$(
+		e2e_apt_components_equal "main contrib non-free" "$debian_comps"
+		echo $?
+	)"
+t_ok "stanza components: an extra component compares unequal" 1 \
+	"$(
+		e2e_apt_components_equal "$debian_comps main-extra" "$debian_comps"
+		echo $?
+	)"
+t_ok "stanza components: a reordered set is not a SHIP-APT-02 failure" "1:" \
+	"$(
+		out="$(e2e_apt_components_wrong "trixie" "$debian_comps" "non-free-firmware main non-free contrib")"
+		printf '%s:%s' "$?" "$out"
+	)"
+t_ok "stanza components: the failure prints both lists as given" \
+	"Components: $debian_comps under Suites: trixie (got: non-free-firmware main contrib)" \
+	"$(e2e_apt_components_wrong "trixie" "$debian_comps" "non-free-firmware main contrib")"
+t_ok "stanza components: an empty stanza prints none" \
+	"Components: $debian_comps under Suites: trixie (got: none)" \
+	"$(e2e_apt_components_wrong "trixie" "$debian_comps" "")"
+unset debian_comps
+
+# B213's review reproducer: the block above, run with both helpers removed,
+# must report no case passing.
+t_ok "stanza components: no case passes with the helpers absent" 0 \
+	"$(
+		cd "$E2E_DIR/../.." && bash >/dev/null 2>&1 <<'SH'
+set -euo pipefail
+. test/e2e/lib/bodega.sh
+unset -f e2e_apt_components_equal e2e_apt_components_wrong
+unexpected=0
+t_ok() {
+  case "$1" in
+    'stanza components: a missing component compares unequal'|'stanza components: an extra component compares unequal'|'stanza components: a reordered set is not a SHIP-APT-02 failure')
+      if [ "$2" = "$3" ]; then
+        printf 'FAIL: %s passes with both helpers absent\n' "$1"
+        unexpected=$((unexpected + 1))
+      fi
+      ;;
+  esac
+}
+eval "$(sed -n '/^debian_comps=/,/^unset debian_comps/p' test/e2e/lib/selftest.sh)"
+[ "$unexpected" -eq 0 ]
+SH
+		echo $?
+	)"
 
 # ---- suite 85's -race bound -----------------------------------------------
 #

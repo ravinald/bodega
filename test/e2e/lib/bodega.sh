@@ -140,8 +140,11 @@ e2e_wait_for_health() {
 # Debian together prints two stanzas, and an expectation that wants one fails a
 # server that serves both correctly.
 #
-# Codenames bodega rewrites to drop a hidden version are not modeled: their
-# stanza depends on the loaded snapshot, which this config read cannot see.
+# Codenames bodega rewrites to drop a hidden version are grouped as if
+# proxied: their stanza depends on the loaded snapshot, which this config read
+# cannot see. The banner takes a rewritten group's components in the upstream
+# Release's order, so the check compares components as a set
+# (e2e_apt_components_equal), never as the string this prints.
 e2e_apt_mirror_groups() {
 	printf '%s' "$1" | jq -r --arg default "main restricted universe multiverse" '
 		to_entries | sort_by(.key)
@@ -157,6 +160,23 @@ e2e_apt_mirror_groups() {
 			  else .order += [$k] | .g[$k] = {suites: [$e.codename], comps: $e.comps} end)
 		| .order[] as $k | .g[$k]
 		| "\(.suites | join(" "))\t\(.comps | join(" "))"'
+}
+
+# e2e_apt_components_equal <a> <b> — exits 0 when the two space-separated
+# component lists name the same set. apt reads Components: as a set, and a
+# group bodega rewrites prints the Release's order rather than the config's.
+e2e_apt_components_equal() {
+	[ "$(printf '%s' "$1" | tr -s '[:blank:]' '\n' | sed '/^$/d' | sort -u)" = \
+		"$(printf '%s' "$2" | tr -s '[:blank:]' '\n' | sed '/^$/d' | sort -u)" ]
+}
+
+# e2e_apt_components_wrong <suites> <want> <got> — prints SHIP-APT-02's
+# failure text and exits 0 when <got> names a different set than <want>; exits
+# 1 when they match. Both lists print as given, so the reader sees the
+# banner's own order.
+e2e_apt_components_wrong() {
+	e2e_apt_components_equal "$3" "$2" && return 1
+	printf 'Components: %s under Suites: %s (got: %s)\n' "$2" "$1" "${3:-none}"
 }
 
 # e2e_apt_stanza_components <banner> <suites> — the Components: value of the
