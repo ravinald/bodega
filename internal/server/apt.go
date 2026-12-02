@@ -553,9 +553,13 @@ func (s *Server) rebuildAptSnapshot(ctx context.Context) {
 	if err != nil {
 		s.logger.Error("apt index rebuild failed, previous snapshot still serving",
 			"error", err, "have_snapshot", s.aptSnap.Load() != nil)
+		if s.aptSnap.Load() == nil {
+			s.holdAptMirrorGroups(ctx, err)
+		}
 		return
 	}
 	s.aptSnap.Store(snap)
+	s.aptMirrorHolds.Store(nil)
 	s.logger.Debug("apt index rebuilt",
 		"suites", len(snap.suites), "valid_until", snap.validUntil.Format(time.RFC1123Z))
 }

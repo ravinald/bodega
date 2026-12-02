@@ -743,9 +743,35 @@ func (s *Server) aptMirrorRewritten(codename string) bool {
 func (s *Server) aptMirrorUnavailable(codename string) string {
 	snap := s.aptSnap.Load()
 	if snap == nil {
+		if holds := s.aptMirrorHolds.Load(); holds != nil {
+			return (*holds)[codename]
+		}
 		return ""
 	}
 	return snap.mirrorUnavailable[codename]
+}
+
+// holdAptMirrorGroups answers 503 for every mirrored group with a recorded
+// rewrite Date when a rebuild failed before any snapshot exists. The recorded
+// Date is the hold, not the snapshot: a failure before the group loop (the
+// pool listing, say) would otherwise leave no snapshot and send the group to
+// proxy, handing hosts that trust only bodega's key the archive's Release.
+func (s *Server) holdAptMirrorGroups(ctx context.Context, cause error) {
+	served, _ := s.aptMirrorRewriteDatesFrom(ctx)
+	holds := map[string]string{}
+	for _, group := range s.aptMirrorGroups() {
+		if !aptMirrorMayHold(group, served, true, nil) {
+			continue
+		}
+		msg := fmt.Sprintf("the index of mirrored apt group %s is unavailable: bodega has served hosts a rewrite of it, signed with its own key, and could not build its apt index since it started (%v); the archive's own Release is signed with a key those hosts do not trust or dated before the rewrite they hold, so it is not proxied in its place",
+			strings.Join(group, " "), cause)
+		for _, codename := range group {
+			holds[codename] = msg
+		}
+		s.logger.Warn("could not build the apt index, so a mirrored apt group hosts may hold a bodega-signed rewrite of answers 503 for its InRelease, Release and Release.gpg until one is published; the pool keeps refusing hidden versions",
+			"group", strings.Join(group, " "), "error", cause)
+	}
+	s.aptMirrorHolds.Store(&holds)
 }
 
 // aptPoolHidden refuses a pool request for a hidden mirrored version and

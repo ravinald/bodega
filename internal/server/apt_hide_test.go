@@ -1951,3 +1951,80 @@ func TestReviewB215HeldGroupWithExpiredSignerKeeps503(t *testing.T) {
 	restarted.rebuildAptSnapshot(ctx)
 	servedRewriteDate(t, restarted, "after replacing the expired key")
 }
+
+func TestReviewB215HeldGroupRejectsProxyWhenSnapshotFailsBeforeMirrorRebuild(t *testing.T) {
+	for _, held := range []bool{true, false} {
+		t.Run(fmt.Sprintf("held=%t", held), func(t *testing.T) {
+			ctx := t.Context()
+			s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+			recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+			if held {
+				s.rebuildAptSnapshot(ctx)
+				servedRewriteDate(t, s, "before restart")
+			}
+			seedFallbackEntry(t, s)
+			archive.setObject("dists/"+hideGroupBase+"/InRelease", "upstream InRelease sentinel")
+			archive.setObject("dists/"+hideGroupBase+"/Release.gpg", "upstream Release.gpg sentinel")
+			release, _ := archive.object(rel)
+			upstream := map[string]string{
+				"InRelease":   "upstream InRelease sentinel",
+				"Release":     release,
+				"Release.gpg": "upstream Release.gpg sentinel",
+			}
+			cs := &ctxStore{Memory: storage.NewMemory()}
+			cs.failList.Store(true)
+			cfg := *s.cfg
+			var logs bytes.Buffer
+			restarted := newServer(&cfg, s.store, storage.NewSingle(cs), "127.0.0.1:0", slog.New(slog.NewTextHandler(&logs, nil)))
+			restarted.cache = s.cache
+			t.Cleanup(func() { _ = restarted.auditDB.Close() })
+			if cs.listCalls.Load() == 0 {
+				t.Fatal("test requires a failed pool listing during the first snapshot build")
+			}
+			dates, err := restarted.auditDB.AptMirrorRewriteDates(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := dates[hideGroupBase]; ok != held {
+				t.Fatalf("recorded rewrite date present=%t, want %t", ok, held)
+			}
+			for file, archiveBody := range upstream {
+				code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/"+file)
+				if held {
+					if code != http.StatusServiceUnavailable {
+						t.Errorf("%s after startup pool-list failure = %d, want 503", file, code)
+					}
+					if !strings.Contains(string(body), hideGroupBase) || !strings.Contains(string(body), "AccessDenied") {
+						t.Errorf("%s must name the held group and pool-list cause; body=%q", file, body)
+					}
+					if string(body) == archiveBody {
+						t.Errorf("%s returned upstream bytes while the recorded rewrite is held", file)
+					}
+				} else if code != http.StatusOK || string(body) != archiveBody {
+					t.Errorf("unheld %s must remain proxied: code=%d body=%q", file, code, body)
+				}
+			}
+			if code, _ := mirrorGet(t, restarted, "/apt/dists/local/Release"); code != http.StatusServiceUnavailable {
+				t.Errorf("local Release before any snapshot = %d, want 503", code)
+			}
+			if held {
+				t.Logf("startup logs: %s", logs.String())
+				warnings := 0
+				for line := range strings.Lines(logs.String()) {
+					if strings.Contains(line, "level=WARN") && strings.Contains(line, "group="+hideGroupBase) {
+						warnings++
+					}
+				}
+				if warnings != 1 {
+					t.Errorf("held-group warnings = %d, want 1", warnings)
+				}
+			}
+			if code, _ := mirrorGet(t, restarted, "/apt/pool/main/h/htop/htop_1.0-1_amd64.deb"); code != http.StatusForbidden {
+				t.Errorf("hidden pool version = %d, want 403", code)
+			}
+			cs.failList.Store(false)
+			restarted.rebuildAptSnapshot(ctx)
+			servedRewriteDate(t, restarted, "after pool listing recovers")
+		})
+	}
+}
