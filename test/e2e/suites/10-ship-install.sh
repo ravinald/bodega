@@ -256,8 +256,8 @@ else
 		if ! got_comps="$(e2e_apt_stanza_components "$banner" "$group_suites")"; then
 			missing_suites="${missing_suites:-Suites: $group_suites}"
 			wrong_comps="${wrong_comps:-Suites: $group_suites (no such stanza)}"
-		elif [ "$got_comps" != "$group_comps" ]; then
-			wrong_comps="${wrong_comps:-Components: $group_comps under Suites: $group_suites (got: ${got_comps:-none})}"
+		elif comps_wrong="$(e2e_apt_components_wrong "$group_suites" "$group_comps" "$got_comps")"; then
+			wrong_comps="${wrong_comps:-$comps_wrong}"
 		fi
 	done <<<"$mirrored_groups"
 	apt01_ref="internal/server/apt.go:1847; one Suites: line per component set, as mirroredStanzas prints; four codenames printed as four stanzas is four sources entries where apt wants one"
@@ -276,7 +276,7 @@ else
 		e2e_record SHIP-APT-02 FAIL "the mirrored stanza names the components its codename serves" \
 			"$wrong_comps" "$(e2e_excerpt "$banner")" "$svc_log | the last startup banner" 0 "$apt02_ref"
 	fi
-	unset want_suites missing_suites want_comps wrong_comps group_suites group_comps got_comps apt01_ref apt02_ref
+	unset want_suites missing_suites want_comps wrong_comps comps_wrong group_suites group_comps got_comps apt01_ref apt02_ref
 fi
 unset mirrored_upstreams mirrored_n mirrored_groups banner
 

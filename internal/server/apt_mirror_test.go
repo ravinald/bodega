@@ -1615,6 +1615,36 @@ func TestBannerGroupsMirroredCodenamesOnTheEffectiveComponentSet(t *testing.T) {
 	}
 }
 
+// A codename bodega rewrites prints its components as the upstream Release
+// lists them, not as the config does, and names bodega's keyring. The e2e
+// harness compares that line as a set for this reason.
+func TestBannerPrintsARewrittenGroupInTheReleaseOrder(t *testing.T) {
+	s, archive := aptProfileServer(t)
+	aptProfileAddUniverse(t, archive)
+	s.cfg.AptUpstreams[mirroredCodename][0].Components = []string{"universe", "main"}
+	hideMirrored(t, s, "htop", hiddenHtopVersion)
+	if !s.aptMirrorRewritten(mirroredCodename) {
+		t.Fatalf("the hide did not rewrite %s", mirroredCodename)
+	}
+
+	banner := s.aptSourcesBanner()
+	var stanza string
+	for _, block := range strings.Split(banner, "\n\n") {
+		if strings.Contains(block, "Suites: "+mirroredCodename+"\n") {
+			stanza = block
+		}
+	}
+	if stanza == "" {
+		t.Fatalf("the banner has no stanza for %s:\n%s", mirroredCodename, banner)
+	}
+	if !strings.Contains(stanza, "Components: main universe\n") {
+		t.Errorf("the rewritten stanza does not name the Release's main universe:\n%s", stanza)
+	}
+	if !strings.Contains(stanza, "Signed-By: "+aptsources.ClientKeyringPath) {
+		t.Errorf("the rewritten stanza does not name bodega's keyring:\n%s", stanza)
+	}
+}
+
 const (
 	// debianSSLDevDeb is the path the B176 report names; debianSecuritySSLDevDeb
 	// is the one debian-security serves the same build under, a level deeper.
