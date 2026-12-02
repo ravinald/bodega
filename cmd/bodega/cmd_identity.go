@@ -38,6 +38,13 @@ One token or one CIDR resolves to at most one name. A second binding that
 would make the answer ambiguous is refused here, at write time, naming the
 one already in the table.
 
+A bind or unbind is served from the next request: the command signals the
+running server, which installs the new binding set before it answers again.
+When the signal cannot be delivered (the server runs as a user this one
+cannot signal), the command says the binding is written and not yet read,
+and names the command that makes the server read it:
+` + "`sudo systemctl reload bodega`" + `.
+
 A CIDR binding matches the address the request arrived on. Where a proxy
 terminates for clients, that address comes out of X-Real-IP or
 X-Forwarded-For, and a header is only as good as the peer that sent it: a
@@ -51,7 +58,13 @@ Examples:
   bodega identity list
   bodega identity unbind cidr 10.20.0.0/16`,
 	}
-	parent.AddCommand(newIdentityBindCmd(gf), newIdentityUnbindCmd(gf), newIdentityListCmd(gf))
+	// bind and unbind signal so the server reinstalls its binding set before
+	// the next request rather than answering from its cache.
+	parent.AddCommand(
+		signalsReload(newIdentityBindCmd(gf)),
+		signalsReload(newIdentityUnbindCmd(gf)),
+		newIdentityListCmd(gf),
+	)
 	return parent
 }
 
@@ -89,6 +102,7 @@ func newIdentityBindCmd(gf *globalFlags) *cobra.Command {
 			}
 			if !added {
 				fmt.Printf("%s %s is already bound to %s.\n", kind, key, name)
+				suppressReload(cmd)
 				return nil
 			}
 			fmt.Printf("Bound %s %s to %s.\n", kind, key, name)
@@ -159,6 +173,7 @@ func newIdentityUnbindCmd(gf *globalFlags) *cobra.Command {
 			}
 			if !removed {
 				fmt.Printf("No %s binding for %s.\n", kind, key)
+				suppressReload(cmd)
 				return nil
 			}
 			fmt.Printf("Removed the %s binding for %s.\n", kind, key)

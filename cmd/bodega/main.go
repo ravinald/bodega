@@ -270,9 +270,10 @@ Configuration priority: flags > env vars (REPO_BUCKET, AWS_REGION) > config.json
 	)
 
 	// Top-level commands. A group classified here carries its whole subtree:
-	// apt, freebsd, attest, token, acl, policy and discover write state the server
+	// apt, freebsd, attest, token, acl and policy write state the server
 	// re-reads on its own cadence or on the reload their runbooks already
-	// name.
+	// name. identity, profile and discover are quiet groups whose write verbs
+	// signal where they are registered.
 	root.AddCommand(
 		buildParent,
 		pkgParent,
@@ -505,7 +506,7 @@ func notifyServer(gf *globalFlags) {
 		return
 	}
 	if err := server.NotifyReload(cfg.LogDir); err != nil {
-		fmt.Fprintf(os.Stderr, "warning: could not notify server: %v\n", err)
+		fmt.Fprint(os.Stderr, server.ReloadWarning(err))
 	}
 }
 

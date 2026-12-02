@@ -298,8 +298,10 @@ func IdentityMiddleware(resolve func(*http.Request) identityMatch) func(http.Han
 }
 
 // identityNow returns the current binding set, refreshing it when the cache
-// has aged out. Same TTL and same double-check as aclNow, so a `bodega
-// identity bind` and a `bodega acl` issued in the same minute land together.
+// has aged out. Same TTL and same double-check as aclNow. `bodega identity
+// bind` and `unbind` do not wait on the TTL: they signal the server, and
+// refreshAdmission installs the new set on the signal's goroutine. The TTL
+// is the floor under a write that reached the table some other way.
 func (s *Server) identityNow() *identitySet {
 	if set := s.identityCached(); set != nil {
 		return set
