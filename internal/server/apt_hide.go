@@ -427,7 +427,7 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 	reusable := map[aptMirrorIndexKey]aptMirrorIndex{}
 	unavailable := map[string]string{}
 	for _, group := range s.aptMirrorGroups() {
-		mayHold := aptMirrorMayHold(group, served, servedKnown, prev)
+		mayHold := aptMirrorMayHold(group, served, servedKnown, s.aptMirrorRemembered(group, prev))
 		if !mayHold && (len(hidden) == 0 || unsigned) {
 			continue
 		}
@@ -518,7 +518,7 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 			s.logger.Info("rewrote and re-signed a mirrored apt group to drop hidden versions",
 				"group", strings.Join(group, " "), "dropped", dropped, "refiltered", refiltered)
 			publish()
-		case aptMirrorHeld(group, served, servedKnown, prev, upstreamDates):
+		case !servedKnown && mayHold, aptMirrorHeld(group, served, servedKnown, prev, upstreamDates):
 			s.logger.Info("kept a mirrored apt group bodega-signed with nothing hidden, because its upstream Release is not newer than the rewrite hosts may hold",
 				"group", strings.Join(group, " "))
 			publish()
@@ -545,11 +545,12 @@ func (s *Server) aptMirrorRewriteDatesFrom(ctx context.Context) (map[string]time
 }
 
 // aptMirrorMayHold reports whether a host may hold a rewrite of a member of
-// group: one is recorded, or, with the record unreadable, the previous
-// snapshot served one or answered 503 for the group.
-func aptMirrorMayHold(group []string, served map[string]time.Time, servedKnown bool, prev *aptSnapshot) bool {
+// group: one is recorded, or, with the record unreadable, this process already
+// holds the group (aptMirrorRemembered). An unreadable record proves nothing
+// either way, so it never releases a hold the process knows about.
+func aptMirrorMayHold(group []string, served map[string]time.Time, servedKnown bool, remembered bool) bool {
 	if !servedKnown {
-		return prev.mirrorHeld(group)
+		return remembered
 	}
 	for _, codename := range group {
 		if _, ok := served[codename]; ok {
@@ -636,6 +637,20 @@ func (snap *aptSnapshot) mirrorHeld(group []string) bool {
 		return false
 	}
 	return slices.ContainsFunc(group, func(codename string) bool { return snap.mirrorUnavailable[codename] != "" })
+}
+
+// aptMirrorRemembered reports whether this process holds group: prev serves it
+// as a rewrite or answers 503 for it, or, with no snapshot yet, a failed
+// rebuild answered 503 for it. The startup hold is checked as well as the
+// snapshot because the first snapshot replaces it, and a group whose rewrite
+// that snapshot cannot publish has to carry the hold into it rather than be
+// proxied.
+func (s *Server) aptMirrorRemembered(group []string, prev *aptSnapshot) bool {
+	if prev != nil {
+		return prev.mirrorHeld(group)
+	}
+	holds := s.aptMirrorHolds.Load()
+	return holds != nil && slices.ContainsFunc(group, func(codename string) bool { return (*holds)[codename] != "" })
 }
 
 func (snap *aptSnapshot) mirrorGroup(group []string) map[string]*aptSuiteIndex {
@@ -756,11 +771,12 @@ func (s *Server) aptMirrorUnavailable(codename string) string {
 // Date is the hold, not the snapshot: a failure before the group loop (the
 // pool listing, say) would otherwise leave no snapshot and send the group to
 // proxy, handing hosts that trust only bodega's key the archive's Release.
+// With the record unreadable, the groups an earlier failure held stay held.
 func (s *Server) holdAptMirrorGroups(ctx context.Context, cause error) {
-	served, _ := s.aptMirrorRewriteDatesFrom(ctx)
+	served, servedKnown := s.aptMirrorRewriteDatesFrom(ctx)
 	holds := map[string]string{}
 	for _, group := range s.aptMirrorGroups() {
-		if !aptMirrorMayHold(group, served, true, nil) {
+		if !aptMirrorMayHold(group, served, servedKnown, s.aptMirrorRemembered(group, nil)) {
 			continue
 		}
 		msg := fmt.Sprintf("the index of mirrored apt group %s is unavailable: bodega has served hosts a rewrite of it, signed with its own key, and could not build its apt index since it started (%v); the archive's own Release is signed with a key those hosts do not trust or dated before the rewrite they hold, so it is not proxied in its place",

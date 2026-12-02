@@ -2028,3 +2028,104 @@ func TestReviewB215HeldGroupRejectsProxyWhenSnapshotFailsBeforeMirrorRebuild(t *
 		})
 	}
 }
+
+func TestReviewB215StartupHoldSurvivesUnreadableDates(t *testing.T) {
+	for _, held := range []bool{true, false} {
+		for _, poolRecovers := range []bool{false, true} {
+			t.Run(fmt.Sprintf("held=%t/poolRecovers=%t", held, poolRecovers), func(t *testing.T) {
+				ctx := t.Context()
+				s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+				recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+				if held {
+					s.rebuildAptSnapshot(ctx)
+					servedRewriteDate(t, s, "before restart")
+				}
+				seedFallbackEntry(t, s)
+				archive.setObject("dists/"+hideGroupBase+"/InRelease", "upstream InRelease sentinel")
+				archive.setObject("dists/"+hideGroupBase+"/Release.gpg", "upstream Release.gpg sentinel")
+				release, _ := archive.object(rel)
+				upstream := map[string]string{
+					"InRelease":   "upstream InRelease sentinel",
+					"Release":     release,
+					"Release.gpg": "upstream Release.gpg sentinel",
+				}
+				cs := &ctxStore{Memory: storage.NewMemory()}
+				cs.failList.Store(true)
+				cfg := *s.cfg
+				var logs bytes.Buffer
+				restarted := newServer(&cfg, s.store, storage.NewSingle(cs), "127.0.0.1:0", slog.New(slog.NewTextHandler(&logs, nil)))
+				restarted.cache = s.cache
+				t.Cleanup(func() { _ = restarted.auditDB.Close() })
+				if restarted.aptSnap.Load() != nil || cs.listCalls.Load() == 0 {
+					t.Fatal("test requires startup pool failure without a snapshot")
+				}
+				want := http.StatusOK
+				if held {
+					want = http.StatusServiceUnavailable
+				}
+				if code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/InRelease"); code != want {
+					t.Fatalf("initial InRelease = %d, want %d; body=%q", code, want, body)
+				}
+				db, err := sql.Open("sqlite", s.cfg.AuditDB+"?_pragma=busy_timeout(5000)")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				if _, err := db.Exec("ALTER TABLE apt_mirror_rewrite_dates RENAME TO review_b215_saved_dates"); err != nil {
+					t.Fatal(err)
+				}
+				logs.Reset()
+				cs.failList.Store(!poolRecovers)
+				restarted.rebuildAptSnapshot(ctx)
+				if got := restarted.aptSnap.Load() != nil; got != poolRecovers {
+					t.Errorf("complete snapshot present=%t, want %t", got, poolRecovers)
+				}
+				for file, archiveBody := range upstream {
+					code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/"+file)
+					if code != want {
+						t.Errorf("%s after unreadable dates = %d, want %d", file, code, want)
+					}
+					if held {
+						cause := "AccessDenied"
+						if poolRecovers {
+							cause = "apt_mirror_rewrite_dates"
+						}
+						if !strings.Contains(string(body), hideGroupBase) || !strings.Contains(string(body), cause) {
+							t.Errorf("%s must name the held group and cause %q; body=%q", file, cause, body)
+						}
+						if string(body) == archiveBody {
+							t.Errorf("%s returned upstream bytes after forgetting the startup hold", file)
+						}
+					} else if string(body) != archiveBody {
+						t.Errorf("unheld %s must remain proxied; body=%q", file, body)
+					}
+				}
+				if held {
+					warnings := 0
+					for line := range strings.Lines(logs.String()) {
+						if strings.Contains(line, "level=WARN") && strings.Contains(line, "group="+hideGroupBase) {
+							warnings++
+						}
+					}
+					if warnings != 1 {
+						t.Errorf("held-group warnings = %d, want 1; logs=%s", warnings, logs.String())
+					}
+				}
+				if !poolRecovers {
+					if code, _ := mirrorGet(t, restarted, "/apt/dists/local/Release"); code != http.StatusServiceUnavailable {
+						t.Errorf("local Release before any snapshot = %d, want 503", code)
+					}
+				}
+				if code, _ := mirrorGet(t, restarted, "/apt/pool/main/h/htop/htop_1.0-1_amd64.deb"); code != http.StatusForbidden {
+					t.Errorf("hidden pool version = %d, want 403", code)
+				}
+				if _, err := db.Exec("ALTER TABLE review_b215_saved_dates RENAME TO apt_mirror_rewrite_dates"); err != nil {
+					t.Fatal(err)
+				}
+				cs.failList.Store(false)
+				restarted.rebuildAptSnapshot(ctx)
+				servedRewriteDate(t, restarted, "after recovery")
+			})
+		}
+	}
+}

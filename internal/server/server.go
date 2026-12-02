@@ -224,8 +224,9 @@ type Server struct {
 	aptSnap atomic.Pointer[aptSnapshot]
 	// aptMirrorHolds is what aptSnapshot.mirrorUnavailable would hold while
 	// no snapshot has been built: the 503 body per mirrored codename hosts may
-	// hold a rewrite of, set by a failed rebuild and cleared by the first
-	// snapshot published.
+	// hold a rewrite of, set by a failed rebuild and replaced by the first
+	// snapshot published, which carries every hold its group rewrites did not
+	// resolve into its own mirrorUnavailable.
 	aptMirrorHolds atomic.Pointer[map[string]string]
 	// aptPoolHides is the mirrored apt hides the pool refuses, installed by
 	// refreshAptPoolHides rather than with the snapshot: a hide is the control
