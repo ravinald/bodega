@@ -47,7 +47,7 @@ func hideMirrored(t *testing.T, s *Server, name, version string) {
 	}); err != nil {
 		t.Fatalf("record the hide: %v", err)
 	}
-	s.refreshAdmission(context.Background())
+	_ = s.refreshAdmission(context.Background())
 	s.rebuildAptSnapshot(context.Background())
 }
 
@@ -249,7 +249,7 @@ func TestMirroredHidePoolRefusesWithAnAuditRow(t *testing.T) {
 func TestMirroredHidePoolRefusesBeforeTheRebuild(t *testing.T) {
 	s, archive := aptProfileServer(t)
 	recordHide(t, s, "htop", hiddenHtopVersion, mirroredCodename)
-	s.refreshAdmission(t.Context())
+	_ = s.refreshAdmission(t.Context())
 
 	if got := aptIndexVersions(t, s, "/apt/dists/"+mirroredCodename+"/"+packagesPath, "htop"); !slices.Equal(got, []string{hiddenHtopVersion}) {
 		t.Fatalf("the index lists htop %v; this test needs the snapshot from before the hide", got)
@@ -275,7 +275,7 @@ func TestMirroredUnhideReachesThePoolBeforeTheRebuild(t *testing.T) {
 	if _, err := s.auditDB.DeleteAptMirrorHide(t.Context(), "htop", hiddenHtopVersion); err != nil {
 		t.Fatalf("remove the hide: %v", err)
 	}
-	s.refreshAdmission(t.Context())
+	_ = s.refreshAdmission(t.Context())
 
 	if !s.aptMirrorRewritten(mirroredCodename) {
 		t.Fatal("the codename is no longer rewritten; this test needs the snapshot from before the unhide")
@@ -301,7 +301,7 @@ func TestMirroredHidePoolKeepsItsSetWhenTheReadFails(t *testing.T) {
 	if _, err := db.Exec("ALTER TABLE apt_mirror_hides RENAME TO apt_mirror_hides_unreadable"); err != nil {
 		t.Fatal(err)
 	}
-	s.refreshAdmission(t.Context())
+	_ = s.refreshAdmission(t.Context())
 
 	// Read before the request below: the request logger writes to logs after
 	// the response is sent.
@@ -340,7 +340,7 @@ func TestMirroredUnhideRestoresTheUpstreamIndex(t *testing.T) {
 	if _, err := s.auditDB.DeleteAptMirrorHide(context.Background(), "htop", hiddenHtopVersion); err != nil {
 		t.Fatalf("remove the hide: %v", err)
 	}
-	s.refreshAdmission(context.Background())
+	_ = s.refreshAdmission(context.Background())
 	s.rebuildAptSnapshot(context.Background())
 
 	code, body := mirrorGet(t, s, "/apt/dists/"+mirroredCodename+"/"+packagesPath)
@@ -1078,7 +1078,7 @@ func TestMirroredHidePoolAndIndexReadTheSameSet(t *testing.T) {
 	recordHide(t, s, "htop", "1.0-1", "resolute")
 	recordHide(t, s, "vim", "9.1-1", "trixie")
 	recordHide(t, s, "nginx", "1.24-1", "")
-	s.refreshAdmission(t.Context())
+	_ = s.refreshAdmission(t.Context())
 	s.rebuildAptSnapshot(t.Context())
 
 	pool, index := *s.aptPoolHides.Load(), s.aptSnap.Load().hidden
@@ -1104,7 +1104,7 @@ func TestMirroredHideReachesEveryArchiveListingTheVersion(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("record the hide: %v", err)
 	}
-	s.refreshAdmission(ctx)
+	_ = s.refreshAdmission(ctx)
 	s.rebuildAptSnapshot(ctx)
 
 	ring, err := openpgp.ReadArmoredKeyRing(strings.NewReader(string(s.aptSign.Load().pub())))

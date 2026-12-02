@@ -193,7 +193,7 @@ func TestClientPlanTextAndJSONCarryIdenticalRecords(t *testing.T) {
 	if _, err := s.auditDB.AddIdentityBinding(ctx, audit.IdentityBinding{Kind: audit.BindToken, Key: "tok-bare", Identity: "bare-host"}); err != nil {
 		t.Fatal(err)
 	}
-	s.refreshIdentities(ctx)
+	_ = s.refreshIdentities(ctx)
 
 	loop := `tab=$(printf '\t')
 dec() { case $1 in -) v= ;; *\\*) v=$(printf '%bx' "$1"); v=${v%x} ;; *) v=$1 ;; esac; }
@@ -526,7 +526,7 @@ func TestClientEveryResponseIsAuditedOnce(t *testing.T) {
 				if _, err := s.auditDB.SeedACL(ctx, audit.ACLDeny, []string{"192.0.2.0/24"}, ""); err != nil {
 					t.Fatal(err)
 				}
-				s.refreshACLs(ctx)
+				_ = s.refreshACLs(ctx)
 			}
 			req := httptest.NewRequest(c.method, c.path, nil)
 			if c.token {
@@ -649,7 +649,7 @@ func TestClientDenyListNamesTheACLCommand(t *testing.T) {
 			if _, err := s.auditDB.SeedACL(context.Background(), audit.ACLDeny, []string{"192.0.2.0/24"}, ""); err != nil {
 				t.Fatalf("add deny entry: %v", err)
 			}
-			s.refreshACLs(context.Background())
+			_ = s.refreshACLs(context.Background())
 			for _, token := range []string{"", f.token} {
 				rec, _ := clientDo(t, s, token, http.MethodGet, path)
 				if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "bodega acl deny remove 192.0.2.0/24") {

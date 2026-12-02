@@ -62,7 +62,7 @@ func TestPoisonedRowIsSkippedNotFatal(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("add a good row: %v", err)
 	}
-	s.refreshACLs(ctx)
+	_ = s.refreshACLs(ctx)
 
 	admin := s.aclNow().admin
 	if len(admin) != 2 {
@@ -77,7 +77,7 @@ func TestPoisonedRowIsSkippedNotFatal(t *testing.T) {
 	if _, err := s.auditDB.RemoveACL(ctx, audit.ACLAdmin, "192.0.2.5/32"); err != nil {
 		t.Fatalf("remove: %v", err)
 	}
-	s.refreshACLs(ctx)
+	_ = s.refreshACLs(ctx)
 	if code := getPath(t, h, "/api/v1/config", "192.0.2.5:1234"); code != http.StatusForbidden {
 		t.Errorf("/api/v1/config after removing that row = %d, want 403: the change was inert", code)
 	}

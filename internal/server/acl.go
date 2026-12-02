@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -40,7 +41,8 @@ func (s *Server) aclNow() *aclSet {
 	if set := s.aclCached(); set != nil {
 		return set // another goroutine refreshed while we waited
 	}
-	return s.storeACLs(s.resolveACLs(context.Background()))
+	set, _ := s.resolveACLs(context.Background())
+	return s.storeACLs(set)
 }
 
 // aclCached returns the cached set, or nil when there is none or it is stale.
@@ -64,10 +66,12 @@ func (s *Server) storeACLs(set *aclSet) *aclSet {
 // refreshACLs re-reads the lists regardless of cache age. SIGHUP calls it so
 // `systemctl reload bodega` lands an ACL change at once rather than within the
 // cache TTL.
-func (s *Server) refreshACLs(ctx context.Context) {
+func (s *Server) refreshACLs(ctx context.Context) error {
 	s.aclMu.Lock()
 	defer s.aclMu.Unlock()
-	s.storeACLs(s.resolveACLs(ctx))
+	set, err := s.resolveACLs(ctx)
+	s.storeACLs(set)
+	return err
 }
 
 // resolveACLs answers each list from the audit database where the database
@@ -78,8 +82,9 @@ func (s *Server) refreshACLs(ctx context.Context) {
 // A list that fails to read or parse keeps its config file value rather than
 // emptying: an empty admin list refuses every mutation and an empty deny list
 // refuses none, so both directions of "fail open" and "fail closed" are worse
-// than the last good answer.
-func (s *Server) resolveACLs(ctx context.Context) *aclSet {
+// than the last good answer. The read failures are returned joined, because a
+// list kept that way is not the one in the table.
+func (s *Server) resolveACLs(ctx context.Context) (*aclSet, error) {
 	set := &aclSet{
 		admin:      s.adminNets,
 		deny:       s.denyNets,
@@ -87,13 +92,15 @@ func (s *Server) resolveACLs(ctx context.Context) *aclSet {
 		trustedSet: s.trustedNetsSet,
 	}
 	if s.auditDB == nil {
-		return set
+		return set, nil
 	}
+	var failed []error
 	for _, list := range audit.ACLLists() {
 		owned, err := s.auditDB.ACLSeeded(ctx, list)
 		if err != nil {
 			s.logger.Error("could not read acl list ownership; keeping the config file value",
 				"list", list, "error", err)
+			failed = append(failed, fmt.Errorf("read %s acl ownership: %w", list, err))
 			continue
 		}
 		if !owned {
@@ -103,6 +110,7 @@ func (s *Server) resolveACLs(ctx context.Context) *aclSet {
 		if err != nil {
 			s.logger.Error("could not read acl list; keeping the config file value",
 				"list", list, "error", err)
+			failed = append(failed, fmt.Errorf("read %s acl: %w", list, err))
 			continue
 		}
 		nets, bad := parseACLEntries(cidrs)
@@ -136,7 +144,7 @@ func (s *Server) resolveACLs(ctx context.Context) *aclSet {
 			set.trusted, set.trustedSet = nets, true
 		}
 	}
-	return set
+	return set, errors.Join(failed...)
 }
 
 // AdminPermits answers the one question both halves of the admin gate ask:

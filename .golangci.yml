@@ -88,6 +88,9 @@ linters:
       - path: cmd/bodega/review4[67]_test\.go
         linters: [gosec]
         text: G101
+      - path: internal/server/signal_test\.go
+        linters: [errcheck]
+        source: 'cancel\(\); <-done'
 
 issues:
   max-issues-per-linter: 0

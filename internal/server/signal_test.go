@@ -1,7 +1,11 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -11,6 +15,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/ravinald/bodega/internal/audit"
+	"github.com/ravinald/bodega/internal/config"
 )
 
 func writePIDFile(t *testing.T, pid int) (dir, path string) {
@@ -87,13 +94,13 @@ func signalSelf(t *testing.T) (dir string) {
 func TestNotifyReloadWaitsForAnAcknowledgmentAfterItsSignal(t *testing.T) {
 	dir := signalSelf(t)
 	ack := filepath.Join(dir, reloadAckFileName)
-	if err := writeReloadAck(ack, time.Now().Add(-time.Hour)); err != nil {
+	if err := writeReloadAck(ack, time.Now().Add(-time.Hour), nil); err != nil {
 		t.Fatal(err)
 	}
 	const delay = 200 * time.Millisecond
 	go func() {
 		time.Sleep(delay)
-		_ = writeReloadAck(ack, time.Now())
+		_ = writeReloadAck(ack, time.Now(), nil)
 	}()
 	start := time.Now()
 	if err := NotifyReload(dir); err != nil {
@@ -107,7 +114,7 @@ func TestNotifyReloadWaitsForAnAcknowledgmentAfterItsSignal(t *testing.T) {
 func TestNotifyReloadReportsAServerThatNeverConfirms(t *testing.T) {
 	dir := signalSelf(t)
 	ack := filepath.Join(dir, reloadAckFileName)
-	if err := writeReloadAck(ack, time.Now().Add(-time.Hour)); err != nil {
+	if err := writeReloadAck(ack, time.Now().Add(-time.Hour), nil); err != nil {
 		t.Fatal(err)
 	}
 	saved := reloadAckTimeout
@@ -125,12 +132,13 @@ func TestNotifyReloadReportsAServerThatNeverConfirms(t *testing.T) {
 	}
 }
 
-// An acknowledgment another process wrote is a previous server's, and the one
-// running now does not confirm: waiting on it would time out on every write.
-func TestNotifyReloadIgnoresAnotherServersAcknowledgment(t *testing.T) {
+// An acknowledgment another process wrote is a previous server's, so the one
+// running now has confirmed nothing. That is a warning, returned at once:
+// waiting on it would only time out.
+func TestNotifyReloadWarnsOnAnotherServersAcknowledgment(t *testing.T) {
 	dir := signalSelf(t)
 	ack := filepath.Join(dir, reloadAckFileName)
-	if err := os.WriteFile(ack, []byte(fmt.Sprintf("%d %d\n", os.Getpid()+1, time.Now().Add(-time.Hour).UnixNano())), 0o644); err != nil {
+	if err := os.WriteFile(ack, []byte(fmt.Sprintf("%d %d ok\n", os.Getpid()+1, time.Now().Add(-time.Hour).UnixNano())), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	saved := reloadAckTimeout
@@ -141,10 +149,111 @@ func TestNotifyReloadIgnoresAnotherServersAcknowledgment(t *testing.T) {
 	go func() { done <- NotifyReload(dir) }()
 	select {
 	case err := <-done:
-		if err != nil {
-			t.Errorf("NotifyReload = %v, want nil", err)
+		if err == nil {
+			t.Fatal("NotifyReload = nil over an acknowledgment another process wrote")
+		}
+		for _, want := range []string{strconv.Itoa(os.Getpid() + 1), ack} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not name %q", err, want)
+			}
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("NotifyReload waited on an acknowledgment another process wrote")
+	}
+}
+
+// A refresh whose reads failed acknowledges promptly, and the command warns
+// with what failed instead of vouching for state the server never read.
+func TestNotifyReloadReportsAFailedRefresh(t *testing.T) {
+	dir := signalSelf(t)
+	ack := filepath.Join(dir, reloadAckFileName)
+	if err := writeReloadAck(ack, time.Now().Add(-time.Hour), nil); err != nil {
+		t.Fatal(err)
+	}
+	saved := reloadAckTimeout
+	reloadAckTimeout = time.Minute
+	t.Cleanup(func() { reloadAckTimeout = saved })
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_ = writeReloadAck(ack, time.Now(), errors.New("read identity bindings:\nsql: database is closed"))
+	}()
+
+	done := make(chan error, 1)
+	go func() { done <- NotifyReload(dir) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("NotifyReload = nil over a refresh that failed its reads")
+		}
+		for _, want := range []string{"read identity bindings: sql: database is closed", ack} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q does not carry %q", err, want)
+			}
+		}
+		if !strings.Contains(ReloadWarning(err), ReloadCommand) {
+			t.Errorf("warning omits %q: %s", ReloadCommand, ReloadWarning(err))
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("NotifyReload waited out its timeout on a failed acknowledgment")
+	}
+}
+
+func TestB205ReloadDoesNotConfirmFailedIdentityRead(t *testing.T) {
+	s := newGuardServer(t, &config.Config{AllowPlaintext: true, LogDir: t.TempDir()}, reservePort(t))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Start(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	waitFor(t, func() bool { return probePlain(s.addr) })
+	req := httptest.NewRequest(http.MethodGet, "/client/plan?os=linux", nil)
+	req.RemoteAddr = "127.0.0.1:40000"
+	if got := s.identityMatchFor(req).Identity; got != "" {
+		t.Fatalf("before write: identity %q", got)
+	}
+	writer, err := audit.Open(s.cfg.AuditDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := writer.AddIdentityBinding(ctx, audit.IdentityBinding{Kind: audit.BindCIDR, Key: "127.0.0.1/32", Identity: "reload-test"}); err != nil {
+		t.Fatal(err)
+	}
+	// A failed server-side read must not certify the separately committed write.
+	if err := s.auditDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.auditDB.ListIdentityBindings(ctx); err == nil {
+		t.Fatal("fault injection did not make the server read fail")
+	}
+	saved := reloadAckTimeout
+	reloadAckTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { reloadAckTimeout = saved })
+	err = NotifyReload(s.cfg.LogDir)
+	if got := s.identityMatchFor(req).Identity; got != "" {
+		t.Fatalf("read failure unexpectedly installed identity %q", got)
+	}
+	if err == nil {
+		t.Fatal("NotifyReload returned nil and acknowledged success although the binding read failed and the next request still has no identity")
+	}
+}
+
+func TestB205UnconfirmedServerRequiresReloadWarning(t *testing.T) {
+	for _, mode := range []string{"missing", "different-pid"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := signalSelf(t)
+			ack := filepath.Join(dir, reloadAckFileName)
+			if mode == "different-pid" {
+				if err := os.WriteFile(ack, []byte("1 1\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := NotifyReload(dir)
+			if err == nil {
+				t.Fatalf("NotifyReload returned nil with %s acknowledgment; successful signal delivery does not establish that the server installed the write", mode)
+			}
+			if !strings.Contains(ReloadWarning(err), ReloadCommand) {
+				t.Fatalf("missing recovery command: %v", err)
+			}
+		})
 	}
 }

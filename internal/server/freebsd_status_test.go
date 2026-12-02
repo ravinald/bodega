@@ -168,7 +168,7 @@ func adminCaller(t *testing.T, s *Server) string {
 		t.Fatalf("parse the admin cidr: %v", err)
 	}
 	s.adminNets = []*net.IPNet{admin}
-	s.refreshACLs(context.Background())
+	_ = s.refreshACLs(context.Background())
 	return "198.51.100.7:40000"
 }
 
@@ -308,7 +308,7 @@ func TestFreeBSDStatusReportsAnUnusableKeyToAdminsOnly(t *testing.T) {
 		t.Fatalf("parse the admin cidr: %v", err)
 	}
 	s.adminNets = []*net.IPNet{admin}
-	s.refreshACLs(context.Background())
+	_ = s.refreshACLs(context.Background())
 
 	st := statusFreeBSDFrom(t, s, "198.51.100.7:40000")
 	if st.Signed {

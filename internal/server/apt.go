@@ -559,7 +559,7 @@ func (s *Server) aptRefreshLoopClock(ctx context.Context, after func(time.Durati
 			return
 		case <-after(interval):
 			s.reloadManifests(ctx)
-			s.refreshAptPoolHides(ctx)
+			_ = s.refreshAptPoolHides(ctx)
 			s.rebuildAptSnapshot(ctx)
 			if want := s.aptNextInterval(interval); want != interval {
 				interval = want

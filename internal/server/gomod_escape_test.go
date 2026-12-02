@@ -196,7 +196,7 @@ func TestGomodProfileEntryUnderEscapedNameAdmitsAfterRewrite(t *testing.T) {
 	if _, _, err := s.auditDB.RewriteEscapedGomodNames(t.Context()); err != nil {
 		t.Fatalf("RewriteEscapedGomodNames: %v", err)
 	}
-	s.refreshProfiles(t.Context())
+	_ = s.refreshProfiles(t.Context())
 	for _, p := range []string{tomlList, tomlInfo} {
 		if status, body := f.get(t, p); status != http.StatusOK {
 			t.Errorf("GET %s with %s listed before the rewrite = %d, want 200: %s", p, tomlEscaped, status, body)

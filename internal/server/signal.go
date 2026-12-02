@@ -31,12 +31,15 @@ const ReloadCommand = "sudo systemctl reload bodega"
 // Returns nil if the PID file doesn't exist, or names a process that has
 // exited, which it then removes.
 //
-// A server that acknowledges reloads (see serveReloads) is waited on until it
-// has installed admission state read after the signal, so a binding, profile
+// The server is waited on until it acknowledges (see serveReloads) having
+// read and installed admission state after the signal, so a binding, profile
 // or access-list write is served from the next request once this returns nil.
-// No acknowledgment file, or one a different process wrote, means a server
-// that does not confirm, and the call returns once the signal is sent. A
-// server that confirms nothing within reloadAckTimeout is an error.
+// Anything short of that confirmation is an error, because a delivered signal
+// says nothing about what the server read: a refresh whose reads failed and
+// kept the previous state, no acknowledgment file (a server built before
+// acknowledgments, or one that could not write the file), an acknowledgment
+// another process wrote, or none within reloadAckTimeout. The first three
+// return at once rather than waiting out the timeout.
 //
 // A process that exists and refuses the signal is an error, and its PID file
 // stays. The usual cause is an operator who is neither root nor the service
@@ -76,16 +79,21 @@ func NotifyReload(logDir string) error {
 
 	deadline := sent.Add(reloadAckTimeout)
 	for {
-		ackPID, at, err := readReloadAck(ackPath)
+		ack, err := readReloadAck(ackPath)
 		switch {
 		case os.IsNotExist(err):
-			return nil
+			return fmt.Errorf("server pid %d took SIGHUP but has no reload acknowledgment at %s, so nothing confirms it read the change",
+				pid, ackPath)
 		case err != nil:
 			return fmt.Errorf("server pid %d took SIGHUP, but its reload acknowledgment %s is unreadable: %w", pid, ackPath, err)
-		case ackPID != pid:
+		case ack.pid != pid:
+			return fmt.Errorf("server pid %d took SIGHUP, but the reload acknowledgment %s belongs to pid %d, so nothing confirms it read the change",
+				pid, ackPath, ack.pid)
+		case !ack.at.Before(sent) && ack.ok:
 			return nil
-		case !at.Before(sent):
-			return nil
+		case !ack.at.Before(sent):
+			return fmt.Errorf("server pid %d took SIGHUP but could not read all of its admission state and kept what it held before (%s): %s",
+				pid, ackPath, ack.failure)
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("server pid %d took SIGHUP but did not confirm reading the change within %s (acknowledgment file %s)",
@@ -95,16 +103,30 @@ func NotifyReload(logDir string) error {
 	}
 }
 
+// reloadAck is one line of the acknowledgment file: which server wrote it,
+// when the admission refresh it describes began, and whether every read in
+// that refresh succeeded.
+type reloadAck struct {
+	pid     int
+	at      time.Time
+	ok      bool
+	failure string
+}
+
 // writeReloadAck records, for the server running as this process, the time
-// its latest admission refresh began. It renames into place so a reader never
-// sees half a line.
-func writeReloadAck(path string, started time.Time) error {
+// its latest admission refresh began and the reads that failed in it, if any.
+// It renames into place so a reader never sees half a line.
+func writeReloadAck(path string, started time.Time, failed error) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), reloadAckFileName+".*")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.Remove(tmp.Name()) }()
-	if _, err := fmt.Fprintf(tmp, "%d %d\n", os.Getpid(), started.UnixNano()); err != nil {
+	status := "ok"
+	if failed != nil {
+		status = "failed " + strings.Join(strings.Fields(failed.Error()), " ")
+	}
+	if _, err := fmt.Fprintf(tmp, "%d %d %s\n", os.Getpid(), started.UnixNano(), status); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -118,17 +140,33 @@ func writeReloadAck(path string, started time.Time) error {
 	return os.Rename(tmp.Name(), path)
 }
 
-func readReloadAck(path string) (int, time.Time, error) {
+// readReloadAck parses the acknowledgment file. A line with no status is
+// read as unconfirmed rather than rejected, so it reports the server's pid.
+func readReloadAck(path string) (reloadAck, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return 0, time.Time{}, err
+		return reloadAck{}, err
 	}
-	var pid int
-	var nanos int64
-	if _, err := fmt.Sscanf(string(data), "%d %d", &pid, &nanos); err != nil {
-		return 0, time.Time{}, fmt.Errorf("parse: %w", err)
+	fields := strings.Fields(string(data))
+	if len(fields) < 2 {
+		return reloadAck{}, fmt.Errorf("parse: %q is not \"pid time status\"", strings.TrimSpace(string(data)))
 	}
-	return pid, time.Unix(0, nanos), nil
+	pid, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return reloadAck{}, fmt.Errorf("parse pid: %w", err)
+	}
+	nanos, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil {
+		return reloadAck{}, fmt.Errorf("parse time: %w", err)
+	}
+	ack := reloadAck{pid: pid, at: time.Unix(0, nanos), failure: "the server recorded no result"}
+	switch {
+	case len(fields) == 3 && fields[2] == "ok":
+		ack.ok, ack.failure = true, ""
+	case len(fields) > 3 && fields[2] == "failed":
+		ack.failure = strings.Join(fields[3:], " ")
+	}
+	return ack, nil
 }
 
 // ReloadWarning is the line a command prints when NotifyReload fails after

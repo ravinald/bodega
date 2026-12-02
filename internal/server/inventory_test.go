@@ -67,7 +67,7 @@ func newInventoryServer(t *testing.T, adminCIDR []string) *Server {
 			t.Fatal(err)
 		}
 	}
-	s.refreshIdentities(ctx)
+	_ = s.refreshIdentities(ctx)
 	return s
 }
 
