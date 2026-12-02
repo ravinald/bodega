@@ -202,6 +202,15 @@ func (s *Server) serveAptDists(w http.ResponseWriter, r *http.Request, archive, 
 		}
 	}
 
+	// A held mirrored group with no rewrite to serve answers 503 rather than
+	// the archive's Release, which its hosts cannot verify (apt_hide.go).
+	if len(parts) == 2 && mirrored && slices.Contains([]string{"InRelease", "Release", "Release.gpg"}, parts[1]) {
+		if msg := s.aptMirrorUnavailable(suite); msg != "" {
+			http.Error(w, msg, http.StatusServiceUnavailable)
+			return
+		}
+	}
+
 	// A mirrored codename is served entirely from upstream and never reaches
 	// the generated snapshot below, unless a hidden version made the rebuild
 	// rewrite it (apt_hide.go). config.Load refuses a codename in both sets, so
@@ -397,7 +406,13 @@ func (s *Server) aptIndex(w http.ResponseWriter, r *http.Request, suite string) 
 
 const (
 	// aptClockSkew backdates Date so a client running behind the server's
-	// clock does not reject a Release stamped in its own future.
+	// clock does not reject a Release stamped in its own future. A rewrite of
+	// a mirrored codename is the exception: it is dated after the upstream
+	// Release it replaces when that is newer than the backdated date, because
+	// apt keeps a stored Release over a fetched one dated earlier, and a host
+	// holding the archive's would ignore the rewrite (aptMirrorRewriteDate).
+	// The other direction is aptMirrorHeld's: a codename goes back to proxy
+	// only once its upstream is dated after the rewrite.
 	aptClockSkew = 24 * time.Hour
 
 	// aptValidity is the Valid-Until window, measured from the backdated Date.
@@ -514,6 +529,12 @@ type aptSnapshot struct {
 	// those are served from the snapshot and signed with bodega's key.
 	hidden          aptHidesByArchive
 	mirrorRewritten map[string]bool
+
+	// mirrorUnavailable maps a mirrored codename whose Release this snapshot
+	// can neither rewrite nor proxy to the 503 body its InRelease, Release and
+	// Release.gpg answer with: hosts may hold a rewrite of it, and none has
+	// been built since the server started.
+	mirrorUnavailable map[string]string
 
 	// mirrorIndexes is every filtered Packages the rewritten groups above
 	// serve, keyed by what it was built from, for the next rebuild to reuse.
@@ -669,8 +690,11 @@ func (s *Server) buildAptSnapshot(ctx context.Context) (*aptSnapshot, error) {
 		snap.profileSuites[ps.key] = ps.profile
 		snap.profileBases[ps.key] = ps.base
 	}
-	rewrites, reusable := s.aptMirrorRewrites(ctx, snap.hidden, date, snap.validUntil)
+	rewrites, reusable, unavailable := s.aptMirrorRewrites(ctx, snap.hidden, date, snap.validUntil)
 	snap.mirrorIndexes = reusable
+	if len(unavailable) > 0 {
+		snap.mirrorUnavailable = unavailable
+	}
 	for codename, idx := range rewrites {
 		snap.suites[codename] = idx
 		if snap.mirrorRewritten == nil {

@@ -469,6 +469,151 @@ func TestMirroredHideKeepsTheArchiveDefaultPin(t *testing.T) {
 	}
 }
 
+// datedHideGroupServer is a mirroring server over one codename whose upstream
+// Release is dated upstream, and returns the Release path.
+func datedHideGroupServer(t *testing.T, upstream time.Time) (*Server, *fixtureArchive, string) {
+	t.Helper()
+	s, archive := hideGroupServer(t, map[string]map[string]string{
+		hideGroupBase: {"amd64": hideStanza("htop", "1.0-1", "amd64") + hideStanza("nginx", "1.24-1", "amd64")},
+	})
+	rel := "dists/" + hideGroupBase + "/Release"
+	undated, _ := archive.object(rel)
+	archive.setObject(rel, "Date: "+upstream.UTC().Format(time.RFC1123Z)+"\n"+undated)
+	return s, archive, rel
+}
+
+// servedRewriteDate returns the Date of the rewrite s serves for the group's
+// base, after checking it is the Date on record.
+func servedRewriteDate(t *testing.T, s *Server, stage string) time.Time {
+	t.Helper()
+	if !s.aptMirrorRewritten(hideGroupBase) {
+		t.Fatalf("%s: the codename is proxied, want a rewrite", stage)
+	}
+	date, err := aptReleaseDate(verifyBodegaInRelease(t, s, hideGroupBase))
+	if err != nil {
+		t.Fatalf("%s: the served rewrite: %v", stage, err)
+	}
+	recorded, err := s.auditDB.AptMirrorRewriteDates(t.Context())
+	if err != nil {
+		t.Fatalf("%s: read the rewrite dates: %v", stage, err)
+	}
+	if !recorded[hideGroupBase].Equal(date) {
+		t.Errorf("%s: the served rewrite is dated %s and the record says %s", stage,
+			date.Format(time.RFC1123Z), recorded[hideGroupBase].Format(time.RFC1123Z))
+	}
+	return date
+}
+
+// Debian republishes a pocket every few hours, so the upstream Release a host
+// stored is often newer than a build date backdated by aptClockSkew. apt keeps
+// the stored Release over a fetched one dated earlier, then checks bodega's
+// Packages against the archive's hashes and fails with Hash Sum mismatch.
+func TestMirroredRewriteIsDatedAfterARecentUpstreamRelease(t *testing.T) {
+	upstream := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	s, _, _ := datedHideGroupServer(t, upstream)
+
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(t.Context())
+	if d := servedRewriteDate(t, s, "after the hide"); !d.After(upstream) {
+		t.Errorf("the rewrite after a hide is dated %s, not after the upstream Release's %s, so a host holding the archive's keeps it",
+			d.Format(time.RFC1123Z), upstream.Format(time.RFC1123Z))
+	}
+}
+
+func TestMirroredHeldRewriteIsDatedAfterARecentUpstreamRelease(t *testing.T) {
+	upstream := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	s, _, _ := datedHideGroupServer(t, upstream)
+	ctx := t.Context()
+
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(ctx)
+	if _, err := s.auditDB.DeleteAptMirrorHide(ctx, "htop", "1.0-1"); err != nil {
+		t.Fatalf("remove the hide: %v", err)
+	}
+	s.rebuildAptSnapshot(ctx)
+	if got := aptIndexVersions(t, s, "/apt/dists/"+hideGroupBase+"/main/binary-amd64/Packages", "htop"); !slices.Equal(got, []string{"1.0-1"}) {
+		t.Fatalf("the held rewrite lists htop %v, want the unhidden 1.0-1", got)
+	}
+	if d := servedRewriteDate(t, s, "kept bodega-signed after the unhide"); !d.After(upstream) {
+		t.Errorf("the held rewrite is dated %s, not after the upstream Release's %s, so a host holding the archive's keeps it",
+			d.Format(time.RFC1123Z), upstream.Format(time.RFC1123Z))
+	}
+}
+
+// An upstream Release already older than the backdated build date leaves the
+// rewrite dated aptClockSkew before the build, inside a slow client's clock.
+func TestMirroredRewriteOfAnOldUpstreamReleaseKeepsTheBackdatedDate(t *testing.T) {
+	s, _, _ := datedHideGroupServer(t, time.Now().UTC().Add(-72*time.Hour))
+
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	before := time.Now().UTC().Add(-aptClockSkew).Truncate(time.Second)
+	s.rebuildAptSnapshot(t.Context())
+	after := time.Now().UTC().Add(-aptClockSkew)
+	if d := servedRewriteDate(t, s, "after the hide"); d.Before(before) || d.After(after) {
+		t.Errorf("the rewrite is dated %s, want %s before the build, between %s and %s",
+			d.Format(time.RFC1123Z), aptClockSkew, before.Format(time.RFC1123Z), after.Format(time.RFC1123Z))
+	}
+}
+
+// After a restart there is no previous rewrite to carry, and the archive's own
+// InRelease is signed with a key hosts holding a rewrite do not trust.
+func TestMirroredHeldGroupAnswers503WhenItsRewriteFailsAfterARestart(t *testing.T) {
+	s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+	ctx := t.Context()
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(ctx)
+	served := servedRewriteDate(t, s, "after the hide")
+
+	const upstreamInRelease = "the archive's own InRelease, signed with its key"
+	inRel := "dists/" + hideGroupBase + "/InRelease"
+	dated, _ := archive.object(rel)
+	archive.setObject(inRel, upstreamInRelease)
+	archive.removeObject(rel)
+	restarted := restartMirrorServer(t, s)
+	restarted.rebuildAptSnapshot(ctx)
+	for _, file := range []string{"InRelease", "Release", "Release.gpg"} {
+		code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/"+file)
+		if code != http.StatusServiceUnavailable {
+			t.Errorf("%s with the rewrite failing after a restart = %d, want 503:\n%s", file, code, body)
+		}
+		if strings.Contains(string(body), upstreamInRelease) {
+			t.Errorf("%s with the rewrite failing after a restart returned the archive's bytes", file)
+		}
+		if !strings.Contains(string(body), hideGroupBase) {
+			t.Errorf("%s 503 body does not name the group:\n%s", file, body)
+		}
+	}
+	if got := archive.count("/ubuntu/" + inRel); got != 0 {
+		t.Errorf("upstream InRelease GETs = %d, want 0", got)
+	}
+
+	archive.setObject(rel, dated)
+	restarted.aptUpstreamIdx.Clear()
+	restarted.rebuildAptSnapshot(ctx)
+	if d := servedRewriteDate(t, restarted, "once the upstream answers"); d.Before(served) {
+		t.Errorf("the rewrite after recovery is dated %s, before the %s hosts hold", d.Format(time.RFC1123Z), served.Format(time.RFC1123Z))
+	}
+}
+
+// A group no host can hold a rewrite of has nothing to strand, so a failed
+// rewrite leaves it proxied with only the pool refusing the hidden version.
+func TestMirroredGroupWithNoRecordedDateIsProxiedWhenItsRewriteFails(t *testing.T) {
+	s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+	const upstreamInRelease = "the archive's own InRelease, signed with its key"
+	inRel := "dists/" + hideGroupBase + "/InRelease"
+	archive.setObject(inRel, upstreamInRelease)
+	archive.removeObject(rel)
+
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(t.Context())
+	if s.aptMirrorRewritten(hideGroupBase) {
+		t.Fatal("the codename is rewritten although its upstream Release is missing")
+	}
+	if code, body := mirrorGet(t, s, "/apt/"+inRel); code != http.StatusOK || string(body) != upstreamInRelease {
+		t.Errorf("InRelease of a group with no recorded rewrite = %d, want the archive's bytes:\n%s", code, body)
+	}
+}
+
 // A pocket that publishes neither field keeps the default pin of 500, so the
 // rewrite must not invent one.
 func TestMirroredHideAddsNoDefaultPinTheArchiveLacks(t *testing.T) {
@@ -815,7 +960,7 @@ func BenchmarkAptMirrorRewrite(b *testing.B) {
 	ctx := context.Background()
 
 	rewrite := func(b *testing.B) (map[string]*aptSuiteIndex, map[aptMirrorIndexKey]aptMirrorIndex) {
-		out, reusable := s.aptMirrorRewrites(ctx, hidden, now, now.Add(aptValidity))
+		out, reusable, _ := s.aptMirrorRewrites(ctx, hidden, now, now.Add(aptValidity))
 		if out[hideGroupBase] == nil {
 			b.Fatal("the benchmark group was not rewritten")
 		}
@@ -1285,7 +1430,7 @@ func TestReviewB201OverlappingRebuildMustNotForgetServedRewrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedDate := upstreamDate.Add(-24 * time.Hour)
-	indexes, reusable := s.aptMirrorRewrites(ctx, hidden, seedDate, seedDate.Add(aptValidity))
+	indexes, reusable, _ := s.aptMirrorRewrites(ctx, hidden, seedDate, seedDate.Add(aptValidity))
 	if indexes[hideGroupBase] == nil {
 		t.Fatal("seed rewrite missing")
 	}

@@ -261,8 +261,39 @@ type aptMirrorPass struct {
 	reads   map[string]aptIndexRead
 
 	// upstreamDate is the Date: of the upstream Release the rewrite read,
-	// zero when it carries none.
+	// zero when it carries none, lastServed the Date: on record for the
+	// codename's last rewrite, and servedDate the Date: this rewrite carries
+	// (aptMirrorRewriteDate).
 	upstreamDate time.Time
+	lastServed   time.Time
+	servedDate   time.Time
+}
+
+// aptMirrorRewriteDate is the Date: of a rewrite built at date from an
+// upstream Release dated upstream, for a codename whose last rewrite served
+// was dated last.
+//
+// apt keeps a stored Release over a fetched one dated earlier, and says
+// nothing. A host holding the archive's own Release would ignore a rewrite
+// dated before it, then check the rewrite's Packages against the archive's
+// hashes and fail apt update with Hash Sum mismatch. So a rewrite is dated a
+// second after the upstream Release it replaces whenever the backdated build
+// date (aptClockSkew) would fall at or before it. An upstream Date already in
+// a host's past is no newer, so the rewrite stays as far inside a slow
+// client's clock as the archive's own Release is.
+//
+// Nor is a rewrite dated before the last one served, which hosts may hold for
+// the same reason. The record of that Date only moves forward, so this also
+// keeps it equal to the Date served.
+func aptMirrorRewriteDate(date, upstream, last time.Time) time.Time {
+	served := date.UTC().Truncate(time.Second)
+	if !upstream.IsZero() && !upstream.Before(served) {
+		served = upstream.UTC().Truncate(time.Second).Add(time.Second)
+	}
+	if last = last.UTC().Truncate(time.Second); served.Before(last) {
+		served = last
+	}
+	return served
 }
 
 // reuse returns the previous snapshot's index for key. A key with no
@@ -355,6 +386,12 @@ func (s *Server) aptMirrorGroups() [][]string {
 // mid-transaction, which is the outcome apt_profile.go explains the index
 // filter exists to prevent.
 //
+// A group hosts may hold a rewrite of, with no rewrite built since the server
+// started, has nothing to carry. Its archive Release is no substitute: those
+// hosts trust only bodega's key for it, and it may be dated before the
+// rewrite they hold. So the third map names its codenames, whose signed
+// indexes answer 503 until a rewrite succeeds.
+//
 // The second map is every filtered Packages the returned rewrites serve, for
 // the next rebuild to reuse: an index whose upstream SHA256 and hide set are
 // unchanged is the same bytes, and filtering, compressing and hashing it again
@@ -366,18 +403,18 @@ func (s *Server) aptMirrorGroups() [][]string {
 // that a read feeds. Each index whose record failed carries the membership it
 // was built from, and the previous snapshot's are retried first, so a
 // database that recovers between rebuilds still gets the evidence.
-func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive, date, validUntil time.Time) (map[string]*aptSuiteIndex, map[aptMirrorIndexKey]aptMirrorIndex) {
+func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive, date, validUntil time.Time) (map[string]*aptSuiteIndex, map[aptMirrorIndexKey]aptMirrorIndex, map[string]string) {
 	served, servedKnown := s.aptMirrorRewriteDatesFrom(ctx)
 	if len(hidden) == 0 && len(served) == 0 && servedKnown {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if s.aptSign.Load() == nil {
 		if len(hidden) == 0 {
-			return nil, nil
+			return nil, nil, nil
 		}
 		s.logger.Error("mirrored apt versions are hidden and no apt signing key is installed, so the mirrored indexes still list them and only the pool refuses them; run bodega apt key generate and reload",
 			"hidden", hidden.count())
-		return nil, nil
+		return nil, nil, nil
 	}
 	prev := s.aptSnap.Load()
 	reads := map[string]aptIndexRead{}
@@ -388,12 +425,14 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 	s.retryAptMirrorEvidence(ctx, prevIndexes)
 	out := map[string]*aptSuiteIndex{}
 	reusable := map[aptMirrorIndexKey]aptMirrorIndex{}
+	unavailable := map[string]string{}
 	for _, group := range s.aptMirrorGroups() {
 		if len(hidden) == 0 && !aptMirrorMayHold(group, served, servedKnown, prev) {
 			continue
 		}
 		indexes := make(map[string]*aptSuiteIndex, len(group))
 		upstreamDates := make(map[string]time.Time, len(group))
+		servedDates := make(map[string]time.Time, len(group))
 		built := map[aptMirrorIndexKey]aptMirrorIndex{}
 		dropped, refiltered := 0, 0
 		var failed error
@@ -404,7 +443,7 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 			// rewritten and signed as one below, since one client stanza
 			// names every member under a single Signed-By:.
 			memberHidden := hidden.in(s.cfg.AptArchiveOf(codename))
-			pass := &aptMirrorPass{hidden: memberHidden, hideSet: memberHidden.digest(), reads: reads, prev: prevIndexes}
+			pass := &aptMirrorPass{hidden: memberHidden, hideSet: memberHidden.digest(), reads: reads, prev: prevIndexes, lastServed: served[codename]}
 			idx, d, n, err := s.aptMirrorRewrite(ctx, codename, pass, built, date, validUntil)
 			if err != nil {
 				failed = fmt.Errorf("%s: %w", codename, err)
@@ -412,6 +451,7 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 			}
 			indexes[codename] = idx
 			upstreamDates[codename] = pass.upstreamDate
+			servedDates[codename] = pass.servedDate
 			dropped += d
 			refiltered += n
 		}
@@ -430,7 +470,7 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 			}
 		}
 		publish := func() {
-			if err := s.recordAptMirrorRewriteDates(ctx, group, date); err != nil {
+			if err := s.recordAptMirrorRewriteDates(ctx, group, servedDates); err != nil {
 				carry("could not record the date of a mirrored apt rewrite, so it is not served: a rebuild or restart that forgot it would proxy an upstream Release older than what hosts hold; the previous rewrite keeps serving if there was one, otherwise the archive's index is proxied",
 					err)
 				return
@@ -441,6 +481,14 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 			maps.Copy(reusable, built)
 		}
 		switch {
+		case failed != nil && prev.mirrorGroup(group) == nil && aptMirrorMayHold(group, served, servedKnown, prev):
+			msg := fmt.Sprintf("the index of mirrored apt group %s is unavailable: bodega has served hosts a rewrite of it, signed with its own key, and could not build one since it started (%v); the archive's own Release is signed with a key those hosts do not trust or dated before the rewrite they hold, so it is not proxied in its place",
+				strings.Join(group, " "), failed)
+			for _, codename := range group {
+				unavailable[codename] = msg
+			}
+			s.logger.Warn("could not rewrite a mirrored apt group hosts may hold a bodega-signed rewrite of, and no rewrite has been built since the server started, so its InRelease, Release and Release.gpg answer 503 until one is; the pool keeps refusing hidden versions",
+				"group", strings.Join(group, " "), "error", failed)
 		case failed != nil:
 			carry("could not rewrite a mirrored apt group to drop its hidden versions; the previous rewrite keeps serving if there was one, otherwise the archive's index is proxied and the pool refuses the hidden versions",
 				failed)
@@ -456,7 +504,7 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 			s.clearAptMirrorRewriteDates(ctx, group, served)
 		}
 	}
-	return out, reusable
+	return out, reusable, unavailable
 }
 
 // aptMirrorRewriteDatesFrom reads the Date of the latest rewrite served per
@@ -493,13 +541,15 @@ func aptMirrorMayHold(group []string, served map[string]time.Time, servedKnown b
 // a rewrite rather than go back to proxy.
 //
 // apt keeps a stored Release over a fetched one dated earlier, and says
-// nothing: a host that read a rewrite would keep its filtered Packages until
-// the rewrite's Valid-Until, and then fail apt update on the codename. So a
-// group returns to proxy only once every member's upstream Date is later than
-// the last rewrite served for it. An Ubuntu release pocket never re-dates, so
-// its group stays bodega-signed after its first hide. A member whose upstream
-// Release carries no Date has nothing to order by, and does not hold the
-// group.
+// nothing, so the rule runs both ways. A rewrite is dated after the upstream
+// Release it replaces (aptMirrorRewriteDate), or a host holding the archive's
+// Release ignores it. And a group returns to proxy only once every member's
+// upstream Date is later than the last rewrite served for it, or a host that
+// read a rewrite keeps its filtered Packages until the rewrite's Valid-Until,
+// and then fails apt update on the codename. An Ubuntu release pocket never
+// re-dates, so its group stays bodega-signed after its first hide. A member
+// whose upstream Release carries no Date has nothing to order by, and does
+// not hold the group.
 func aptMirrorHeld(group []string, served map[string]time.Time, servedKnown bool, prev *aptSnapshot, upstreamDates map[string]time.Time) bool {
 	if !servedKnown {
 		return prev.mirrorGroup(group) != nil
@@ -514,18 +564,18 @@ func aptMirrorHeld(group []string, served map[string]time.Time, servedKnown bool
 	return false
 }
 
-// recordAptMirrorRewriteDates stores date for every codename in group, before
-// any of the group's rewrites dated date is served. The record is what a later
-// rebuild or a restart holds the group against, so a rewrite whose date is not
-// on it would be one the server forgets it served. A member whose write fails
+// recordAptMirrorRewriteDates stores the served Date in dates for every
+// codename in group, before any of the group's rewrites is served. The record
+// is what a later rebuild or a restart holds the group against, so a rewrite
+// whose date is not on it would be one the server forgets it served. A member whose write fails
 // stops the group; members already written keep a date later than what is
 // served, which holds the group longer and strands no host.
-func (s *Server) recordAptMirrorRewriteDates(ctx context.Context, group []string, date time.Time) error {
+func (s *Server) recordAptMirrorRewriteDates(ctx context.Context, group []string, dates map[string]time.Time) error {
 	if s.auditDB == nil {
 		return nil
 	}
 	for _, codename := range group {
-		if err := s.auditDB.RecordAptMirrorRewriteDate(ctx, codename, date); err != nil {
+		if err := s.auditDB.RecordAptMirrorRewriteDate(ctx, codename, dates[codename]); err != nil {
 			return fmt.Errorf("%s: %w", codename, err)
 		}
 	}
@@ -577,6 +627,7 @@ func (s *Server) aptMirrorRewrite(ctx context.Context, codename string, pass *ap
 		return nil, 0, 0, err
 	}
 	pass.upstreamDate, _ = aptReleaseDate(release)
+	pass.servedDate = aptMirrorRewriteDate(date, pass.upstreamDate, pass.lastServed)
 	layout, err := s.aptUpstreamComponents(codename, release)
 	if err != nil {
 		return nil, 0, 0, err
@@ -642,7 +693,7 @@ func (s *Server) aptMirrorRewrite(ctx context.Context, codename string, pass *ap
 	if header.codename == "" {
 		header.codename = config.AptCodenameOf(codename)
 	}
-	return s.aptIndexWithBodies(header, components, bodies, date, validUntil), dropped, refiltered, nil
+	return s.aptIndexWithBodies(header, components, bodies, pass.servedDate, validUntil), dropped, refiltered, nil
 }
 
 // aptMirrorRewritten reports whether the loaded snapshot serves this mirrored
@@ -650,6 +701,16 @@ func (s *Server) aptMirrorRewrite(ctx context.Context, codename string, pass *ap
 func (s *Server) aptMirrorRewritten(codename string) bool {
 	snap := s.aptSnap.Load()
 	return snap != nil && snap.mirrorRewritten[codename]
+}
+
+// aptMirrorUnavailable returns why the loaded snapshot serves this mirrored
+// codename's Release neither rewritten nor proxied, or "" when it serves one.
+func (s *Server) aptMirrorUnavailable(codename string) string {
+	snap := s.aptSnap.Load()
+	if snap == nil {
+		return ""
+	}
+	return snap.mirrorUnavailable[codename]
 }
 
 // aptPoolHidden refuses a pool request for a hidden mirrored version and
