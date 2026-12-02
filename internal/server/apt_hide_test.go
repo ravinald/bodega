@@ -1081,6 +1081,69 @@ func TestUsageDocumentsWhenAnUnhiddenCodenameReturnsToProxy(t *testing.T) {
 	}
 }
 
+// TestCommentsStateTheMirrorDateRuleBothWays holds the comments on
+// aptClockSkew and aptMirrorHeld to the rule the rebuild enforces in both
+// directions: a rewrite is dated after the upstream Release it replaces, and
+// a group returns to proxy only once its upstream is dated after the rewrite.
+func TestCommentsStateTheMirrorDateRuleBothWays(t *testing.T) {
+	comments := func(file string) string {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b strings.Builder
+		for line := range strings.Lines(string(raw)) {
+			if text, ok := strings.CutPrefix(strings.TrimSpace(line), "//"); ok {
+				b.WriteString(strings.TrimSpace(text) + " ")
+			}
+		}
+		return b.String()
+	}
+	for file, wants := range map[string][]string{
+		"apt.go": {
+			"it is dated after the upstream Release it replaces when that is newer than the backdated date",
+			"a codename goes back to proxy only once its upstream is dated after the rewrite",
+		},
+		"apt_hide.go": {
+			"A rewrite is dated after the upstream Release it replaces (aptMirrorRewriteDate), or a host holding the archive's Release ignores it.",
+			"a group returns to proxy only once every member's upstream Date is later than the last rewrite served for it",
+		},
+	} {
+		text := comments(file)
+		for _, want := range wants {
+			if !strings.Contains(text, want) {
+				t.Errorf("the comments in %s do not say %q", file, want)
+			}
+		}
+	}
+}
+
+// TestUsageDocumentsMirroredRewriteDateAndRestart503 holds docs/usage.md to
+// how a mirrored rewrite is dated and to the 503 a held group answers when a
+// restart cannot build its rewrite.
+func TestUsageDocumentsMirroredRewriteDateAndRestart503(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatalf("read usage.md: %v", err)
+	}
+	_, after, ok := strings.Cut(string(raw), "\n### `bodega pkg hide")
+	if !ok {
+		t.Fatal("usage.md has no `bodega pkg hide` section")
+	}
+	section, _, _ := strings.Cut(after, "\n### ")
+	for _, want := range []string{
+		"The rewritten `Release` is dated 24 hours before the rebuild, as every `Release` bodega generates is, unless the archive's own `Release` is newer than that.",
+		"Then it is dated one second after the archive's, and never before the last rewrite bodega served for the codename.",
+		"a host that already read the archive's `Release` would ignore an older rewrite, check bodega's `Packages` against the archive's hashes and fail `apt update` with `Hash Sum mismatch`",
+		"If bodega restarts while a group is held and cannot build its rewrite",
+		"it answers 503 for the group's `InRelease`, `Release` and `Release.gpg`, with the group and the cause in the body, until a rewrite succeeds.",
+	} {
+		if !strings.Contains(section, want) {
+			t.Errorf("the `bodega pkg hide` section of usage.md does not say %q", want)
+		}
+	}
+}
+
 // TestUsageDocumentsMirroredHideTiming holds the mirrored-hide passage of
 // docs/usage.md to the order the server enforces a hide in: refreshAdmission
 // installs the pool's hide set when the reload is taken, and the indexes drop
@@ -1687,4 +1750,122 @@ func TestAuditB201CacheRevalidationKeepsNamedPoolAuthority(t *testing.T) {
 	if n := decoy.count(fixtureDeb); n != 0 {
 		t.Errorf("unnamed root served restored named path %d times; want 0", n)
 	}
+}
+
+func TestReviewB215HeldGroupKeeps503UntilRewriteCanBePublished(t *testing.T) {
+	for _, failure := range []string{"missing-signing-key", "rewrite-date-write"} {
+		t.Run(failure, func(t *testing.T) {
+			ctx := t.Context()
+			s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+			recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+			s.rebuildAptSnapshot(ctx)
+			servedRewriteDate(t, s, "initial rewrite")
+			dated, _ := archive.object(rel)
+			archive.setObject("dists/"+hideGroupBase+"/InRelease", "upstream signature clients cannot trust")
+			archive.setObject("dists/"+hideGroupBase+"/Release.gpg", "upstream detached signature")
+			archive.removeObject(rel)
+			restarted := restartMirrorServer(t, s)
+			if code, _ := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/InRelease"); code != http.StatusServiceUnavailable {
+				t.Fatalf("restart during upstream outage = %d, want 503", code)
+			}
+			var recoverFailure func()
+			if failure == "missing-signing-key" {
+				keyPath := filepath.Join(os.Getenv(aptsign.CredentialsEnv), aptsign.KeyFileName)
+				if err := os.Rename(keyPath, keyPath+".unavailable"); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Rename(keyPath+".unavailable", keyPath)
+				cfg := *s.cfg
+				restarted = newServer(&cfg, manifest.NewLocalStore(t.TempDir()), storage.NewSingle(storage.NewMemory()),
+					"127.0.0.1:0", slog.New(slog.NewTextHandler(io.Discard, nil)))
+				restarted.cache = s.cache
+				t.Cleanup(func() { _ = restarted.auditDB.Close() })
+				if restarted.aptSign.Load() != nil {
+					t.Fatal("restart unexpectedly loaded a signing key")
+				}
+				recoverFailure = func() {
+					if err := os.Rename(keyPath+".unavailable", keyPath); err != nil {
+						t.Fatal(err)
+					}
+					restarted.loadAptSigner()
+				}
+			} else {
+				db, err := sql.Open("sqlite", s.cfg.AuditDB+"?_pragma=busy_timeout(5000)")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				if _, err := db.Exec(`CREATE TRIGGER review_b215_fail_date BEFORE INSERT ON apt_mirror_rewrite_dates
+      BEGIN SELECT RAISE(FAIL, 'rewrite date write failure'); END`); err != nil {
+					t.Fatal(err)
+				}
+				recoverFailure = func() {
+					if _, err := db.Exec("DROP TRIGGER review_b215_fail_date"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			archive.setObject(rel, dated)
+			restarted.aptUpstreamIdx.Clear()
+			restarted.rebuildAptSnapshot(ctx)
+			dates, err := restarted.auditDB.AptMirrorRewriteDates(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			upstreamDate, err := aptReleaseDate(mustParseRelease(t, []byte(dated)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !aptMirrorHeld([]string{hideGroupBase}, dates, true, nil, map[string]time.Time{hideGroupBase: upstreamDate}) {
+				t.Fatal("test requires a held group")
+			}
+			for _, file := range []string{"InRelease", "Release", "Release.gpg"} {
+				code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/"+file)
+				if code != http.StatusServiceUnavailable {
+					t.Errorf("%s after %s = %d, want 503; body=%q", file, failure, code, body)
+				}
+			}
+			recoverFailure()
+			restarted.rebuildAptSnapshot(ctx)
+			servedRewriteDate(t, restarted, "after recovery")
+		})
+	}
+}
+
+// TestHeldGroupStays503WhenTheRewriteDatesCannotBeRead covers a held group
+// already answering 503 whose next rebuild can neither read nor write the
+// recorded rewrite dates: the previous snapshot's 503 is what holds it, so the
+// archive's Release is still not proxied.
+func TestHeldGroupStays503WhenTheRewriteDatesCannotBeRead(t *testing.T) {
+	ctx := t.Context()
+	s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(ctx)
+	servedRewriteDate(t, s, "initial rewrite")
+	dated, _ := archive.object(rel)
+	archive.setObject("dists/"+hideGroupBase+"/InRelease", "upstream signature clients cannot trust")
+	archive.removeObject(rel)
+	restarted := restartMirrorServer(t, s)
+	if code, _ := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/InRelease"); code != http.StatusServiceUnavailable {
+		t.Fatalf("restart during upstream outage = %d, want 503", code)
+	}
+	db, err := sql.Open("sqlite", s.cfg.AuditDB+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("ALTER TABLE apt_mirror_rewrite_dates RENAME TO held_dates_unreadable"); err != nil {
+		t.Fatal(err)
+	}
+	archive.setObject(rel, dated)
+	restarted.aptUpstreamIdx.Clear()
+	restarted.rebuildAptSnapshot(ctx)
+	if code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/InRelease"); code != http.StatusServiceUnavailable {
+		t.Errorf("InRelease with the rewrite dates unreadable = %d, want 503; body=%q", code, body)
+	}
+	if _, err := db.Exec("ALTER TABLE held_dates_unreadable RENAME TO apt_mirror_rewrite_dates"); err != nil {
+		t.Fatal(err)
+	}
+	restarted.rebuildAptSnapshot(ctx)
+	servedRewriteDate(t, restarted, "after the dates are readable")
 }
