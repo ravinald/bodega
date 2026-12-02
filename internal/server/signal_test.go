@@ -1,12 +1,16 @@
 package server
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func writePIDFile(t *testing.T, pid int) (dir, path string) {
@@ -66,5 +70,81 @@ func TestNotifyReloadKeepsPIDFileWhenSignalRefused(t *testing.T) {
 func TestNotifyReloadWithNoPIDFile(t *testing.T) {
 	if err := NotifyReload(t.TempDir()); err != nil {
 		t.Errorf("NotifyReload with no PID file = %v, want nil", err)
+	}
+}
+
+// signalSelf points a PID file at this process, which catches SIGHUP for the
+// test's duration instead of dying of it.
+func signalSelf(t *testing.T) (dir string) {
+	t.Helper()
+	hup := make(chan os.Signal, 8)
+	signal.Notify(hup, syscall.SIGHUP)
+	t.Cleanup(func() { signal.Stop(hup) })
+	dir, _ = writePIDFile(t, os.Getpid())
+	return dir
+}
+
+func TestNotifyReloadWaitsForAnAcknowledgmentAfterItsSignal(t *testing.T) {
+	dir := signalSelf(t)
+	ack := filepath.Join(dir, reloadAckFileName)
+	if err := writeReloadAck(ack, time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	const delay = 200 * time.Millisecond
+	go func() {
+		time.Sleep(delay)
+		_ = writeReloadAck(ack, time.Now())
+	}()
+	start := time.Now()
+	if err := NotifyReload(dir); err != nil {
+		t.Fatalf("NotifyReload = %v, want nil once the server acknowledged", err)
+	}
+	if took := time.Since(start); took < delay {
+		t.Errorf("NotifyReload returned after %s, before the acknowledgment at %s", took, delay)
+	}
+}
+
+func TestNotifyReloadReportsAServerThatNeverConfirms(t *testing.T) {
+	dir := signalSelf(t)
+	ack := filepath.Join(dir, reloadAckFileName)
+	if err := writeReloadAck(ack, time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	saved := reloadAckTimeout
+	reloadAckTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { reloadAckTimeout = saved })
+
+	err := NotifyReload(dir)
+	if err == nil {
+		t.Fatal("NotifyReload = nil over a server that never acknowledged")
+	}
+	for _, want := range []string{strconv.Itoa(os.Getpid()), ack} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not name %q", err, want)
+		}
+	}
+}
+
+// An acknowledgment another process wrote is a previous server's, and the one
+// running now does not confirm: waiting on it would time out on every write.
+func TestNotifyReloadIgnoresAnotherServersAcknowledgment(t *testing.T) {
+	dir := signalSelf(t)
+	ack := filepath.Join(dir, reloadAckFileName)
+	if err := os.WriteFile(ack, []byte(fmt.Sprintf("%d %d\n", os.Getpid()+1, time.Now().Add(-time.Hour).UnixNano())), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	saved := reloadAckTimeout
+	reloadAckTimeout = time.Minute
+	t.Cleanup(func() { reloadAckTimeout = saved })
+
+	done := make(chan error, 1)
+	go func() { done <- NotifyReload(dir) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("NotifyReload = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("NotifyReload waited on an acknowledgment another process wrote")
 	}
 }

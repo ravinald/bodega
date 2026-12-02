@@ -796,11 +796,25 @@ func (s *Server) Start(ctx context.Context) error {
 		signal.Stop(sighupCh)
 		close(stopReloads)
 	}()
+	// The acknowledgment goes down before the PID file: a command that finds
+	// the PID file and no acknowledgment takes it for a server that does not
+	// confirm reloads, and does not wait.
+	pidPath := filepath.Join(s.cfg.LogDir, pidFileName)
+	ackPath := ""
+	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err == nil {
+		ackPath = filepath.Join(s.cfg.LogDir, reloadAckFileName)
+		if err := writeReloadAck(ackPath, time.Now()); err != nil {
+			s.logger.Warn("could not write the reload acknowledgment; CLI writes will not wait for this server to read them",
+				"path", ackPath, "error", err)
+			ackPath = ""
+		} else {
+			defer func() { _ = os.Remove(ackPath) }()
+		}
+	}
 	//nolint:gosec // G118: signal handler is server-lifecycle, intentionally decoupled from any request context.
-	go s.serveReloads(sighupCh, stopReloads)
+	go s.serveReloads(sighupCh, stopReloads, ackPath)
 
 	// Write PID file so CLI commands can signal us to reload.
-	pidPath := filepath.Join(s.cfg.LogDir, "bodega.pid")
 	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err == nil {
 		if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", os.Getpid())), 0o644); err == nil {
 			s.logger.Info("PID file written", "path", pidPath)
@@ -1021,7 +1035,13 @@ func (s *Server) reloadIndex(ctx context.Context) {
 // operator scripting create, set and bind sent three SIGHUPs, and the
 // `systemctl reload` after them queued behind the first one's rebuild: its
 // refreshIdentities ran only once that rebuild returned.
-func (s *Server) serveReloads(sig <-chan os.Signal, stop <-chan struct{}) {
+//
+// After admission state is installed it records, at ackPath, when that
+// refresh began. NotifyReload waits for a time after its own signal, which is
+// how `identity bind` returns only once the next request will see the binding.
+// The time is taken before the first read, so a write committed before the
+// signal is inside the state it describes.
+func (s *Server) serveReloads(sig <-chan os.Signal, stop <-chan struct{}, ackPath string) {
 	ctx := context.Background()
 	rebuild := make(chan struct{}, 1)
 	go func() {
@@ -1040,8 +1060,15 @@ func (s *Server) serveReloads(sig <-chan os.Signal, stop <-chan struct{}) {
 			return
 		case <-sig:
 			s.logger.Info(reloadRequested)
+			started := time.Now()
 			s.reloadCertificate()
 			s.refreshAdmission(ctx)
+			if ackPath != "" {
+				if err := writeReloadAck(ackPath, started); err != nil {
+					s.logger.Warn("could not acknowledge the reload; the command that sent it will warn after its wait",
+						"path", ackPath, "error", err)
+				}
+			}
 			select {
 			case rebuild <- struct{}{}:
 			default:

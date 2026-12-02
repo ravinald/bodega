@@ -892,3 +892,28 @@ func drainSignals(ch chan os.Signal) {
 		}
 	}
 }
+
+func TestB205FirstRequestAfterBind(t *testing.T) {
+	srv := startReloadTestServer(t, nil)
+	plan := srv.url("/client/plan?os=linux")
+	if got := httpStatus(plan); got != http.StatusForbidden {
+		t.Fatalf("before bind: status %d, want 403", got)
+	}
+	stale := 0
+	for i := 0; i < 20; i++ {
+		mustRunRoot(t, "identity", "bind", "cidr", "127.0.0.1/32", "reload-test")
+		if got := httpStatus(plan); got == http.StatusForbidden {
+			stale++
+		}
+		if !eventually(t, func() bool { return httpStatus(plan) == http.StatusOK }) {
+			t.Fatal("bind never became visible")
+		}
+		mustRunRoot(t, "identity", "unbind", "cidr", "127.0.0.1/32")
+		if !eventually(t, func() bool { return httpStatus(plan) == http.StatusForbidden }) {
+			t.Fatal("unbind never became visible")
+		}
+	}
+	if stale > 0 {
+		t.Fatalf("first request after successful bind returned 403 in %d/20 attempts", stale)
+	}
+}
