@@ -34,34 +34,39 @@ Size from the peaks, not from idle RSS.
 
 ## Measured figures
 
-These figures were measured on November 25, 2026, on bodega commit `bc559a30`, on a 16-core, 32 GB Linux host, with one cold bodega per case and the default `apt_architectures`.
+These figures were measured on December 1, 2026, on bodega commit `f1d08384`, on a 16-core, 32 GB Linux host, with one cold bodega per case and the default `apt_architectures`.
 Peaks are the process's `VmHWM`.
-That commit predates streaming the Packages parse and keeping unchanged Packages across a rebuild, so its rebuild column is a rebuild that re-read every Packages file: an upper bound on what a rebuild costs now.
+The rebuild column is the hourly rebuild as it usually runs: no Packages file had changed since the cold build, so the rebuild kept every paragraph it held.
+Build times include fetching every Packages file from its upstream, and vary by 10% or more from run to run with the mirrors.
 
 | Case                                                               | Suites | Packages files | Paragraphs | Cold build | Cold peak | Rebuild peak | Cold peak under a limit     |
 | ------------------------------------------------------------------ | ------ | -------------- | ---------- | ---------- | --------- | ------------ | --------------------------- |
-| One Ubuntu release (noble, 3 pockets)                              | 3      | 24             | 122,269    | 39 s       | 361 MB    | 488 MB       | 322 MB at 279 MiB, 34 s     |
-| Three Ubuntu releases (jammy, noble, resolute, 4 pockets each)     | 12     | 128            | 507,806    | 127 s      | 1,073 MB  | 1,626 MB     | 935 MB at 860 MiB, 122 s    |
-| The above plus Debian bookworm and trixie                          | 18     | 272            | 859,622    | 179 s      | 1,532 MB  | 2,526 MB     | 1,485 MB at 1423 MiB, 189 s |
-| The above plus focal, bullseye, Linux Mint and Raspberry Pi OS     | 31     | 418            | 1,193,057  | 250 s      | 2,082 MB  | 3,291 MB     | 2,032 MB at 1968 MiB, 249 s |
-| The above plus Tailscale, Docker, ondrej/php, PowerDNS, NodeSource | 47     | 483            | 1,215,114  | 265 s      | 2,071 MB  | 3,417 MB     | 1,472 MB at 1378 MiB, 292 s |
+| One Ubuntu release (noble, 3 pockets)                              | 3      | 24             | 122,384    | 37 s       | 292 MB    | 214 MB       | 274 MB at 234 MiB, 44 s     |
+| Three Ubuntu releases (jammy, noble, resolute, 4 pockets each)     | 12     | 128            | 508,611    | 146 s      | 923 MB    | 641 MB       | 733 MB at 681 MiB, 156 s    |
+| The above plus Debian bookworm and trixie                          | 18     | 272            | 860,782    | 227 s      | 1,427 MB  | 833 MB       | 1,110 MB at 1047 MiB, 212 s |
+| The above plus focal, bullseye, Linux Mint and Raspberry Pi OS     | 31     | 418            | 1,194,253  | 308 s      | 1,970 MB  | 1,198 MB     | 1,379 MB at 1327 MiB, 273 s |
+| The above plus Tailscale, Docker, ondrej/php, PowerDNS, NodeSource | 47     | 483            | 1,216,216  | 313 s      | 1,960 MB  | 1,160 MB     | 1,385 MB at 1333 MiB, 318 s |
+
+A rebuild after every Packages file changed was last measured on November 25, 2026, on commit `bc559a30`, which re-read every file on every rebuild: 488 MB, 1,626 MB, 2,526 MB, 3,291 MB and 3,417 MB for the five cases.
+A rebuild holds the index it replaces until the new one is complete, so those figures remain the upper bound, and the worked sizes below use them.
 
 Two patterns in those rows change how a host is sized:
 
-- **Vendor repos are cheap.** The last row adds 16 suites over the one before it, and only 22,057 paragraphs. An Ubuntu or Debian suite carries about 40,000 paragraphs at two architectures; a vendor repo carries hundreds to a few thousand.
-- **A limit near the live set trades CPU for memory.** The last row's cold peak fell 29% under a 1378 MiB limit, for 10% more build time. A limit well below the live set does not save memory: the collector runs nearly back to back and the server spends its CPU there.
+- **Vendor repos are cheap.** The last row adds 16 suites over the one before it, and only 21,963 paragraphs. An Ubuntu or Debian suite carries about 40,000 paragraphs at two architectures; a vendor repo carries hundreds to a few thousand.
+- **A limit near the live set trades CPU for memory.** The last row's cold peak fell 29% under a 1333 MiB limit, with a build time inside the run-to-run variation. A limit well below the live set does not save memory: the collector runs nearly back to back and the server spends its CPU there.
 
 ## Sizing formula
 
 The peak is a base, plus a cost per indexed paragraph, plus headroom for the collector and for what the Go limit does not count:
 
 ```text
-cold peak     ~ 170 MB + 1.6 KB x paragraphs
+cold peak     ~ 100 MB + 1.6 KB x paragraphs
+rebuild peak  ~ 120 MB + 0.9 KB x paragraphs     (no Packages file changed)
 rebuild peak <= 170 MB + 2.7 KB x paragraphs     (every Packages file changed)
 host RAM     >= rebuild peak / 0.85              (the default memory_limit of 85%)
 ```
 
-Both lines fit every row of the table within 10%.
+The first two lines fit every row of the table within 10%, and the third fits the November 25 rebuilds within 10%.
 The 15% the default limit leaves is the headroom: thread stacks and other memory outside the Go heap, and the room that keeps a peak from meeting the kernel's out-of-memory killer before the collector has caught up.
 
 To count paragraphs for a planned server, take about 40,000 per Ubuntu or Debian suite (each pocket, such as `noble-updates`, is a suite) at the default two architectures, and a few thousand per vendor repo.
@@ -71,11 +76,11 @@ A running server reports the exact count in the `WARN` it logs when the live hea
 
 The following sizes use the rebuild bound, so they hold through a rebuild after every Packages file changed:
 
-| Server                                                    | Paragraphs | Rebuild peak | Host RAM |
-| --------------------------------------------------------- | ---------- | ------------ | -------- |
-| One Ubuntu release, release, updates and security pockets | 122,269    | 488 MB       | 1 GB     |
-| Three Ubuntu releases, four pockets each                  | 507,806    | 1,626 MB     | 2 GB     |
-| Four distributions, 47 suites, with vendor repos          | 1,215,114  | 3,417 MB     | 4 GB     |
+| Server                                                    | Paragraphs | Rebuild bound | Host RAM |
+| --------------------------------------------------------- | ---------- | ------------- | -------- |
+| One Ubuntu release, release, updates and security pockets | 122,269    | 488 MB        | 1 GB     |
+| Three Ubuntu releases, four pockets each                  | 507,806    | 1,626 MB      | 2 GB     |
+| Four distributions, 47 suites, with vendor repos          | 1,215,114  | 3,417 MB      | 4 GB     |
 
 The 4 GB figure leaves about 230 MB between the measured rebuild peak and an 85% limit (3,651 MB), which is why the limit exists: a rebuild that reaches it slows down rather than restarting the server.
 Give that server 6 GB when the host also runs other services.
