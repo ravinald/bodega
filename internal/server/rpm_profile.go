@@ -508,7 +508,7 @@ func (s *Server) rpmProfileFiles(r *http.Request, t rpmTree, p *entitle.Profile,
 // p the answer stands for, the live one when the request joined the view's
 // queued work and adopted it.
 func (s *Server) rpmProfileFilesFor(r *http.Request, t rpmTree, p *entitle.Profile, data []rpmRepomdData) (*rpmProfileBuild, *entitle.Profile, error) {
-	end := rpmBudgetEnd(r)
+	r = withRpmBudget(r)
 	entries, stamps, key := rpmProfileBuildKey(p, data)
 	if _, ok := entries["primary"]; !ok {
 		return nil, p, nil
@@ -583,7 +583,7 @@ func (s *Server) rpmProfileFilesFor(r *http.Request, t rpmTree, p *entitle.Profi
 			if b.key != key {
 				continue
 			}
-			stored, ok := s.rpmProfileBuildStored(end, r, t, b)
+			stored, ok := s.rpmProfileBuildStored(rpmBudgetEnd(r), r, t, b)
 			if !ok {
 				return nil, p, errRpmProfileSlow
 			}
@@ -622,7 +622,7 @@ func (s *Server) rpmProfileFilesFor(r *http.Request, t rpmTree, p *entitle.Profi
 		}
 
 		if timer == nil {
-			timer = time.NewTimer(time.Until(s.rpmProfileWaitEnd(r, end, servable() != nil)))
+			timer = time.NewTimer(time.Until(s.rpmProfileWaitEnd(r, servable() != nil)))
 		}
 		var wait <-chan struct{}
 		if job != nil {
@@ -650,7 +650,7 @@ func (s *Server) rpmProfileFilesFor(r *http.Request, t rpmTree, p *entitle.Profi
 // rpmProfileWaitEnd is when a request waiting on its view's builds stops
 // waiting and is answered without its own: the warm wait when a previous
 // build can answer in its place, the cold wait when none can.
-func (s *Server) rpmProfileWaitEnd(r *http.Request, end time.Time, warm bool) time.Time {
+func (s *Server) rpmProfileWaitEnd(r *http.Request, warm bool) time.Time {
 	if !warm {
 		// Nothing can answer in the build's place, and dnf does not honor
 		// Retry-After on repomd.xml: a 503 here fails the client's install
@@ -663,7 +663,7 @@ func (s *Server) rpmProfileWaitEnd(r *http.Request, end time.Time, warm bool) ti
 		wait = rpmProfileBuildWait
 	}
 	waitEnd := time.Now().Add(wait)
-	if last := end.Add(-rpmProfileFallbackReserve); last.Before(waitEnd) {
+	if last := rpmBudgetEnd(r).Add(-rpmProfileFallbackReserve); last.Before(waitEnd) {
 		waitEnd = last
 	}
 	return waitEnd
@@ -1335,7 +1335,6 @@ func rpmSHA256Hex(b []byte) string {
 // store under its own checksum; any other entry is the upstream's file.
 func (s *Server) handleRpmProfileMetadata(w http.ResponseWriter, r *http.Request, t rpmTree, p *entitle.Profile, href string) {
 	r = withRpmBudget(r)
-	end := rpmBudgetEnd(r)
 	type read struct {
 		b   []byte
 		err error
@@ -1344,7 +1343,7 @@ func (s *Server) handleRpmProfileMetadata(w http.ResponseWriter, r *http.Request
 	entry, err := s.rpmHeldEntry(r, t, match)
 	if err != nil {
 		var doc []byte
-		got, ok := rpmBounded(end, func() read {
+		got, ok := rpmBounded(rpmBudgetEnd(r), func() read {
 			d, err := s.rpmRead(r, t, "repomd.xml", func(w http.ResponseWriter, req *http.Request) { s.handleRpmRepomd(w, req, t) })
 			return read{d, err}
 		})

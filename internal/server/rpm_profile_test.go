@@ -2770,3 +2770,74 @@ func TestReviewB209RemovedProfileDoesNotReplayCappedRequests(t *testing.T) {
 		t.Errorf("builds after draining five capped request fingerprints = %d, want at most 3: capped requests must not replay their obsolete fingerprints after the profile is removed", got)
 	}
 }
+
+func TestReviewB209JoinedColdRequestKeepsItsColdBudget(t *testing.T) {
+	f := newRpmBuildFixture(t)
+	f.s.rpmProfileBuilds.coldWait = 20 * time.Second
+	var held atomic.Bool
+	st := stepStore(t, f.s, func(op, key string) bool {
+		return op == "Put" && strings.HasSuffix(key, "-primary.xml.gz") && held.CompareAndSwap(false, true)
+	})
+	releaseFilelists := f.m.stall(t, f.filelistsHref(t))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	firstDone := make(chan error, 1)
+	go func() {
+		_, _, _, err := f.get(ctx, f.web01, rpmRepoPath+"repodata/repomd.xml")
+		firstDone <- err
+	}()
+	releasePrimary := <-st.calls
+	pollUntil(func() bool { return rpmBuildWaiters() == 1 })
+	cancel()
+	<-firstDone
+	pollUntil(func() bool { return rpmBuildWaiters() == 0 })
+	f.grant(t, "httpd")
+	pollUntil(func() bool { return f.m.hitsFor(f.filelistsHref(t)) > 0 })
+	sl, target := f.slot(t)
+	sl.mu.Lock()
+	var targetJob *rpmProfileJob
+	for key, job := range sl.running {
+		if strings.HasPrefix(key, target.Fingerprint(manifest.TypeRpm)+"\x00") {
+			targetJob = job
+		}
+	}
+	sl.mu.Unlock()
+	if targetJob == nil {
+		t.Fatal("second build did not start")
+	}
+	if _, err := f.s.auditDB.RemoveProfileEntry(context.Background(), "web", manifest.TypeRpm, "nginx"); err != nil {
+		t.Fatal(err)
+	}
+	f.s.refreshProfiles(context.Background())
+	type answer struct {
+		code int
+		body string
+		took time.Duration
+		err  error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		resp, body, took, err := f.get(context.Background(), f.web01, rpmRepoPath+"repodata/repomd.xml")
+		code := 0
+		if resp != nil {
+			code = resp.StatusCode
+		}
+		done <- answer{code, body, took, err}
+	}()
+	pollUntil(func() bool { return rpmBuildWaiters() == 1 })
+	// Exercise the interval after the warm budget but inside the cold one.
+	<-time.After(rpmProfileBudget + 100*time.Millisecond)
+	f.grant(t, "nginx")
+	_, restored := f.slot(t)
+	if restored.Fingerprint(manifest.TypeRpm) != target.Fingerprint(manifest.TypeRpm) {
+		t.Fatal("target profile not restored")
+	}
+	releaseFilelists()
+	<-targetJob.done
+	releasePrimary()
+	a := <-done
+	if a.err != nil || a.code != http.StatusOK {
+		t.Fatalf("joined cold request: code=%d after %s err=%v body=%s; current build completed inside the 20s cold budget", a.code, a.took, a.err, a.body)
+	}
+	f.s.rpmProfileBuilds.running.Wait()
+}
