@@ -519,7 +519,11 @@ composer_home() {
 # refused (exit 2); so is ~/ with no NGC_HOME (exit 5) and a relative path
 # with no working directory (exit 4).
 npm_value() {
-	LC_ALL=C awk -v ws="$npm_ws" '
+	# The three are named on awk's own command line because an assignment
+	# before a function call is a shell variable inside the function but is
+	# exported to its commands only by some shells: dash does, FreeBSD's sh
+	# does not, and awk then reads an empty ENVIRON.
+	NGC_V=${NGC_V:-} NGC_RAW=${NGC_RAW:-} NGC_HOME=${NGC_HOME:-} LC_ALL=C awk -v ws="$npm_ws" '
 	function clean(p,    n, i, parts, out, k) {
 		n = split(p, parts, "/")
 		k = 0
