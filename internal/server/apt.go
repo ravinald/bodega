@@ -1053,7 +1053,14 @@ func (s *Server) aptIndexWithHeader(header aptReleaseHeader, components []string
 // aptIndexWithBodies is aptIndexWithHeader over bodies already compressed and
 // hashed. The served index shares their byte slices.
 func (s *Server) aptIndexWithBodies(header aptReleaseHeader, components []string, bodies map[string]map[string]aptIndexBody, date, validUntil time.Time) *aptSuiteIndex {
-	suite := header.suite
+	idx := aptUnsignedIndex(header, components, bodies, date, validUntil)
+	s.signAptRelease(idx, header.suite)
+	return idx
+}
+
+// aptUnsignedIndex is aptIndexWithBodies without the signatures, for a caller
+// that has to decide what a signing failure means rather than serve unsigned.
+func aptUnsignedIndex(header aptReleaseHeader, components []string, bodies map[string]map[string]aptIndexBody, date, validUntil time.Time) *aptSuiteIndex {
 	archSet := map[string]bool{}
 	for _, comp := range components {
 		for arch := range bodies[comp] {
@@ -1116,7 +1123,6 @@ func (s *Server) aptIndexWithBodies(header aptReleaseHeader, components []string
 		fmt.Fprintf(&buf, " %s %d %s\n", e.sum, e.size, e.path)
 	}
 	idx.release = buf.Bytes()
-	s.signAptRelease(idx, suite)
 	return idx
 }
 
@@ -1631,20 +1637,25 @@ func (s *Server) signAptRelease(idx *aptSuiteIndex, suite string) {
 	if sign == nil {
 		return
 	}
+	if err := sign.sign(idx); err != nil {
+		s.logger.Error("apt Release signing failed; suite serves unsigned Release only",
+			"suite", suite, "error", err)
+	}
+}
+
+// sign sets both of idx's signatures or, on any failure, neither.
+func (sign *aptSigning) sign(idx *aptSuiteIndex) error {
 	inRelease, err := sign.signer.ClearSign(idx.release)
 	if err != nil {
-		s.logger.Error("apt InRelease signing failed; suite serves unsigned Release only",
-			"suite", suite, "error", err)
-		return
+		return fmt.Errorf("sign InRelease: %w", err)
 	}
 	releaseGPG, err := sign.signer.DetachSign(idx.release)
 	if err != nil {
-		s.logger.Error("apt Release.gpg signing failed; suite serves unsigned Release only",
-			"suite", suite, "error", err)
-		return
+		return fmt.Errorf("sign Release.gpg: %w", err)
 	}
 	idx.inRelease = inRelease
 	idx.releaseGPG = releaseGPG
+	return nil
 }
 
 // auditAptEntries reports manifest entries the generator dropped. Every case

@@ -23,6 +23,7 @@ import (
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/clearsign"
+	"github.com/ProtonMail/go-crypto/openpgp/packet"
 
 	"github.com/ravinald/bodega/internal/aptsign"
 	"github.com/ravinald/bodega/internal/aptsources"
@@ -1868,4 +1869,85 @@ func TestHeldGroupStays503WhenTheRewriteDatesCannotBeRead(t *testing.T) {
 	}
 	restarted.rebuildAptSnapshot(ctx)
 	servedRewriteDate(t, restarted, "after the dates are readable")
+}
+
+func TestReviewB215HeldGroupWithExpiredSignerKeeps503(t *testing.T) {
+	ctx := t.Context()
+	s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(ctx)
+	servedRewriteDate(t, s, "initial rewrite")
+	dated, _ := archive.object(rel)
+	archive.removeObject(rel)
+	restarted := restartMirrorServer(t, s)
+	if code, _ := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/InRelease"); code != http.StatusServiceUnavailable {
+		t.Fatalf("restart during upstream outage = %d, want 503", code)
+	}
+
+	keyPath := filepath.Join(os.Getenv(aptsign.CredentialsEnv), aptsign.KeyFileName)
+	originalKey, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyConfig := &packet.Config{
+		Algorithm:       packet.PubKeyAlgoEdDSA,
+		Curve:           packet.Curve25519,
+		Time:            func() time.Time { return time.Now().Add(-72 * time.Hour) },
+		KeyLifetimeSecs: 60,
+	}
+	expired, err := openpgp.NewEntity("expired archive key", "", "archive@example.invalid", keyConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var key bytes.Buffer
+	if err := expired.SerializePrivate(&key, keyConfig); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, key.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.WriteFile(keyPath, originalKey, 0600); err != nil {
+			t.Error(err)
+		}
+	})
+	restarted.loadAptSigner()
+	if _, err := restarted.aptSign.Load().signer.ClearSign([]byte("probe\n")); err == nil {
+		t.Fatal("test requires an installed signer whose key has expired")
+	}
+	archive.setObject(rel, dated)
+	restarted.aptUpstreamIdx.Clear()
+	var logs bytes.Buffer
+	restarted.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	restarted.rebuildAptSnapshot(ctx)
+	for _, file := range []string{"InRelease", "Release", "Release.gpg"} {
+		code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/"+file)
+		if code != http.StatusServiceUnavailable {
+			t.Errorf("%s with expired signer = %d, want 503", file, code)
+		}
+		if !strings.Contains(string(body), hideGroupBase) || !strings.Contains(string(body), "no usable signing key") {
+			t.Errorf("%s must name the held group and signing cause; body=%q", file, body)
+		}
+	}
+	warnings, failures := 0, 0
+	for line := range strings.Lines(logs.String()) {
+		if strings.Contains(line, "no usable signing key") && (strings.Contains(line, "group="+hideGroupBase) || strings.Contains(line, "suite="+hideGroupBase)) {
+			failures++
+		}
+		if strings.Contains(line, "level=WARN") && strings.Contains(line, "group="+hideGroupBase) {
+			warnings++
+		}
+	}
+	if failures != 1 {
+		t.Errorf("held-group failure logs = %d, want 1; logs=%s", failures, logs.String())
+	}
+	if warnings != 1 {
+		t.Errorf("held-group warnings = %d, want 1; logs=%s", warnings, logs.String())
+	}
+	if err := os.WriteFile(keyPath, originalKey, 0600); err != nil {
+		t.Fatal(err)
+	}
+	restarted.loadAptSigner()
+	restarted.rebuildAptSnapshot(ctx)
+	servedRewriteDate(t, restarted, "after replacing the expired key")
 }

@@ -388,8 +388,9 @@ func (s *Server) aptMirrorGroups() [][]string {
 //
 // A group hosts may hold a rewrite of, with no rewrite published since the
 // server started, has nothing to carry when this rebuild cannot publish one:
-// the upstream read fails, no signing key is installed, or its Date cannot be
-// recorded. Its archive Release is no substitute: those hosts trust only
+// the upstream read fails, no signing key is installed or the installed one
+// cannot sign, or its Date cannot be recorded. Its archive Release is no
+// substitute: those hosts trust only
 // bodega's key for it, and it may be dated before the rewrite they hold. So
 // the third map names its codenames, whose signed indexes answer 503 until a
 // rewrite is published.
@@ -489,6 +490,18 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 			refiltered += n
 		}
 		publish := func() {
+			sign := s.aptSign.Load()
+			if sign == nil {
+				fail("the apt signing key was removed during the rebuild, so a mirrored apt rewrite cannot be re-signed", errNoAptSigningKey)
+				return
+			}
+			for _, codename := range group {
+				if err := sign.sign(indexes[codename]); err != nil {
+					fail("could not sign the rewrite of a mirrored apt group, so it is not served: hosts given it unsigned would refuse it, and those holding a rewrite trust only bodega's key",
+						fmt.Errorf("%s: %w", codename, err))
+					return
+				}
+			}
 			if err := s.recordAptMirrorRewriteDates(ctx, group, servedDates); err != nil {
 				fail("could not record the date of a mirrored apt rewrite, so it is not served: a rebuild or restart that forgot it would proxy an upstream Release older than what hosts hold",
 					err)
@@ -639,8 +652,8 @@ func (snap *aptSnapshot) mirrorGroup(group []string) map[string]*aptSuiteIndex {
 	return out
 }
 
-// aptMirrorRewrite builds one mirrored codename's index with the hidden
-// stanzas dropped, records each filtered Packages it serves in built, and
+// aptMirrorRewrite builds one mirrored codename's index, unsigned, with the
+// hidden stanzas dropped, records each filtered Packages it serves in built, and
 // returns how many stanzas it dropped and how many indexes it had to filter
 // rather than reuse.
 func (s *Server) aptMirrorRewrite(ctx context.Context, codename string, pass *aptMirrorPass, built map[aptMirrorIndexKey]aptMirrorIndex, date, validUntil time.Time) (*aptSuiteIndex, int, int, error) {
@@ -715,7 +728,7 @@ func (s *Server) aptMirrorRewrite(ctx context.Context, codename string, pass *ap
 	if header.codename == "" {
 		header.codename = config.AptCodenameOf(codename)
 	}
-	return s.aptIndexWithBodies(header, components, bodies, pass.servedDate, validUntil), dropped, refiltered, nil
+	return aptUnsignedIndex(header, components, bodies, pass.servedDate, validUntil), dropped, refiltered, nil
 }
 
 // aptMirrorRewritten reports whether the loaded snapshot serves this mirrored
