@@ -106,6 +106,24 @@ func (h CAHost) environ() Environ {
 	return NewEnviron(h.Getenv, h.LookupEnv)
 }
 
+// npm is the host npm's global npmrc is resolved on.
+func (h CAHost) npm() NpmHost {
+	return NpmHost{Getenv: h.Getenv, LookupEnv: h.LookupEnv, GOOS: h.GOOS, Root: h.Root}
+}
+
+// npmFile is the file an npm path option set to v names, resolved as npm
+// resolves it; "" for an unset option or one npm could not resolve either.
+func (h CAHost) npmFile(v string) string {
+	if v == "" {
+		return ""
+	}
+	p, err := h.npm().npmPath(v)
+	if err != nil {
+		return ""
+	}
+	return p
+}
+
 // shadow is an existing configuration file, other than the one a plan
 // writes, whose settings the client reads ahead of the plan's. whole says the
 // client reads it for everything the plan sets, so it takes the plan's whole
@@ -155,9 +173,12 @@ func (h CAHost) shadows(rec PlanRecord, target string, planned []byte) []shadow 
 	var sel string
 	switch {
 	case rec.System == manifest.TypeNpm && user:
-		sel = env("npm_config_userconfig", "NPM_CONFIG_USERCONFIG")
+		sel = h.npmFile(env("npm_config_userconfig", "NPM_CONFIG_USERCONFIG"))
+	case rec.System == manifest.TypeNpm && rec.Path == NpmGlobalConfigPath:
+		// The target is npm_config_globalconfig already resolved as npm
+		// resolves it, so no other file stands in its place.
 	case rec.System == manifest.TypeNpm:
-		sel = env("npm_config_globalconfig", "NPM_CONFIG_GLOBALCONFIG")
+		sel = h.npmFile(env("npm_config_globalconfig", "NPM_CONFIG_GLOBALCONFIG"))
 	case rec.System == manifest.TypeGit && user:
 		sel = env("GIT_CONFIG_GLOBAL")
 	case rec.System == manifest.TypeGit:
@@ -450,7 +471,7 @@ func (h CAHost) ignored(rec PlanRecord, target string) error {
 				}
 			}
 		}
-		loaded := NpmConfigFiles(h.Getenv, h.GOOS, h.Home, h.Root)
+		loaded := NpmConfigFiles(h.npm(), h.Home)
 		// A line that cannot be told apart from a registry or CA option is
 		// refused in every file npm loads and every file this edit writes,
 		// ahead of the checks below, which read only lines they can name.
@@ -1469,7 +1490,7 @@ func AddCA(changes []Change, ca CA, h CAHost) (CAInstall, error) {
 	// resolve turns a path as a plan writes it into this host's: ~/ under the
 	// home directory, anything else under Root.
 	resolve := func(path string) (string, error) {
-		target, err := TargetPath(path, h.Home)
+		target, err := targetPath(path, h.Home, h.npm())
 		if err != nil || strings.HasPrefix(path, "~/") {
 			return target, err
 		}

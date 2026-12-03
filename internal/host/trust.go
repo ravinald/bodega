@@ -823,7 +823,7 @@ func npmFiles(t TrustProbe) []string {
 	if t.Home != "" {
 		home = t.home()
 	}
-	return clientconf.NpmConfigFiles(t.Getenv, t.GOOS, home, t.Root)
+	return clientconf.NpmConfigFiles(clientconf.NpmHost{Getenv: t.Getenv, LookupEnv: t.LookupEnv, GOOS: t.GOOS, Root: t.Root}, home)
 }
 
 // npmFileLayer reads the top-level ca, ca[] and cafile of an npmrc through

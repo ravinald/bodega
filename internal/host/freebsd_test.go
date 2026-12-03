@@ -15,6 +15,33 @@ import (
 	"time"
 )
 
+// plantPackagedNpm installs stub node and npm under root where goos's npm
+// package puts them: FreeBSD's under /usr/local, whose global npmrc is
+// /usr/local/etc/npmrc, and Debian's, whose builtin npmrc names /etc/npmrc.
+func plantPackagedNpm(t *testing.T, root, goos string) {
+	t.Helper()
+	bin, npmRoot, builtin := "/usr/local/bin", "/usr/local/lib/node_modules/npm", ""
+	if goos != "freebsd" {
+		bin, npmRoot, builtin = "/usr/bin", "/usr/share/nodejs/npm", "globalconfig=/etc/npmrc\n"
+	}
+	files := map[string]string{bin + "/node": "", npmRoot + "/bin/npm-cli.js": ""}
+	if builtin != "" {
+		files[npmRoot+"/npmrc"] = builtin
+	}
+	for p, body := range files {
+		full := filepath.Join(root, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(npmRoot, "bin/npm-cli.js"), filepath.Join(root, bin, "npm")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // writeTree builds a host root holding files.
 func writeTree(t *testing.T, files map[string]string) string {
 	t.Helper()
@@ -816,8 +843,15 @@ func TestChecksAgainstFixtureRootPerOS(t *testing.T) {
 	rows := []row{
 		{"apt-sources", checkAptSources, StatusWarn, StatusNA},
 		{"pip-config", func(root, goos string) Finding { return checkPipConfig(root, goos, home) }, StatusOK, StatusWarn},
-		{"npm-config", func(root, goos string) Finding { return checkNpmConfig(root, goos, home) }, StatusOK, StatusWarn},
+		{"npm-config", func(_, goos string) Finding {
+			// The global npmrc is the one the installed npm resolves: Debian's
+			// package names /etc/npmrc, FreeBSD's lives under /usr/local.
+			npmRoot := writeTree(t, tree)
+			plantPackagedNpm(t, npmRoot, goos)
+			return checkNpmConfig(npmRoot, goos, home)
+		}, StatusOK, StatusWarn},
 	}
+	t.Setenv("PATH", "/usr/local/bin:/usr/bin")
 	root := writeTree(t, tree)
 	for _, r := range rows {
 		for goos, want := range map[string]Status{"linux": r.linux, "freebsd": r.bsd} {
