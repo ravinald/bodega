@@ -2129,3 +2129,98 @@ func TestReviewB215StartupHoldSurvivesUnreadableDates(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewB215SnapshotHoldReportsEnclosingBuildFailure(t *testing.T) {
+	for _, state := range []string{"held-unavailable", "held-rewrite", "unheld"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := t.Context()
+			s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+			recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+			if state != "unheld" {
+				s.rebuildAptSnapshot(ctx)
+				servedRewriteDate(t, s, "before restart")
+			}
+			seedFallbackEntry(t, s)
+			dated, _ := archive.object(rel)
+			archive.setObject("dists/"+hideGroupBase+"/InRelease", "upstream InRelease sentinel")
+			archive.setObject("dists/"+hideGroupBase+"/Release.gpg", "upstream Release.gpg sentinel")
+			if state != "held-rewrite" {
+				archive.removeObject(rel)
+			}
+			cs := &ctxStore{Memory: storage.NewMemory()}
+			cfg := *s.cfg
+			var logs bytes.Buffer
+			restarted := newServer(&cfg, s.store, storage.NewSingle(cs), "127.0.0.1:0", slog.New(slog.NewTextHandler(&logs, nil)))
+			restarted.cache = s.cache
+			t.Cleanup(func() { _ = restarted.auditDB.Close() })
+			if restarted.aptSnap.Load() == nil || cs.listCalls.Load() == 0 {
+				t.Fatal("test requires a complete snapshot and a startup pool listing")
+			}
+			want := http.StatusOK
+			if state == "held-unavailable" {
+				want = http.StatusServiceUnavailable
+			}
+			previous := map[string][]byte{}
+			for _, file := range []string{"InRelease", "Release", "Release.gpg"} {
+				code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/"+file)
+				if state != "unheld" && code != want {
+					t.Fatalf("initial %s = %d, want %d", file, code, want)
+				}
+				previous[file] = body
+			}
+			archive.setObject(rel, dated)
+			upstream := map[string]string{
+				"InRelease":   "upstream InRelease sentinel",
+				"Release":     dated,
+				"Release.gpg": "upstream Release.gpg sentinel",
+			}
+			_, localBefore := mirrorGet(t, restarted, "/apt/dists/local/Release")
+			restarted.aptUpstreamIdx.Clear()
+			cs.failList.Store(true)
+			for attempt := range 2 {
+				restarted.reloadManifests(ctx)
+				beforeCalls := cs.listCalls.Load()
+				logs.Reset()
+				restarted.rebuildAptSnapshot(ctx)
+				if cs.listCalls.Load() <= beforeCalls || !strings.Contains(logs.String(), "AccessDenied") {
+					t.Fatal("test requires the enclosing build to fail on pool listing")
+				}
+				for _, file := range []string{"InRelease", "Release", "Release.gpg"} {
+					code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/"+file)
+					if code != want {
+						t.Errorf("attempt %d: %s = %d, want %d", attempt, file, code, want)
+					}
+					if state == "held-unavailable" {
+						if !strings.Contains(string(body), hideGroupBase) || !strings.Contains(string(body), "AccessDenied") {
+							t.Errorf("attempt %d: %s must name the held group and current build cause AccessDenied; body=%q", attempt, file, body)
+						}
+					} else if state == "unheld" && string(body) != upstream[file] {
+						t.Errorf("attempt %d: unheld %s must remain proxied; body=%q", attempt, file, body)
+					} else if state == "held-rewrite" && !bytes.Equal(body, previous[file]) {
+						t.Errorf("attempt %d: %s did not retain the complete previous rewrite", attempt, file)
+					}
+				}
+				if state == "held-unavailable" {
+					warnings := 0
+					for line := range strings.Lines(logs.String()) {
+						if strings.Contains(line, "level=WARN") && strings.Contains(line, "group="+hideGroupBase) {
+							warnings++
+						}
+					}
+					if warnings != 1 {
+						t.Errorf("attempt %d: held-group warnings = %d, want 1; logs=%s", attempt, warnings, logs.String())
+					}
+				}
+				if code, body := mirrorGet(t, restarted, "/apt/dists/local/Release"); code != http.StatusOK || !bytes.Equal(body, localBefore) {
+					t.Errorf("local Release = %d, want the previous complete snapshot's bytes with 200", code)
+				}
+				if code, _ := mirrorGet(t, restarted, "/apt/pool/main/h/htop/htop_1.0-1_amd64.deb"); code != http.StatusForbidden {
+					t.Errorf("hidden pool version = %d, want 403", code)
+				}
+			}
+			cs.failList.Store(false)
+			restarted.rebuildAptSnapshot(ctx)
+			servedRewriteDate(t, restarted, "after pool listing recovers")
+		})
+	}
+}

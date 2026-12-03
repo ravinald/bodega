@@ -766,17 +766,35 @@ func (s *Server) aptMirrorUnavailable(codename string) string {
 	return snap.mirrorUnavailable[codename]
 }
 
-// holdAptMirrorGroups answers 503 for every mirrored group with a recorded
-// rewrite Date when a rebuild failed before any snapshot exists. The recorded
+// holdAptMirrorGroups answers 503, naming cause, for every mirrored group a
+// failed rebuild leaves held with no rewrite to serve, and warns once per
+// group. The hold belongs to the group, not to whichever structure carries it:
+//
+// With no snapshot, a group with a recorded rewrite Date is held. The recorded
 // Date is the hold, not the snapshot: a failure before the group loop (the
 // pool listing, say) would otherwise leave no snapshot and send the group to
 // proxy, handing hosts that trust only bodega's key the archive's Release.
 // With the record unreadable, the groups an earlier failure held stay held.
+//
+// With a snapshot, the groups it already answers 503 for are held, and get a
+// copy of it whose only change is their 503 body: every index it publishes
+// keeps its bytes and validity times, a group it serves as a rewrite keeps
+// serving it, and a group it proxies stays proxied. A snapshot built from
+// unrelated indexes says nothing about whether a held group has a rewrite.
 func (s *Server) holdAptMirrorGroups(ctx context.Context, cause error) {
-	served, servedKnown := s.aptMirrorRewriteDatesFrom(ctx)
+	prev := s.aptSnap.Load()
+	var served map[string]time.Time
+	servedKnown := true
+	if prev == nil {
+		served, servedKnown = s.aptMirrorRewriteDatesFrom(ctx)
+	}
 	holds := map[string]string{}
 	for _, group := range s.aptMirrorGroups() {
-		if !aptMirrorMayHold(group, served, servedKnown, s.aptMirrorRemembered(group, nil)) {
+		if prev != nil {
+			if prev.mirrorGroup(group) != nil || !prev.mirrorHeld(group) {
+				continue
+			}
+		} else if !aptMirrorMayHold(group, served, servedKnown, s.aptMirrorRemembered(group, nil)) {
 			continue
 		}
 		msg := fmt.Sprintf("the index of mirrored apt group %s is unavailable: bodega has served hosts a rewrite of it, signed with its own key, and could not build its apt index since it started (%v); the archive's own Release is signed with a key those hosts do not trust or dated before the rewrite they hold, so it is not proxied in its place",
@@ -787,7 +805,17 @@ func (s *Server) holdAptMirrorGroups(ctx context.Context, cause error) {
 		s.logger.Warn("could not build the apt index, so a mirrored apt group hosts may hold a bodega-signed rewrite of answers 503 for its InRelease, Release and Release.gpg until one is published; the pool keeps refusing hidden versions",
 			"group", strings.Join(group, " "), "error", cause)
 	}
-	s.aptMirrorHolds.Store(&holds)
+	if prev == nil {
+		s.aptMirrorHolds.Store(&holds)
+		return
+	}
+	if len(holds) == 0 {
+		return
+	}
+	next := *prev
+	next.mirrorUnavailable = maps.Clone(prev.mirrorUnavailable)
+	maps.Copy(next.mirrorUnavailable, holds)
+	s.aptSnap.Store(&next)
 }
 
 // aptPoolHidden refuses a pool request for a hidden mirrored version and
