@@ -1336,3 +1336,56 @@ func TestB216ReferrersRemedyNamesPreservedNonHubFile(t *testing.T) {
 		t.Errorf("remedy must name the edit to %s or its config_path precedence, got %q", ghcr, f.Remediation)
 	}
 }
+
+func TestB216ReviewPortDirectoryReferrersRemedy(t *testing.T) {
+	for _, rt := range []string{"docker", "containerd"} {
+		t.Run(rt, func(t *testing.T) {
+			root, write := ociFixture(t)
+			write(clientconf.DockerDaemonPath, `{"features":{"containerd-snapshotter":true}}`)
+			write(clientconf.ContainerdConfigPath, clientconf.ContainerdConfig("https://bodega.internal").Content)
+			selected := "/etc/" + rt + "/certs.d/registry.example_5000_/hosts.toml"
+			write(selected, clientconf.ContainerdHosts("https://bodega.internal", "registry.example:5000", "https://registry.example:5000").Content)
+			write("/etc/"+rt+"/certs.d/docker.io/hosts.toml", strings.Replace(clientconf.ContainerdHosts("https://bodega.internal", "docker.io", "https://registry-1.docker.io").Content, `"resolve"]`, `"resolve", "referrers"]`, 1))
+			refs := referrersRead{support: clientconf.ReferrersParsed, what: "supported packaged runtime"}
+			regs := []string{"docker.io", "registry.example:5000"}
+			var f Finding
+			if rt == "docker" {
+				f = checkDockerMirror(root, "bodega.internal", regs, "", refs)
+			} else {
+				f = checkContainerdHosts(root, "bodega.internal", regs, "", refs)
+			}
+			path := filepath.Join(root, selected)
+			if f.Status != StatusWarn || !strings.Contains(f.Detail, path) || !strings.Contains(f.Detail, "not referrers") {
+				t.Fatalf("want the selected port directory's referrers warning, got %+v", f)
+			}
+			if strings.Contains(f.Detail, "rewrites the file") || !strings.Contains(f.Remediation, path) ||
+				(!strings.Contains(f.Remediation, "referrers") && !strings.Contains(f.Remediation, "move")) {
+				t.Errorf("configure writes registry.example:5000, which cannot replace the selected registry.example_5000_; name a capability edit or directory precedence fix, got %+v", f)
+			}
+		})
+	}
+}
+
+func TestB216ApplyReachesNamespacePrecedence(t *testing.T) {
+	certs, early, late := "/etc/containerd/certs.d", "/srv/early", "/srv/late"
+	roots := []string{early, certs, late}
+	for _, c := range []struct {
+		registry, selected string
+		want               bool
+	}{
+		{"registry.example:5000", certs + "/registry.example:5000", true},
+		{"registry.example:5000", certs + "/registry.example_5000_", false},
+		{"registry.example:5000", certs + "/_default", true},
+		{"ghcr.io", early + "/ghcr.io", false},
+		{"ghcr.io", early + "/_default", false},
+		{"ghcr.io", late + "/ghcr.io", true},
+		{"ghcr.io", "/elsewhere/ghcr.io", false},
+	} {
+		if got := applyReaches(roots, certs, c.registry, c.selected); got != c.want {
+			t.Errorf("applyReaches(%s selected %s) = %v, want %v", c.registry, c.selected, got, c.want)
+		}
+	}
+	if applyReaches([]string{early}, certs, "ghcr.io", early+"/ghcr.io") {
+		t.Error("a config_path without the directory configure writes never reads its file")
+	}
+}

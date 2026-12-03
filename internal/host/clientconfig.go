@@ -1095,6 +1095,8 @@ func checkDockerMirror(root, host string, registries []string, scopeErr string, 
 // a pull by tag.
 func checkDockerHostsFiles(root, host string, doc *clientconf.DockerDaemonFile, registries []string, lead string, refs referrersRead) Finding {
 	var routed, bypass, noRefs []string
+	certs := filepath.Join(root, clientconf.DockerCertsDir)
+	kept := map[string]bool{}
 	mirrored := false
 	for _, r := range registries {
 		cfg := clientconf.ResolveDockerRegistry(root, doc, r)
@@ -1120,8 +1122,11 @@ func checkDockerHostsFiles(root, host string, doc *clientconf.DockerDaemonFile, 
 		case first != nil && mirrorIsBodega(first.Host, host) && first.Resolve:
 			routed = append(routed, r)
 			mirrored = mirrored || first.Mirror
-			if !first.Referrers && !first.Mirror {
+			if !first.Referrers && !first.Mirror && !slices.Contains(noRefs, cfg.Source) {
 				noRefs = append(noRefs, cfg.Source)
+			}
+			if !first.Referrers && !first.Mirror {
+				kept[cfg.Source] = kept[cfg.Source] || !applyReaches([]string{certs}, certs, r, cfg.Dir)
 			}
 		case cfg.Dir == "":
 			bypass = append(bypass, r+" (no "+filepath.Join(root, clientconf.DockerCertsDir, r, "hosts.toml")+")")
@@ -1135,18 +1140,68 @@ func checkDockerHostsFiles(root, host string, doc *clientconf.DockerDaemonFile, 
 	if len(routed) > 0 {
 		detail += "; " + strings.Join(routed, ", ") + " routed through bodega"
 	}
-	warn, refsDetail := refs.noReferrers("dockerd", noRefs, applyRewrites)
+	// Docker's apply refuses the whole plan while a "_port_" directory
+	// shadows a file it writes (DockerHostsShadowed), so keeping the
+	// directory means editing every file the warning names by hand.
+	_, preserved := splitKept(noRefs, kept)
+	fix, remedy := applyRewrites, ""
+	if len(preserved) > 0 {
+		var dirs []string
+		for _, p := range preserved {
+			dirs = append(dirs, filepath.Dir(p))
+		}
+		fix = "bodega doctor --configure oci --apply does not rewrite " + strings.Join(preserved, ", ") + ", which dockerd reads ahead of the file configure writes, and refuses to write anything while " + strings.Join(dirs, ", ") + " comes before the file it writes"
+		remedy = "move " + strings.Join(dirs, ", ") + " aside and run " + ociRemedy + "; or, leaving it in place, add \"referrers\" to the capabilities of bodega's host in " + strings.Join(noRefs, ", ")
+	}
+	warn, refsDetail := refs.noReferrers("dockerd", noRefs, fix)
 	detail += refsDetail
+	if !warn {
+		remedy = ""
+	}
 	if len(bypass) == 0 {
 		if mirrored {
 			detail += dockerdLookupNote
 		}
 		if warn {
-			return Finding{Status: StatusWarn, Detail: detail}
+			return Finding{Status: StatusWarn, Detail: detail, Remediation: remedy}
 		}
 		return Finding{Status: StatusOK, Detail: detail}
 	}
-	return Finding{Status: StatusWarn, Detail: detail + "; " + strings.Join(bypass, "; ") + ": bypasses bodega's registry"}
+	return Finding{Status: StatusWarn, Detail: detail + "; " + strings.Join(bypass, "; ") + ": bypasses bodega's registry", Remediation: remedy}
+}
+
+// applyReaches reports whether the hosts.toml --configure oci --apply writes
+// for registry, at certs/registry, is the one the runtime selects once
+// written, given the directory it selects now. Across config_path roots
+// containerd reads the first holding a directory for the registry; within a
+// root it tries the "_port_" spelling, then the registry as named, then
+// _default (HostDirFromRoot), and configure writes only the named spelling.
+// So a "_port_" directory beside it, or any directory in an earlier root,
+// stays selected however the generated file reads.
+func applyReaches(roots []string, certs, registry, selected string) bool {
+	at := slices.Index(roots, certs)
+	from := slices.Index(roots, filepath.Dir(selected))
+	if at < 0 || from < 0 {
+		return false
+	}
+	if from != at {
+		return from > at
+	}
+	base := filepath.Base(selected)
+	return base == registry || base == "_default"
+}
+
+// splitKept orders files into those --apply replaces and those it leaves
+// selected, keeping each list in files' order.
+func splitKept(files []string, kept map[string]bool) (written, preserved []string) {
+	for _, p := range files {
+		if kept[p] {
+			preserved = append(preserved, p)
+		} else {
+			written = append(written, p)
+		}
+	}
+	return written, preserved
 }
 
 // checkContainerdHosts judges where containerd's CRI plugin pulls Docker Hub
@@ -1198,6 +1253,12 @@ func checkContainerdHosts(root, host string, registries []string, scopeErr strin
 		return "", nil
 	}
 	var noRefs []string
+	certs := filepath.Join(root, clientconf.ContainerdCertsDir)
+	var rootDirs []string
+	for _, r := range roots {
+		rootDirs = append(rootDirs, filepath.Join(root, r))
+	}
+	kept := map[string]bool{}
 	unchecked := ""
 	if scopeErr != "" {
 		unchecked = "; which registries bodega serves could not be read (" + scopeErr + "), so registries other than Docker Hub are unchecked"
@@ -1205,7 +1266,6 @@ func checkContainerdHosts(root, host string, registries []string, scopeErr strin
 	if len(registries) == 0 || scopeErr != "" {
 		registries = []string{"docker.io"}
 	}
-	certs := filepath.Join(root, clientconf.ContainerdCertsDir)
 	for _, r := range registries {
 		if r == "docker.io" {
 			continue
@@ -1214,8 +1274,11 @@ func checkContainerdHosts(root, host string, registries []string, scopeErr strin
 		if err != nil || dir == "" {
 			continue
 		}
-		if path := filepath.Join(dir, "hosts.toml"); containerdLacksReferrers(path, host) && !slices.Contains(noRefs, path) {
-			noRefs = append(noRefs, path)
+		if path := filepath.Join(dir, "hosts.toml"); containerdLacksReferrers(path, host) {
+			if !slices.Contains(noRefs, path) {
+				noRefs = append(noRefs, path)
+			}
+			kept[path] = kept[path] || !applyReaches(rootDirs, certs, r, dir)
 		}
 	}
 	dir, err := hostDir("docker.io")
@@ -1234,24 +1297,17 @@ func checkContainerdHosts(root, host string, registries []string, scopeErr strin
 		if f.IsFinding() && filepath.Dir(dir) != certs {
 			f.Remediation = "containerd reads " + dir + ", the first config_path root with a directory for docker.io; name bodega in its hosts.toml, or put " + clientconf.ContainerdCertsDir + " first in config_path in " + src + " and systemctl restart containerd"
 		}
-		if f.Status == StatusOK && containerdLacksReferrers(path, host) && !slices.Contains(noRefs, path) {
-			noRefs = append([]string{path}, noRefs...)
+		if f.Status == StatusOK && containerdLacksReferrers(path, host) {
+			if !slices.Contains(noRefs, path) {
+				noRefs = append([]string{path}, noRefs...)
+			}
+			kept[path] = kept[path] || !applyReaches(rootDirs, certs, "docker.io", dir)
 		}
 	}
-	// configure writes only under ContainerdCertsDir and keeps config_path,
-	// so a file containerd selects from an earlier root is one --apply never
-	// reaches: the warning names the edit that does.
-	var written, preserved []string
-	for _, p := range noRefs {
-		if filepath.Dir(filepath.Dir(p)) == certs {
-			written = append(written, p)
-		} else {
-			preserved = append(preserved, p)
-		}
-	}
+	written, preserved := splitKept(noRefs, kept)
 	fix := applyRewrites
 	if len(preserved) > 0 {
-		fix = "bodega doctor --configure oci --apply writes only under " + clientconf.ContainerdCertsDir + " and does not rewrite " + strings.Join(preserved, ", ") + ", which containerd reads from an earlier config_path root"
+		fix = "bodega doctor --configure oci --apply does not rewrite " + strings.Join(preserved, ", ") + ", which containerd reads ahead of the file configure writes"
 		if len(written) > 0 {
 			fix += "; it rewrites " + strings.Join(written, ", ")
 		}
@@ -1263,7 +1319,25 @@ func checkContainerdHosts(root, host string, registries []string, scopeErr strin
 		f.Status = StatusWarn
 	}
 	if warn && len(preserved) > 0 {
-		edit := "add \"referrers\" to the capabilities of bodega's host in " + strings.Join(preserved, ", ") + ", or put " + clientconf.ContainerdCertsDir + " first in config_path in " + src + " and run " + ociRemedy + "; then systemctl restart containerd"
+		var inRoot, earlier []string
+		for _, p := range preserved {
+			if dir := filepath.Dir(p); filepath.Dir(dir) == certs {
+				inRoot = append(inRoot, dir)
+			} else {
+				earlier = append(earlier, dir)
+			}
+		}
+		var order []string
+		if len(inRoot) > 0 {
+			order = append(order, "move "+strings.Join(inRoot, ", ")+" aside")
+		}
+		if len(earlier) > 0 {
+			order = append(order, "put "+clientconf.ContainerdCertsDir+" first in config_path in "+src)
+		}
+		edit := "add \"referrers\" to the capabilities of bodega's host in " + strings.Join(preserved, ", ") + ", or " + strings.Join(order, " and ") + " and run " + ociRemedy
+		if len(earlier) > 0 {
+			edit += "; then systemctl restart containerd"
+		}
 		switch {
 		case f.Remediation != "":
 			f.Remediation += "; and " + edit
