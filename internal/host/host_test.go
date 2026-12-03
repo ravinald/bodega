@@ -1389,3 +1389,121 @@ func TestB216ApplyReachesNamespacePrecedence(t *testing.T) {
 		t.Error("a config_path without the directory configure writes never reads its file")
 	}
 }
+
+func TestB216ReviewReferrersRemedyWholeSelection(t *testing.T) {
+	t.Run("docker shadow already has referrers", func(t *testing.T) {
+		root, write := ociFixture(t)
+		write(clientconf.DockerDaemonPath, `{"features":{"containerd-snapshotter":true}}`)
+		hub := filepath.Join(root, clientconf.DockerCertsDir, "docker.io", "hosts.toml")
+		shadow := filepath.Join(root, clientconf.DockerCertsDir, "registry.example_5000_", "hosts.toml")
+		old := clientconf.ContainerdHosts("https://bodega.internal", "docker.io", "https://registry-1.docker.io").Content
+		fixed := strings.Replace(old, `"resolve"]`, `"resolve", "referrers"]`, 1)
+		write(clientconf.DockerCertsDir+"/docker.io/hosts.toml", old)
+		write(clientconf.DockerCertsDir+"/registry.example_5000_/hosts.toml", strings.Replace(clientconf.ContainerdHosts("https://bodega.internal", "registry.example:5000", "https://registry.example:5000").Content, `"resolve"]`, `"resolve", "referrers"]`, 1))
+		f := checkDockerMirror(root, "bodega.internal", []string{"docker.io", "registry.example:5000"}, "", referrersRead{support: clientconf.ReferrersParsed, what: "Docker 29.1.3"})
+		if f.Status != StatusWarn || !strings.Contains(f.Detail, hub) || !strings.Contains(f.Detail, "not referrers") {
+			t.Fatalf("want Docker Hub's referrers warning, got %+v", f)
+		}
+		target := filepath.Join(root, clientconf.DockerCertsDir, "registry.example:5000", "hosts.toml")
+		if err := clientconf.DockerHostsShadowed([]clientconf.Change{{Record: clientconf.PlanRecord{System: "oci", Path: target}, Target: target, New: []byte(fixed)}}); err == nil {
+			t.Fatal("fixture must block the whole configure plan")
+		} else {
+			t.Logf("apply guard: %v", err)
+		}
+		manual := strings.Contains(f.Remediation, hub) && strings.Contains(f.Remediation, "referrers")
+		move := strings.Contains(f.Remediation, filepath.Dir(shadow)) && strings.Contains(f.Remediation, "move")
+		if strings.Contains(f.Detail, "--apply rewrites the file") || (!manual && !move) {
+			t.Errorf("a referrers-capable shadow still blocks every write; name the manual Hub edit or the directory to move, got %+v", f)
+		}
+	})
+	t.Run("containerd root reorder reveals port shadow", func(t *testing.T) {
+		root, write := ociFixture(t)
+		write(clientconf.ContainerdConfigPath, "version = 2\n[plugins.\"io.containerd.grpc.v1.cri\".registry]\nconfig_path = \"/srv/certs:/etc/containerd/certs.d\"\n")
+		old := clientconf.ContainerdHosts("https://bodega.internal", "registry.example:5000", "https://registry.example:5000").Content
+		fixed := strings.Replace(old, `"resolve"]`, `"resolve", "referrers"]`, 1)
+		write("/srv/certs/registry.example:5000/hosts.toml", old)
+		write(clientconf.ContainerdCertsDir+"/registry.example_5000_/hosts.toml", old)
+		write(clientconf.ContainerdCertsDir+"/docker.io/hosts.toml", strings.Replace(clientconf.ContainerdHosts("https://bodega.internal", "docker.io", "https://registry-1.docker.io").Content, `"resolve"]`, `"resolve", "referrers"]`, 1))
+		f := checkContainerdHosts(root, "bodega.internal", []string{"docker.io", "registry.example:5000"}, "", referrersRead{support: clientconf.ReferrersParsed, what: "containerd 2.2.2"})
+		selected := filepath.Join(root, "/srv/certs/registry.example:5000/hosts.toml")
+		shadow := filepath.Join(root, clientconf.ContainerdCertsDir, "registry.example_5000_", "hosts.toml")
+		if f.Status != StatusWarn || !strings.Contains(f.Detail, selected) || !strings.Contains(f.Detail, "not referrers") {
+			t.Fatalf("want the currently selected file's warning, got %+v", f)
+		}
+		write(clientconf.ContainerdCertsDir+"/registry.example:5000/hosts.toml", fixed)
+		dir, err := clientconf.DockerHostDir(filepath.Join(root, clientconf.ContainerdCertsDir), "registry.example:5000")
+		if err != nil || filepath.Join(dir, "hosts.toml") != shadow || !containerdLacksReferrers(shadow, "bodega.internal") {
+			t.Fatalf("fixture must still lose referrers after putting the default root first and writing the plan: dir=%s err=%v", dir, err)
+		}
+		if strings.Contains(f.Remediation, "put "+clientconf.ContainerdCertsDir+" first") && !strings.Contains(f.Remediation, shadow) && !strings.Contains(f.Remediation, filepath.Dir(shadow)) {
+			t.Errorf("root reorder plus apply selects %s without referrers; omit that option or name its namespace repair too, got %+v", shadow, f)
+		}
+	})
+}
+
+// Following the move the row offers, then writing what configure plans for
+// every mirrored registry, leaves no registry losing referrers.
+func TestB216RemedySequenceLeavesReferrers(t *testing.T) {
+	refs := referrersRead{support: clientconf.ReferrersParsed, what: "supported packaged runtime"}
+	regs := []string{"docker.io", "registry.example:5000"}
+	granted := func(registry, upstream string) string {
+		return strings.Replace(clientconf.ContainerdHosts("https://bodega.internal", registry, upstream).Content, `"resolve"]`, `"resolve", "referrers"]`, 1)
+	}
+	upstreams := map[string]string{"docker.io": "https://registry-1.docker.io", "registry.example:5000": "https://registry.example:5000"}
+	apply := func(t *testing.T, root, certs string, write func(p, content string)) {
+		t.Helper()
+		var changes []clientconf.Change
+		for _, r := range regs {
+			target := filepath.Join(root, certs, r, "hosts.toml")
+			changes = append(changes, clientconf.Change{Record: clientconf.PlanRecord{System: "oci", Path: target}, Target: target, New: []byte(granted(r, upstreams[r]))})
+		}
+		if certs == clientconf.DockerCertsDir {
+			if err := clientconf.DockerHostsShadowed(changes); err != nil {
+				t.Fatalf("the offered sequence must clear the apply guard: %v", err)
+			}
+		}
+		for _, c := range changes {
+			write(c.Target, string(c.New))
+		}
+	}
+	moveAside := func(t *testing.T, root, remedy, certs string) {
+		t.Helper()
+		shadow := filepath.Join(root, certs, "registry.example_5000_")
+		if !strings.Contains(remedy, "move "+shadow) {
+			t.Fatalf("remedy must move %s aside, got %q", shadow, remedy)
+		}
+		if err := os.Rename(shadow, filepath.Join(root, "aside")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("docker", func(t *testing.T) {
+		root, write := ociFixture(t)
+		write(clientconf.DockerDaemonPath, `{"features":{"containerd-snapshotter":true}}`)
+		write(clientconf.DockerCertsDir+"/docker.io/hosts.toml", clientconf.ContainerdHosts("https://bodega.internal", "docker.io", upstreams["docker.io"]).Content)
+		write(clientconf.DockerCertsDir+"/registry.example_5000_/hosts.toml", granted("registry.example:5000", upstreams["registry.example:5000"]))
+		f := checkDockerMirror(root, "bodega.internal", regs, "", refs)
+		moveAside(t, root, f.Remediation, clientconf.DockerCertsDir)
+		apply(t, root, clientconf.DockerCertsDir, write)
+		if f := checkDockerMirror(root, "bodega.internal", regs, "", refs); strings.Contains(f.Detail, "not referrers") {
+			t.Errorf("after the offered sequence: %+v", f)
+		}
+	})
+	t.Run("containerd reorder", func(t *testing.T) {
+		root, write := ociFixture(t)
+		write(clientconf.ContainerdConfigPath, "version = 2\n[plugins.\"io.containerd.grpc.v1.cri\".registry]\nconfig_path = \"/srv/certs:/etc/containerd/certs.d\"\n")
+		old := clientconf.ContainerdHosts("https://bodega.internal", "registry.example:5000", upstreams["registry.example:5000"]).Content
+		write("/srv/certs/registry.example:5000/hosts.toml", old)
+		write(clientconf.ContainerdCertsDir+"/registry.example_5000_/hosts.toml", old)
+		write(clientconf.ContainerdCertsDir+"/docker.io/hosts.toml", granted("docker.io", upstreams["docker.io"]))
+		f := checkContainerdHosts(root, "bodega.internal", regs, "", refs)
+		moveAside(t, root, f.Remediation, clientconf.ContainerdCertsDir)
+		if !strings.Contains(f.Remediation, "put "+clientconf.ContainerdCertsDir+" first") {
+			t.Fatalf("remedy must reorder config_path, got %q", f.Remediation)
+		}
+		write(clientconf.ContainerdConfigPath, "version = 2\n[plugins.\"io.containerd.grpc.v1.cri\".registry]\nconfig_path = \"/etc/containerd/certs.d:/srv/certs\"\n")
+		apply(t, root, clientconf.ContainerdCertsDir, write)
+		if f := checkContainerdHosts(root, "bodega.internal", regs, "", refs); f.Status != StatusOK || strings.Contains(f.Detail, "not referrers") {
+			t.Errorf("after the offered sequence: %+v", f)
+		}
+	})
+}

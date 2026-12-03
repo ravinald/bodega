@@ -1096,7 +1096,6 @@ func checkDockerMirror(root, host string, registries []string, scopeErr string, 
 func checkDockerHostsFiles(root, host string, doc *clientconf.DockerDaemonFile, registries []string, lead string, refs referrersRead) Finding {
 	var routed, bypass, noRefs []string
 	certs := filepath.Join(root, clientconf.DockerCertsDir)
-	kept := map[string]bool{}
 	mirrored := false
 	for _, r := range registries {
 		cfg := clientconf.ResolveDockerRegistry(root, doc, r)
@@ -1125,9 +1124,6 @@ func checkDockerHostsFiles(root, host string, doc *clientconf.DockerDaemonFile, 
 			if !first.Referrers && !first.Mirror && !slices.Contains(noRefs, cfg.Source) {
 				noRefs = append(noRefs, cfg.Source)
 			}
-			if !first.Referrers && !first.Mirror {
-				kept[cfg.Source] = kept[cfg.Source] || !applyReaches([]string{certs}, certs, r, cfg.Dir)
-			}
 		case cfg.Dir == "":
 			bypass = append(bypass, r+" (no "+filepath.Join(root, clientconf.DockerCertsDir, r, "hosts.toml")+")")
 		case first == nil || first.Implicit || mirrorIsBodega(first.Host, host):
@@ -1141,17 +1137,18 @@ func checkDockerHostsFiles(root, host string, doc *clientconf.DockerDaemonFile, 
 		detail += "; " + strings.Join(routed, ", ") + " routed through bodega"
 	}
 	// Docker's apply refuses the whole plan while a "_port_" directory
-	// shadows a file it writes (DockerHostsShadowed), so keeping the
-	// directory means editing every file the warning names by hand.
-	_, preserved := splitKept(noRefs, kept)
+	// shadows any file it writes (DockerHostsShadowed), whatever that
+	// directory's own file holds, so --apply repairs nothing until every
+	// shadow across the mirrored registries is gone.
 	fix, remedy := applyRewrites, ""
-	if len(preserved) > 0 {
-		var dirs []string
-		for _, p := range preserved {
-			dirs = append(dirs, filepath.Dir(p))
-		}
-		fix = "bodega doctor --configure oci --apply does not rewrite " + strings.Join(preserved, ", ") + ", which dockerd reads ahead of the file configure writes, and refuses to write anything while " + strings.Join(dirs, ", ") + " comes before the file it writes"
-		remedy = "move " + strings.Join(dirs, ", ") + " aside and run " + ociRemedy + "; or, leaving it in place, add \"referrers\" to the capabilities of bodega's host in " + strings.Join(noRefs, ", ")
+	shadows, err := portShadows(certs, registries)
+	switch {
+	case err != nil:
+		fix = "whether bodega doctor --configure oci --apply can write under " + certs + " could not be read (" + err.Error() + ")"
+		remedy = "add \"referrers\" to the capabilities of bodega's host in " + strings.Join(noRefs, ", ")
+	case len(shadows) > 0:
+		fix = "bodega doctor --configure oci --apply writes nothing while a \"_port_\" directory dockerd reads ahead of the file it writes exists (" + strings.Join(shadows, ", ") + ")"
+		remedy = "add \"referrers\" to the capabilities of bodega's host in " + strings.Join(noRefs, ", ") + "; or move " + strings.Join(shadows, ", ") + " aside and run " + ociRemedy
 	}
 	warn, refsDetail := refs.noReferrers("dockerd", noRefs, fix)
 	detail += refsDetail
@@ -1202,6 +1199,57 @@ func splitKept(files []string, kept map[string]bool) (written, preserved []strin
 		}
 	}
 	return written, preserved
+}
+
+// portShadows lists the "_port_" directories under certs that
+// HostDirFromRoot selects for a registry ahead of the certs/<registry>
+// directory configure writes, each once, in registries' order.
+func portShadows(certs string, registries []string) ([]string, error) {
+	var dirs []string
+	for _, r := range registries {
+		dir, err := clientconf.DockerHostDir(certs, r)
+		if err != nil {
+			return nil, err
+		}
+		if b := filepath.Base(dir); dir != "" && b != r && b != "_default" && !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs, nil
+}
+
+// containerdRepairOrder is the directory moves and config_path change after
+// which --apply leaves every registry in registries reading the file it
+// writes under certs, or "" where doctor cannot establish one. Putting certs
+// first exposes its own "_port_" directories for every registry an earlier
+// root used to answer, so a reorder moves each of them aside too, not only
+// those selected now, and is offered only when every mirrored registry is
+// known.
+func containerdRepairOrder(certs, src string, registries, preserved []string, known bool) string {
+	reorder := slices.ContainsFunc(preserved, func(p string) bool { return filepath.Dir(filepath.Dir(p)) != certs })
+	var move []string
+	if reorder {
+		if !known {
+			return ""
+		}
+		shadows, err := portShadows(certs, registries)
+		if err != nil {
+			return ""
+		}
+		move = shadows
+	} else {
+		for _, p := range preserved {
+			move = append(move, filepath.Dir(p))
+		}
+	}
+	var steps []string
+	if len(move) > 0 {
+		steps = append(steps, "move "+strings.Join(move, ", ")+" aside")
+	}
+	if reorder {
+		steps = append(steps, "put "+clientconf.ContainerdCertsDir+" first in config_path in "+src+" (then systemctl restart containerd)")
+	}
+	return strings.Join(steps, " and ")
 }
 
 // checkContainerdHosts judges where containerd's CRI plugin pulls Docker Hub
@@ -1319,24 +1367,9 @@ func checkContainerdHosts(root, host string, registries []string, scopeErr strin
 		f.Status = StatusWarn
 	}
 	if warn && len(preserved) > 0 {
-		var inRoot, earlier []string
-		for _, p := range preserved {
-			if dir := filepath.Dir(p); filepath.Dir(dir) == certs {
-				inRoot = append(inRoot, dir)
-			} else {
-				earlier = append(earlier, dir)
-			}
-		}
-		var order []string
-		if len(inRoot) > 0 {
-			order = append(order, "move "+strings.Join(inRoot, ", ")+" aside")
-		}
-		if len(earlier) > 0 {
-			order = append(order, "put "+clientconf.ContainerdCertsDir+" first in config_path in "+src)
-		}
-		edit := "add \"referrers\" to the capabilities of bodega's host in " + strings.Join(preserved, ", ") + ", or " + strings.Join(order, " and ") + " and run " + ociRemedy
-		if len(earlier) > 0 {
-			edit += "; then systemctl restart containerd"
+		edit := "add \"referrers\" to the capabilities of bodega's host in " + strings.Join(preserved, ", ")
+		if seq := containerdRepairOrder(certs, src, registries, preserved, scopeErr == ""); seq != "" {
+			edit += ", or " + seq + " and run " + ociRemedy
 		}
 		switch {
 		case f.Remediation != "":
