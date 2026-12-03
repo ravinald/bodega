@@ -1392,23 +1392,26 @@ func printRuntimeRestarts(changes []clientconf.Change) {
 // for each oci_upstreams key, so the record paths name its registry set. A
 // client's own config is not the server's, so nothing local stands in for
 // it; the string says why the set could not be read. The plan's oci paths
-// are Linux paths, which is where dockerd reads them. Asked only where
-// dockerd is on PATH, the one row that reads the set.
+// are Linux paths, which is where dockerd and containerd read them. Asked
+// only where dockerd or containerd is on PATH, the rows that read the set.
 func doctorOCIRegistries(base, token string, allowPlaintext bool) ([]string, string) {
-	if !runtimePresent(clientconf.RuntimeDocker) {
+	if !runtimePresent(clientconf.RuntimeDocker) && !runtimePresent(clientconf.RuntimeContainerd) {
 		return nil, ""
 	}
 	if base == "" {
 		return nil, "doctor knows no bodega URL; pass --url"
 	}
+	// The reason lands inside a one-line report row, and the client's
+	// errors carry a second line of advice.
+	oneLine := func(err error) string { return strings.ReplaceAll(err.Error(), "\n", "; ") }
 	client, err := NewClient(base, token, allowPlaintext)
 	if err != nil {
-		return nil, err.Error()
+		return nil, oneLine(err)
 	}
 	client.HTTP.Timeout = 10 * time.Second
 	var plan clientconf.Plan
 	if err := getJSON(client, "/client/plan?"+url.Values{"os": {clientconf.OSLinux}}.Encode(), &plan); err != nil {
-		return nil, err.Error()
+		return nil, oneLine(err)
 	}
 	var regs []string
 	for _, r := range plan.Records {

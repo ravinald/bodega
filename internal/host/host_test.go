@@ -1307,3 +1307,32 @@ func TestCheckDockerMirrorHubHostsSupersedeMirrors(t *testing.T) {
 		t.Fatalf("want OK where docker.io's hosts.toml names bodega: %+v", f)
 	}
 }
+
+func TestB216ReviewReferrersCustomPathRemedy(t *testing.T) {
+	root, write := ociFixture(t)
+	write(clientconf.ContainerdConfigPath, "version = 2\n[plugins.\"io.containerd.grpc.v1.cri\".registry]\nconfig_path = \"/srv/certs:/etc/containerd/certs.d\"\n")
+	write("/srv/certs/docker.io/hosts.toml", clientconf.ContainerdHosts("https://bodega.internal", "docker.io", "https://registry-1.docker.io").Content)
+	f := checkContainerdHosts(root, "bodega.internal", []string{"docker.io"}, "", referrersRead{support: clientconf.ReferrersParsed, what: "containerd 2.2.2"})
+	if f.Status != StatusWarn || !strings.Contains(f.Detail, "not referrers") {
+		t.Fatalf("expected referrers warning, got %+v", f)
+	}
+	if !strings.Contains(f.Remediation, "/srv/certs") ||
+		(!strings.Contains(f.Remediation, "config_path") && !strings.Contains(f.Remediation, "referrers")) {
+		t.Errorf("--configure oci preserves config_path and writes /etc/containerd/certs.d; the remedy must fix the selected /srv/certs file or its precedence, got %+v", f)
+	}
+}
+
+func TestB216ReferrersRemedyNamesPreservedNonHubFile(t *testing.T) {
+	root, write := ociFixture(t)
+	write(clientconf.ContainerdConfigPath, "version = 2\n[plugins.\"io.containerd.grpc.v1.cri\".registry]\nconfig_path = \"/srv/certs:/etc/containerd/certs.d\"\n")
+	write("/etc/containerd/certs.d/docker.io/hosts.toml", strings.Replace(clientconf.ContainerdHosts("https://bodega.internal", "docker.io", "https://registry-1.docker.io").Content, `"resolve"]`, `"resolve", "referrers"]`, 1))
+	write("/srv/certs/ghcr.io/hosts.toml", clientconf.ContainerdHosts("https://bodega.internal", "ghcr.io", "https://ghcr.io").Content)
+	f := checkContainerdHosts(root, "bodega.internal", []string{"docker.io", "ghcr.io"}, "", referrersRead{support: clientconf.ReferrersParsed, what: "containerd 2.2.2"})
+	ghcr := filepath.Join(root, "/srv/certs/ghcr.io/hosts.toml")
+	if f.Status != StatusWarn || !strings.Contains(f.Detail, ghcr) || strings.Contains(f.Detail, "rewrites the file") {
+		t.Fatalf("want a warning naming %s without claiming --apply rewrites it, got %+v", ghcr, f)
+	}
+	if !strings.Contains(f.Remediation, ghcr) || !strings.Contains(f.Remediation, "config_path") || !strings.Contains(f.Remediation, "referrers") {
+		t.Errorf("remedy must name the edit to %s or its config_path precedence, got %q", ghcr, f.Remediation)
+	}
+}

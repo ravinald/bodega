@@ -887,6 +887,8 @@ type OCIHost struct {
 
 const ociRemedy = "bodega doctor --configure oci --apply --url <bodega base URL>"
 
+const applyRewrites = "bodega doctor --configure oci --apply rewrites the file"
+
 // Check reports, for each container runtime on PATH, whether it pulls
 // through bodega: Docker's registry-mirrors, containerd's hosts.toml for
 // docker.io and the config_path that makes containerd read it, and a
@@ -947,15 +949,16 @@ func (t OCIHost) referrers(rt string) referrersRead {
 // noReferrers is what a row adds for the hosts.toml files that send pulls to
 // bodega and grant it no referrers: a warning where the client sends
 // referrers requests, a note where doctor cannot tell, nothing where the
-// client's release has no referrers request to send.
-func (r referrersRead) noReferrers(client string, files []string) (warn bool, detail string) {
+// client's release has no referrers request to send. fix is how the warning
+// says the files get repaired, which depends on whether configure writes them.
+func (r referrersRead) noReferrers(client string, files []string, fix string) (warn bool, detail string) {
 	if len(files) == 0 {
 		return false, ""
 	}
 	list := strings.Join(files, ", ")
 	switch r.support {
 	case clientconf.ReferrersParsed:
-		return true, "; bodega holds pull and resolve but not referrers in " + list + ", and " + client + " (" + r.what + ") sends a referrers request for every image, so one request per image goes to the registry instead of bodega; bodega doctor --configure oci --apply rewrites the file"
+		return true, "; bodega holds pull and resolve but not referrers in " + list + ", and " + client + " (" + r.what + ") sends a referrers request for every image, so one request per image goes to the registry instead of bodega; " + fix
 	case clientconf.ReferrersUnknown:
 		return false, "; note: doctor cannot tell whether " + client + " parses the referrers capability (" + r.what + "; containerd 2.2 and Docker 29.1 onward do), so bodega holds pull and resolve only in " + list + ", and if it does, one referrers request per image goes to the registry instead of bodega"
 	}
@@ -1132,7 +1135,7 @@ func checkDockerHostsFiles(root, host string, doc *clientconf.DockerDaemonFile, 
 	if len(routed) > 0 {
 		detail += "; " + strings.Join(routed, ", ") + " routed through bodega"
 	}
-	warn, refsDetail := refs.noReferrers("dockerd", noRefs)
+	warn, refsDetail := refs.noReferrers("dockerd", noRefs, applyRewrites)
 	detail += refsDetail
 	if len(bypass) == 0 {
 		if mirrored {
@@ -1195,9 +1198,14 @@ func checkContainerdHosts(root, host string, registries []string, scopeErr strin
 		return "", nil
 	}
 	var noRefs []string
+	unchecked := ""
+	if scopeErr != "" {
+		unchecked = "; which registries bodega serves could not be read (" + scopeErr + "), so registries other than Docker Hub are unchecked"
+	}
 	if len(registries) == 0 || scopeErr != "" {
 		registries = []string{"docker.io"}
 	}
+	certs := filepath.Join(root, clientconf.ContainerdCertsDir)
 	for _, r := range registries {
 		if r == "docker.io" {
 			continue
@@ -1211,7 +1219,6 @@ func checkContainerdHosts(root, host string, registries []string, scopeErr strin
 		}
 	}
 	dir, err := hostDir("docker.io")
-	certs := filepath.Join(root, clientconf.ContainerdCertsDir)
 	var f Finding
 	switch {
 	case err != nil:
@@ -1231,10 +1238,40 @@ func checkContainerdHosts(root, host string, registries []string, scopeErr strin
 			noRefs = append([]string{path}, noRefs...)
 		}
 	}
-	warn, detail := refs.noReferrers("containerd", noRefs)
-	f.Detail += detail
+	// configure writes only under ContainerdCertsDir and keeps config_path,
+	// so a file containerd selects from an earlier root is one --apply never
+	// reaches: the warning names the edit that does.
+	var written, preserved []string
+	for _, p := range noRefs {
+		if filepath.Dir(filepath.Dir(p)) == certs {
+			written = append(written, p)
+		} else {
+			preserved = append(preserved, p)
+		}
+	}
+	fix := applyRewrites
+	if len(preserved) > 0 {
+		fix = "bodega doctor --configure oci --apply writes only under " + clientconf.ContainerdCertsDir + " and does not rewrite " + strings.Join(preserved, ", ") + ", which containerd reads from an earlier config_path root"
+		if len(written) > 0 {
+			fix += "; it rewrites " + strings.Join(written, ", ")
+		}
+	}
+	wasFinding := f.IsFinding()
+	warn, detail := refs.noReferrers("containerd", noRefs, fix)
+	f.Detail += detail + unchecked
 	if warn && f.Status == StatusOK {
 		f.Status = StatusWarn
+	}
+	if warn && len(preserved) > 0 {
+		edit := "add \"referrers\" to the capabilities of bodega's host in " + strings.Join(preserved, ", ") + ", or put " + clientconf.ContainerdCertsDir + " first in config_path in " + src + " and run " + ociRemedy + "; then systemctl restart containerd"
+		switch {
+		case f.Remediation != "":
+			f.Remediation += "; and " + edit
+		case wasFinding || len(written) > 0:
+			f.Remediation = ociRemedy + "; and " + edit
+		default:
+			f.Remediation = edit
+		}
 	}
 	return f
 }
