@@ -35,3 +35,6 @@ test/e2e/hosts.env
 test/e2e/local
 # END attic
 test/e2e/results/
+
+# Tools the Makefile fetches at a pinned version (scripts/shellcheck.sh)
+/.tools/

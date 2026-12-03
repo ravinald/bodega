@@ -560,7 +560,7 @@ case_start "R10: make harness lints and runs both release scripts"
 mk=$(awk '/^harness:$/ { on = 1; next } on && !/^\t/ { exit } on { print }' "$ROOT/Makefile")
 check "RELEASE_SHELL names both scripts" grep -qxF \
 	"RELEASE_SHELL := scripts/verify-release.sh scripts/verify-release_test.sh" "$ROOT/Makefile"
-for l in $'\tshellcheck -x $(RELEASE_SHELL)' $'\t$(SHFMT) -d $(RELEASE_SHELL)' $'\tscripts/verify-release_test.sh'; do
+for l in $'\t$(SHELLCHECK) -x $(RELEASE_SHELL)' $'\t$(SHFMT) -d $(RELEASE_SHELL)' $'\tscripts/verify-release_test.sh'; do
 	check "harness runs '${l#$'\t'}'" has_line "$l" "$mk"
 done
 
