@@ -914,7 +914,7 @@ func (t OCIHost) Check(base string) []Finding {
 		case clientconf.RuntimeDocker:
 			f = checkDockerMirror(t.Root, host, t.Registries, t.RegistriesUnread, t.referrers(rt))
 		case clientconf.RuntimeContainerd:
-			f = checkContainerdHosts(t.Root, host, t.referrers(rt))
+			f = checkContainerdHosts(t.Root, host, t.Registries, t.RegistriesUnread, t.referrers(rt))
 		case clientconf.RuntimePodman:
 			f = t.checkRegistriesConf(host)
 		}
@@ -1146,7 +1146,10 @@ func checkDockerHostsFiles(root, host string, doc *clientconf.DockerDaemonFile, 
 	return Finding{Status: StatusWarn, Detail: detail + "; " + strings.Join(bypass, "; ") + ": bypasses bodega's registry"}
 }
 
-func checkContainerdHosts(root, host string, refs referrersRead) Finding {
+// checkContainerdHosts judges where containerd's CRI plugin pulls Docker Hub
+// from, and, for every registry bodega mirrors, whether the hosts.toml
+// containerd selects for it grants bodega the referrers capability.
+func checkContainerdHosts(root, host string, registries []string, scopeErr string, refs referrersRead) Finding {
 	cfgPath := filepath.Join(root, clientconf.ContainerdConfigPath)
 	data, err := plannedfs.ReadFile(cfgPath)
 	switch {
@@ -1174,34 +1177,64 @@ func checkContainerdHosts(root, host string, refs referrersRead) Finding {
 	case cfg.ConfigPath == "":
 		return Finding{Status: StatusWarn, Detail: src + " sets no config_path, so containerd's CRI plugin reads no hosts.toml; bypasses bodega's registry"}
 	}
-	// containerd takes the first config_path root holding a directory for
-	// the registry, docker.io or else _default, and reads only that one.
 	var roots []string
-	dir := ""
 	for _, r := range strings.Split(cfg.ConfigPath, ":") {
-		if r == "" {
-			continue
-		}
-		roots = append(roots, r)
-		for _, ns := range []string{"docker.io", "_default"} {
-			if p := filepath.Join(root, r, ns); dir == "" {
-				if _, err := plannedfs.Stat(p); err == nil {
-					dir = p
-				}
-			}
+		if r != "" {
+			roots = append(roots, r)
 		}
 	}
+	// containerd takes the first config_path root holding a directory for
+	// the registry (HostDirFromRoot, which DockerHostDir ports) and reads
+	// only that one.
+	hostDir := func(registry string) (string, error) {
+		for _, r := range roots {
+			if dir, err := clientconf.DockerHostDir(filepath.Join(root, r), registry); err != nil || dir != "" {
+				return dir, err
+			}
+		}
+		return "", nil
+	}
+	var noRefs []string
+	if len(registries) == 0 || scopeErr != "" {
+		registries = []string{"docker.io"}
+	}
+	for _, r := range registries {
+		if r == "docker.io" {
+			continue
+		}
+		dir, err := hostDir(r)
+		if err != nil || dir == "" {
+			continue
+		}
+		if path := filepath.Join(dir, "hosts.toml"); containerdLacksReferrers(path, host) && !slices.Contains(noRefs, path) {
+			noRefs = append(noRefs, path)
+		}
+	}
+	dir, err := hostDir("docker.io")
 	certs := filepath.Join(root, clientconf.ContainerdCertsDir)
-	if dir == "" {
-		f := Finding{Status: StatusWarn, Detail: "config_path in " + src + " names " + cfg.ConfigPath + ", which holds no docker.io or _default directory, so containerd pulls Docker Hub images from Docker Hub; bypasses bodega's registry"}
+	var f Finding
+	switch {
+	case err != nil:
+		f = Finding{Status: StatusSkip, Detail: "what containerd reads for docker.io under config_path " + cfg.ConfigPath + " could not be read: " + err.Error(), Remediation: "run doctor as root, which owns " + clientconf.ContainerdCertsDir}
+	case dir == "":
+		f = Finding{Status: StatusWarn, Detail: "config_path in " + src + " names " + cfg.ConfigPath + ", which holds no docker.io or _default directory, so containerd pulls Docker Hub images from Docker Hub; bypasses bodega's registry"}
 		if !slices.Contains(roots, clientconf.ContainerdCertsDir) {
 			f.Remediation = "add " + clientconf.ContainerdCertsDir + " to config_path in " + src + " (config_path = \"" + cfg.ConfigPath + ":" + clientconf.ContainerdCertsDir + "\"), run " + ociRemedy + ", then systemctl restart containerd"
 		}
-		return f
+	default:
+		path := filepath.Join(dir, "hosts.toml")
+		f = judgeContainerdHosts(path, host)
+		if f.IsFinding() && filepath.Dir(dir) != certs {
+			f.Remediation = "containerd reads " + dir + ", the first config_path root with a directory for docker.io; name bodega in its hosts.toml, or put " + clientconf.ContainerdCertsDir + " first in config_path in " + src + " and systemctl restart containerd"
+		}
+		if f.Status == StatusOK && containerdLacksReferrers(path, host) && !slices.Contains(noRefs, path) {
+			noRefs = append([]string{path}, noRefs...)
+		}
 	}
-	f := judgeContainerdHosts(filepath.Join(dir, "hosts.toml"), host, refs)
-	if f.IsFinding() && filepath.Dir(dir) != certs {
-		f.Remediation = "containerd reads " + dir + ", the first config_path root with a directory for docker.io; name bodega in its hosts.toml, or put " + clientconf.ContainerdCertsDir + " first in config_path in " + src + " and systemctl restart containerd"
+	warn, detail := refs.noReferrers("containerd", noRefs)
+	f.Detail += detail
+	if warn && f.Status == StatusOK {
+		f.Status = StatusWarn
 	}
 	return f
 }
@@ -1211,7 +1244,7 @@ func checkContainerdHosts(root, host string, refs referrersRead) Finding {
 // order and the upstream server last, so bodega must be the first host that
 // may pull. A file containerd discards routes nothing: containerd falls back
 // to Docker Hub, whatever host the text names.
-func judgeContainerdHosts(path, host string, refs referrersRead) Finding {
+func judgeContainerdHosts(path, host string) Finding {
 	doc, err := clientconf.LoadContainerdHostsFile(path)
 	var unread *fs.PathError
 	switch {
@@ -1230,17 +1263,28 @@ func judgeContainerdHosts(path, host string, refs referrersRead) Finding {
 		if !mirrorIsBodega(h.Key, host) {
 			return Finding{Status: StatusWarn, Detail: path + " sends containerd's Docker Hub pulls to " + h.Key + " before bodega" + inHost(host) + "; bypasses bodega's registry"}
 		}
-		f := Finding{Status: StatusOK, Detail: path + " sends containerd's Docker Hub pulls to " + h.Key}
-		if !h.Referrers {
-			warn, detail := refs.noReferrers("containerd", []string{path})
-			f.Detail += detail
-			if warn {
-				f.Status = StatusWarn
-			}
-		}
-		return f
+		return Finding{Status: StatusOK, Detail: path + " sends containerd's Docker Hub pulls to " + h.Key}
 	}
 	return Finding{Status: StatusWarn, Detail: path + " names no host at bodega" + inHost(host) + ", so containerd pulls Docker Hub images from Docker Hub; bypasses bodega's registry"}
+}
+
+// containerdLacksReferrers reports whether the hosts.toml at path, loaded as
+// containerd loads it, sends pulls first to bodega, which may resolve but not
+// fetch referrers, so containerd sends each referrers request past bodega.
+// A file that is missing, unreadable or discarded routes no pull to bodega
+// and so loses no referrers request to the registry that a rewrite would win.
+func containerdLacksReferrers(path, host string) bool {
+	doc, err := clientconf.LoadContainerdHostsFile(path)
+	if err != nil || doc == nil {
+		return false
+	}
+	for _, h := range doc.Hosts {
+		if h.Server || !h.Pull {
+			continue
+		}
+		return mirrorIsBodega(h.Key, host) && h.Resolve && !h.Referrers
+	}
+	return false
 }
 
 // containersRegistry is the part of a containers-registries.conf(5)

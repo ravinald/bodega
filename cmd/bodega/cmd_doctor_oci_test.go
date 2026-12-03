@@ -844,3 +844,102 @@ func TestB216ConfigureRewritesB200File(t *testing.T) {
 		})
 	}
 }
+
+func TestB216ReviewWarnsForNonHubReferrers(t *testing.T) {
+	for _, known := range []bool{true, false} {
+		name := "unknown client"
+		if known {
+			name = "referrers client"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("HOME", root)
+			stubRuntimes(t, "dockerd", "containerd")
+			writeRuntimePackages(t, root, map[string][2]string{
+				"docker.io":  {"29.1.3-0ubuntu4.1", "/usr/bin/dockerd"},
+				"containerd": {"2.2.2-0ubuntu1.2", "/usr/bin/containerd"},
+			})
+			if known {
+				doctorPackageRoot = root
+			}
+			srv := ociPlanServer(t, "https://bodega.internal")
+			base := srv.URL
+			files := map[string]string{
+				"etc/docker/daemon.json":     `{"features":{"containerd-snapshotter":true}}`,
+				"etc/containerd/config.toml": clientconf.ContainerdConfig(base).Content,
+			}
+			for reg, upstream := range map[string]string{"docker.io": "https://registry-1.docker.io", "ghcr.io": "https://ghcr.io"} {
+				old, current := b216Files(t, base, reg, upstream)
+				body := old
+				if reg == "docker.io" {
+					body = current
+				}
+				files["etc/docker/certs.d/"+reg+"/hosts.toml"] = body
+				files["etc/containerd/certs.d/"+reg+"/hosts.toml"] = body
+			}
+			for p, body := range files {
+				p = filepath.Join(root, p)
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			prevRoot, prevExit := doctorOCIRoot, doctorExit
+			doctorOCIRoot, doctorExit = root, func(int) {}
+			t.Cleanup(func() { doctorOCIRoot, doctorExit = prevRoot, prevExit })
+			out, _ := runDoctor(t, "--url", base, "--allow-plaintext")
+			for rt, file := range map[string]string{
+				"oci-docker ":     "etc/docker/certs.d/ghcr.io/hosts.toml",
+				"oci-containerd ": "etc/containerd/certs.d/ghcr.io/hosts.toml",
+			} {
+				row := ""
+				for _, line := range strings.Split(out, "\n") {
+					if strings.HasPrefix(line, rt) {
+						row = line
+					}
+				}
+				reported := strings.Contains(row, filepath.Join(root, file))
+				if known {
+					reported = reported && strings.Contains(row, "WARN") &&
+						strings.Contains(row, "one request per image goes to the registry") &&
+						strings.Contains(row, "bodega doctor --configure oci --apply")
+				} else {
+					reported = reported && strings.Contains(row, "doctor cannot tell whether") &&
+						strings.Contains(row, "one referrers request per image goes to the registry")
+				}
+				if !reported {
+					t.Errorf("%s must report GHCR's missing referrers after Docker Hub is repaired; got %s", rt, row)
+				}
+			}
+		})
+	}
+}
+
+func TestB216UsageDocumentsReferrers(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "docs", "usage.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(data)
+	for _, file := range []string{"/etc/docker/certs.d/<registry>/hosts.toml", "/etc/containerd/certs.d/<registry>/hosts.toml"} {
+		row := ""
+		for _, line := range strings.Split(doc, "\n") {
+			if strings.HasPrefix(line, "|") && strings.Contains(line, file) {
+				row = line
+				break
+			}
+		}
+		for _, cap := range []string{"pull", "resolve", "referrers"} {
+			if !strings.Contains(row, cap) {
+				t.Errorf("%s table row omits %s: %s", file, cap, row)
+			}
+		}
+	}
+	for _, want := range []string{"29.1.0", "2.2.0", "dpkg", "configured before this change", "bodega doctor --configure oci --apply` once"} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("usage.md omits %q", want)
+		}
+	}
+}
