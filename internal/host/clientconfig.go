@@ -876,6 +876,9 @@ type OCIHost struct {
 	// Registries is the oci_upstreams names bodega serves, which Docker
 	// Engine on the containerd image store reads a hosts.toml for each of.
 	Registries []string
+	// PackageRoot is the directory the dpkg database is read under, which
+	// says whether dockerd and containerd parse the referrers capability.
+	PackageRoot string
 	// RegistriesUnread is why the server's registry set could not be read.
 	// Set, Docker Hub is all the Docker row judges, and the row says the
 	// rest is unchecked rather than certifying a set the server never named.
@@ -909,9 +912,9 @@ func (t OCIHost) Check(base string) []Finding {
 		var f Finding
 		switch rt {
 		case clientconf.RuntimeDocker:
-			f = checkDockerMirror(t.Root, host, t.Registries, t.RegistriesUnread)
+			f = checkDockerMirror(t.Root, host, t.Registries, t.RegistriesUnread, t.referrers(rt))
 		case clientconf.RuntimeContainerd:
-			f = checkContainerdHosts(t.Root, host)
+			f = checkContainerdHosts(t.Root, host, t.referrers(rt))
 		case clientconf.RuntimePodman:
 			f = t.checkRegistriesConf(host)
 		}
@@ -922,6 +925,41 @@ func (t OCIHost) Check(base string) []Finding {
 		out = append(out, f)
 	}
 	return out
+}
+
+// referrersRead is what the package database says of whether a runtime's
+// hosts.toml parser accepts the referrers capability, and the package
+// version it read or why it read none.
+type referrersRead struct {
+	support clientconf.ReferrersSupport
+	what    string
+}
+
+func (t OCIHost) referrers(rt string) referrersRead {
+	bin, err := t.LookPath(clientconf.RuntimeBinaries[rt][0])
+	if err != nil {
+		return referrersRead{what: err.Error()}
+	}
+	s, what := clientconf.RuntimeReferrers(t.PackageRoot, rt, bin)
+	return referrersRead{s, what}
+}
+
+// noReferrers is what a row adds for the hosts.toml files that send pulls to
+// bodega and grant it no referrers: a warning where the client sends
+// referrers requests, a note where doctor cannot tell, nothing where the
+// client's release has no referrers request to send.
+func (r referrersRead) noReferrers(client string, files []string) (warn bool, detail string) {
+	if len(files) == 0 {
+		return false, ""
+	}
+	list := strings.Join(files, ", ")
+	switch r.support {
+	case clientconf.ReferrersParsed:
+		return true, "; bodega holds pull and resolve but not referrers in " + list + ", and " + client + " (" + r.what + ") sends a referrers request for every image, so one request per image goes to the registry instead of bodega; bodega doctor --configure oci --apply rewrites the file"
+	case clientconf.ReferrersUnknown:
+		return false, "; note: doctor cannot tell whether " + client + " parses the referrers capability (" + r.what + "; containerd 2.2 and Docker 29.1 onward do), so bodega holds pull and resolve only in " + list + ", and if it does, one referrers request per image goes to the registry instead of bodega"
+	}
+	return false, ""
 }
 
 // RunDockerdVersion runs dockerd --version. No doctor check calls it: a
@@ -960,7 +998,7 @@ func mirrorIsBodega(mirror, host string) bool {
 // decides the rest: the containerd store reads a hosts.toml per registry
 // under /etc/docker/certs.d, and overlay2 reads registry-mirrors alone,
 // which covers Docker Hub.
-func checkDockerMirror(root, host string, registries []string, scopeErr string) Finding {
+func checkDockerMirror(root, host string, registries []string, scopeErr string, refs referrersRead) Finding {
 	path := filepath.Join(root, clientconf.DockerDaemonPath)
 	doc, err := clientconf.LoadDockerDaemonFile(path)
 	var unread *fs.PathError
@@ -1020,7 +1058,7 @@ func checkDockerMirror(root, host string, registries []string, scopeErr string) 
 		if hub := clientconf.ResolveDockerRegistry(root, doc, "docker.io"); mirror != "" && hub.Unread == nil && !hub.Legacy {
 			lead += ", which dockerd does not apply: " + hub.Source + " names Docker Hub's hosts itself"
 		}
-		f := checkDockerHostsFiles(root, host, doc, registries, lead)
+		f := checkDockerHostsFiles(root, host, doc, registries, lead, refs)
 		if unchecked != "" {
 			f.Detail += unchecked
 			if f.Status == StatusOK {
@@ -1052,8 +1090,8 @@ func checkDockerMirror(root, host string, registries []string, scopeErr string) 
 // resolves one host. A registry routes through bodega when its first host
 // that may pull is bodega and may resolve too, which is the first request of
 // a pull by tag.
-func checkDockerHostsFiles(root, host string, doc *clientconf.DockerDaemonFile, registries []string, lead string) Finding {
-	var routed, bypass []string
+func checkDockerHostsFiles(root, host string, doc *clientconf.DockerDaemonFile, registries []string, lead string, refs referrersRead) Finding {
+	var routed, bypass, noRefs []string
 	mirrored := false
 	for _, r := range registries {
 		cfg := clientconf.ResolveDockerRegistry(root, doc, r)
@@ -1079,6 +1117,9 @@ func checkDockerHostsFiles(root, host string, doc *clientconf.DockerDaemonFile, 
 		case first != nil && mirrorIsBodega(first.Host, host) && first.Resolve:
 			routed = append(routed, r)
 			mirrored = mirrored || first.Mirror
+			if !first.Referrers && !first.Mirror {
+				noRefs = append(noRefs, cfg.Source)
+			}
 		case cfg.Dir == "":
 			bypass = append(bypass, r+" (no "+filepath.Join(root, clientconf.DockerCertsDir, r, "hosts.toml")+")")
 		case first == nil || first.Implicit || mirrorIsBodega(first.Host, host):
@@ -1091,16 +1132,21 @@ func checkDockerHostsFiles(root, host string, doc *clientconf.DockerDaemonFile, 
 	if len(routed) > 0 {
 		detail += "; " + strings.Join(routed, ", ") + " routed through bodega"
 	}
+	warn, refsDetail := refs.noReferrers("dockerd", noRefs)
+	detail += refsDetail
 	if len(bypass) == 0 {
 		if mirrored {
 			detail += dockerdLookupNote
+		}
+		if warn {
+			return Finding{Status: StatusWarn, Detail: detail}
 		}
 		return Finding{Status: StatusOK, Detail: detail}
 	}
 	return Finding{Status: StatusWarn, Detail: detail + "; " + strings.Join(bypass, "; ") + ": bypasses bodega's registry"}
 }
 
-func checkContainerdHosts(root, host string) Finding {
+func checkContainerdHosts(root, host string, refs referrersRead) Finding {
 	cfgPath := filepath.Join(root, clientconf.ContainerdConfigPath)
 	data, err := plannedfs.ReadFile(cfgPath)
 	switch {
@@ -1153,7 +1199,7 @@ func checkContainerdHosts(root, host string) Finding {
 		}
 		return f
 	}
-	f := judgeContainerdHosts(filepath.Join(dir, "hosts.toml"), host)
+	f := judgeContainerdHosts(filepath.Join(dir, "hosts.toml"), host, refs)
 	if f.IsFinding() && filepath.Dir(dir) != certs {
 		f.Remediation = "containerd reads " + dir + ", the first config_path root with a directory for docker.io; name bodega in its hosts.toml, or put " + clientconf.ContainerdCertsDir + " first in config_path in " + src + " and systemctl restart containerd"
 	}
@@ -1165,7 +1211,7 @@ func checkContainerdHosts(root, host string) Finding {
 // order and the upstream server last, so bodega must be the first host that
 // may pull. A file containerd discards routes nothing: containerd falls back
 // to Docker Hub, whatever host the text names.
-func judgeContainerdHosts(path, host string) Finding {
+func judgeContainerdHosts(path, host string, refs referrersRead) Finding {
 	doc, err := clientconf.LoadContainerdHostsFile(path)
 	var unread *fs.PathError
 	switch {
@@ -1184,7 +1230,15 @@ func judgeContainerdHosts(path, host string) Finding {
 		if !mirrorIsBodega(h.Key, host) {
 			return Finding{Status: StatusWarn, Detail: path + " sends containerd's Docker Hub pulls to " + h.Key + " before bodega" + inHost(host) + "; bypasses bodega's registry"}
 		}
-		return Finding{Status: StatusOK, Detail: path + " sends containerd's Docker Hub pulls to " + h.Key}
+		f := Finding{Status: StatusOK, Detail: path + " sends containerd's Docker Hub pulls to " + h.Key}
+		if !h.Referrers {
+			warn, detail := refs.noReferrers("containerd", []string{path})
+			f.Detail += detail
+			if warn {
+				f.Status = StatusWarn
+			}
+		}
+		return f
 	}
 	return Finding{Status: StatusWarn, Detail: path + " names no host at bodega" + inHost(host) + ", so containerd pulls Docker Hub images from Docker Hub; bypasses bodega's registry"}
 }

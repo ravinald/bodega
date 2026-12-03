@@ -1298,12 +1298,12 @@ func TestCheckDockerMirrorHubHostsSupersedeMirrors(t *testing.T) {
 	}
 	write("etc/docker/daemon.json", `{"features":{"containerd-snapshotter":true},"registry-mirrors":["`+base+`/"]}`)
 	write("etc/docker/certs.d/docker.io/hosts.toml", "server = \"https://registry-1.docker.io\"\n[host.\"https://mirror.example\"]\n  capabilities = [\"pull\", \"resolve\"]\n")
-	f := checkDockerMirror(root, "bodega.example.com", []string{"docker.io"}, "")
+	f := checkDockerMirror(root, "bodega.example.com", []string{"docker.io"}, "", referrersRead{})
 	if f.Status != StatusWarn || !strings.Contains(f.Detail, "docker.io (") || !strings.Contains(f.Detail, "which dockerd does not apply") {
 		t.Fatalf("want WARN naming docker.io and the unapplied mirror: %+v", f)
 	}
 	write("etc/docker/certs.d/docker.io/hosts.toml", clientconf.ContainerdHosts(base, "docker.io", "https://registry-1.docker.io").Content)
-	if f := checkDockerMirror(root, "bodega.example.com", []string{"docker.io"}, ""); f.Status != StatusOK {
+	if f := checkDockerMirror(root, "bodega.example.com", []string{"docker.io"}, "", referrersRead{}); f.Status != StatusOK {
 		t.Fatalf("want OK where docker.io's hosts.toml names bodega: %+v", f)
 	}
 }

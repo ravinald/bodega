@@ -328,7 +328,7 @@ See docs/threat-model.md for the rationale behind each check.`,
 			}
 			base := doctorBaseURL(gf, baseURL)
 			registries, registriesUnread := doctorOCIRegistries(base, token, allowPlaintext)
-			findings = append(findings, host.OCIHost{LookPath: doctorLookPath, Root: doctorOCIRoot, Home: os.Getenv("HOME"), RegistriesConf: os.Getenv("CONTAINERS_REGISTRIES_CONF"), Registries: registries, RegistriesUnread: registriesUnread}.Check(base)...)
+			findings = append(findings, host.OCIHost{LookPath: doctorLookPath, Root: doctorOCIRoot, PackageRoot: doctorPackageRoot, Home: os.Getenv("HOME"), RegistriesConf: os.Getenv("CONTAINERS_REGISTRIES_CONF"), Registries: registries, RegistriesUnread: registriesUnread}.Check(base)...)
 			if f, ok := (host.RpmHost{LookPath: doctorLookPath, MainConf: doctorDnfConf, Dirs: doctorYumReposDirs}).Check(base); ok {
 				findings = append(findings, f)
 			}
@@ -745,11 +745,15 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 		}
 	}
 	home, _ := os.UserHomeDir()
+	referrers := runtimeReferrers()
 	var changes []clientconf.Change
 	for _, rec := range records {
 		body, err := getPlanFile(client, rec.URL, req.allowPlaintext)
 		if err != nil {
 			return fmt.Errorf("%s: %w", rec.System, err)
+		}
+		if referrers[clientconf.OCIRuntimeOf(rec.Path)] == clientconf.ReferrersParsed {
+			rec, body = clientconf.GrantReferrers(rec, body)
 		}
 		if rec.System == manifest.TypeComposer {
 			if dir := clientconf.HostComposerHome(home); dir != "" {
@@ -958,9 +962,10 @@ func disableDistroAptSources(bodegaSources string, steps []string) error {
 	return nil
 }
 
-// doctorLookPath is how doctor asks whether a container runtime is installed
-// and doctorOCIRoot the directory its /etc files are read under, so a test
-// can stand in for each.
+// doctorLookPath is how doctor asks whether a container runtime is installed,
+// doctorOCIRoot the directory its /etc files are read under, and
+// doctorPackageRoot the one the dpkg database is read under, so a test can
+// stand in for each.
 //
 // doctorDockerdVersion is on no report path: doctor runs no client to learn
 // where it connects. It names the one function here that would run dockerd,
@@ -968,6 +973,7 @@ func disableDistroAptSources(bodegaSources string, steps []string) error {
 var (
 	doctorLookPath       = exec.LookPath
 	doctorOCIRoot        = ""
+	doctorPackageRoot    = ""
 	doctorDockerdVersion = host.RunDockerdVersion
 )
 
@@ -1289,6 +1295,20 @@ func dockerStoreRecords(records []clientconf.PlanRecord) []clientconf.PlanRecord
 		return records
 	}
 	return records
+}
+
+// runtimeReferrers is, for dockerd and containerd on PATH, whether the
+// package database records a release whose hosts.toml parser accepts the
+// referrers capability. Either one absent or unread is ReferrersUnknown, and
+// its hosts.toml keeps the capability list every release loads.
+func runtimeReferrers() map[string]clientconf.ReferrersSupport {
+	out := map[string]clientconf.ReferrersSupport{}
+	for _, rt := range []string{clientconf.RuntimeDocker, clientconf.RuntimeContainerd} {
+		if bin, err := doctorLookPath(clientconf.RuntimeBinaries[rt][0]); err == nil {
+			out[rt], _ = clientconf.RuntimeReferrers(doctorPackageRoot, rt, bin)
+		}
+	}
+	return out
 }
 
 // runtimePresent reports whether any of rt's commands is on PATH.

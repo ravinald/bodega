@@ -1301,7 +1301,7 @@ func ResolveDockerRegistry(root string, daemon *DockerDaemonFile, registry strin
 	implicit := hosts[len(hosts)-1].Host == ""
 	if last := &hosts[len(hosts)-1]; implicit {
 		last.Scheme, last.Host, last.Path = "https", registry, "/v2"
-		last.Pull, last.Resolve = true, true
+		last.Pull, last.Resolve, last.Referrers = true, true, true
 		switch host, port, _ := net.SplitHostPort(registry); {
 		case registry == "docker.io":
 			last.Host = "registry-1.docker.io"
@@ -1399,7 +1399,7 @@ func dockerLoadCertFiles(dir string) ([]ContainerdRegistryHost, error) {
 func dockerMirrorHost(mirror string, hub DockerRegistryHost) DockerRegistryHost {
 	h := hub
 	h.Key, h.Server, h.Mirror, h.Implicit = mirror, false, true, false
-	h.Pull, h.Resolve = true, true
+	h.Pull, h.Resolve, h.Referrers = true, true, true
 	u, err := url.Parse(mirror)
 	if err != nil || u.Host == "" {
 		u, err = url.Parse("dummy://" + mirror)
