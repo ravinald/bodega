@@ -2208,7 +2208,9 @@ func (f *rpmBuildFixture) grant(t *testing.T, name string) {
 	if _, err := f.s.auditDB.PutProfileEntry(context.Background(), audit.ProfileEntry{Profile: "web", Type: manifest.TypeRpm, Name: name}); err != nil {
 		t.Fatal(err)
 	}
-	f.s.refreshProfiles(context.Background())
+	if err := f.s.refreshProfiles(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // changeBurst stalls the first profile-change build after a warm one, then
@@ -2538,7 +2540,9 @@ func TestRpmProfileQueuedBuildSkipsAKeyAlreadyHeld(t *testing.T) {
 	if _, err := f.s.auditDB.RemoveProfileEntry(context.Background(), "web", manifest.TypeRpm, "undone"); err != nil {
 		t.Fatal(err)
 	}
-	f.s.refreshProfiles(context.Background())
+	if err := f.s.refreshProfiles(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	sl, p := f.slot(t)
 	sl.mu.Lock()
 	changes := sl.changes
@@ -2684,7 +2688,9 @@ func TestReviewB209JoinedRequestDoesNotPublishUnderItsOldFingerprint(t *testing.
 	if _, err := f.s.auditDB.RemoveProfileEntry(context.Background(), "web", manifest.TypeRpm, "httpd"); err != nil {
 		t.Fatal(err)
 	}
-	f.s.refreshProfiles(context.Background())
+	if err := f.s.refreshProfiles(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	f.s.rpmProfileBuilds.running.Wait()
 	_, current := f.slot(t)
 	if requested.Fingerprint(manifest.TypeRpm) != current.Fingerprint(manifest.TypeRpm) {
@@ -2754,7 +2760,9 @@ func TestReviewB209RemovedProfileDoesNotReplayCappedRequests(t *testing.T) {
 	if _, err := f.s.auditDB.DeleteProfile(context.Background(), "web", true); err != nil {
 		t.Fatal(err)
 	}
-	f.s.refreshProfiles(context.Background())
+	if err := f.s.refreshProfiles(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if f.s.rpmProfileNamed("web") != nil {
 		t.Fatal("profile remains bound")
 	}
@@ -2808,7 +2816,9 @@ func TestReviewB209JoinedColdRequestKeepsItsColdBudget(t *testing.T) {
 	if _, err := f.s.auditDB.RemoveProfileEntry(context.Background(), "web", manifest.TypeRpm, "nginx"); err != nil {
 		t.Fatal(err)
 	}
-	f.s.refreshProfiles(context.Background())
+	if err := f.s.refreshProfiles(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	type answer struct {
 		code int
 		body string
