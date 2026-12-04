@@ -58,7 +58,7 @@ func TestDenyListIsLiveOnOneHandler(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("add deny entry: %v", err)
 	}
-	s.refreshACLs(ctx) // what SIGHUP does; the cache TTL gets there on its own
+	_ = s.refreshACLs(ctx) // what SIGHUP does; the cache TTL gets there on its own
 
 	if got := getStatus(t, h, "203.0.113.5:1234"); got != http.StatusForbidden {
 		t.Fatalf("after the change, 203.0.113.5 = %d, want 403: the same handler is still serving the startup list", got)
@@ -67,7 +67,7 @@ func TestDenyListIsLiveOnOneHandler(t *testing.T) {
 	if _, err := s.auditDB.RemoveACL(ctx, audit.ACLDeny, "203.0.113.0/24"); err != nil {
 		t.Fatalf("remove deny entry: %v", err)
 	}
-	s.refreshACLs(ctx)
+	_ = s.refreshACLs(ctx)
 	if got := getStatus(t, h, "203.0.113.5:1234"); got != http.StatusOK {
 		t.Fatalf("after the removal, 203.0.113.5 = %d, want 200", got)
 	}
@@ -117,7 +117,7 @@ func TestAdminWideningTurnsOnTokenRequirementLive(t *testing.T) {
 	if _, err := s.auditDB.AddACL(ctx, audit.ACLEntry{List: audit.ACLAdmin, CIDR: "10.0.0.0/8"}); err != nil {
 		t.Fatalf("widen admin list: %v", err)
 	}
-	s.refreshACLs(ctx)
+	_ = s.refreshACLs(ctx)
 
 	if got := post(); got != http.StatusUnauthorized {
 		t.Fatalf("mutation after widening = %d, want 401: the token requirement did not follow the list", got)
@@ -144,7 +144,7 @@ func TestTrustedProxiesTriStateThroughDB(t *testing.T) {
 	if _, err := s.auditDB.SeedACL(ctx, audit.ACLProxies, nil, "ravi"); err != nil {
 		t.Fatalf("seed empty: %v", err)
 	}
-	s.refreshACLs(ctx)
+	_ = s.refreshACLs(ctx)
 	got := s.trustedNetsFunc()()
 	if got == nil {
 		t.Fatal("an empty trusted_proxies read back as unset; the RFC 1918 default was handed back")
@@ -157,7 +157,7 @@ func TestTrustedProxiesTriStateThroughDB(t *testing.T) {
 	if _, err := s.auditDB.AddACL(ctx, audit.ACLEntry{List: audit.ACLProxies, CIDR: "127.0.0.1/32"}); err != nil {
 		t.Fatalf("add proxy: %v", err)
 	}
-	s.refreshACLs(ctx)
+	_ = s.refreshACLs(ctx)
 	if got := s.trustedNetsFunc()(); len(got) != 1 || got[0].String() != "127.0.0.1/32" {
 		t.Fatalf("populated trusted_proxies resolved to %v, want [127.0.0.1/32]", got)
 	}
@@ -204,7 +204,7 @@ func TestDatabaseWinsOverConfigFileAfterSeed(t *testing.T) {
 	}
 	// A second start against the same database and the same config file.
 	s.seedACLs(ctx)
-	s.refreshACLs(ctx)
+	_ = s.refreshACLs(ctx)
 	if got := s.aclNow().deny; len(got) != 0 {
 		t.Fatalf("deny list = %v after a restart, want empty: the config file was re-applied over an operator's removal", got)
 	}
@@ -255,7 +255,7 @@ func TestEmptyAdminListRefusesAdminReads(t *testing.T) {
 			t.Fatalf("remove %s: %v", cidr, err)
 		}
 	}
-	s.refreshACLs(ctx)
+	_ = s.refreshACLs(ctx)
 	if got := s.aclNow().admin; len(got) != 0 {
 		t.Fatalf("admin list = %v after removing both entries, want empty", got)
 	}

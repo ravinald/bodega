@@ -288,7 +288,7 @@ func listArchives(t *testing.T, s *Server, archives ...string) {
 	if err := s.auditDB.SetProfileTypeRule(t.Context(), rule); err != nil {
 		t.Fatalf("list archives: %v", err)
 	}
-	s.refreshProfiles(t.Context())
+	_ = s.refreshProfiles(t.Context())
 }
 
 func assertArchiveRefusal(t *testing.T, what string, code int, body string) {

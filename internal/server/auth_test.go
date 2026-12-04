@@ -592,7 +592,7 @@ func TestOverrideRoutesAcceptExchangedTokens(t *testing.T) {
 				audit.IdentityBinding{Kind: audit.BindToken, Key: opsAgain.ID, Identity: "erin"}); err != nil {
 				t.Fatal(err)
 			}
-			s.refreshIdentities(context.Background())
+			_ = s.refreshIdentities(context.Background())
 			rec = send(s, http.MethodPost, approve, posture.addr, opsAgain.Token, "")
 			if rec.Code != http.StatusOK {
 				t.Fatalf("bound exchanged token approving = %d %s, want 200", rec.Code, rec.Body)

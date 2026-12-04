@@ -1665,6 +1665,8 @@ func TestCARefusesWhatItDoesNotInterpret(t *testing.T) {
 		{"npm cafile from the environment naming the installed copy", Npm(testBase, nil), nil, map[string]string{"NPM_CONFIG_CAFILE": "~/.config/bodega/ca.pem"}, nil},
 	} {
 		home, root := t.TempDir(), t.TempDir()
+		// npm from Debian's package, whose global npmrc is /etc/npmrc.
+		debianNpm(root).plant(t, "", "")
 		at := func(p string) string {
 			if rest, ok := strings.CutPrefix(p, "~/"); ok {
 				return filepath.Join(home, rest)
@@ -1682,6 +1684,9 @@ func TestCARefusesWhatItDoesNotInterpret(t *testing.T) {
 		getenv := func(key string) string {
 			if v, ok := tc.env[key]; ok && strings.HasPrefix(v, "~/") {
 				return at(v)
+			}
+			if key == "PATH" {
+				return "/usr/bin"
 			}
 			return tc.env[key]
 		}
@@ -4835,7 +4840,7 @@ func TestNpmExclusiveOptionsMatchNativeNpm(t *testing.T) {
 		out, err := cmd.CombinedOutput()
 		native := err != nil && strings.Contains(string(out), "cannot be provided when using")
 		getenv := func(k string) string { return env[k] }
-		ours := NpmExclusive(getenv, NpmConfigFiles(getenv, OSLinux, home, home))
+		ours := NpmExclusive(getenv, NpmConfigFiles(NpmHost{Getenv: getenv, GOOS: OSLinux}, home))
 		if native != (ours != "") {
 			t.Errorf("%s: npm err=%v (%s); doctor says %q", name, err, strings.TrimSpace(string(out)), ours)
 		}

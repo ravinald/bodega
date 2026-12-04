@@ -519,13 +519,20 @@ func (s *Server) planGit(h *clientHost, one func(clientconf.File) []planFile) []
 	return one(clientconf.Git(h.base, covered))
 }
 
-// planNpm renders .npmrc and, when a nodejs.org namespace is open, the file
-// pointing node-gyp at it: the profile.d script under root=1, the user's
-// environment.d file otherwise. Why the second file is missing, when the
-// operator would expect it, rides on the .npmrc record's reason, because a
-// skip record would make --configure npm refuse the registry line with it.
+// planNpm renders the npmrc and, when a nodejs.org namespace is open, the
+// file pointing node-gyp at it. Under root=1 the npmrc is npm's global one,
+// which every account's npm reads and which the host resolves, and the
+// node-gyp file the profile.d script; otherwise ~/.npmrc and the user's
+// environment.d file. Why the second file is missing, when the operator
+// would expect it, rides on the npmrc record's reason, because a skip record
+// would make --configure npm refuse the registry line with it.
 func (s *Server) planNpm(h *clientHost, one func(clientconf.File) []planFile) []planFile {
 	npmrc := clientconf.Npm(h.base, s.cfg.BinaryUpstreams)
+	if h.q.Root {
+		for goos := range npmrc.Paths {
+			npmrc.Paths[goos] = clientconf.NpmGlobalConfigPath
+		}
+	}
 	out := one(npmrc)
 	notes := npmrc.Notes
 	mirror := clientconf.NodeMirror(h.base, s.cfg.BinaryUpstreams, h.q.Root)

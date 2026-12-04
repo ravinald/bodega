@@ -297,9 +297,17 @@ func NewChange(rec PlanRecord, content []byte, home string) (Change, error) {
 }
 
 // TargetPath resolves a plan path for this host. The plan writes a per-user
-// file as ~/..., because only the host knows whose home it is.
+// file as ~/..., because only the host knows whose home it is, and npm's
+// global npmrc as NpmGlobalConfigPath, because only the host knows where npm
+// is installed.
 func TargetPath(path, home string) (string, error) {
+	return targetPath(path, home, HostNpm())
+}
+
+func targetPath(path, home string, npm NpmHost) (string, error) {
 	switch {
+	case path == NpmGlobalConfigPath:
+		return NpmGlobalConfig(npm)
 	case strings.HasPrefix(path, "~/"):
 		if home == "" {
 			return "", fmt.Errorf("the plan puts this file in %s and no home directory is known", path)

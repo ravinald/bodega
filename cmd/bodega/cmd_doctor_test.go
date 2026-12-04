@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -2167,9 +2168,14 @@ func TestNpmCALayersVerifyAsNpmDoes(t *testing.T) {
 			if reached := strings.Contains(string(out), "E404"); reached != tc.trusted {
 				t.Fatalf("native npm completed TLS = %v, want %v:\n%s", reached, tc.trusted, out)
 			}
+			// The same global npmrc the native run names with --globalconfig,
+			// as the host path it is under Root.
 			p := host.TrustProbe{Root: root, Home: home, GOOS: clientconf.OSLinux, Node: host.AskNode, Getenv: func(key string) string {
-				if key == "NODE_EXTRA_CA_CERTS" {
+				switch key {
+				case "NODE_EXTRA_CA_CERTS":
 					return caFile
+				case "npm_config_globalconfig":
+					return "/etc/npmrc"
 				}
 				return ""
 			}}
@@ -5104,5 +5110,34 @@ func TestDoctorAptRowAcceptsOneCodenameInTwoArchives(t *testing.T) {
 	}
 	if got := h.rootFinding(ok, srv.URL, aptServedRootsAt(srv.URL, "", true)); got.Status != host.StatusWarn {
 		t.Errorf("a source reading noble from /apt/other/ = %+v, want a WARN naming where bodega serves it", got)
+	}
+}
+
+// B207 R7: docs/usage.md names the global npmrc npm resolves where it said
+// /etc/npmrc, in the npm-config CA row and doctor's npm row, and says a run
+// as root writes npm's global npmrc and a run as a user ~/.npmrc.
+func TestUsageDocNamesNpmGlobalConfig(t *testing.T) {
+	usage := readDoc(t, "usage.md")
+	ca := tableRow(usage, "`npm-config`")
+	if !strings.Contains(ca, "the file npm resolves as its `globalconfig`") || strings.Contains(ca, "global npmrc (`/etc/npmrc`") {
+		t.Errorf("the npm-config row does not name the global npmrc npm resolves:\n%s", ca)
+	}
+	var npm string
+	for _, row := range regexp.MustCompile("(?m)^\\|\\s*`npm`\\s*\\|.*$").FindAllString(usage, -1) {
+		if strings.Contains(row, "scoped `<scope>:registry`, `cafile`, `ca`, `ca[]`;") {
+			npm = row
+		}
+	}
+	if !strings.Contains(npm, "| the global npmrc npm resolves (") || strings.Contains(npm, "`/usr/local/etc/npmrc` on FreeBSD") {
+		t.Errorf("doctor's npm row does not name the global npmrc npm resolves:\n%.300s", npm)
+	}
+	for _, want := range []string{
+		"Run as a user, `bodega doctor --configure npm` and the setup script write `~/.npmrc`",
+		"Run as root, they write npm's global npmrc, which npm reads for every account",
+		"Unless step 1 names the file, the run needs both an `npm` and a `node` on `PATH`",
+	} {
+		if !strings.Contains(usage, want) {
+			t.Errorf("docs/usage.md's npm paragraph lacks %q", want)
+		}
 	}
 }

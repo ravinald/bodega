@@ -51,10 +51,8 @@ jobs:
         with:
           go-version-file: go.mod
           check-latest: true
-      # Pinned for the reason shfmt is pinned in `harness`: goimports changes
-      # its grouping between releases, so an unpinned install fails `make
-      # fmt-check` on a tool bump nobody made.
-      - run: go install golang.org/x/tools/cmd/goimports@v0.50.0
+      # The Makefile runs goimports at the version it names, so nothing is
+      # installed here.
       - run: make fmt-check
 
   tidy:
@@ -71,17 +69,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # shellcheck and jq ship on the runner image; shfmt does not, so it is
-      # installed here. jq matters because the harness self-test builds every
-      # finding record with it.
+      # shellcheck and jq ship on the runner image. jq matters because the
+      # harness self-test builds every finding record with it. The Makefile
+      # runs shfmt at the version it names, so nothing is installed for it.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           check-latest: true
-      # Pinned to the version the Makefile guard expects developers to have
-      # locally. shfmt reformats between minor releases, so an unpinned install
-      # fails `shfmt -d` on a runner-image bump with no change to the shell.
-      - run: go install mvdan.cc/sh/v3/cmd/shfmt@v3.14.0
       - run: make harness
 
   # internal/server runs 497 test functions with three t.Parallel() calls among

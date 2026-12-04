@@ -647,14 +647,17 @@ func formatDuration(d time.Duration) string {
 	return fmt.Sprintf("%.2fs", d.Seconds())
 }
 
-// AuditMiddleware records package fetch events to the audit database.
-// It only records events for package-serving routes (not /healthz or /api/v1/*).
-// The audit DB may be nil, in which case the middleware is a no-op.
-func AuditMiddleware(db *audit.DB) func(http.Handler) http.Handler {
+// AuditMiddleware records package fetch events to the audit database through
+// q, so a keep-alive connection takes its next request without waiting for the
+// row to commit. It only records events for package-serving routes (not
+// /healthz or /api/v1/*). q may be nil, in which case the middleware is a
+// no-op.
+func AuditMiddleware(q *auditQueue) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
-		if db == nil {
+		if q == nil {
 			return next
 		}
+		db := q.db
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			path := r.URL.Path
 
@@ -690,7 +693,7 @@ func AuditMiddleware(db *audit.DB) func(http.Handler) http.Handler {
 			// guard above has already discarded them, and apt probes several
 			// optional index paths on every update, so recording them would
 			// bury the fetches under noise no operator asked about.
-			_ = db.Record(r.Context(), audit.Event{
+			q.record(r.Context(), audit.Event{
 				EventType:  audit.EventServeFetch,
 				PkgType:    pkgType,
 				PkgName:    pkgName,
@@ -702,6 +705,9 @@ func AuditMiddleware(db *audit.DB) func(http.Handler) http.Handler {
 				DurationMs: duration.Milliseconds(),
 				ObjectKey:  served.key,
 				Digest:     servedDigest(r.Context(), db, served),
+			}, func(err error) {
+				q.logger.Error("audit write failed, serve_fetch not recorded — still serving",
+					"event_type", audit.EventServeFetch, "key", served.key, "path", path, "error", err)
 			})
 		})
 	}

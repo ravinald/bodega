@@ -2558,9 +2558,13 @@ func (s *Server) recordCacheEvent(r *http.Request, status, regType, upstreamURL,
 	if err != nil {
 		details = []byte("{}")
 	}
-	ctx, cancel := auditContext(r)
-	defer cancel()
-	if err := s.auditDB.Record(ctx, audit.Event{
+	// Queued rather than written: the response waits for nothing but room in
+	// the queue. See auditQueue.
+	//
+	// The server's logger, not logFor's: the writer can report a refused
+	// write after a sinked read has already collected its errors.
+	logger := s.logger
+	s.auditQueue.record(r.Context(), audit.Event{
 		EventType:  audit.EventCache,
 		PkgType:    pkgType,
 		PkgName:    pkgName,
@@ -2570,11 +2574,11 @@ func (s *Server) recordCacheEvent(r *http.Request, status, regType, upstreamURL,
 		UserAgent:  truncateField(r.UserAgent(), maxDetailField),
 		Status:     status,
 		Details:    string(details),
-	}); err != nil {
-		s.logFor(r.Context()).Error("audit write failed, proxy outcome not recorded — still serving",
+	}, func(err error) {
+		logger.Error("audit write failed, proxy outcome not recorded — still serving",
 			"event_type", audit.EventCache, "status", status,
 			"key", s3Key, "upstream", upstreamURL, "error", err)
-	}
+	})
 }
 
 // cacheOriginUnrecorded marks a cache_hit whose object's origin nothing

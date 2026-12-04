@@ -49,11 +49,22 @@ CI_ONLY_GATE_JOBS := test-freebsd reproducible
 # list, so it is what ran, and `ci-drift` reads CI_GATE_TARGETS against it.
 CHECK_LEGS := ci-drift pin-check fmt-check tidy-check harness vet build lint test test-server
 
+# shfmt and goimports each change their output between releases, so a copy
+# found on PATH makes this gate's verdict depend on what the host's package
+# manager last installed. `go run` at an exact version builds the tool from
+# the module cache, checked against the Go checksum database, and CI runs
+# these same lines. E2E_SHELL is expanded on use, not on every make
+# invocation, because expanding it runs shfmt.
+SHFMT_VERSION := v3.14.0
+GOIMPORTS_VERSION := v0.50.0
+SHFMT := go run mvdan.cc/sh/v3/cmd/shfmt@$(SHFMT_VERSION)
+GOIMPORTS := go run golang.org/x/tools/cmd/goimports@$(GOIMPORTS_VERSION)
+
 # Every shell file in the tree. `shfmt -f` finds them by shebang and by
 # shell= directive, so a suite added without touching this line is still
 # linted. test/e2e/results is gitignored run output, and a run or a review may
 # leave a script there that sources files relative to where it was written.
-E2E_SHELL := $(filter-out test/e2e/results/%,$(shell shfmt -f test/e2e 2>/dev/null))
+E2E_SHELL = $(filter-out test/e2e/results/%,$(shell $(SHFMT) -f test/e2e 2>/dev/null))
 SETUP_SHELL := internal/server/client_setup.sh internal/server/osquery_ship.sh
 RELEASE_SHELL := scripts/verify-release.sh scripts/verify-release_test.sh
 CI_SHELL := scripts/freebsd-timeout-check.sh scripts/freebsd-timeout-check_test.sh
@@ -255,18 +266,15 @@ harness:
 	@if ! command -v shellcheck >/dev/null 2>&1; then \
 		echo "harness: shellcheck not installed (brew install shellcheck)"; exit 1; \
 	fi
-	@if ! command -v shfmt >/dev/null 2>&1; then \
-		echo "harness: shfmt not installed (brew install shfmt)"; exit 1; \
-	fi
 	shellcheck -x $(E2E_SHELL)
 	shellcheck -s sh $(SETUP_SHELL)
-	shfmt -d $(E2E_SHELL) $(SETUP_SHELL)
+	$(SHFMT) -d $(E2E_SHELL) $(SETUP_SHELL)
 	test/e2e/run.sh --self-test
 	shellcheck -x $(RELEASE_SHELL)
-	shfmt -d $(RELEASE_SHELL)
+	$(SHFMT) -d $(RELEASE_SHELL)
 	scripts/verify-release_test.sh
 	shellcheck -x $(CI_SHELL)
-	shfmt -d $(CI_SHELL)
+	$(SHFMT) -d $(CI_SHELL)
 	scripts/freebsd-timeout-check_test.sh
 	scripts/freebsd-timeout-check.sh $(GO_TEST_TIMEOUT)
 
@@ -299,13 +307,9 @@ GO_SOURCES = git ls-files -z --cached --others --exclude-standard -- '*.go'
 VERBATIM_GO := cmd/bodega/review47_test.go
 GOIMPORTS_SOURCES = $(GO_SOURCES) $(addprefix ':(exclude)',$(VERBATIM_GO))
 
-## fmt: Format all Go source files (goimports if available, else gofmt)
+## fmt: Format all Go source files with the pinned goimports
 fmt:
-	@if command -v goimports >/dev/null 2>&1; then \
-		$(GOIMPORTS_SOURCES) | xargs -0 goimports -w; \
-	else \
-		$(GO_SOURCES) | xargs -0 gofmt -w; \
-	fi
+	@$(GOIMPORTS_SOURCES) | xargs -0 $(GOIMPORTS) -w
 
 ## fmt-check: Fail if gofmt or goimports would rewrite a file (CI's fmt job)
 fmt-check:
@@ -315,12 +319,7 @@ fmt-check:
 		echo "run 'make fmt'"; \
 		exit 1; \
 	fi
-	@if ! command -v goimports >/dev/null 2>&1; then \
-		echo "goimports is not on PATH; CI runs it, so skipping here would make the gate weaker than the merge."; \
-		echo "install it: go install golang.org/x/tools/cmd/goimports@v0.50.0"; \
-		exit 1; \
-	fi
-	@out=$$($(GOIMPORTS_SOURCES) | xargs -0 goimports -l); \
+	@out=$$($(GOIMPORTS_SOURCES) | xargs -0 $(GOIMPORTS) -l); \
 	if [ -n "$$out" ]; then \
 		echo "goimports drift in:"; echo "$$out"; \
 		echo "run 'make fmt'"; \

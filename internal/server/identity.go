@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"net/netip"
 	"sort"
@@ -298,8 +299,10 @@ func IdentityMiddleware(resolve func(*http.Request) identityMatch) func(http.Han
 }
 
 // identityNow returns the current binding set, refreshing it when the cache
-// has aged out. Same TTL and same double-check as aclNow, so a `bodega
-// identity bind` and a `bodega acl` issued in the same minute land together.
+// has aged out. Same TTL and same double-check as aclNow. `bodega identity
+// bind` and `unbind` do not wait on the TTL: they signal the server, and
+// refreshAdmission installs the new set on the signal's goroutine. The TTL
+// is the floor under a write that reached the table some other way.
 func (s *Server) identityNow() *identitySet {
 	if set := s.identityCached(); set != nil {
 		return set
@@ -309,7 +312,8 @@ func (s *Server) identityNow() *identitySet {
 	if set := s.identityCached(); set != nil {
 		return set
 	}
-	return s.storeIdentities(s.resolveIdentities(context.Background()))
+	set, _ := s.resolveIdentities(context.Background())
+	return s.storeIdentities(set)
 }
 
 func (s *Server) identityCached() *identitySet {
@@ -330,29 +334,34 @@ func (s *Server) storeIdentities(set *identitySet) *identitySet {
 }
 
 // refreshIdentities re-reads the binding table regardless of cache age, so
-// SIGHUP lands a binding change at once rather than within the TTL.
-func (s *Server) refreshIdentities(ctx context.Context) {
+// SIGHUP lands a binding change at once rather than within the TTL. The error
+// says the installed set is not the table's current contents.
+func (s *Server) refreshIdentities(ctx context.Context) error {
 	s.identityMu.Lock()
 	defer s.identityMu.Unlock()
-	s.storeIdentities(s.resolveIdentities(ctx))
+	set, err := s.resolveIdentities(ctx)
+	s.storeIdentities(set)
+	return err
 }
 
 // resolveIdentities reads the binding table and the token hashes it keys on.
 // A read that fails keeps the last good set rather than emptying: attributing
 // the fleet to nobody because one query timed out would read in the audit
-// trail as a fleet that stopped identifying itself.
-func (s *Server) resolveIdentities(ctx context.Context) *identitySet {
+// trail as a fleet that stopped identifying itself. Either failure is also
+// returned, because the set handed back then is not the one in the table.
+func (s *Server) resolveIdentities(ctx context.Context) (*identitySet, error) {
 	if s.auditDB == nil {
-		return newIdentitySet(nil, nil)
+		return newIdentitySet(nil, nil), nil
 	}
 	bindings, err := s.auditDB.ListIdentityBindings(ctx)
 	if err != nil {
 		s.logger.Error("could not read the identity bindings; keeping the last set",
 			"error", err)
+		err = fmt.Errorf("read identity bindings: %w", err)
 		if set := s.identity.Load(); set != nil {
-			return set
+			return set, err
 		}
-		return newIdentitySet(nil, nil)
+		return newIdentitySet(nil, nil), err
 	}
 	var tokens []audit.TokenHash
 	if hasTokenBinding(bindings) {
@@ -360,9 +369,10 @@ func (s *Server) resolveIdentities(ctx context.Context) *identitySet {
 		if err != nil {
 			s.logger.Error("could not read token hashes for identity resolution; token bindings are inert until this clears",
 				"error", err)
+			err = fmt.Errorf("read token hashes for identity bindings: %w", err)
 		}
 	}
-	return newIdentitySet(bindings, tokens)
+	return newIdentitySet(bindings, tokens), err
 }
 
 func hasTokenBinding(bindings []audit.IdentityBinding) bool {

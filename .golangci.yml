@@ -88,6 +88,12 @@ linters:
       - path: cmd/bodega/review4[67]_test\.go
         linters: [gosec]
         text: G101
+      - path: internal/server/signal_test\.go
+        linters: [errcheck]
+        source: 'cancel\(\); <-done'
+      - path: internal/server/apt_hide_test\.go
+        linters: [errcheck]
+        source: 'defer os\.Rename\(keyPath\+"\.unavailable", keyPath\)'
 
 issues:
   max-issues-per-linter: 0

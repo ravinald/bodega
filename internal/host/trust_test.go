@@ -179,9 +179,27 @@ func reviewTrust(t *testing.T) (TrustProbe, string, string) {
 	root := t.TempDir()
 	ca := filepath.Join(root, "ca.pem")
 	writeTrustFile(t, ca, string(pem))
+	// npm as Debian packages it, so the global npmrc npm reads is /etc/npmrc.
+	writeTrustFile(t, filepath.Join(root, "usr/share/nodejs/npm/bin/npm-cli.js"), "")
+	writeTrustFile(t, filepath.Join(root, "usr/share/nodejs/npm/npmrc"), "globalconfig=/etc/npmrc\n")
+	if err := os.Chmod(filepath.Join(root, "usr/share/nodejs/npm/bin/npm-cli.js"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "usr/bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../share/nodejs/npm/bin/npm-cli.js", filepath.Join(root, "usr/bin/npm")); err != nil {
+		t.Fatal(err)
+	}
+	getenv := func(key string) string {
+		if key == "PATH" {
+			return "/usr/bin"
+		}
+		return ""
+	}
 	// LookupEnv is the process's, as doctor wires it: a test that hands the
 	// probe os.Getenv then sees a variable t.Setenv set empty as set.
-	return TrustProbe{Root: root, Home: "/home/test", GOOS: "linux", Getenv: func(string) string { return "" }, LookupEnv: os.LookupEnv,
+	return TrustProbe{Root: root, Home: "/home/test", GOOS: "linux", Getenv: getenv, LookupEnv: os.LookupEnv,
 		Chain:  func(string) ([]*x509.Certificate, error) { return chain, nil },
 		System: func([]*x509.Certificate, string) error { return x509.UnknownAuthorityError{} },
 	}, ca, "https://bodega.internal:8443"
@@ -3474,5 +3492,18 @@ func TestDockerHandCheckWordsSurviveTheShell(t *testing.T) {
 		if err != nil || string(got) != s {
 			t.Errorf("shellWord(%q) = %s; sh read %q, %v", s, shellWord(s), got, err)
 		}
+	}
+}
+
+func TestB207ReviewR3RegistryUsesGlobalConfig(t *testing.T) {
+	d := t.TempDir()
+	global := filepath.Join(d, "npmrc")
+	writeTrustFile(t, global, "registry=https://registry.npmjs.org/\n")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("npm_config_globalconfig", global)
+	t.Setenv("NPM_CONFIG_GLOBALCONFIG", "")
+	got := CheckNpmConfig()
+	if got.Status != StatusWarn || !strings.Contains(got.Detail, global) {
+		t.Fatalf("CheckNpmConfig = %+v; want WARN naming %s", got, global)
 	}
 }

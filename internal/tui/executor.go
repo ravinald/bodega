@@ -358,7 +358,7 @@ func signalServer(buf *bytes.Buffer, cfg *config.Config) {
 		return
 	}
 	if err := server.NotifyReload(cfg.LogDir); err != nil {
-		fmt.Fprintf(buf, "warning: could not notify server: %v\n", err)
+		buf.WriteString(server.ReloadWarning(err))
 	}
 }
 

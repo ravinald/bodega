@@ -365,7 +365,7 @@ func TestGitPushRefusalRecordsADenialRow(t *testing.T) {
 		t.Fatalf("parse admin permit cidr: %v", err)
 	}
 	s.adminNets = nets
-	s.refreshACLs(t.Context()) // the chain reads a cached set, populated at startup
+	_ = s.refreshACLs(t.Context()) // the chain reads a cached set, populated at startup
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(ts.Close)
 
