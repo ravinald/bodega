@@ -1,8 +1,10 @@
 package clientconf
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -10,6 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/BurntSushi/toml"
+	ctrdocker "github.com/containerd/containerd/v2/core/remotes/docker"
+	ctrconfig "github.com/containerd/containerd/v2/core/remotes/docker/config"
 
 	"github.com/ravinald/bodega/internal/manifest"
 )
@@ -1472,5 +1478,214 @@ func TestB200ReviewDockerCAPlanSharedLegacyTransport(t *testing.T) {
 				t.Fatalf("overlay2 has separate transports and must retain its working CA install: %v", err)
 			}
 		})
+	}
+}
+
+// writeDpkg lays out a dpkg database under root: each package installed at
+// its version, its file list naming the binary, and the binary itself.
+func writeDpkg(t *testing.T, root string, pkgs map[string][2]string) {
+	t.Helper()
+	var status strings.Builder
+	for pkg, v := range pkgs {
+		fmt.Fprintf(&status, "Package: %s\nStatus: install ok installed\nVersion: %s\n\n", pkg, v[0])
+		for p, body := range map[string]string{"var/lib/dpkg/info/" + pkg + ".list": "/.\n/usr\n/usr/bin\n" + v[1] + "\n", strings.TrimPrefix(v[1], "/"): "#!/bin/sh\n"} {
+			p = filepath.Join(root, p)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, DpkgStatusPath), []byte(status.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// B216 R1, R2, R5a, R5b: the server renders pull and resolve, which every
+// containerd 2.x loads; GrantReferrers adds referrers for a client that
+// parses it; neither file gives bodega push.
+func TestB216ContainerdHostsCapabilities(t *testing.T) {
+	// containerd v2.0.0's parseHostConfig, core/remotes/docker/config/hosts.go:441:
+	// any other capability is "unknown capability" and the file is discarded.
+	v200 := []string{"pull", "resolve", "push"}
+	for _, base := range []string{"https://bodega.internal", "http://bodega.internal:8080"} {
+		safe := ContainerdHosts(base, "docker.io", "https://registry-1.docker.io")
+		sum := sha256.Sum256([]byte(safe.Content))
+		rec := PlanRecord{System: manifest.TypeOCI, Path: safe.Path(OSLinux), SHA256: hex.EncodeToString(sum[:])}
+		granted, body := GrantReferrers(rec, []byte(safe.Content))
+		if got := sha256.Sum256(body); granted.SHA256 != hex.EncodeToString(got[:]) {
+			t.Errorf("%s: the granted record's digest does not match its body", base)
+		}
+		for _, tc := range []struct {
+			name, body string
+			want       []string
+			loadsV200  bool
+		}{
+			{"refusing client", safe.Content, []string{"pull", "resolve"}, true},
+			{"referrers client", string(body), []string{"pull", "resolve", "referrers"}, false},
+		} {
+			var doc struct {
+				Host map[string]struct {
+					Capabilities []string `toml:"capabilities"`
+				} `toml:"host"`
+			}
+			if _, err := toml.Decode(tc.body, &doc); err != nil {
+				t.Fatal(err)
+			}
+			caps := doc.Host[strings.TrimRight(base, "/")].Capabilities
+			if !slices.Equal(caps, tc.want) {
+				t.Errorf("%s %s: capabilities = %q, want %q:\n%s", base, tc.name, caps, tc.want, tc.body)
+			}
+			loads := true
+			for _, c := range caps {
+				loads = loads && slices.Contains(v200, c)
+			}
+			if loads != tc.loadsV200 {
+				t.Errorf("%s %s: loads under containerd v2.0.0 = %v, want %v", base, tc.name, loads, tc.loadsV200)
+			}
+			f, err := ParseContainerdHostsFile("/etc/containerd/certs.d/docker.io", []byte(tc.body))
+			if err != nil {
+				t.Fatalf("%s %s: %v", base, tc.name, err)
+			}
+			if h := f.Hosts[0]; !h.Pull || !h.Resolve || h.Referrers != (len(tc.want) == 3) || slices.Contains(caps, "push") {
+				t.Errorf("%s %s: bodega's host = %+v", base, tc.name, h)
+			}
+		}
+	}
+	safe := ContainerdHosts("https://bodega.internal", "docker.io", "https://registry-1.docker.io")
+	rec := PlanRecord{System: manifest.TypeOCI, Path: safe.Path(OSLinux), SHA256: "0000"}
+	if got, body := GrantReferrers(rec, []byte(safe.Content)); got != rec || string(body) != safe.Content {
+		t.Errorf("GrantReferrers rewrote a body whose digest does not match the plan: %q", body)
+	}
+}
+
+// B216 R3, R5c: the reader records referrers present, absent, and implied by
+// a host that names no capabilities.
+func TestB216ReaderRecordsReferrers(t *testing.T) {
+	const host = "[host.\"https://bodega.internal\"]\n"
+	for _, tc := range []struct {
+		name, caps string
+		want       bool
+	}{
+		{"present", " capabilities = [\"pull\", \"resolve\", \"referrers\"]\n", true},
+		{"present in another case", " capabilities = [\"pull\", \"Referrers\"]\n", true},
+		{"absent", " capabilities = [\"pull\", \"resolve\"]\n", false},
+		{"empty list", " capabilities = []\n", true},
+		{"no capabilities key", "", true},
+	} {
+		f, err := ParseContainerdHostsFile("/etc/containerd/certs.d/docker.io", []byte("server = \"https://registry-1.docker.io\"\n"+host+tc.caps))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if f.Hosts[0].Referrers != tc.want {
+			t.Errorf("%s: Referrers = %v, want %v", tc.name, f.Hosts[0].Referrers, tc.want)
+		}
+		if !f.Hosts[1].Referrers {
+			t.Errorf("%s: the server line, which names no capabilities, does not hold referrers", tc.name)
+		}
+	}
+}
+
+// B216 R2: which release the dpkg database records for the binary on PATH
+// decides referrers, and a binary no package owns is unknown.
+func TestB216RuntimeReferrersReadsDpkg(t *testing.T) {
+	for _, tc := range []struct {
+		name, runtime, bin string
+		pkgs               map[string][2]string
+		want               ReferrersSupport
+	}{
+		{"ubuntu docker.io 29.1.3", RuntimeDocker, "/usr/bin/dockerd", map[string][2]string{"docker.io": {"29.1.3-0ubuntu4.1", "/usr/bin/dockerd"}}, ReferrersParsed},
+		{"docker-ce 29.0.4, on containerd 2.1.5", RuntimeDocker, "/usr/bin/dockerd", map[string][2]string{"docker-ce": {"5:29.0.4-1~ubuntu.24.04~noble", "/usr/bin/dockerd"}}, ReferrersRefused},
+		{"docker-ce 29.1.0", RuntimeDocker, "/usr/bin/dockerd", map[string][2]string{"docker-ce": {"5:29.1.0-1~debian.13~trixie", "/usr/bin/dockerd"}}, ReferrersParsed},
+		{"debian docker.io 26.1.5", RuntimeDocker, "/usr/bin/dockerd", map[string][2]string{"docker.io": {"26.1.5+dfsg1-9+b9", "/usr/bin/dockerd"}}, ReferrersRefused},
+		{"ubuntu containerd 2.2.2", RuntimeContainerd, "/usr/bin/containerd", map[string][2]string{"containerd": {"2.2.2-0ubuntu1.2", "/usr/bin/containerd"}}, ReferrersParsed},
+		{"containerd.io 2.1.4", RuntimeContainerd, "/usr/bin/containerd", map[string][2]string{"containerd.io": {"2.1.4-1~ubuntu.24.04~noble", "/usr/bin/containerd"}}, ReferrersRefused},
+		{"containerd 1.7", RuntimeContainerd, "/usr/bin/containerd", map[string][2]string{"containerd": {"1.7.28-0ubuntu1~24.04.1", "/usr/bin/containerd"}}, ReferrersRefused},
+		{"binary from a tarball", RuntimeDocker, "/usr/local/bin/dockerd", map[string][2]string{"docker.io": {"29.1.3-0ubuntu4.1", "/usr/bin/dockerd"}}, ReferrersUnknown},
+		{"another package owns it", RuntimeContainerd, "/usr/bin/containerd", map[string][2]string{"k3s": {"1.31", "/usr/bin/containerd"}}, ReferrersUnknown},
+		{"unreadable version", RuntimeContainerd, "/usr/bin/containerd", map[string][2]string{"containerd": {"git-abcdef", "/usr/bin/containerd"}}, ReferrersUnknown},
+		{"no dpkg", RuntimeContainerd, "/usr/bin/containerd", nil, ReferrersUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if tc.pkgs != nil {
+				if err := os.MkdirAll(filepath.Join(root, "var/lib/dpkg/info"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				writeDpkg(t, root, tc.pkgs)
+			}
+			p := filepath.Join(root, tc.bin)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(p); err != nil {
+				if err := os.WriteFile(p, []byte("#!/bin/sh\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got, what := RuntimeReferrers(root, tc.runtime, tc.bin); got != tc.want {
+				t.Errorf("RuntimeReferrers = %v (%s), want %v", got, what, tc.want)
+			}
+		})
+	}
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "var/lib/dpkg/info"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeDpkg(t, root, map[string][2]string{"docker.io": {"29.1.3-0ubuntu4.1", "/usr/bin/dockerd"}})
+	if err := os.WriteFile(filepath.Join(root, DpkgStatusPath), []byte("Package: docker.io\nStatus: deinstall ok config-files\nVersion: 29.1.3-0ubuntu4.1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, what := RuntimeReferrers(root, RuntimeDocker, "/usr/bin/dockerd"); got != ReferrersUnknown {
+		t.Errorf("a removed package's record = %v (%s), want unknown", got, what)
+	}
+}
+
+// B216 R5e: containerd v2.2.4's own config package loads each file doctor
+// writes, and the host it sends a referrers request to is the one the reader
+// says holds referrers. Hosts compare without their scheme: containerd tries
+// https first for an http host carrying TLS settings (skip_verify here) and
+// falls back to http, which says nothing of where referrers go.
+func TestB216ContainerdOracleReferrersHost(t *testing.T) {
+	for _, base := range []string{"https://bodega.internal", "http://bodega.internal:8080"} {
+		safe := ContainerdHosts(base, "docker.io", "https://registry-1.docker.io")
+		sum := sha256.Sum256([]byte(safe.Content))
+		_, granted := GrantReferrers(PlanRecord{System: manifest.TypeOCI, Path: safe.Path(OSLinux), SHA256: hex.EncodeToString(sum[:])}, []byte(safe.Content))
+		for name, body := range map[string]string{"pull and resolve": safe.Content, "with referrers": string(granted)} {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "hosts.toml"), []byte(body), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			hosts, err := ctrconfig.ConfigureHosts(context.Background(), ctrconfig.HostOptions{HostDir: func(string) (string, error) { return dir, nil }})("docker.io")
+			if err != nil {
+				t.Fatalf("%s %s: containerd v2.2.4 refuses it: %v", base, name, err)
+			}
+			theirs := ""
+			for _, h := range hosts {
+				if h.Capabilities.Has(ctrdocker.HostCapabilityReferrers) {
+					theirs = h.Host + h.Path
+					break
+				}
+			}
+			f, err := ParseContainerdHostsFile(dir, []byte(body))
+			if err != nil {
+				t.Fatalf("%s %s: %v", base, name, err)
+			}
+			ours := ""
+			for _, h := range f.Hosts {
+				if h.Referrers {
+					ours = h.Host + h.Path
+					break
+				}
+			}
+			if ours != theirs {
+				t.Errorf("%s %s: the reader sends referrers to %q, containerd v2.2.4 to %q", base, name, ours, theirs)
+			}
+			if want := strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://") + "/v2"; name == "with referrers" && theirs != want {
+				t.Errorf("%s: containerd v2.2.4 sends referrers to %q, want bodega at %q", base, theirs, want)
+			}
+		}
 	}
 }

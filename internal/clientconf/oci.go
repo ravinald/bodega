@@ -2,6 +2,8 @@ package clientconf
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"github.com/ravinald/bodega/internal/deb822"
 	"github.com/ravinald/bodega/internal/manifest"
 	"github.com/ravinald/bodega/internal/plannedfs"
 )
@@ -226,6 +229,17 @@ func DockerHostsShadowed(changes []Change) error {
 	})
 }
 
+// The capability lists a hosts.toml gives bodega's host. Neither holds push,
+// so docker push and ctr push go to the registry. containerd 2.2.0 added
+// referrers, and every earlier 2.x release discards a file naming it whole
+// ("unknown capability") and pulls from the registry, so the server renders
+// the list every release loads and doctor adds referrers on a host whose
+// package database names a release that parses it (GrantReferrers).
+const (
+	containerdCapsEverywhere = `capabilities = ["pull", "resolve"]`
+	containerdCapsReferrers  = `capabilities = ["pull", "resolve", "referrers"]`
+)
+
 // ContainerdHosts renders the hosts.toml for one registry: server is the
 // upstream, so a reader of the file sees which registry it mirrors, and
 // bodega is the one host containerd asks first. containerd appends /v2/ and
@@ -240,7 +254,7 @@ func ContainerdHosts(base, registry, upstream string) File {
 		server = strings.TrimRight(u.String(), "/")
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "server = %s\n\n[host.%s]\n  capabilities = [\"pull\", \"resolve\"]\n", jsonString(server), jsonString(b))
+	fmt.Fprintf(&sb, "server = %s\n\n[host.%s]\n  %s\n", jsonString(server), jsonString(b), containerdCapsEverywhere)
 	if ociPlaintext(b) != "" {
 		sb.WriteString("  skip_verify = true\n")
 	}
@@ -251,6 +265,151 @@ func ContainerdHosts(base, registry, upstream string) File {
 		Paths:   map[string]string{OSLinux: path.Join(ContainerdCertsDir, registry, "hosts.toml")},
 		Content: sb.String(),
 	}
+}
+
+// ReferrersSupport is what doctor can tell of whether a runtime's hosts.toml
+// parser accepts the referrers capability.
+type ReferrersSupport int
+
+const (
+	// ReferrersUnknown: no package this database records owns the binary,
+	// or its version does not read as one.
+	ReferrersUnknown ReferrersSupport = iota
+	// ReferrersRefused: a release that discards a file naming referrers,
+	// and sends no referrers request.
+	ReferrersRefused
+	// ReferrersParsed: a release that parses referrers and sends a
+	// referrers request for each image it pulls.
+	ReferrersParsed
+)
+
+// Where dpkg records what is installed and which files each package owns.
+const (
+	DpkgStatusPath = "/var/lib/dpkg/status"
+	dpkgInfoDir    = "/var/lib/dpkg/info"
+)
+
+// referrersReleases names, per runtime, the dpkg packages that ship its
+// binary and the first upstream release whose hosts.toml parser accepts
+// referrers. dockerd parses hosts.toml with the containerd it is built
+// against: moby's go.mod names containerd v2.2.0 from docker-v29.1.0 and
+// v2.1.5 through docker-v29.0.4.
+var referrersReleases = map[string]struct {
+	packages     []string
+	major, minor int
+}{
+	RuntimeDocker:     {[]string{"docker-ce", "docker.io", "moby-engine"}, 29, 1},
+	RuntimeContainerd: {[]string{"containerd", "containerd.io"}, 2, 2},
+}
+
+// RuntimeReferrers reads, from the dpkg database under root, whether the
+// runtime binary at bin (as LookPath found it) parses the referrers
+// capability. The package must own bin itself: a dockerd unpacked into
+// /usr/local/bin beside an older packaged one is not the packaged release.
+// The string names the package and version read, or why none was.
+func RuntimeReferrers(root, runtime, bin string) (ReferrersSupport, string) {
+	rel, ok := referrersReleases[runtime]
+	if !ok || bin == "" {
+		return ReferrersUnknown, "no binary to read a version for"
+	}
+	data, err := plannedfs.ReadFile(filepath.Join(root, DpkgStatusPath))
+	if err != nil {
+		return ReferrersUnknown, "no dpkg database to read " + filepath.Base(bin) + "'s version from (" + err.Error() + ")"
+	}
+	real, err := filepath.EvalSymlinks(filepath.Join(root, bin))
+	if err != nil {
+		return ReferrersUnknown, bin + " could not be resolved: " + err.Error()
+	}
+	var name, version string
+	_ = deb822.ParseStream(bytes.NewReader(data), func(f map[string]string) error {
+		pkg := strings.TrimSpace(f["Package"])
+		if name != "" || !slices.Contains(rel.packages, pkg) || strings.TrimSpace(f["Status"]) != "install ok installed" {
+			return nil
+		}
+		if dpkgOwns(root, pkg, real) {
+			name, version = pkg, strings.TrimSpace(f["Version"])
+		}
+		return nil
+	})
+	if name == "" {
+		return ReferrersUnknown, "no installed " + strings.Join(rel.packages, ", ") + " package owns " + bin
+	}
+	major, minor, ok := debUpstreamMajorMinor(version)
+	what := name + " " + version
+	switch {
+	case !ok:
+		return ReferrersUnknown, what + ", a version doctor cannot read"
+	case major > rel.major || major == rel.major && minor >= rel.minor:
+		return ReferrersParsed, what
+	}
+	return ReferrersRefused, what
+}
+
+// dpkgOwns reports whether pkg's file list names a path that resolves to
+// real, the binary under root.
+func dpkgOwns(root, pkg, real string) bool {
+	lists, _ := plannedfs.Glob(filepath.Join(root, dpkgInfoDir, pkg+":*.list"))
+	lists = append(lists, filepath.Join(root, dpkgInfoDir, pkg+".list"))
+	for _, l := range lists {
+		data, err := plannedfs.ReadFile(l)
+		if err != nil {
+			continue
+		}
+		for line := range strings.Lines(string(data)) {
+			line = strings.TrimSpace(line)
+			if line == "" || line == "/." {
+				continue
+			}
+			if r, err := filepath.EvalSymlinks(filepath.Join(root, line)); err == nil && r == real {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// debUpstreamMajorMinor is the first two numbers of a Debian version's
+// upstream part: no epoch, no revision. "5:29.1.3-1~ubuntu.24.04~noble" is
+// 29 and 1.
+func debUpstreamMajorMinor(v string) (int, int, bool) {
+	if _, rest, ok := strings.Cut(v, ":"); ok {
+		v = rest
+	}
+	if i := strings.LastIndexByte(v, '-'); i > 0 {
+		v = v[:i]
+	}
+	parts := strings.SplitN(v, ".", 3)
+	if len(parts) < 2 {
+		return 0, 0, false
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return 0, 0, false
+	}
+	end := strings.IndexFunc(parts[1], func(r rune) bool { return r < '0' || r > '9' })
+	if end < 0 {
+		end = len(parts[1])
+	}
+	minor, err := strconv.Atoi(parts[1][:end])
+	if err != nil {
+		return 0, 0, false
+	}
+	return major, minor, true
+}
+
+// GrantReferrers returns rec and body with referrers added to bodega's
+// host, for a hosts.toml the server rendered with the list every release
+// loads. body is checked against rec's digest first, so a file that does not
+// match the plan reaches NewChange unmodified and is refused there.
+func GrantReferrers(rec PlanRecord, body []byte) (PlanRecord, []byte) {
+	sum := sha256.Sum256(body)
+	if rec.System != manifest.TypeOCI || !strings.HasSuffix(rec.Path, "/hosts.toml") || hex.EncodeToString(sum[:]) != rec.SHA256 {
+		return rec, body
+	}
+	out := bytes.Replace(body, []byte("\n  "+containerdCapsEverywhere+"\n"), []byte("\n  "+containerdCapsReferrers+"\n"), 1)
+	sum = sha256.Sum256(out)
+	rec.SHA256 = hex.EncodeToString(sum[:])
+	return rec, out
 }
 
 // ContainerdConfig renders the config.toml containerd's CRI plugin reads

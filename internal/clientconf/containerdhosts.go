@@ -57,6 +57,11 @@ type ContainerdRegistryHost struct {
 	// host, which is the first request of every pull by tag: capabilities
 	// names resolve, or names nothing.
 	Resolve bool
+	// Referrers reports whether containerd sends a manifest's referrers
+	// request (/v2/<name>/referrers/<digest>) to this host: capabilities
+	// names referrers, or names nothing. containerd 2.2 added the
+	// capability; earlier releases send no such request.
+	Referrers bool
 	// CA is the files containerd adds to the system roots for this host,
 	// each absolute.
 	CA []string
@@ -197,13 +202,16 @@ func containerdHost(server, dir string, c containerdHostFile) (ContainerdRegistr
 	}
 	h.Pull = len(c.Capabilities) == 0
 	h.Resolve = h.Pull
+	h.Referrers = h.Pull
 	for _, capability := range c.Capabilities {
 		switch strings.ToLower(capability) {
 		case "pull":
 			h.Pull = true
 		case "resolve":
 			h.Resolve = true
-		case "push", "referrers":
+		case "referrers":
+			h.Referrers = true
+		case "push":
 		default:
 			return h, fmt.Errorf("unknown capability %v", capability)
 		}

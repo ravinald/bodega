@@ -328,7 +328,7 @@ See docs/threat-model.md for the rationale behind each check.`,
 			}
 			base := doctorBaseURL(gf, baseURL)
 			registries, registriesUnread := doctorOCIRegistries(base, token, allowPlaintext)
-			findings = append(findings, host.OCIHost{LookPath: doctorLookPath, Root: doctorOCIRoot, Home: os.Getenv("HOME"), RegistriesConf: os.Getenv("CONTAINERS_REGISTRIES_CONF"), Registries: registries, RegistriesUnread: registriesUnread}.Check(base)...)
+			findings = append(findings, host.OCIHost{LookPath: doctorLookPath, Root: doctorOCIRoot, PackageRoot: doctorPackageRoot, Home: os.Getenv("HOME"), RegistriesConf: os.Getenv("CONTAINERS_REGISTRIES_CONF"), Registries: registries, RegistriesUnread: registriesUnread}.Check(base)...)
 			if f, ok := (host.RpmHost{LookPath: doctorLookPath, MainConf: doctorDnfConf, Dirs: doctorYumReposDirs}).Check(base); ok {
 				findings = append(findings, f)
 			}
@@ -745,11 +745,15 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 		}
 	}
 	home, _ := os.UserHomeDir()
+	referrers := runtimeReferrers()
 	var changes []clientconf.Change
 	for _, rec := range records {
 		body, err := getPlanFile(client, rec.URL, req.allowPlaintext)
 		if err != nil {
 			return fmt.Errorf("%s: %w", rec.System, err)
+		}
+		if referrers[clientconf.OCIRuntimeOf(rec.Path)] == clientconf.ReferrersParsed {
+			rec, body = clientconf.GrantReferrers(rec, body)
 		}
 		if rec.System == manifest.TypeComposer {
 			if dir := clientconf.HostComposerHome(home); dir != "" {
@@ -958,9 +962,10 @@ func disableDistroAptSources(bodegaSources string, steps []string) error {
 	return nil
 }
 
-// doctorLookPath is how doctor asks whether a container runtime is installed
-// and doctorOCIRoot the directory its /etc files are read under, so a test
-// can stand in for each.
+// doctorLookPath is how doctor asks whether a container runtime is installed,
+// doctorOCIRoot the directory its /etc files are read under, and
+// doctorPackageRoot the one the dpkg database is read under, so a test can
+// stand in for each.
 //
 // doctorDockerdVersion is on no report path: doctor runs no client to learn
 // where it connects. It names the one function here that would run dockerd,
@@ -968,6 +973,7 @@ func disableDistroAptSources(bodegaSources string, steps []string) error {
 var (
 	doctorLookPath       = exec.LookPath
 	doctorOCIRoot        = ""
+	doctorPackageRoot    = ""
 	doctorDockerdVersion = host.RunDockerdVersion
 )
 
@@ -1291,6 +1297,20 @@ func dockerStoreRecords(records []clientconf.PlanRecord) []clientconf.PlanRecord
 	return records
 }
 
+// runtimeReferrers is, for dockerd and containerd on PATH, whether the
+// package database records a release whose hosts.toml parser accepts the
+// referrers capability. Either one absent or unread is ReferrersUnknown, and
+// its hosts.toml keeps the capability list every release loads.
+func runtimeReferrers() map[string]clientconf.ReferrersSupport {
+	out := map[string]clientconf.ReferrersSupport{}
+	for _, rt := range []string{clientconf.RuntimeDocker, clientconf.RuntimeContainerd} {
+		if bin, err := doctorLookPath(clientconf.RuntimeBinaries[rt][0]); err == nil {
+			out[rt], _ = clientconf.RuntimeReferrers(doctorPackageRoot, rt, bin)
+		}
+	}
+	return out
+}
+
 // runtimePresent reports whether any of rt's commands is on PATH.
 func runtimePresent(rt string) bool {
 	for _, bin := range clientconf.RuntimeBinaries[rt] {
@@ -1372,23 +1392,26 @@ func printRuntimeRestarts(changes []clientconf.Change) {
 // for each oci_upstreams key, so the record paths name its registry set. A
 // client's own config is not the server's, so nothing local stands in for
 // it; the string says why the set could not be read. The plan's oci paths
-// are Linux paths, which is where dockerd reads them. Asked only where
-// dockerd is on PATH, the one row that reads the set.
+// are Linux paths, which is where dockerd and containerd read them. Asked
+// only where dockerd or containerd is on PATH, the rows that read the set.
 func doctorOCIRegistries(base, token string, allowPlaintext bool) ([]string, string) {
-	if !runtimePresent(clientconf.RuntimeDocker) {
+	if !runtimePresent(clientconf.RuntimeDocker) && !runtimePresent(clientconf.RuntimeContainerd) {
 		return nil, ""
 	}
 	if base == "" {
 		return nil, "doctor knows no bodega URL; pass --url"
 	}
+	// The reason lands inside a one-line report row, and the client's
+	// errors carry a second line of advice.
+	oneLine := func(err error) string { return strings.ReplaceAll(err.Error(), "\n", "; ") }
 	client, err := NewClient(base, token, allowPlaintext)
 	if err != nil {
-		return nil, err.Error()
+		return nil, oneLine(err)
 	}
 	client.HTTP.Timeout = 10 * time.Second
 	var plan clientconf.Plan
 	if err := getJSON(client, "/client/plan?"+url.Values{"os": {clientconf.OSLinux}}.Encode(), &plan); err != nil {
-		return nil, err.Error()
+		return nil, oneLine(err)
 	}
 	var regs []string
 	for _, r := range plan.Records {
