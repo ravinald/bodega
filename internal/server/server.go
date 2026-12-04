@@ -758,9 +758,12 @@ func (s *Server) Start(ctx context.Context) error {
 		Handler:           s.handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
-		// Every route but git smart-HTTP, which sets its own deadline per
-		// response (gitBackendTimeout). This bounds how long any caller,
-		// authenticated or not, holds a connection open while being answered.
+		// Every route but two, which set their own deadline per response:
+		// git smart-HTTP (gitBackendTimeout), and an apt pool request that
+		// waited on a pool index build, which gets this whole timeout again
+		// once the index exists, because that wait is bounded by the build,
+		// not by the client. This bounds how long any caller, authenticated
+		// or not, holds a connection open while being answered.
 		WriteTimeout: 5 * time.Minute,
 		IdleTimeout:  120 * time.Second,
 	}

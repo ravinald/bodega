@@ -4643,3 +4643,145 @@ func TestReviewF123ReuseCannotBorrowAnotherReleasesConfirmation(t *testing.T) {
 		t.Fatalf("rebuild lost the newly served pool path: digest %q, want %s; old Release confirmed %s, served document acquired %s, chosen acquired %s", got, sha256Of(laterDebBody), releaseAt.Format(time.RFC3339Nano), servedAt.Format(time.RFC3339Nano), next.acquired[triple].Format(time.RFC3339Nano))
 	}
 }
+
+// poolWriteTimeoutServer serves s under a WriteTimeout far shorter than the
+// upstream hold the test puts in front of the pool request, which is the
+// production arrangement (a 5 minute timeout, a cold build of a large mirror)
+// with the durations shrunk.
+func poolWriteTimeoutServer(t *testing.T, s *Server, writeTimeout time.Duration) *httptest.Server {
+	t.Helper()
+	ts := httptest.NewUnstartedServer(s.Handler())
+	ts.Config.WriteTimeout = writeTimeout
+	ts.Start()
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+type poolFetch struct {
+	status int
+	body   []byte
+	err    error
+}
+
+func fetchPool(ctx context.Context, ts *httptest.Server) poolFetch {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/apt/"+fixtureDeb, nil)
+	if err != nil {
+		return poolFetch{err: err}
+	}
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		return poolFetch{err: err}
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	return poolFetch{status: resp.StatusCode, body: body, err: err}
+}
+
+// The pool request that starts the index build waits for it, and the
+// server-wide WriteTimeout counts from when the request was read. A build
+// longer than that used to leave the client a closed connection and no
+// status (curl's 000) once the index existed. A request answered from an
+// existing index keeps the server's deadline: one held past it is still cut
+// off.
+func TestAptPoolRequestOutlivesWriteTimeoutOnColdIndexBuild(t *testing.T) {
+	const writeTimeout = 800 * time.Millisecond
+	kr, err := aptsign.Generate("fixture archive", "archive@fixture.invalid", aptsign.KeyEd25519)
+	if err != nil {
+		t.Fatalf("generate fixture key: %v", err)
+	}
+	newArchive := func() *fixtureArchive {
+		objects := fixtureDists(t, kr, fixturePackages(fixtureDeb, fixtureDebBody))
+		objects[fixtureDeb] = fixtureDebBody
+		return newFixtureArchive(t, objects)
+	}
+	indexReads := func(a *fixtureArchive) int64 {
+		dists := "dists/" + mirroredCodename + "/"
+		return a.count(dists+"InRelease") + a.count(dists+"Release") + a.count(dists+packagesPath)
+	}
+
+	t.Run("waited on the build", func(t *testing.T) {
+		archive := newArchive()
+		s := mirrorServer(t, archive)
+		ts := poolWriteTimeoutServer(t, s, writeTimeout)
+		release := archive.hold(t)
+
+		got := make(chan poolFetch, 1)
+		go func() { got <- fetchPool(t.Context(), ts) }()
+		waitFor(t, func() bool { return indexReads(archive) > 0 })
+		time.Sleep(2 * writeTimeout)
+		release()
+
+		r := <-got
+		if r.err != nil {
+			t.Fatalf("pool request that waited %s on the index build: %v after %d bytes; want its status", 2*writeTimeout, r.err, len(r.body))
+		}
+		if r.status != http.StatusOK || string(r.body) != fixtureDebBody {
+			t.Errorf("pool request after the index build: status %d, body %q; want 200 and the .deb", r.status, r.body)
+		}
+	})
+
+	t.Run("answered from an existing index", func(t *testing.T) {
+		archive := newArchive()
+		s := mirrorServer(t, archive)
+		s.aptPoolIndexNow(t.Context())
+		ts := poolWriteTimeoutServer(t, s, writeTimeout)
+		release := archive.hold(t)
+
+		got := make(chan poolFetch, 1)
+		go func() { got <- fetchPool(t.Context(), ts) }()
+		waitFor(t, func() bool { return archive.count(fixtureDeb) > 0 })
+		time.Sleep(2 * writeTimeout)
+		release()
+
+		if r := <-got; r.err == nil && r.status != 0 {
+			t.Errorf("pool request held %s past an existing index: status %d, body %q; want the WriteTimeout to cut it off", 2*writeTimeout, r.status, r.body)
+		}
+	})
+}
+
+// commentText is the // comment block in src that ends on the line before
+// anchor, joined into one line.
+func commentText(t *testing.T, src, anchor string) string {
+	t.Helper()
+	before, _, ok := strings.Cut(src, anchor)
+	if !ok {
+		t.Fatalf("%q not found", anchor)
+	}
+	lines := strings.Split(strings.TrimRight(before, " \t\n"), "\n")
+	var block []string
+	for i := len(lines) - 1; i >= 0; i-- {
+		l := strings.TrimSpace(lines[i])
+		text, isComment := strings.CutPrefix(l, "//")
+		if !isComment {
+			break
+		}
+		block = append([]string{strings.TrimSpace(text)}, block...)
+	}
+	return strings.Join(block, " ")
+}
+
+func TestServerWriteTimeoutCommentNamesPoolIndexWait(t *testing.T) {
+	src, err := os.ReadFile("server.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	comment := commentText(t, string(src), "WriteTimeout: 5 * time.Minute,")
+	for _, want := range []string{"git smart-HTTP", "apt pool request that waited on a pool index build", "bounded by the build, not by the client"} {
+		if !strings.Contains(comment, want) {
+			t.Errorf("WriteTimeout comment does not say %q:\n%s", want, comment)
+		}
+	}
+}
+
+func TestUsageSaysFirstPoolRequestWaitsForIndexBuild(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, section, _ := strings.Cut(string(raw), "#### Resolving a pool path")
+	section, _, _ = strings.Cut(section, "\n#### ")
+	if !strings.Contains(section, "The first pool request after bodega starts, or after a configuration change") ||
+		!strings.Contains(section, "waits for the index build and is answered when the build completes") {
+		t.Error("docs/usage.md, Resolving a pool path, does not say the first pool request after a start or a configuration change waits for the index build and is answered when it completes")
+	}
+}

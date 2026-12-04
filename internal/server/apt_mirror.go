@@ -237,7 +237,11 @@ func (s *Server) handleAptMirrorPool(w http.ResponseWriter, r *http.Request, arc
 
 	// Ahead of the cache read, so a build cached before the index could tell
 	// the two apart is not served out of the cache either.
-	want, conflict := s.aptPoolParagraph(r.Context(), key)
+	idx, built := s.aptPoolIndexWaited(r.Context())
+	if built {
+		s.restartWriteDeadline(w, r)
+	}
+	want, conflict := idx.paragraph(key)
 	if conflict != nil {
 		f := aptPoolConflictRefusal(archive, poolPath, name, *conflict)
 		s.logger.Warn("apt pool path refused: two codenames of one archive list different builds of it",
@@ -1103,6 +1107,13 @@ func (s *Server) aptIndexesArch(arch string) bool {
 // that has only passed its TTL keeps answering while one rebuild replaces it
 // in the background.
 func (s *Server) aptPoolIndexNow(ctx context.Context) *aptPoolIndex {
+	idx, _ := s.aptPoolIndexWaited(ctx)
+	return idx
+}
+
+// aptPoolIndexWaited is aptPoolIndexNow, and whether the caller waited on a
+// build to get it.
+func (s *Server) aptPoolIndexWaited(ctx context.Context) (*aptPoolIndex, bool) {
 	codenames := s.cfg.MirroredAptCodenames()
 	ident := s.aptPoolIndexIdent(codenames)
 	c := &s.aptPoolIdx
@@ -1110,11 +1121,11 @@ func (s *Server) aptPoolIndexNow(ctx context.Context) *aptPoolIndex {
 	idx := c.idx
 	if idx == nil || idx.ident != ident {
 		c.mu.Unlock()
-		return s.buildAptPoolIndexFor(ctx, codenames, ident)
+		return s.buildAptPoolIndexFor(ctx, codenames, ident), true
 	}
 	if time.Since(idx.at) < idx.ttl || c.rebuilding != nil {
 		c.mu.Unlock()
-		return idx
+		return idx, false
 	}
 	done := make(chan struct{})
 	c.rebuilding = done
@@ -1140,7 +1151,22 @@ func (s *Server) aptPoolIndexNow(ctx context.Context) *aptPoolIndex {
 		c.rebuilding = nil
 		c.mu.Unlock()
 	}()
-	return idx
+	return idx, false
+}
+
+// restartWriteDeadline gives a response the server's whole WriteTimeout from
+// now. A request that waited on a pool index build spent its deadline on a
+// wait the build bounds, not the client: a cold build of a large mirror runs
+// past WriteTimeout, and the answer was then written to a closed connection.
+func (s *Server) restartWriteDeadline(w http.ResponseWriter, r *http.Request) {
+	srv, _ := r.Context().Value(http.ServerContextKey).(*http.Server)
+	if srv == nil || srv.WriteTimeout <= 0 {
+		return
+	}
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(srv.WriteTimeout)); err != nil {
+		s.logger.Warn("could not restart the write deadline after the apt pool index build; a build longer than the write timeout leaves this client no answer",
+			"path", r.URL.Path, "error", err)
+	}
 }
 
 // buildAptPoolIndexFor builds the index for ident once any build in flight
@@ -1192,11 +1218,15 @@ func (s *Server) aptMirrorStanzas(ctx context.Context, key string) ([]aptPoolSta
 	return nil, why
 }
 
-// aptPoolParagraph is what the index says about one pool object: the
-// paragraph naming it, the conflict that keeps any paragraph from answering
-// for it, or neither when no paragraph of its archive names it.
+// aptPoolParagraph is paragraph in the current pool index.
 func (s *Server) aptPoolParagraph(ctx context.Context, key string) (*aptPoolStanza, *aptPoolConflict) {
-	idx := s.aptPoolIndexNow(ctx)
+	return s.aptPoolIndexNow(ctx).paragraph(key)
+}
+
+// paragraph is what the index says about one pool object: the paragraph
+// naming it, the conflict that keeps any paragraph from answering for it, or
+// neither when no paragraph of its archive names it.
+func (idx *aptPoolIndex) paragraph(key string) (*aptPoolStanza, *aptPoolConflict) {
 	if c, ok := idx.conflicts[key]; ok {
 		return nil, &c
 	}
