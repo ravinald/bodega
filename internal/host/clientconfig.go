@@ -878,6 +878,8 @@ type OCIHost struct {
 	Registries []string
 	// PackageRoot is the directory the dpkg database is read under, which
 	// says whether dockerd and containerd parse the referrers capability.
+	// Empty, it is Root: a check pointed at another tree must not judge
+	// that tree's files by the packages installed on the machine running it.
 	PackageRoot string
 	// RegistriesUnread is why the server's registry set could not be read.
 	// Set, Docker Hub is all the Docker row judges, and the row says the
@@ -962,7 +964,11 @@ func (t OCIHost) referrers(rt string) referrersRead {
 	if err != nil {
 		return referrersRead{what: err.Error()}
 	}
-	s, what := clientconf.RuntimeReferrers(t.PackageRoot, rt, bin)
+	root := t.PackageRoot
+	if root == "" {
+		root = t.Root
+	}
+	s, what := clientconf.RuntimeReferrers(root, rt, bin)
 	return referrersRead{s, what}
 }
 
