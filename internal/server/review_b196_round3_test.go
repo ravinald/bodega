@@ -85,9 +85,7 @@ func TestReviewB196FallbackFillCannotBypassListedAdmission(t *testing.T) {
 			archive.setObject(rel, data)
 		}
 		s.aptUpstreamIdx.Clear()
-		s.aptPoolIdx.mu.Lock()
-		s.aptPoolIdx.idx.at = time.Time{}
-		s.aptPoolIdx.mu.Unlock()
+		rebuildAptPoolIndexOnNextLookup(s)
 	}
 	get := func(w *httptest.ResponseRecorder, tag string) {
 		r := httptest.NewRequest(http.MethodGet, "/apt/"+fixtureDeb, nil)
@@ -187,11 +185,7 @@ func TestReviewB196PinnedHitStillChecksParagraphSize(t *testing.T) {
 				archive.setObject(rel, data)
 			}
 			s.aptUpstreamIdx.Clear()
-			s.aptPoolIdx.mu.Lock()
-			if s.aptPoolIdx.idx != nil {
-				s.aptPoolIdx.idx.at = time.Time{}
-			}
-			s.aptPoolIdx.mu.Unlock()
+			rebuildAptPoolIndexOnNextLookup(s)
 			if code, body := mirrorGet(t, s, "/apt/"+fixtureDeb); code != http.StatusBadGateway {
 				t.Fatalf("GET = %d %q, want 502 for %d bytes against the paragraph's Size %d", code, body, len(fixtureDebBody), len(fixtureDebBody)+1)
 			}
@@ -512,9 +506,7 @@ func TestReviewB196PoolCacheReplayCannotUndoRetainedAuthority(t *testing.T) {
 			s := mirrorServer(t, archive)
 			s.cfg.AptUpstreams[mirroredCodename][0].URL = upstream.URL + "/ubuntu"
 			expirePool := func() {
-				s.aptPoolIdx.mu.Lock()
-				s.aptPoolIdx.idx.at = time.Time{}
-				s.aptPoolIdx.mu.Unlock()
+				rebuildAptPoolIndexOnNextLookup(s)
 			}
 			if code, body := mirrorGet(t, s, "/apt/"+armDeb); code != http.StatusOK || string(body) != old {
 				t.Fatalf("initial pool build = %d %q", code, body)

@@ -1,0 +1,143 @@
+# Sizing a bodega host
+
+Almost all of the memory a bodega server uses goes to one structure: the apt pool index, which holds one entry for every paragraph of every Packages file bodega mirrors.
+How much RAM a host needs follows from how many paragraphs that is, so a server mirroring one Ubuntu release needs a fraction of what a server mirroring four distributions and a handful of vendor repos needs.
+This page says when that memory is spent, how much per paragraph, and how to set the limit bodega holds itself to.
+
+A server that serves no mirrored apt codenames (no `apt_upstreams`) builds no pool index and runs comfortably in 512 MB.
+
+## When memory is used
+
+The pool index is built the first time a client asks for a `.deb` from a mirrored codename, and rebuilt once `metadata_ttl` (default `1h`) has passed.
+Everything else bodega keeps in memory (manifests, the policy, the served `dists/` documents) is small beside it.
+
+### Cold build
+
+The first build fetches the Release and every Packages file of each mirrored codename, for each architecture in `apt_architectures` (default `amd64` and `arm64`).
+Each Packages file is decompressed and parsed as it streams, so no whole file is held in memory; what the build keeps is a few fields per paragraph: the source package, the version, the size, the SHA256 and the codename.
+The pool requests that arrive during a cold build wait for it.
+
+### Hourly rebuild
+
+A rebuild reads each codename's Release again.
+A Packages file whose SHA256 in that Release is the one the last build parsed is not fetched or parsed again: the rebuild keeps the paragraphs it already holds, shared with the index it replaces.
+A Packages file that changed is fetched and parsed as on the cold build.
+
+The index being replaced keeps answering pool requests while the rebuild runs, and the rebuild swaps in when it completes.
+So the old index and the parts of the new one that changed are live at once, and a rebuild after an archive republished every Packages file (a point release, or a mirror catching up after an outage) is the largest peak the server reaches.
+
+### Idle
+
+Between builds the server holds the index and what the Go runtime has not yet returned to the operating system.
+Resident memory a few minutes after a build swings with the collector's timing: two of the measured servers with near-equal indexes sat at 1.55 GB and 1.09 GB.
+Size from the peaks, not from idle RSS.
+
+## Measured figures
+
+These figures were measured on December 1, 2026, on bodega commit `f1d08384`, on a 16-core, 32 GB Linux host, with one cold bodega per case and the default `apt_architectures`.
+Peaks are the process's `VmHWM`.
+The rebuild column is the hourly rebuild as it usually runs: no Packages file had changed since the cold build, so the rebuild kept every paragraph it held.
+Build times include fetching every Packages file from its upstream, and vary by 10% or more from run to run with the mirrors.
+
+| Case                                                               | Suites | Packages files | Paragraphs | Cold build | Cold peak | Rebuild peak | Cold peak under a limit     |
+| ------------------------------------------------------------------ | ------ | -------------- | ---------- | ---------- | --------- | ------------ | --------------------------- |
+| One Ubuntu release (noble, 3 pockets)                              | 3      | 24             | 122,384    | 37 s       | 292 MB    | 214 MB       | 274 MB at 234 MiB, 44 s     |
+| Three Ubuntu releases (jammy, noble, resolute, 4 pockets each)     | 12     | 128            | 508,611    | 146 s      | 923 MB    | 641 MB       | 733 MB at 681 MiB, 156 s    |
+| The above plus Debian bookworm and trixie                          | 18     | 272            | 860,782    | 227 s      | 1,427 MB  | 833 MB       | 1,110 MB at 1047 MiB, 212 s |
+| The above plus focal, bullseye, Linux Mint and Raspberry Pi OS     | 31     | 418            | 1,194,253  | 308 s      | 1,970 MB  | 1,198 MB     | 1,379 MB at 1327 MiB, 273 s |
+| The above plus Tailscale, Docker, ondrej/php, PowerDNS, NodeSource | 47     | 483            | 1,216,216  | 313 s      | 1,960 MB  | 1,160 MB     | 1,385 MB at 1333 MiB, 318 s |
+
+A rebuild after every Packages file changed was last measured on November 25, 2026, on commit `bc559a30`, which re-read every file on every rebuild: 488 MB, 1,626 MB, 2,526 MB, 3,291 MB and 3,417 MB for the five cases.
+A rebuild holds the index it replaces until the new one is complete, so those figures remain the upper bound, and the worked sizes below use them.
+
+Two patterns in those rows change how a host is sized:
+
+- **Vendor repos are cheap.** The last row adds 16 suites over the one before it, and only 21,963 paragraphs. An Ubuntu or Debian suite carries about 40,000 paragraphs at two architectures; a vendor repo carries hundreds to a few thousand.
+- **A limit near the live set trades CPU for memory.** The last row's cold peak fell 29% under a 1333 MiB limit, with a build time inside the run-to-run variation. A limit well below the live set does not save memory: the collector runs nearly back to back and the server spends its CPU there.
+
+## Sizing formula
+
+The peak is a base, plus a cost per indexed paragraph, plus headroom for the collector and for what the Go limit does not count:
+
+```text
+cold peak     ~ 100 MB + 1.6 KB x paragraphs
+rebuild peak  ~ 120 MB + 0.9 KB x paragraphs     (no Packages file changed)
+rebuild peak <= 170 MB + 2.7 KB x paragraphs     (every Packages file changed)
+host RAM     >= rebuild peak / 0.85              (the default memory_limit of 85%)
+```
+
+The first two lines fit every row of the table within 10%, and the third fits the November 25 rebuilds within 10%.
+The 15% the default limit leaves is the headroom: thread stacks and other memory outside the Go heap, and the room that keeps a peak from meeting the kernel's out-of-memory killer before the collector has caught up.
+
+To count paragraphs for a planned server, take about 40,000 per Ubuntu or Debian suite (each pocket, such as `noble-updates`, is a suite) at the default two architectures, and a few thousand per vendor repo.
+A running server reports the exact count in the `WARN` it logs when the live heap after a build passes 90% of the limit.
+
+## Worked sizes
+
+The following sizes use the rebuild bound, so they hold through a rebuild after every Packages file changed:
+
+| Server                                                    | Paragraphs | Rebuild bound | Host RAM |
+| --------------------------------------------------------- | ---------- | ------------- | -------- |
+| One Ubuntu release, release, updates and security pockets | 122,269    | 488 MB        | 1 GB     |
+| Three Ubuntu releases, four pockets each                  | 507,806    | 1,626 MB      | 2 GB     |
+| Four distributions, 47 suites, with vendor repos          | 1,215,114  | 3,417 MB      | 4 GB     |
+
+The 4 GB figure leaves about 230 MB between the measured rebuild peak and an 85% limit (3,651 MB), which is why the limit exists: a rebuild that reaches it slows down rather than restarting the server.
+Give that server 6 GB when the host also runs other services.
+Adding an architecture to `apt_architectures` adds its paragraphs to every suite that publishes it, so recount before sizing.
+
+## Memory limit
+
+bodega sets a Go memory limit for itself at startup, from the `memory_limit` key:
+
+- **Unset** is `85%`.
+- **A percentage** from `1%` to `100%` is of the `memory.max` of bodega's own cgroup v2 group when that holds a number, as it does under a systemd `MemoryMax=` or a container memory limit, and of `MemTotal` in `/proc/meminfo` otherwise. Where neither is readable, a percentage sets no limit.
+- **A size** in IEC units, such as `"1536MiB"` or `"3GiB"`, is used as written.
+- **`"off"`** sets no limit.
+
+Any other value, including `0`, an SI unit such as `"4GB"`, and `"101%"`, stops the config from loading with an error naming `memory_limit`.
+
+### Setting it
+
+Set the key in `config.json`:
+
+```json
+{
+  "memory_limit": "3GiB"
+}
+```
+
+`$BODEGA_MEMORY_LIMIT` overrides the key for one process, which suits a systemd drop-in:
+
+```ini
+# /etc/systemd/system/bodega.service.d/memory.conf
+[Service]
+Environment=BODEGA_MEMORY_LIMIT=80%
+```
+
+### Overriding it with GOMEMLIMIT
+
+`GOMEMLIMIT` in the environment is read by the Go runtime before bodega starts, and bodega leaves that limit in force.
+If `memory_limit` or `$BODEGA_MEMORY_LIMIT` is set as well, bodega logs one `WARN` naming it as ignored.
+Remove the `GOMEMLIMIT` drop-in to hand the limit back to `memory_limit`.
+
+### Checking it
+
+The startup banner names the limit in force:
+
+```text
+bodega listening on https://[::]:443
+  memory limit 3404390400 bytes (source cgroup, 85% of 4005165056 bytes)
+```
+
+The source is `config` for a size, `env` for `GOMEMLIMIT`, `cgroup` or `physical` for a percentage of `memory.max` or `MemTotal`, and `none` for no limit.
+The same line is logged at `INFO`, and `GET /api/v1/status` carries it as `memory` (`limit_bytes`, `source`, `basis_bytes`) for a caller inside `admin_permit_cidr`.
+
+After each pool index build bodega collects once and compares the live heap with the limit.
+Past 90% it logs a `WARN` naming `memory_limit`, the limit, the live heap and the paragraph count: the limit sits below what the index needs, and the fix is a larger `memory_limit` or a larger host, not a smaller `metadata_ttl`.
+
+## Not yet measured
+
+- A rebuild with this release's streaming parse and Packages reuse. The rebuild figures in this page are from the earlier commit and bound it from above.
+- A rebuild under a memory limit. The capped runs measured the cold build only.
+- Servers whose `apt_architectures` names more than two architectures.

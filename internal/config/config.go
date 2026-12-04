@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"math"
 	"net/netip"
 	"net/url"
 	"os"
@@ -95,6 +96,7 @@ const (
 	EnvBuildRoot   = "BOOTSTRAP_BUILD_ROOT"
 	EnvManifestDir = "BODEGA_MANIFEST_DIR"
 	EnvLogLevel    = "BODEGA_LOG_LEVEL"
+	EnvMemoryLimit = "BODEGA_MEMORY_LIMIT"
 	EnvConfigFile  = "BODEGA_CONFIG_FILE"
 	EnvListenAddr  = "BODEGA_LISTEN_ADDR"
 	EnvPublicURL   = "BODEGA_PUBLIC_URL"
@@ -131,14 +133,19 @@ type Config struct {
 	LogDir          string `json:"log_dir"`
 	LogWindowHeight int    `json:"logwindow_height"`
 	LogLevel        int    `json:"log_level"` // --log-level and $BODEGA_LOG_LEVEL are resolved by the caller, not by Load
-	AptRoot         string `json:"apt_root,omitempty"`
-	GitRoot         string `json:"git_root,omitempty"`
-	PypiRoot        string `json:"pypi_root,omitempty"`
-	BinaryRoot      string `json:"binary_root,omitempty"`
-	TLSCert         string `json:"tls_cert,omitempty"`
-	TLSKey          string `json:"tls_key,omitempty"`
-	ListenAddr      string `json:"listen_addr,omitempty"` // see ResolveListenAddr for the full precedence chain
-	PublicURL       string `json:"public_url,omitempty"`  // external base URL clients reach the server at; see ResolvePublicURL
+	// MemoryLimit is the Go memory limit bodega serve sets: an IEC size, a
+	// percentage of the memory available to the process, or "off". Unset
+	// means DefaultMemoryLimit. $BODEGA_MEMORY_LIMIT overrides it; see
+	// ResolvedMemoryLimit.
+	MemoryLimit string `json:"memory_limit,omitempty"`
+	AptRoot     string `json:"apt_root,omitempty"`
+	GitRoot     string `json:"git_root,omitempty"`
+	PypiRoot    string `json:"pypi_root,omitempty"`
+	BinaryRoot  string `json:"binary_root,omitempty"`
+	TLSCert     string `json:"tls_cert,omitempty"`
+	TLSKey      string `json:"tls_key,omitempty"`
+	ListenAddr  string `json:"listen_addr,omitempty"` // see ResolveListenAddr for the full precedence chain
+	PublicURL   string `json:"public_url,omitempty"`  // external base URL clients reach the server at; see ResolvePublicURL
 	// AttestationPlatformID is ingestionPlatform.id in every attestation this
 	// instance signs; see ResolveAttestationPlatformID.
 	AttestationPlatformID string `json:"attestation_platform_id,omitempty"`
@@ -1966,6 +1973,10 @@ func Load(manifestDir, flagBucket, flagRegion, flagBuildRoot string, localConfig
 	cfg.BuildRoot = firstNonEmpty(flagBuildRoot, os.Getenv(EnvBuildRoot), cfg.BuildRoot, DefaultBuildRoot)
 	cfg.ManifestDir = firstNonEmpty(manifestDir, os.Getenv(EnvManifestDir), cfg.ManifestDir, DefaultManifestDir(cfg.StoragePath))
 	cfg.LogDir = firstNonEmpty(cfg.LogDir, DefaultLogDir)
+	cfg.MemoryLimit = firstNonEmpty(os.Getenv(EnvMemoryLimit), cfg.MemoryLimit)
+	if _, err := ParseMemoryLimit(cfg.MemoryLimit); err != nil {
+		return nil, err
+	}
 
 	// Log window height: new field, fall back to legacy shell_height.
 	if cfg.LogWindowHeight <= 0 {
@@ -3407,6 +3418,76 @@ func parseConfigError(path string, err error) error {
 		return fmt.Errorf("parse config %s: %v (byte offset %d)", path, err, syntaxErr.Offset)
 	}
 	return fmt.Errorf("parse config %s: %w", path, err)
+}
+
+// DefaultMemoryLimit is memory_limit unset: a share of what bodega may use
+// rather than a size, so one default fits a 4 GB VM and a 32 GB host alike.
+// The 15% left over is for what the Go limit does not count (thread stacks
+// outside the heap, the page cache SQLite and the spool lean on) and keeps a
+// rebuild's transient peak from meeting the cgroup's OOM killer first.
+const DefaultMemoryLimit = "85%"
+
+// MemoryLimitSetting is memory_limit parsed. Exactly one of Off, Bytes and
+// Percent describes it; Set reports whether the operator supplied it, through
+// the file or $BODEGA_MEMORY_LIMIT, rather than taking DefaultMemoryLimit.
+type MemoryLimitSetting struct {
+	Off     bool
+	Bytes   int64
+	Percent int
+	Set     bool
+	Raw     string
+}
+
+// memoryLimitUnits are the IEC suffixes memory_limit takes. SI units (MB, GB)
+// are refused rather than read as their IEC neighbors: a limit 7% off what
+// the operator wrote is the error this key exists to stop.
+var memoryLimitUnits = []struct {
+	suffix string
+	shift  uint
+}{{"KiB", 10}, {"MiB", 20}, {"GiB", 30}, {"TiB", 40}}
+
+// ParseMemoryLimit reads one memory_limit value. "" is DefaultMemoryLimit.
+func ParseMemoryLimit(raw string) (MemoryLimitSetting, error) {
+	v := strings.TrimSpace(raw)
+	set := v != ""
+	if !set {
+		v = DefaultMemoryLimit
+	}
+	out := MemoryLimitSetting{Set: set, Raw: v}
+	bad := func() (MemoryLimitSetting, error) {
+		return MemoryLimitSetting{}, fmt.Errorf("invalid memory_limit %q: want a size in IEC units (\"1536MiB\", \"3GiB\"), a percentage of the memory available to bodega from 1%% to 100%% (\"85%%\"), or \"off\"", raw)
+	}
+	if v == "off" {
+		out.Off = true
+		return out, nil
+	}
+	if n, ok := strings.CutSuffix(v, "%"); ok {
+		pct, err := strconv.Atoi(n)
+		if err != nil || pct < 1 || pct > 100 {
+			return bad()
+		}
+		out.Percent = pct
+		return out, nil
+	}
+	for _, u := range memoryLimitUnits {
+		n, ok := strings.CutSuffix(v, u.suffix)
+		if !ok {
+			continue
+		}
+		size, err := strconv.ParseInt(n, 10, 64)
+		if err != nil || size <= 0 || size > math.MaxInt64>>u.shift {
+			return bad()
+		}
+		out.Bytes = size << u.shift
+		return out, nil
+	}
+	return bad()
+}
+
+// ResolvedMemoryLimit is memory_limit parsed, after Load applied
+// $BODEGA_MEMORY_LIMIT. Load has already refused a value this rejects.
+func (c *Config) ResolvedMemoryLimit() (MemoryLimitSetting, error) {
+	return ParseMemoryLimit(c.MemoryLimit)
 }
 
 // DefaultManifestDir returns the built-in manifest directory, always absolute.

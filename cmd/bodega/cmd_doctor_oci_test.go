@@ -50,9 +50,13 @@ func ociPlanServer(t *testing.T, base string) *httptest.Server {
 	return srv
 }
 
-// stubRuntimes puts exactly the named commands on doctor's PATH.
+// stubRuntimes puts exactly the named commands on doctor's PATH, owned by
+// no package, so the host's own dpkg database never decides a test.
 func stubRuntimes(t *testing.T, bins ...string) {
 	t.Helper()
+	prevPkg := doctorPackageRoot
+	doctorPackageRoot = t.TempDir()
+	t.Cleanup(func() { doctorPackageRoot = prevPkg })
 	prev := doctorLookPath
 	doctorLookPath = func(name string) (string, error) {
 		for _, b := range bins {
@@ -653,5 +657,360 @@ func TestReviewF124ContainerdCustomPathTrapMatchesDoctor(t *testing.T) {
 	section, _, _ = strings.Cut(section, "\n## podman\n")
 	if strings.Contains(section, "hosts files go where it points") && customErr != nil {
 		t.Fatalf("page promises files at the preserved config_path, but doctor writes the default: custom hosts.toml=%v; default hosts.toml=%v; document the bypass and the manual remedy", customErr, defaultErr)
+	}
+}
+
+// writeRuntimePackages records each package in a dpkg database under root as
+// installed at its version and owning the binary it names, and creates that
+// binary there.
+func writeRuntimePackages(t *testing.T, root string, pkgs map[string][2]string) {
+	t.Helper()
+	var status strings.Builder
+	for pkg, v := range pkgs {
+		status.WriteString("Package: " + pkg + "\nStatus: install ok installed\nVersion: " + v[0] + "\n\n")
+		for p, body := range map[string]string{"var/lib/dpkg/info/" + pkg + ".list": "/.\n/usr/bin\n" + v[1] + "\n", strings.TrimPrefix(v[1], "/"): "#!/bin/sh\n"} {
+			p = filepath.Join(root, p)
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, clientconf.DpkgStatusPath), []byte(status.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// b216Files is the hosts.toml B200 wrote for registry, and the one this
+// item's doctor writes for a client that parses referrers.
+func b216Files(t *testing.T, base, registry, upstream string) (b200, granted string) {
+	t.Helper()
+	f := clientconf.ContainerdHosts(base, registry, upstream)
+	sum := sha256.Sum256([]byte(f.Content))
+	_, body := clientconf.GrantReferrers(clientconf.PlanRecord{System: manifest.TypeOCI, Path: f.Path(clientconf.OSLinux), SHA256: hex.EncodeToString(sum[:])}, []byte(f.Content))
+	if string(body) == f.Content || !strings.Contains(string(body), `"referrers"`) {
+		t.Fatalf("GrantReferrers left the file as it was: %q", body)
+	}
+	return f.Content, string(body)
+}
+
+// B216 R3, R5d: the oci-docker and oci-containerd rows warn, naming the
+// file, where bodega pulls and resolves without referrers on a client that
+// sends referrers requests; the file this item writes is quiet; a client
+// whose release refuses the capability is quiet with B200's file; where the
+// package database says nothing the row notes that referrers go to the
+// registry.
+func TestB216DoctorRowsWarnForB200File(t *testing.T) {
+	srv := ociPlanServer(t, "https://bodega.internal")
+	base := srv.URL
+	upstreams := map[string]string{"docker.io": "https://registry-1.docker.io", "ghcr.io": "https://ghcr.io"}
+	referrers := map[string][2]string{"docker.io": {"29.1.3-0ubuntu4.1", "/usr/bin/dockerd"}, "containerd": {"2.2.2-0ubuntu1.2", "/usr/bin/containerd"}}
+	for _, tc := range []struct {
+		name    string
+		pkgs    map[string][2]string
+		granted bool
+		status  string
+		warns   bool
+		notes   bool
+	}{
+		{"B200 file on referrers clients", referrers, false, "WARN", true, false},
+		{"new file on referrers clients", referrers, true, "OK", false, false},
+		{"B200 file on refusing clients", map[string][2]string{"docker-ce": {"5:29.0.4-1~ubuntu.24.04~noble", "/usr/bin/dockerd"}, "containerd.io": {"2.1.5-1~ubuntu.24.04~noble", "/usr/bin/containerd"}}, false, "OK", false, false},
+		{"B200 file, no package database", nil, false, "OK", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("HOME", root)
+			stubRuntimes(t, "dockerd", "containerd")
+			if tc.pkgs != nil {
+				writeRuntimePackages(t, root, tc.pkgs)
+				doctorPackageRoot = root
+			}
+			files := map[string]string{
+				"etc/docker/daemon.json":     `{"features":{"containerd-snapshotter":true}}`,
+				"etc/containerd/config.toml": clientconf.ContainerdConfig(base).Content,
+			}
+			for reg, upstream := range upstreams {
+				b200, granted := b216Files(t, base, reg, upstream)
+				if tc.granted {
+					b200 = granted
+				}
+				files["etc/docker/certs.d/"+reg+"/hosts.toml"] = b200
+				files["etc/containerd/certs.d/"+reg+"/hosts.toml"] = b200
+			}
+			for p, body := range files {
+				p = filepath.Join(root, p)
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			prevRoot, prevExit := doctorOCIRoot, doctorExit
+			doctorOCIRoot, doctorExit = root, func(int) {}
+			t.Cleanup(func() { doctorOCIRoot, doctorExit = prevRoot, prevExit })
+			out, _ := runDoctor(t, "--url", base, "--allow-plaintext")
+			for rt, file := range map[string]string{"oci-docker ": "etc/docker/certs.d/docker.io/hosts.toml", "oci-containerd ": "etc/containerd/certs.d/docker.io/hosts.toml"} {
+				row := ""
+				for _, line := range strings.Split(out, "\n") {
+					if strings.HasPrefix(line, rt) {
+						row = line
+					}
+				}
+				warned := strings.Contains(row, "bodega holds pull and resolve but not referrers in ") && strings.Contains(row, filepath.Join(root, file)) &&
+					strings.Contains(row, "one request per image goes to the registry") && strings.Contains(row, "bodega doctor --configure oci --apply")
+				noted := strings.Contains(row, "doctor cannot tell whether") && strings.Contains(row, "one referrers request per image goes to the registry")
+				if !strings.Contains(row, tc.status) || warned != tc.warns || noted != tc.notes {
+					t.Errorf("%s row = %q; want %s, warning %v, note %v", rt, row, tc.status, tc.warns, tc.notes)
+				}
+			}
+		})
+	}
+}
+
+// B216 R4: --configure oci on a host holding B200's files plans the rewrite
+// of both as a diff and --apply writes it; a client whose release refuses
+// the capability keeps B200's file.
+func TestB216ConfigureRewritesB200File(t *testing.T) {
+	const base = "http://bodega.internal:8080"
+	for _, tc := range []struct {
+		name      string
+		pkgs      map[string][2]string
+		referrers bool
+	}{
+		{"referrers clients", map[string][2]string{"docker.io": {"29.1.3-0ubuntu4.1", "/usr/bin/dockerd"}, "containerd": {"2.2.2-0ubuntu1.2", "/usr/bin/containerd"}}, true},
+		{"refusing clients", map[string][2]string{"docker.io": {"28.2.2-0ubuntu1~24.04.1", "/usr/bin/dockerd"}, "containerd": {"1.7.28-0ubuntu1~24.04.1", "/usr/bin/containerd"}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			stubRuntimes(t, "dockerd", "containerd")
+			writeRuntimePackages(t, home, tc.pkgs)
+			doctorPackageRoot = home
+			srv := ociPlanServer(t, base)
+			hosts := []string{"etc/docker/certs.d/docker.io/hosts.toml", "etc/containerd/certs.d/docker.io/hosts.toml"}
+			b200, granted := b216Files(t, base, "docker.io", "https://registry-1.docker.io")
+			files := map[string]string{"etc/docker/daemon.json": `{"features":{"containerd-snapshotter":true}}`}
+			for _, p := range hosts {
+				files[p] = b200
+			}
+			for p, body := range files {
+				p = filepath.Join(home, p)
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out, err := runDoctor(t, "--configure", "oci", "--url", srv.URL, "--allow-plaintext")
+			if err != nil {
+				t.Fatalf("dry run = %v:\n%s", err, out)
+			}
+			for _, p := range hosts {
+				target := filepath.Join(home, p)
+				planned := strings.Contains(out, "-  capabilities = [\"pull\", \"resolve\"]\n+  capabilities = [\"pull\", \"resolve\", \"referrers\"]") && !strings.Contains(out, "unchanged  oci        "+target)
+				if planned != tc.referrers {
+					t.Errorf("dry run plans %s's rewrite = %v, want %v:\n%s", target, planned, tc.referrers, out)
+				}
+				if got, _ := os.ReadFile(target); string(got) != b200 {
+					t.Errorf("the dry run wrote %s: %q", target, got)
+				}
+			}
+			if out, err = runDoctor(t, "--configure", "oci", "--url", srv.URL, "--allow-plaintext", "--apply"); err != nil {
+				t.Fatalf("--apply = %v:\n%s", err, out)
+			}
+			want := b200
+			if tc.referrers {
+				want = granted
+			}
+			for _, p := range hosts {
+				if got, _ := os.ReadFile(filepath.Join(home, p)); string(got) != want {
+					t.Errorf("%s after --apply = %q, want %q", p, got, want)
+				}
+			}
+			for _, p := range []string{"etc/docker/certs.d/ghcr.io/hosts.toml", "etc/containerd/certs.d/ghcr.io/hosts.toml"} {
+				got, _ := os.ReadFile(filepath.Join(home, p))
+				if strings.Contains(string(got), `"referrers"`) != tc.referrers || strings.Contains(string(got), "push") {
+					t.Errorf("%s after --apply = %q; referrers want %v, never push", p, got, tc.referrers)
+				}
+			}
+			if out, err = runDoctor(t, "--configure", "oci", "--url", srv.URL, "--allow-plaintext", "--apply"); err != nil || !strings.Contains(out, "Nothing to change") {
+				t.Errorf("second --apply = %v:\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestB216ReviewWarnsForNonHubReferrers(t *testing.T) {
+	for _, known := range []bool{true, false} {
+		name := "unknown client"
+		if known {
+			name = "referrers client"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("HOME", root)
+			stubRuntimes(t, "dockerd", "containerd")
+			writeRuntimePackages(t, root, map[string][2]string{
+				"docker.io":  {"29.1.3-0ubuntu4.1", "/usr/bin/dockerd"},
+				"containerd": {"2.2.2-0ubuntu1.2", "/usr/bin/containerd"},
+			})
+			if known {
+				doctorPackageRoot = root
+			}
+			srv := ociPlanServer(t, "https://bodega.internal")
+			base := srv.URL
+			files := map[string]string{
+				"etc/docker/daemon.json":     `{"features":{"containerd-snapshotter":true}}`,
+				"etc/containerd/config.toml": clientconf.ContainerdConfig(base).Content,
+			}
+			for reg, upstream := range map[string]string{"docker.io": "https://registry-1.docker.io", "ghcr.io": "https://ghcr.io"} {
+				old, current := b216Files(t, base, reg, upstream)
+				body := old
+				if reg == "docker.io" {
+					body = current
+				}
+				files["etc/docker/certs.d/"+reg+"/hosts.toml"] = body
+				files["etc/containerd/certs.d/"+reg+"/hosts.toml"] = body
+			}
+			for p, body := range files {
+				p = filepath.Join(root, p)
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			prevRoot, prevExit := doctorOCIRoot, doctorExit
+			doctorOCIRoot, doctorExit = root, func(int) {}
+			t.Cleanup(func() { doctorOCIRoot, doctorExit = prevRoot, prevExit })
+			out, _ := runDoctor(t, "--url", base, "--allow-plaintext")
+			for rt, file := range map[string]string{
+				"oci-docker ":     "etc/docker/certs.d/ghcr.io/hosts.toml",
+				"oci-containerd ": "etc/containerd/certs.d/ghcr.io/hosts.toml",
+			} {
+				row := ""
+				for _, line := range strings.Split(out, "\n") {
+					if strings.HasPrefix(line, rt) {
+						row = line
+					}
+				}
+				reported := strings.Contains(row, filepath.Join(root, file))
+				if known {
+					reported = reported && strings.Contains(row, "WARN") &&
+						strings.Contains(row, "one request per image goes to the registry") &&
+						strings.Contains(row, "bodega doctor --configure oci --apply")
+				} else {
+					reported = reported && strings.Contains(row, "doctor cannot tell whether") &&
+						strings.Contains(row, "one referrers request per image goes to the registry")
+				}
+				if !reported {
+					t.Errorf("%s must report GHCR's missing referrers after Docker Hub is repaired; got %s", rt, row)
+				}
+			}
+		})
+	}
+}
+
+func TestB216UsageDocumentsReferrers(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "docs", "usage.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(data)
+	for _, file := range []string{"/etc/docker/certs.d/<registry>/hosts.toml", "/etc/containerd/certs.d/<registry>/hosts.toml"} {
+		row := ""
+		for _, line := range strings.Split(doc, "\n") {
+			if strings.HasPrefix(line, "|") && strings.Contains(line, file) {
+				row = line
+				break
+			}
+		}
+		for _, cap := range []string{"pull", "resolve", "referrers"} {
+			if !strings.Contains(row, cap) {
+				t.Errorf("%s table row omits %s: %s", file, cap, row)
+			}
+		}
+	}
+	for _, want := range []string{"29.1.0", "2.2.0", "dpkg", "configured before this change", "bodega doctor --configure oci --apply` once"} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("usage.md omits %q", want)
+		}
+	}
+}
+
+func TestB216ReviewContainerdOnlyNonHubReferrers(t *testing.T) {
+	for _, known := range []bool{true, false} {
+		name := "unknown client"
+		if known {
+			name = "referrers client"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("HOME", root)
+			stubRuntimes(t, "containerd")
+			writeRuntimePackages(t, root, map[string][2]string{
+				"docker.io":  {"29.1.3-0ubuntu4.1", "/usr/bin/dockerd"},
+				"containerd": {"2.2.2-0ubuntu1.2", "/usr/bin/containerd"},
+			})
+			if known {
+				doctorPackageRoot = root
+			}
+			srv := ociPlanServer(t, "https://bodega.internal")
+			base := srv.URL
+			files := map[string]string{
+				"etc/docker/daemon.json":     `{"features":{"containerd-snapshotter":true}}`,
+				"etc/containerd/config.toml": clientconf.ContainerdConfig(base).Content,
+			}
+			for reg, upstream := range map[string]string{"docker.io": "https://registry-1.docker.io", "ghcr.io": "https://ghcr.io"} {
+				old, current := b216Files(t, base, reg, upstream)
+				body := old
+				if reg == "docker.io" {
+					body = current
+				}
+				files["etc/docker/certs.d/"+reg+"/hosts.toml"] = body
+				files["etc/containerd/certs.d/"+reg+"/hosts.toml"] = body
+			}
+			for p, body := range files {
+				p = filepath.Join(root, p)
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			prevRoot, prevExit := doctorOCIRoot, doctorExit
+			doctorOCIRoot, doctorExit = root, func(int) {}
+			t.Cleanup(func() { doctorOCIRoot, doctorExit = prevRoot, prevExit })
+			out, _ := runDoctor(t, "--url", base, "--allow-plaintext")
+			for rt, file := range map[string]string{
+				"oci-containerd ": "etc/containerd/certs.d/ghcr.io/hosts.toml",
+			} {
+				row := ""
+				for _, line := range strings.Split(out, "\n") {
+					if strings.HasPrefix(line, rt) {
+						row = line
+					}
+				}
+				reported := strings.Contains(row, filepath.Join(root, file))
+				if known {
+					reported = reported && strings.Contains(row, "WARN") &&
+						strings.Contains(row, "one request per image goes to the registry") &&
+						strings.Contains(row, "bodega doctor --configure oci --apply")
+				} else {
+					reported = reported && strings.Contains(row, "doctor cannot tell whether") &&
+						strings.Contains(row, "one referrers request per image goes to the registry")
+				}
+				if !reported {
+					t.Errorf("%s must report GHCR's missing referrers after Docker Hub is repaired; got %s", rt, row)
+				}
+			}
+		})
 	}
 }

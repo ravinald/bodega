@@ -138,7 +138,7 @@ func (s *Server) handleApproveQueue(w http.ResponseWriter, r *http.Request) {
 		s.logger.Warn("queue approval", "id", id, "warning", res.Warning)
 	}
 	if len(res.Profiles) > 0 {
-		s.refreshProfiles(r.Context())
+		_ = s.refreshProfiles(r.Context())
 	}
 	writeJSON(w, http.StatusOK, res)
 }

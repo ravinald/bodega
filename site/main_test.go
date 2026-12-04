@@ -546,3 +546,45 @@ func TestSitePublishesConnectingClients(t *testing.T) {
 		t.Errorf("Install and deploy lists Configuration at %d and Connecting clients at %d, want the page right after Configuration:\n%s", config, clients, group)
 	}
 }
+
+func TestSitePublishesSizingReference(t *testing.T) {
+	out := buildSite(t)
+	page := readPage(t, out, "docs/sizing.html")
+	wantAll(t, "docs/sizing.html", page, map[string]string{
+		"the page title":                        ">Sizing a bodega host</h1>",
+		"the cold index build":                  ">Cold build</h3>",
+		"the hourly rebuild":                    ">Hourly rebuild</h3>",
+		"idle":                                  ">Idle</h3>",
+		"peak against steady state":             "Size from the peaks, not from idle RSS.",
+		"the formula's base and paragraph cost": "170 MB + 2.7 KB x paragraphs",
+		"the GC headroom":                       "host RAM     &gt;= rebuild peak / 0.85",
+		"the measurement date":                  "November 25, 2026",
+		"the measured commit":                   "<code>bc559a30</code>",
+		"one Ubuntu release":                    "One Ubuntu release, release, updates and security pockets",
+		"three Ubuntu releases":                 "Three Ubuntu releases, four pockets each",
+		"four distributions with vendor repos":  "Four distributions, 47 suites, with vendor repos",
+		"how to set the limit":                  ">Setting it</h3>",
+		"the environment override":              "Environment=BODEGA_MEMORY_LIMIT=80%",
+		"GOMEMLIMIT taking precedence":          ">Overriding it with GOMEMLIMIT</h3>",
+		"how to turn it off":                    "<strong><code>&quot;off&quot;</code></strong> sets no limit.",
+		"where the running limit is shown":      "<code>memory</code> (<code>limit_bytes</code>, <code>source</code>, <code>basis_bytes</code>)",
+	})
+	if strings.Contains(page, "test/e2e/local") {
+		t.Error("docs/sizing.html cites test/e2e/local, which a clone of the repository does not have")
+	}
+
+	index := readPage(t, out, "docs/index.html")
+	_, group, ok := strings.Cut(index, "<h2>Reference</h2>")
+	if !ok {
+		t.Fatal("the docs index has no Reference group")
+	}
+	group, _, _ = strings.Cut(group, "<h2>")
+	if !strings.Contains(group, `<a href="/docs/sizing.html">Sizing a bodega host</a>`) {
+		t.Errorf("the Reference group does not list the sizing page:\n%s", group)
+	}
+
+	wantAll(t, "the configuration usage page", readPage(t, out, "docs/usage/configuration.html"), map[string]string{
+		"the memory_limit key":         "<code>memory_limit</code> is the Go memory limit",
+		"the environment variable row": "<code>BODEGA_MEMORY_LIMIT</code>",
+	})
+}

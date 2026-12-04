@@ -107,6 +107,7 @@ var contents = []source{
 	{"Reference", "docs/usage.md", "Commands"},
 	{"Reference", "docs/usage.md", "Global Flags"},
 	{"Reference", "docs/usage.md", "REST API"},
+	{"Reference", "docs/sizing.md", ""},
 	{"Reference", "docs/usage.md", ""},
 	{"Reference", "coverage", ""},
 	{"API reference", "api", ""},

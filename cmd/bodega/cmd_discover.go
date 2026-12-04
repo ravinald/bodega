@@ -49,8 +49,8 @@ into policy rules.`,
 	parent.AddCommand(
 		newDiscoverListCmd(gf),
 		newDiscoverShowCmd(gf),
-		newDiscoverPromoteCmd(gf),
-		newDiscoverPromoteAllCmd(gf),
+		signalsReload(newDiscoverPromoteCmd(gf)),
+		signalsReload(newDiscoverPromoteAllCmd(gf)),
 		newDiscoverGenerateManifestsCmd(gf),
 		newDiscoverClearCmd(gf),
 		newDiscoverExportCmd(gf),
@@ -191,13 +191,14 @@ Examples:
 				if cmd.Flags().Changed("as") && as != promoteAsManifest {
 					return fmt.Errorf("--inventory writes manifest entries; it cannot write --as %s", as)
 				}
-				return promoteInventory(gf, os.Stdout, regType, pattern, fromInventory)
+				return promotedReload(cmd, gf)(promoteInventory(gf, os.Stdout, regType, pattern, fromInventory))
 			}
 			switch as {
 			case promoteAsPolicy:
+				suppressReload(cmd)
 				return promoteOne(cmd, gf, regType, pattern, comment)
 			case promoteAsManifest:
-				return promoteManifest(gf, os.Stdout, regType, pattern)
+				return promotedReload(cmd, gf)(promoteManifest(gf, os.Stdout, regType, pattern))
 			}
 			return errUnknownPromoteTarget(as)
 		},
@@ -218,6 +219,22 @@ const (
 func addPromoteAsFlag(cmd *cobra.Command, as *string) {
 	cmd.Flags().StringVar(as, "as", promoteAsPolicy,
 		`what to write: "policy" (an allow-list rule) or "manifest" (package manifest entries)`)
+}
+
+// promotedReload settles the signal for a manifest promotion once it knows
+// how many entries the run added. A run that added none sends nothing. One
+// that added some and then failed signals before returning, because the root
+// hook runs only after a nil return and the entries it wrote are already in
+// the store.
+func promotedReload(cmd *cobra.Command, gf *globalFlags) func(int, error) error {
+	return func(added int, err error) error {
+		if added == 0 {
+			suppressReload(cmd)
+		} else if err != nil {
+			signalReloadNow(cmd, gf)
+		}
+		return err
+	}
 }
 
 func errUnknownPromoteTarget(as string) error {
@@ -248,8 +265,9 @@ nothing.`,
 			}
 			switch as {
 			case promoteAsPolicy:
+				suppressReload(cmd)
 			case promoteAsManifest:
-				return promoteManifest(gf, os.Stdout, regType, "")
+				return promotedReload(cmd, gf)(promoteManifest(gf, os.Stdout, regType, ""))
 			default:
 				return errUnknownPromoteTarget(as)
 			}
@@ -768,25 +786,25 @@ func plural(n int, one, many string) string {
 // promoteManifest turns the no_manifest observations for a type (optionally
 // narrowed to one pattern bucket) into package manifest entries. An empty
 // pattern means every bucket, which is what `promote-all --as manifest` wants.
-func promoteManifest(gf *globalFlags, out io.Writer, regType, pattern string) error {
+func promoteManifest(gf *globalFlags, out io.Writer, regType, pattern string) (int, error) {
 	if err := policy.ValidateType(regType); err != nil {
-		return err
+		return 0, err
 	}
 	if regType == manifest.TypeApt {
-		return errAptManifestFromDiscovery("promote --as manifest")
+		return 0, errAptManifestFromDiscovery("promote --as manifest")
 	}
 
 	cfg, err := loadConfig(gf)
 	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+		return 0, fmt.Errorf("load config: %w", err)
 	}
 	if err := ensureMutable(cfg); err != nil {
-		return err
+		return 0, err
 	}
 
 	adb, err := openQueryableAuditDB(gf, "the discovery rows `discover promote` builds a manifest from")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer adb.Close()
 
@@ -794,10 +812,10 @@ func promoteManifest(gf *globalFlags, out io.Writer, regType, pattern string) er
 
 	total, err := adb.DiscoveryCount(ctx, regType)
 	if err != nil {
-		return fmt.Errorf("count discovery rows for %s: %w", regType, err)
+		return 0, fmt.Errorf("count discovery rows for %s: %w", regType, err)
 	}
 	if total == 0 {
-		return fmt.Errorf("no discovery observations for %s at all: set \"discover_mode\" to \"observe\" in %s, restart bodega, then re-drive the client traffic you want captured",
+		return 0, fmt.Errorf("no discovery observations for %s at all: set \"discover_mode\" to \"observe\" in %s, restart bodega, then re-drive the client traffic you want captured",
 			regType, config.ConfigPath())
 	}
 
@@ -808,7 +826,7 @@ func promoteManifest(gf *globalFlags, out io.Writer, regType, pattern string) er
 		Limit:        100000,
 	})
 	if err != nil {
-		return fmt.Errorf("list discovery rows for %s: %w", regType, err)
+		return 0, fmt.Errorf("list discovery rows for %s: %w", regType, err)
 	}
 	if len(rows) == 0 {
 		scope, next := regType, "bodega discover list "+regType
@@ -816,7 +834,7 @@ func promoteManifest(gf *globalFlags, out io.Writer, regType, pattern string) er
 			scope = fmt.Sprintf("%s %q", regType, pattern)
 			next = fmt.Sprintf("bodega discover show %s %s", regType, pattern)
 		}
-		return fmt.Errorf("no %s observations for %s, though %d row(s) are recorded for the type: only a request for a package with no manifest entry promotes to one, so run '%s' to see what the other rows say",
+		return 0, fmt.Errorf("no %s observations for %s, though %d row(s) are recorded for the type: only a request for a package with no manifest entry promotes to one, so run '%s' to see what the other rows say",
 			audit.DecisionNoManifest, scope, total, next)
 	}
 
@@ -830,26 +848,26 @@ func promoteManifest(gf *globalFlags, out io.Writer, regType, pattern string) er
 			regType, name, regType)
 	}
 	if len(entries) == 0 {
-		return fmt.Errorf("no %s observation for %s produced an entry: %d lacked an upstream_url and %d named no version (see above); nothing was written",
+		return 0, fmt.Errorf("no %s observation for %s produced an entry: %d lacked an upstream_url and %d named no version (see above); nothing was written",
 			audit.DecisionNoManifest, regType, len(noURL), len(noVersion))
 	}
 
 	store, err := loadStore(gf)
 	if err != nil {
-		return fmt.Errorf("load manifests: %w", err)
+		return 0, fmt.Errorf("load manifests: %w", err)
 	}
 	added, present, err := applyManifestEntries(ctx, store, out, regType, entries)
 	if err != nil {
-		return err
+		return added, err
 	}
 	if err := store.SaveIndex(ctx); err != nil {
-		return fmt.Errorf("save manifest index to %s: %w — the %d entries above were written but will not be listed until the index saves; make the store writable and re-run",
+		return added, fmt.Errorf("save manifest index to %s: %w — the %d entries above were written but will not be listed until the index saves; make the store writable and re-run",
 			store.Label(), err, added)
 	}
 
 	fmt.Fprintf(out, "\nPromoted %d manifest %s, skipped %d already present, %d without an upstream URL, %d without a version.\n",
 		added, plural(added, "entry", "entries"), present, len(noURL), len(noVersion))
-	return nil
+	return added, nil
 }
 
 // errAptManifestFromDiscovery refuses to build apt entries from traffic. A pool
@@ -1223,46 +1241,46 @@ func writeGenerateSummary(w io.Writer, s generateSummary, opts generateOpts) {
 // comes under bodega in one step. It refuses rather than writes when the host
 // holds no unknown version of the name: an entry for a package bodega already
 // served, or one it refused, is not what the operator is asking for.
-func promoteInventory(gf *globalFlags, out io.Writer, regType, name, identity string) error {
+func promoteInventory(gf *globalFlags, out io.Writer, regType, name, identity string) (int, error) {
 	if err := policy.ValidateType(regType); err != nil {
-		return err
+		return 0, err
 	}
 	cfg, err := loadConfig(gf)
 	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+		return 0, fmt.Errorf("load config: %w", err)
 	}
 	if err := ensureMutable(cfg); err != nil {
-		return err
+		return 0, err
 	}
 	rc, done, err := openReconciler(gf)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer done()
 	ctx := context.Background()
 	rep, err := rc.Host(ctx, identity)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	entries, err := inventoryManifestEntries(cfg, rep, regType, name)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	store, err := loadStore(gf)
 	if err != nil {
-		return fmt.Errorf("load manifests: %w", err)
+		return 0, fmt.Errorf("load manifests: %w", err)
 	}
 	added, present, err := applyManifestEntries(ctx, store, out, regType, entries)
 	if err != nil {
-		return err
+		return added, err
 	}
 	if err := store.SaveIndex(ctx); err != nil {
-		return fmt.Errorf("save manifest index to %s: %w — the %d entries above were written but will not be listed until the index saves; make the store writable and re-run",
+		return added, fmt.Errorf("save manifest index to %s: %w — the %d entries above were written but will not be listed until the index saves; make the store writable and re-run",
 			store.Label(), err, added)
 	}
 	fmt.Fprintf(out, "\nPromoted %d manifest %s from %s's inventory, skipped %d already present.\n",
 		added, plural(added, "entry", "entries"), identity, present)
-	return nil
+	return added, nil
 }
 
 // inventoryManifestEntries maps the unknown components of rep named name onto

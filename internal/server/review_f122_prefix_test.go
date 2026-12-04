@@ -3,7 +3,6 @@ package server
 import (
 	"net/http"
 	"testing"
-	"time"
 
 	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/manifest"
@@ -44,9 +43,7 @@ func TestReviewF122FailedBareSuiteDoesNotCarryQualifiedSuite(t *testing.T) {
 				vendor.setObject(rel, body)
 			}
 			s.aptUpstreamIdx.Clear()
-			s.aptPoolIdx.mu.Lock()
-			s.aptPoolIdx.idx.at = time.Time{}
-			s.aptPoolIdx.mu.Unlock()
+			rebuildAptPoolIndexOnNextLookup(s)
 			key := manifest.AptArchiveKey(archive, fixtureDeb)
 			stanza, conflict := s.aptPoolParagraph(t.Context(), key)
 			if conflict != nil || stanza == nil || stanza.sha256 != sha256Of(fresh) {

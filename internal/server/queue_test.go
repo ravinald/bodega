@@ -117,7 +117,7 @@ func TestProfileRefusalQueuesAndApprovalAdmits(t *testing.T) {
 	if _, err := admit.ApproveQueued(t.Context(), s.auditDB, s.cfg, q.ID, "alice", admit.QueueApproval{Reason: "needed"}, time.Now()); err != nil {
 		t.Fatalf("approve: %v", err)
 	}
-	s.refreshProfiles(t.Context())
+	_ = s.refreshProfiles(t.Context())
 	if status, body := f.get(t, "/pypi/wheels/django-5.0.0-py3-none-any.whl"); status != http.StatusOK {
 		t.Errorf("after approval: %d %s, want 200", status, body)
 	}

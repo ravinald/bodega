@@ -133,9 +133,7 @@ func TestReviewB196WaitingFillChecksItsParagraph(t *testing.T) {
 		archive.setObject(rel, body)
 	}
 	s.aptUpstreamIdx.Clear()
-	s.aptPoolIdx.mu.Lock()
-	s.aptPoolIdx.idx.at = time.Time{}
-	s.aptPoolIdx.mu.Unlock()
+	rebuildAptPoolIndexOnNextLookup(s)
 	go func() {
 		defer close(secondDone)
 		handler.ServeHTTP(second, httptest.NewRequest(http.MethodGet, "/apt/"+fixtureDeb, nil))

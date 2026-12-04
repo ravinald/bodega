@@ -108,6 +108,30 @@ func TestWithdrawalVerbsSignal(t *testing.T) {
 	}
 }
 
+// TestIdentityWriteVerbsSignal pins the identity split: the group is quiet,
+// so a write verb registered without signalsReload inherits quiet and the
+// guard above passes on it, which is how a bind came to wait out the 30s
+// binding cache.
+func TestIdentityWriteVerbsSignal(t *testing.T) {
+	loadFrom(t, "{}")
+	want := map[string]string{
+		"identity bind":   reloadSignal,
+		"identity unbind": reloadSignal,
+		"identity list":   reloadQuiet,
+	}
+	root := newRootCmd()
+	for path, intent := range want {
+		cmd, _, err := root.Find(strings.Fields(path))
+		if err != nil {
+			t.Errorf("find %q: %v", path, err)
+			continue
+		}
+		if got, ok := reloadIntent(cmd); !ok || got != intent {
+			t.Errorf("%s = %q (found=%v), want %q", path, got, ok, intent)
+		}
+	}
+}
+
 // TestManifestWritingVerbsSignal pins the verbs whose classification the guard
 // above cannot check. TestEveryRunnableCommandIsClassified asserts only that
 // some intent resolves, and "quiet" inherited from a group resolves fine: that
@@ -117,7 +141,7 @@ func TestWithdrawalVerbsSignal(t *testing.T) {
 func TestManifestWritingVerbsSignal(t *testing.T) {
 	loadFrom(t, "{}")
 	root := newRootCmd()
-	for _, path := range []string{"policy osv rescan"} {
+	for _, path := range []string{"policy osv rescan", "discover promote", "discover promote-all"} {
 		cmd, _, err := root.Find(strings.Fields(path))
 		if err != nil {
 			t.Errorf("find %q: %v", path, err)
@@ -668,4 +692,228 @@ func (l *syncLog) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.buf.String()
+}
+
+// reloadTestServer is a running server over its own store, as in
+// TestHideWithdrawsFromServedPackages, for tests that drive a CLI write and
+// watch the server act on the signal. hup receives every SIGHUP this process
+// gets, which is every one a CLI command sends, because the PID file the
+// server writes carries this process's PID.
+type reloadTestServer struct {
+	cfg   *config.Config
+	port  int
+	store *manifest.Store
+	hup   chan os.Signal
+}
+
+func startReloadTestServer(t *testing.T, seed func(manifestDir string)) *reloadTestServer {
+	t.Helper()
+	dir := t.TempDir()
+	manifestDir := filepath.Join(dir, "manifests")
+	storagePath := filepath.Join(dir, "storage")
+	logDir := filepath.Join(dir, "log")
+
+	keyPath, pepperPaths := aptsign.SystemKeyPath, audit.DefaultPepperPaths
+	aptsign.SystemKeyPath = filepath.Join(dir, "etc", aptsign.KeyFileName)
+	audit.DefaultPepperPaths = []string{filepath.Join(dir, "etc", "pepper")}
+	t.Cleanup(func() {
+		aptsign.SystemKeyPath, audit.DefaultPepperPaths = keyPath, pepperPaths
+	})
+
+	if seed != nil {
+		seed(manifestDir)
+	}
+
+	port := freePort(t)
+	writeTestConfig(t, dir, manifestDir, storagePath, logDir, port)
+	cfg, err := config.Load("", "", "", "", false, false)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	srvStore := manifest.NewLocalStore(cfg.ManifestDir)
+	if err := srvStore.LoadIndex(t.Context()); err != nil {
+		t.Fatalf("server LoadIndex: %v", err)
+	}
+	stores, err := storage.NewResolver(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("storage resolver: %v", err)
+	}
+
+	hup := make(chan os.Signal, 8)
+	signal.Notify(hup, syscall.SIGHUP)
+	t.Cleanup(func() { signal.Stop(hup) })
+
+	srv := server.New(cfg, srvStore, stores, fmt.Sprintf("127.0.0.1:%d", port), nil)
+	srv.SetQuiet(true)
+	ctx, cancel := context.WithCancel(context.Background())
+	serveErr := make(chan error, 1)
+	t.Cleanup(func() {
+		cancel()
+		if err := <-serveErr; err != nil {
+			t.Logf("Start returned %v after cancellation", err)
+		}
+	})
+	go func() { defer close(serveErr); serveErr <- srv.Start(ctx) }()
+
+	healthz := fmt.Sprintf("http://127.0.0.1:%d/healthz", port)
+	if !eventually(t, func() bool { return httpStatus(healthz) == http.StatusOK }) {
+		select {
+		case err := <-serveErr:
+			t.Fatalf("server exited: %v", err)
+		default:
+		}
+		t.Fatal("server never answered /healthz")
+	}
+	return &reloadTestServer{cfg: cfg, port: port, store: srvStore, hup: hup}
+}
+
+func (r *reloadTestServer) url(path string) string {
+	return fmt.Sprintf("http://127.0.0.1:%d%s", r.port, path)
+}
+
+func mustRunRoot(t *testing.T, args ...string) {
+	t.Helper()
+	if out, err := runRoot(t, args...); err != nil {
+		t.Fatalf("bodega %s: %v\n%s", strings.Join(args, " "), err, out)
+	}
+}
+
+func httpStatus(url string) int {
+	resp, err := http.Get(url) //nolint:gosec,noctx // test-owned loopback URL
+	if err != nil {
+		return 0
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode
+}
+
+// TestIdentityBindIsServedFromTheNextRequest is the bind half of #373. The
+// bound is eventually's 10s, under the 30s the binding cache holds a set, and
+// nothing but the command sends a signal, so the only way the answer changes
+// in time is the command's own SIGHUP.
+func TestIdentityBindIsServedFromTheNextRequest(t *testing.T) {
+	srv := startReloadTestServer(t, nil)
+	plan := srv.url("/client/plan")
+
+	if got := httpStatus(plan); got != http.StatusForbidden {
+		t.Fatalf("/client/plan before any binding = %d, want 403", got)
+	}
+
+	mustRunRoot(t, "identity", "bind", "cidr", "127.0.0.1/32", "reload-test")
+	if !eventually(t, func() bool { return httpStatus(plan) != http.StatusForbidden }) {
+		t.Fatal("/client/plan still answers 403 after identity bind: the server is answering from its cached binding set")
+	}
+
+	drainSignals(srv.hup)
+	mustRunRoot(t, "identity", "bind", "cidr", "127.0.0.1/32", "reload-test")
+	expectNoSignal(t, srv.hup, "an identity bind that found the binding present")
+
+	mustRunRoot(t, "identity", "unbind", "cidr", "127.0.0.1/32")
+	if !eventually(t, func() bool { return httpStatus(plan) == http.StatusForbidden }) {
+		t.Fatalf("/client/plan = %d after identity unbind, want 403 back", httpStatus(plan))
+	}
+
+	drainSignals(srv.hup)
+	mustRunRoot(t, "identity", "unbind", "cidr", "127.0.0.1/32")
+	expectNoSignal(t, srv.hup, "an identity unbind that removed nothing")
+}
+
+// TestDiscoverPromoteManifestReachesTheServer is the manifest half of #373.
+// The GetPackage before the promote puts the old manifest in the server's
+// cache, which is what a pypi route reads through, so the new version
+// arrives only if the promote signals.
+func TestDiscoverPromoteManifestReachesTheServer(t *testing.T) {
+	const dist = "django-cors-headers"
+	srv := startReloadTestServer(t, func(manifestDir string) {
+		store := manifest.NewLocalStore(manifestDir)
+		if err := store.AddVersion(t.Context(), manifest.TypePypi, dist, manifest.VersionEntry{Version: "4.5.0"}); err != nil {
+			t.Fatalf("AddVersion: %v", err)
+		}
+		if err := store.SaveIndex(t.Context()); err != nil {
+			t.Fatalf("SaveIndex: %v", err)
+		}
+	})
+
+	if pm, err := srv.store.GetPackage(t.Context(), manifest.TypePypi, dist); err != nil || pm == nil {
+		t.Fatalf("server GetPackage before promote = %v, %v", pm, err)
+	}
+
+	db, err := audit.Open(srv.cfg.AuditDB)
+	if err != nil {
+		t.Fatalf("open audit db: %v", err)
+	}
+	row := pypiIndexMiss()
+	row.PkgVersion = "4.6.0"
+	if _, err := db.RecordDiscovery(t.Context(), row); err != nil {
+		t.Fatalf("seed discovery row: %v", err)
+	}
+	_ = db.Close()
+
+	hasVersion := func() bool {
+		pm, err := srv.store.GetPackage(t.Context(), manifest.TypePypi, dist)
+		if err != nil || pm == nil {
+			return false
+		}
+		for _, v := range pm.Versions {
+			if v.Version == "4.6.0" {
+				return true
+			}
+		}
+		return false
+	}
+
+	mustRunRoot(t, "discover", "promote", "pypi", dist, "--as", "manifest")
+	if !eventually(t, hasVersion) {
+		t.Fatal("the server's store never returned the promoted version: the promote did not signal")
+	}
+
+	drainSignals(srv.hup)
+	mustRunRoot(t, "discover", "promote", "pypi", dist, "--as", "manifest")
+	expectNoSignal(t, srv.hup, "a promote that added nothing")
+}
+
+// expectNoSignal waits a second for a SIGHUP that should not come. A command
+// sends its signal before it returns, so a second covers delivery.
+func expectNoSignal(t *testing.T, hup chan os.Signal, what string) {
+	t.Helper()
+	select {
+	case <-hup:
+		t.Errorf("%s sent SIGHUP", what)
+	case <-time.After(time.Second):
+	}
+}
+
+func drainSignals(ch chan os.Signal) {
+	for {
+		select {
+		case <-ch:
+		default:
+			return
+		}
+	}
+}
+
+func TestB205FirstRequestAfterBind(t *testing.T) {
+	srv := startReloadTestServer(t, nil)
+	plan := srv.url("/client/plan?os=linux")
+	if got := httpStatus(plan); got != http.StatusForbidden {
+		t.Fatalf("before bind: status %d, want 403", got)
+	}
+	stale := 0
+	for i := 0; i < 20; i++ {
+		mustRunRoot(t, "identity", "bind", "cidr", "127.0.0.1/32", "reload-test")
+		if got := httpStatus(plan); got == http.StatusForbidden {
+			stale++
+		}
+		if !eventually(t, func() bool { return httpStatus(plan) == http.StatusOK }) {
+			t.Fatal("bind never became visible")
+		}
+		mustRunRoot(t, "identity", "unbind", "cidr", "127.0.0.1/32")
+		if !eventually(t, func() bool { return httpStatus(plan) == http.StatusForbidden }) {
+			t.Fatal("unbind never became visible")
+		}
+	}
+	if stale > 0 {
+		t.Fatalf("first request after successful bind returned 403 in %d/20 attempts", stale)
+	}
 }

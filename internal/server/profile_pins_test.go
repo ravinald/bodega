@@ -31,7 +31,7 @@ func adminServer(t *testing.T) *Server {
 		nets = append(nets, n)
 	}
 	s.adminNets = nets
-	s.refreshACLs(context.Background())
+	_ = s.refreshACLs(context.Background())
 	return s
 }
 
