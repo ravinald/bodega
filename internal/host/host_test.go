@@ -1507,3 +1507,46 @@ func TestB216RemedySequenceLeavesReferrers(t *testing.T) {
 		}
 	})
 }
+
+// Docker's port-shadow guard refuses the whole OCI plan, containerd's files
+// included, so the containerd row promises --apply only while dockerd's
+// share of the plan would write.
+func TestB216ContainerdRemedyHonorsDockerGuard(t *testing.T) {
+	root, write := ociFixture(t)
+	grant := func(c string) string { return strings.Replace(c, `"resolve"]`, `"resolve", "referrers"]`, 1) }
+	hubOld := clientconf.ContainerdHosts("https://bodega.internal", "docker.io", "https://registry-1.docker.io").Content
+	port := grant(clientconf.ContainerdHosts("https://bodega.internal", "registry.example:5000", "https://registry.example:5000").Content)
+	write(clientconf.DockerDaemonPath, `{"features":{"containerd-snapshotter":true}}`)
+	write(clientconf.DockerCertsDir+"/docker.io/hosts.toml", grant(hubOld))
+	write(clientconf.DockerCertsDir+"/registry.example_5000_/hosts.toml", port)
+	write(clientconf.ContainerdConfigPath, "version = 2\n[plugins.\"io.containerd.grpc.v1.cri\".registry]\nconfig_path = \"/etc/containerd/certs.d\"\n")
+	write(clientconf.ContainerdCertsDir+"/docker.io/hosts.toml", hubOld)
+	write(clientconf.ContainerdCertsDir+"/registry.example:5000/hosts.toml", port)
+	hub := filepath.Join(root, clientconf.ContainerdCertsDir, "docker.io", "hosts.toml")
+	shadow := filepath.Join(root, clientconf.DockerCertsDir, "registry.example_5000_")
+	regs := []string{"docker.io", "registry.example:5000"}
+	refs := referrersRead{support: clientconf.ReferrersParsed, what: "containerd 2.2.2"}
+
+	both := OCIHost{Root: root, Registries: regs, LookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil }}
+	g := both.dockerGuard()
+	if g.blocked == "" || !slices.Contains(g.shadows, shadow) {
+		t.Fatalf("dockerd's plan holds %s's guard, got %+v", shadow, g)
+	}
+	f := checkContainerdHostsPlan(root, "bodega.internal", regs, "", refs, g)
+	if f.Status != StatusWarn || !strings.Contains(f.Detail, hub) || strings.Contains(f.Detail, applyRewrites) {
+		t.Errorf("containerd row must not promise --apply while dockerd's guard refuses the plan, got %+v", f)
+	}
+	if !strings.Contains(f.Remediation, `add "referrers" to the capabilities of bodega's host in `+hub) || !strings.Contains(f.Remediation, "move "+shadow+" aside") {
+		t.Errorf("want the direct edit to %s or moving %s aside, got %q", hub, shadow, f.Remediation)
+	}
+
+	if g := (OCIHost{Root: root, Registries: regs, LookPath: onlyRuntime("containerd")}).dockerGuard(); g.blocked != "" {
+		t.Errorf("no dockerd on PATH plans no Docker file and so no guard, got %+v", g)
+	}
+	if f := checkContainerdHosts(root, "bodega.internal", regs, "", refs); !strings.Contains(f.Detail, applyRewrites) {
+		t.Errorf("without dockerd's guard apply rewrites containerd's file, got %+v", f)
+	}
+	if g := dockerGuard(root, []string{"docker.io"}, "plan unreachable"); g.blocked == "" || len(g.shadows) != 0 {
+		t.Errorf("an unread registry set cannot prove apply writes, got %+v", g)
+	}
+}

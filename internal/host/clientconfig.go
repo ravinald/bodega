@@ -916,7 +916,7 @@ func (t OCIHost) Check(base string) []Finding {
 		case clientconf.RuntimeDocker:
 			f = checkDockerMirror(t.Root, host, t.Registries, t.RegistriesUnread, t.referrers(rt))
 		case clientconf.RuntimeContainerd:
-			f = checkContainerdHosts(t.Root, host, t.Registries, t.RegistriesUnread, t.referrers(rt))
+			f = checkContainerdHostsPlan(t.Root, host, t.Registries, t.RegistriesUnread, t.referrers(rt), t.dockerGuard())
 		case clientconf.RuntimePodman:
 			f = t.checkRegistriesConf(host)
 		}
@@ -927,6 +927,26 @@ func (t OCIHost) Check(base string) []Finding {
 		out = append(out, f)
 	}
 	return out
+}
+
+// dockerGuard is the guard dockerd's share of the OCI plan puts on --apply:
+// none unless dockerd is on PATH and keeps its images in the containerd
+// image store, which is when configure plans its hosts.toml files.
+func (t OCIHost) dockerGuard() dockerApplyGuard {
+	present := false
+	for _, bin := range clientconf.RuntimeBinaries[clientconf.RuntimeDocker] {
+		if _, err := t.LookPath(bin); err == nil {
+			present = true
+		}
+	}
+	if containerd, err := clientconf.DockerContainerdStore(t.Root); !present || err != nil || !containerd {
+		return dockerApplyGuard{}
+	}
+	registries := t.Registries
+	if len(registries) == 0 {
+		registries = []string{"docker.io"}
+	}
+	return dockerGuard(t.Root, registries, t.RegistriesUnread)
 }
 
 // referrersRead is what the package database says of whether a runtime's
@@ -1061,7 +1081,7 @@ func checkDockerMirror(root, host string, registries []string, scopeErr string, 
 		if hub := clientconf.ResolveDockerRegistry(root, doc, "docker.io"); mirror != "" && hub.Unread == nil && !hub.Legacy {
 			lead += ", which dockerd does not apply: " + hub.Source + " names Docker Hub's hosts itself"
 		}
-		f := checkDockerHostsFiles(root, host, doc, registries, lead, refs)
+		f := checkDockerHostsFiles(root, host, doc, registries, scopeErr, lead, refs)
 		if unchecked != "" {
 			f.Detail += unchecked
 			if f.Status == StatusOK {
@@ -1093,9 +1113,8 @@ func checkDockerMirror(root, host string, registries []string, scopeErr string, 
 // resolves one host. A registry routes through bodega when its first host
 // that may pull is bodega and may resolve too, which is the first request of
 // a pull by tag.
-func checkDockerHostsFiles(root, host string, doc *clientconf.DockerDaemonFile, registries []string, lead string, refs referrersRead) Finding {
+func checkDockerHostsFiles(root, host string, doc *clientconf.DockerDaemonFile, registries []string, scopeErr, lead string, refs referrersRead) Finding {
 	var routed, bypass, noRefs []string
-	certs := filepath.Join(root, clientconf.DockerCertsDir)
 	mirrored := false
 	for _, r := range registries {
 		cfg := clientconf.ResolveDockerRegistry(root, doc, r)
@@ -1136,19 +1155,13 @@ func checkDockerHostsFiles(root, host string, doc *clientconf.DockerDaemonFile, 
 	if len(routed) > 0 {
 		detail += "; " + strings.Join(routed, ", ") + " routed through bodega"
 	}
-	// Docker's apply refuses the whole plan while a "_port_" directory
-	// shadows any file it writes (DockerHostsShadowed), whatever that
-	// directory's own file holds, so --apply repairs nothing until every
-	// shadow across the mirrored registries is gone.
 	fix, remedy := applyRewrites, ""
-	shadows, err := portShadows(certs, registries)
-	switch {
-	case err != nil:
-		fix = "whether bodega doctor --configure oci --apply can write under " + certs + " could not be read (" + err.Error() + ")"
+	if g := dockerGuard(root, registries, scopeErr); g.blocked != "" {
+		fix = g.blocked
 		remedy = "add \"referrers\" to the capabilities of bodega's host in " + strings.Join(noRefs, ", ")
-	case len(shadows) > 0:
-		fix = "bodega doctor --configure oci --apply writes nothing while a \"_port_\" directory dockerd reads ahead of the file it writes exists (" + strings.Join(shadows, ", ") + ")"
-		remedy = "add \"referrers\" to the capabilities of bodega's host in " + strings.Join(noRefs, ", ") + "; or move " + strings.Join(shadows, ", ") + " aside and run " + ociRemedy
+		if len(g.shadows) > 0 {
+			remedy += "; or move " + strings.Join(g.shadows, ", ") + " aside and run " + ociRemedy
+		}
 	}
 	warn, refsDetail := refs.noReferrers("dockerd", noRefs, fix)
 	detail += refsDetail
@@ -1199,6 +1212,34 @@ func splitKept(files []string, kept map[string]bool) (written, preserved []strin
 		}
 	}
 	return written, preserved
+}
+
+// dockerApplyGuard is what stops --configure oci --apply writing anything.
+// With dockerd on the containerd image store the plan writes a hosts.toml
+// under /etc/docker/certs.d for every mirrored registry, and
+// DockerHostsShadowed refuses the whole plan, containerd's files included,
+// while a "_port_" directory shadows any one of them, whatever that
+// directory's own file holds. blocked is why apply writes nothing, or ""
+// where it writes; shadows are the directories to move aside, empty where
+// doctor could not list them.
+type dockerApplyGuard struct {
+	blocked string
+	shadows []string
+}
+
+func dockerGuard(root string, registries []string, scopeErr string) dockerApplyGuard {
+	certs := filepath.Join(root, clientconf.DockerCertsDir)
+	if scopeErr != "" {
+		return dockerApplyGuard{blocked: "whether bodega doctor --configure oci --apply can write is unknown: dockerd's plan covers every registry bodega serves, and which ones could not be read"}
+	}
+	shadows, err := portShadows(certs, registries)
+	switch {
+	case err != nil:
+		return dockerApplyGuard{blocked: "whether bodega doctor --configure oci --apply can write under " + certs + " could not be read (" + err.Error() + ")"}
+	case len(shadows) > 0:
+		return dockerApplyGuard{blocked: "bodega doctor --configure oci --apply writes nothing while a \"_port_\" directory dockerd reads ahead of the file it writes exists (" + strings.Join(shadows, ", ") + ")", shadows: shadows}
+	}
+	return dockerApplyGuard{}
 }
 
 // portShadows lists the "_port_" directories under certs that
@@ -1256,6 +1297,12 @@ func containerdRepairOrder(certs, src string, registries, preserved []string, kn
 // from, and, for every registry bodega mirrors, whether the hosts.toml
 // containerd selects for it grants bodega the referrers capability.
 func checkContainerdHosts(root, host string, registries []string, scopeErr string, refs referrersRead) Finding {
+	return checkContainerdHostsPlan(root, host, registries, scopeErr, refs, dockerApplyGuard{})
+}
+
+// checkContainerdHostsPlan is checkContainerdHosts where docker is the guard
+// dockerd's share of the same OCI plan puts on --apply.
+func checkContainerdHostsPlan(root, host string, registries []string, scopeErr string, refs referrersRead, docker dockerApplyGuard) Finding {
 	cfgPath := filepath.Join(root, clientconf.ContainerdConfigPath)
 	data, err := plannedfs.ReadFile(cfgPath)
 	switch {
@@ -1354,7 +1401,10 @@ func checkContainerdHosts(root, host string, registries []string, scopeErr strin
 	}
 	written, preserved := splitKept(noRefs, kept)
 	fix := applyRewrites
-	if len(preserved) > 0 {
+	switch {
+	case docker.blocked != "":
+		fix = docker.blocked
+	case len(preserved) > 0:
 		fix = "bodega doctor --configure oci --apply does not rewrite " + strings.Join(preserved, ", ") + ", which containerd reads ahead of the file configure writes"
 		if len(written) > 0 {
 			fix += "; it rewrites " + strings.Join(written, ", ")
@@ -1366,15 +1416,25 @@ func checkContainerdHosts(root, host string, registries []string, scopeErr strin
 	if warn && f.Status == StatusOK {
 		f.Status = StatusWarn
 	}
-	if warn && len(preserved) > 0 {
-		edit := "add \"referrers\" to the capabilities of bodega's host in " + strings.Join(preserved, ", ")
+	var edit string
+	switch {
+	case !warn:
+	case docker.blocked != "":
+		edit = "add \"referrers\" to the capabilities of bodega's host in " + strings.Join(noRefs, ", ")
+		if len(docker.shadows) > 0 && len(preserved) == 0 {
+			edit += ", or move " + strings.Join(docker.shadows, ", ") + " aside and run " + ociRemedy
+		}
+	case len(preserved) > 0:
+		edit = "add \"referrers\" to the capabilities of bodega's host in " + strings.Join(preserved, ", ")
 		if seq := containerdRepairOrder(certs, src, registries, preserved, scopeErr == ""); seq != "" {
 			edit += ", or " + seq + " and run " + ociRemedy
 		}
+	}
+	if edit != "" {
 		switch {
 		case f.Remediation != "":
 			f.Remediation += "; and " + edit
-		case wasFinding || len(written) > 0:
+		case wasFinding || (len(written) > 0 && docker.blocked == ""):
 			f.Remediation = ociRemedy + "; and " + edit
 		default:
 			f.Remediation = edit
