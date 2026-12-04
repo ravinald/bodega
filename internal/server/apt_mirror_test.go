@@ -16,6 +16,7 @@ import (
 	"os"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -4196,6 +4197,11 @@ func TestPoolIndexStreamsThePackagesBody(t *testing.T) {
 	// bounded at, which is the size of index this test exists to stream.
 	shrinkUpstreamCap(t, 1<<30)
 
+	// HeapInuse counts garbage the collector has not reached yet, and at
+	// the default GOGC that is allowed to equal the live heap: about 300 MB
+	// here, more than the bound below. A low percentage holds the reading
+	// to what the build keeps reachable, which is what streaming bounds.
+	defer debug.SetGCPercent(debug.SetGCPercent(10))
 	runtime.GC()
 	var peak atomic.Uint64
 	stop := make(chan struct{})
@@ -4279,6 +4285,11 @@ func TestReviewF123PoolStreamsWithAudit(t *testing.T) {
 	// bounded at, which is the size of index this test exists to stream.
 	shrinkUpstreamCap(t, 1<<30)
 
+	// HeapInuse counts garbage the collector has not reached yet, and at
+	// the default GOGC that is allowed to equal the live heap: about 300 MB
+	// here, more than the bound below. A low percentage holds the reading
+	// to what the build keeps reachable, which is what streaming bounds.
+	defer debug.SetGCPercent(debug.SetGCPercent(10))
 	runtime.GC()
 	var peak atomic.Uint64
 	stop := make(chan struct{})
