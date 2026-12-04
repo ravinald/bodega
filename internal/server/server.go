@@ -222,6 +222,12 @@ type Server struct {
 	// aptSnap is the generated apt index. Held whole so Release and the
 	// Packages bodies it digests are always served from one generation.
 	aptSnap atomic.Pointer[aptSnapshot]
+	// aptMirrorHolds is what aptSnapshot.mirrorUnavailable would hold while
+	// no snapshot has been built: the 503 body per mirrored codename hosts may
+	// hold a rewrite of, set by a failed rebuild and replaced by the first
+	// snapshot published, which carries every hold its group rewrites did not
+	// resolve into its own mirrorUnavailable.
+	aptMirrorHolds atomic.Pointer[map[string]string]
 	// aptPoolHides is the mirrored apt hides the pool refuses, installed by
 	// refreshAptPoolHides rather than with the snapshot: a hide is the control
 	// an operator reaches for on a known-bad build, and the rebuild that drops

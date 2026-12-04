@@ -23,6 +23,7 @@ import (
 
 	"github.com/ProtonMail/go-crypto/openpgp"
 	"github.com/ProtonMail/go-crypto/openpgp/clearsign"
+	"github.com/ProtonMail/go-crypto/openpgp/packet"
 
 	"github.com/ravinald/bodega/internal/aptsign"
 	"github.com/ravinald/bodega/internal/aptsources"
@@ -469,6 +470,151 @@ func TestMirroredHideKeepsTheArchiveDefaultPin(t *testing.T) {
 	}
 }
 
+// datedHideGroupServer is a mirroring server over one codename whose upstream
+// Release is dated upstream, and returns the Release path.
+func datedHideGroupServer(t *testing.T, upstream time.Time) (*Server, *fixtureArchive, string) {
+	t.Helper()
+	s, archive := hideGroupServer(t, map[string]map[string]string{
+		hideGroupBase: {"amd64": hideStanza("htop", "1.0-1", "amd64") + hideStanza("nginx", "1.24-1", "amd64")},
+	})
+	rel := "dists/" + hideGroupBase + "/Release"
+	undated, _ := archive.object(rel)
+	archive.setObject(rel, "Date: "+upstream.UTC().Format(time.RFC1123Z)+"\n"+undated)
+	return s, archive, rel
+}
+
+// servedRewriteDate returns the Date of the rewrite s serves for the group's
+// base, after checking it is the Date on record.
+func servedRewriteDate(t *testing.T, s *Server, stage string) time.Time {
+	t.Helper()
+	if !s.aptMirrorRewritten(hideGroupBase) {
+		t.Fatalf("%s: the codename is proxied, want a rewrite", stage)
+	}
+	date, err := aptReleaseDate(verifyBodegaInRelease(t, s, hideGroupBase))
+	if err != nil {
+		t.Fatalf("%s: the served rewrite: %v", stage, err)
+	}
+	recorded, err := s.auditDB.AptMirrorRewriteDates(t.Context())
+	if err != nil {
+		t.Fatalf("%s: read the rewrite dates: %v", stage, err)
+	}
+	if !recorded[hideGroupBase].Equal(date) {
+		t.Errorf("%s: the served rewrite is dated %s and the record says %s", stage,
+			date.Format(time.RFC1123Z), recorded[hideGroupBase].Format(time.RFC1123Z))
+	}
+	return date
+}
+
+// Debian republishes a pocket every few hours, so the upstream Release a host
+// stored is often newer than a build date backdated by aptClockSkew. apt keeps
+// the stored Release over a fetched one dated earlier, then checks bodega's
+// Packages against the archive's hashes and fails with Hash Sum mismatch.
+func TestMirroredRewriteIsDatedAfterARecentUpstreamRelease(t *testing.T) {
+	upstream := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	s, _, _ := datedHideGroupServer(t, upstream)
+
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(t.Context())
+	if d := servedRewriteDate(t, s, "after the hide"); !d.After(upstream) {
+		t.Errorf("the rewrite after a hide is dated %s, not after the upstream Release's %s, so a host holding the archive's keeps it",
+			d.Format(time.RFC1123Z), upstream.Format(time.RFC1123Z))
+	}
+}
+
+func TestMirroredHeldRewriteIsDatedAfterARecentUpstreamRelease(t *testing.T) {
+	upstream := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	s, _, _ := datedHideGroupServer(t, upstream)
+	ctx := t.Context()
+
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(ctx)
+	if _, err := s.auditDB.DeleteAptMirrorHide(ctx, "htop", "1.0-1"); err != nil {
+		t.Fatalf("remove the hide: %v", err)
+	}
+	s.rebuildAptSnapshot(ctx)
+	if got := aptIndexVersions(t, s, "/apt/dists/"+hideGroupBase+"/main/binary-amd64/Packages", "htop"); !slices.Equal(got, []string{"1.0-1"}) {
+		t.Fatalf("the held rewrite lists htop %v, want the unhidden 1.0-1", got)
+	}
+	if d := servedRewriteDate(t, s, "kept bodega-signed after the unhide"); !d.After(upstream) {
+		t.Errorf("the held rewrite is dated %s, not after the upstream Release's %s, so a host holding the archive's keeps it",
+			d.Format(time.RFC1123Z), upstream.Format(time.RFC1123Z))
+	}
+}
+
+// An upstream Release already older than the backdated build date leaves the
+// rewrite dated aptClockSkew before the build, inside a slow client's clock.
+func TestMirroredRewriteOfAnOldUpstreamReleaseKeepsTheBackdatedDate(t *testing.T) {
+	s, _, _ := datedHideGroupServer(t, time.Now().UTC().Add(-72*time.Hour))
+
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	before := time.Now().UTC().Add(-aptClockSkew).Truncate(time.Second)
+	s.rebuildAptSnapshot(t.Context())
+	after := time.Now().UTC().Add(-aptClockSkew)
+	if d := servedRewriteDate(t, s, "after the hide"); d.Before(before) || d.After(after) {
+		t.Errorf("the rewrite is dated %s, want %s before the build, between %s and %s",
+			d.Format(time.RFC1123Z), aptClockSkew, before.Format(time.RFC1123Z), after.Format(time.RFC1123Z))
+	}
+}
+
+// After a restart there is no previous rewrite to carry, and the archive's own
+// InRelease is signed with a key hosts holding a rewrite do not trust.
+func TestMirroredHeldGroupAnswers503WhenItsRewriteFailsAfterARestart(t *testing.T) {
+	s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+	ctx := t.Context()
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(ctx)
+	served := servedRewriteDate(t, s, "after the hide")
+
+	const upstreamInRelease = "the archive's own InRelease, signed with its key"
+	inRel := "dists/" + hideGroupBase + "/InRelease"
+	dated, _ := archive.object(rel)
+	archive.setObject(inRel, upstreamInRelease)
+	archive.removeObject(rel)
+	restarted := restartMirrorServer(t, s)
+	restarted.rebuildAptSnapshot(ctx)
+	for _, file := range []string{"InRelease", "Release", "Release.gpg"} {
+		code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/"+file)
+		if code != http.StatusServiceUnavailable {
+			t.Errorf("%s with the rewrite failing after a restart = %d, want 503:\n%s", file, code, body)
+		}
+		if strings.Contains(string(body), upstreamInRelease) {
+			t.Errorf("%s with the rewrite failing after a restart returned the archive's bytes", file)
+		}
+		if !strings.Contains(string(body), hideGroupBase) {
+			t.Errorf("%s 503 body does not name the group:\n%s", file, body)
+		}
+	}
+	if got := archive.count("/ubuntu/" + inRel); got != 0 {
+		t.Errorf("upstream InRelease GETs = %d, want 0", got)
+	}
+
+	archive.setObject(rel, dated)
+	restarted.aptUpstreamIdx.Clear()
+	restarted.rebuildAptSnapshot(ctx)
+	if d := servedRewriteDate(t, restarted, "once the upstream answers"); d.Before(served) {
+		t.Errorf("the rewrite after recovery is dated %s, before the %s hosts hold", d.Format(time.RFC1123Z), served.Format(time.RFC1123Z))
+	}
+}
+
+// A group no host can hold a rewrite of has nothing to strand, so a failed
+// rewrite leaves it proxied with only the pool refusing the hidden version.
+func TestMirroredGroupWithNoRecordedDateIsProxiedWhenItsRewriteFails(t *testing.T) {
+	s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+	const upstreamInRelease = "the archive's own InRelease, signed with its key"
+	inRel := "dists/" + hideGroupBase + "/InRelease"
+	archive.setObject(inRel, upstreamInRelease)
+	archive.removeObject(rel)
+
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(t.Context())
+	if s.aptMirrorRewritten(hideGroupBase) {
+		t.Fatal("the codename is rewritten although its upstream Release is missing")
+	}
+	if code, body := mirrorGet(t, s, "/apt/"+inRel); code != http.StatusOK || string(body) != upstreamInRelease {
+		t.Errorf("InRelease of a group with no recorded rewrite = %d, want the archive's bytes:\n%s", code, body)
+	}
+}
+
 // A pocket that publishes neither field keeps the default pin of 500, so the
 // rewrite must not invent one.
 func TestMirroredHideAddsNoDefaultPinTheArchiveLacks(t *testing.T) {
@@ -815,7 +961,7 @@ func BenchmarkAptMirrorRewrite(b *testing.B) {
 	ctx := context.Background()
 
 	rewrite := func(b *testing.B) (map[string]*aptSuiteIndex, map[aptMirrorIndexKey]aptMirrorIndex) {
-		out, reusable := s.aptMirrorRewrites(ctx, hidden, now, now.Add(aptValidity))
+		out, reusable, _ := s.aptMirrorRewrites(ctx, hidden, now, now.Add(aptValidity))
 		if out[hideGroupBase] == nil {
 			b.Fatal("the benchmark group was not rewritten")
 		}
@@ -929,6 +1075,69 @@ func TestUsageDocumentsWhenAnUnhiddenCodenameReturnsToProxy(t *testing.T) {
 		"a host that read the rewrite would keep the filtered `Packages`",
 		"once that rewrite's `Valid-Until` passed it would fail `apt update` on the codename",
 		"A frozen pocket such as an Ubuntu release pocket (`resolute`) is dated once, at release, so its group stays bodega-signed after its first hide.",
+	} {
+		if !strings.Contains(section, want) {
+			t.Errorf("the `bodega pkg hide` section of usage.md does not say %q", want)
+		}
+	}
+}
+
+// TestCommentsStateTheMirrorDateRuleBothWays holds the comments on
+// aptClockSkew and aptMirrorHeld to the rule the rebuild enforces in both
+// directions: a rewrite is dated after the upstream Release it replaces, and
+// a group returns to proxy only once its upstream is dated after the rewrite.
+func TestCommentsStateTheMirrorDateRuleBothWays(t *testing.T) {
+	comments := func(file string) string {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var b strings.Builder
+		for line := range strings.Lines(string(raw)) {
+			if text, ok := strings.CutPrefix(strings.TrimSpace(line), "//"); ok {
+				b.WriteString(strings.TrimSpace(text) + " ")
+			}
+		}
+		return b.String()
+	}
+	for file, wants := range map[string][]string{
+		"apt.go": {
+			"it is dated after the upstream Release it replaces when that is newer than the backdated date",
+			"a codename goes back to proxy only once its upstream is dated after the rewrite",
+		},
+		"apt_hide.go": {
+			"A rewrite is dated after the upstream Release it replaces (aptMirrorRewriteDate), or a host holding the archive's Release ignores it.",
+			"a group returns to proxy only once every member's upstream Date is later than the last rewrite served for it",
+		},
+	} {
+		text := comments(file)
+		for _, want := range wants {
+			if !strings.Contains(text, want) {
+				t.Errorf("the comments in %s do not say %q", file, want)
+			}
+		}
+	}
+}
+
+// TestUsageDocumentsMirroredRewriteDateAndRestart503 holds docs/usage.md to
+// how a mirrored rewrite is dated and to the 503 a held group answers when a
+// restart cannot build its rewrite.
+func TestUsageDocumentsMirroredRewriteDateAndRestart503(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatalf("read usage.md: %v", err)
+	}
+	_, after, ok := strings.Cut(string(raw), "\n### `bodega pkg hide")
+	if !ok {
+		t.Fatal("usage.md has no `bodega pkg hide` section")
+	}
+	section, _, _ := strings.Cut(after, "\n### ")
+	for _, want := range []string{
+		"The rewritten `Release` is dated 24 hours before the rebuild, as every `Release` bodega generates is, unless the archive's own `Release` is newer than that.",
+		"Then it is dated one second after the archive's, and never before the last rewrite bodega served for the codename.",
+		"a host that already read the archive's `Release` would ignore an older rewrite, check bodega's `Packages` against the archive's hashes and fail `apt update` with `Hash Sum mismatch`",
+		"If bodega restarts while a group is held and cannot build its rewrite",
+		"it answers 503 for the group's `InRelease`, `Release` and `Release.gpg`, with the group and the cause in the body, until a rewrite succeeds.",
 	} {
 		if !strings.Contains(section, want) {
 			t.Errorf("the `bodega pkg hide` section of usage.md does not say %q", want)
@@ -1285,7 +1494,7 @@ func TestReviewB201OverlappingRebuildMustNotForgetServedRewrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedDate := upstreamDate.Add(-24 * time.Hour)
-	indexes, reusable := s.aptMirrorRewrites(ctx, hidden, seedDate, seedDate.Add(aptValidity))
+	indexes, reusable, _ := s.aptMirrorRewrites(ctx, hidden, seedDate, seedDate.Add(aptValidity))
 	if indexes[hideGroupBase] == nil {
 		t.Fatal("seed rewrite missing")
 	}
@@ -1541,5 +1750,477 @@ func TestAuditB201CacheRevalidationKeepsNamedPoolAuthority(t *testing.T) {
 	}
 	if n := decoy.count(fixtureDeb); n != 0 {
 		t.Errorf("unnamed root served restored named path %d times; want 0", n)
+	}
+}
+
+func TestReviewB215HeldGroupKeeps503UntilRewriteCanBePublished(t *testing.T) {
+	for _, failure := range []string{"missing-signing-key", "rewrite-date-write"} {
+		t.Run(failure, func(t *testing.T) {
+			ctx := t.Context()
+			s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+			recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+			s.rebuildAptSnapshot(ctx)
+			servedRewriteDate(t, s, "initial rewrite")
+			dated, _ := archive.object(rel)
+			archive.setObject("dists/"+hideGroupBase+"/InRelease", "upstream signature clients cannot trust")
+			archive.setObject("dists/"+hideGroupBase+"/Release.gpg", "upstream detached signature")
+			archive.removeObject(rel)
+			restarted := restartMirrorServer(t, s)
+			if code, _ := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/InRelease"); code != http.StatusServiceUnavailable {
+				t.Fatalf("restart during upstream outage = %d, want 503", code)
+			}
+			var recoverFailure func()
+			if failure == "missing-signing-key" {
+				keyPath := filepath.Join(os.Getenv(aptsign.CredentialsEnv), aptsign.KeyFileName)
+				if err := os.Rename(keyPath, keyPath+".unavailable"); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Rename(keyPath+".unavailable", keyPath)
+				cfg := *s.cfg
+				restarted = newServer(&cfg, manifest.NewLocalStore(t.TempDir()), storage.NewSingle(storage.NewMemory()),
+					"127.0.0.1:0", slog.New(slog.NewTextHandler(io.Discard, nil)))
+				restarted.cache = s.cache
+				t.Cleanup(func() { _ = restarted.auditDB.Close() })
+				if restarted.aptSign.Load() != nil {
+					t.Fatal("restart unexpectedly loaded a signing key")
+				}
+				recoverFailure = func() {
+					if err := os.Rename(keyPath+".unavailable", keyPath); err != nil {
+						t.Fatal(err)
+					}
+					restarted.loadAptSigner()
+				}
+			} else {
+				db, err := sql.Open("sqlite", s.cfg.AuditDB+"?_pragma=busy_timeout(5000)")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				if _, err := db.Exec(`CREATE TRIGGER review_b215_fail_date BEFORE INSERT ON apt_mirror_rewrite_dates
+      BEGIN SELECT RAISE(FAIL, 'rewrite date write failure'); END`); err != nil {
+					t.Fatal(err)
+				}
+				recoverFailure = func() {
+					if _, err := db.Exec("DROP TRIGGER review_b215_fail_date"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			archive.setObject(rel, dated)
+			restarted.aptUpstreamIdx.Clear()
+			restarted.rebuildAptSnapshot(ctx)
+			dates, err := restarted.auditDB.AptMirrorRewriteDates(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			upstreamDate, err := aptReleaseDate(mustParseRelease(t, []byte(dated)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !aptMirrorHeld([]string{hideGroupBase}, dates, true, nil, map[string]time.Time{hideGroupBase: upstreamDate}) {
+				t.Fatal("test requires a held group")
+			}
+			for _, file := range []string{"InRelease", "Release", "Release.gpg"} {
+				code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/"+file)
+				if code != http.StatusServiceUnavailable {
+					t.Errorf("%s after %s = %d, want 503; body=%q", file, failure, code, body)
+				}
+			}
+			recoverFailure()
+			restarted.rebuildAptSnapshot(ctx)
+			servedRewriteDate(t, restarted, "after recovery")
+		})
+	}
+}
+
+// TestHeldGroupStays503WhenTheRewriteDatesCannotBeRead covers a held group
+// already answering 503 whose next rebuild can neither read nor write the
+// recorded rewrite dates: the previous snapshot's 503 is what holds it, so the
+// archive's Release is still not proxied.
+func TestHeldGroupStays503WhenTheRewriteDatesCannotBeRead(t *testing.T) {
+	ctx := t.Context()
+	s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(ctx)
+	servedRewriteDate(t, s, "initial rewrite")
+	dated, _ := archive.object(rel)
+	archive.setObject("dists/"+hideGroupBase+"/InRelease", "upstream signature clients cannot trust")
+	archive.removeObject(rel)
+	restarted := restartMirrorServer(t, s)
+	if code, _ := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/InRelease"); code != http.StatusServiceUnavailable {
+		t.Fatalf("restart during upstream outage = %d, want 503", code)
+	}
+	db, err := sql.Open("sqlite", s.cfg.AuditDB+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("ALTER TABLE apt_mirror_rewrite_dates RENAME TO held_dates_unreadable"); err != nil {
+		t.Fatal(err)
+	}
+	archive.setObject(rel, dated)
+	restarted.aptUpstreamIdx.Clear()
+	restarted.rebuildAptSnapshot(ctx)
+	if code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/InRelease"); code != http.StatusServiceUnavailable {
+		t.Errorf("InRelease with the rewrite dates unreadable = %d, want 503; body=%q", code, body)
+	}
+	if _, err := db.Exec("ALTER TABLE held_dates_unreadable RENAME TO apt_mirror_rewrite_dates"); err != nil {
+		t.Fatal(err)
+	}
+	restarted.rebuildAptSnapshot(ctx)
+	servedRewriteDate(t, restarted, "after the dates are readable")
+}
+
+func TestReviewB215HeldGroupWithExpiredSignerKeeps503(t *testing.T) {
+	ctx := t.Context()
+	s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(ctx)
+	servedRewriteDate(t, s, "initial rewrite")
+	dated, _ := archive.object(rel)
+	archive.removeObject(rel)
+	restarted := restartMirrorServer(t, s)
+	if code, _ := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/InRelease"); code != http.StatusServiceUnavailable {
+		t.Fatalf("restart during upstream outage = %d, want 503", code)
+	}
+
+	keyPath := filepath.Join(os.Getenv(aptsign.CredentialsEnv), aptsign.KeyFileName)
+	originalKey, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyConfig := &packet.Config{
+		Algorithm:       packet.PubKeyAlgoEdDSA,
+		Curve:           packet.Curve25519,
+		Time:            func() time.Time { return time.Now().Add(-72 * time.Hour) },
+		KeyLifetimeSecs: 60,
+	}
+	expired, err := openpgp.NewEntity("expired archive key", "", "archive@example.invalid", keyConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var key bytes.Buffer
+	if err := expired.SerializePrivate(&key, keyConfig); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, key.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.WriteFile(keyPath, originalKey, 0600); err != nil {
+			t.Error(err)
+		}
+	})
+	restarted.loadAptSigner()
+	if _, err := restarted.aptSign.Load().signer.ClearSign([]byte("probe\n")); err == nil {
+		t.Fatal("test requires an installed signer whose key has expired")
+	}
+	archive.setObject(rel, dated)
+	restarted.aptUpstreamIdx.Clear()
+	var logs bytes.Buffer
+	restarted.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	restarted.rebuildAptSnapshot(ctx)
+	for _, file := range []string{"InRelease", "Release", "Release.gpg"} {
+		code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/"+file)
+		if code != http.StatusServiceUnavailable {
+			t.Errorf("%s with expired signer = %d, want 503", file, code)
+		}
+		if !strings.Contains(string(body), hideGroupBase) || !strings.Contains(string(body), "no usable signing key") {
+			t.Errorf("%s must name the held group and signing cause; body=%q", file, body)
+		}
+	}
+	warnings, failures := 0, 0
+	for line := range strings.Lines(logs.String()) {
+		if strings.Contains(line, "no usable signing key") && (strings.Contains(line, "group="+hideGroupBase) || strings.Contains(line, "suite="+hideGroupBase)) {
+			failures++
+		}
+		if strings.Contains(line, "level=WARN") && strings.Contains(line, "group="+hideGroupBase) {
+			warnings++
+		}
+	}
+	if failures != 1 {
+		t.Errorf("held-group failure logs = %d, want 1; logs=%s", failures, logs.String())
+	}
+	if warnings != 1 {
+		t.Errorf("held-group warnings = %d, want 1; logs=%s", warnings, logs.String())
+	}
+	if err := os.WriteFile(keyPath, originalKey, 0600); err != nil {
+		t.Fatal(err)
+	}
+	restarted.loadAptSigner()
+	restarted.rebuildAptSnapshot(ctx)
+	servedRewriteDate(t, restarted, "after replacing the expired key")
+}
+
+func TestReviewB215HeldGroupRejectsProxyWhenSnapshotFailsBeforeMirrorRebuild(t *testing.T) {
+	for _, held := range []bool{true, false} {
+		t.Run(fmt.Sprintf("held=%t", held), func(t *testing.T) {
+			ctx := t.Context()
+			s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+			recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+			if held {
+				s.rebuildAptSnapshot(ctx)
+				servedRewriteDate(t, s, "before restart")
+			}
+			seedFallbackEntry(t, s)
+			archive.setObject("dists/"+hideGroupBase+"/InRelease", "upstream InRelease sentinel")
+			archive.setObject("dists/"+hideGroupBase+"/Release.gpg", "upstream Release.gpg sentinel")
+			release, _ := archive.object(rel)
+			upstream := map[string]string{
+				"InRelease":   "upstream InRelease sentinel",
+				"Release":     release,
+				"Release.gpg": "upstream Release.gpg sentinel",
+			}
+			cs := &ctxStore{Memory: storage.NewMemory()}
+			cs.failList.Store(true)
+			cfg := *s.cfg
+			var logs bytes.Buffer
+			restarted := newServer(&cfg, s.store, storage.NewSingle(cs), "127.0.0.1:0", slog.New(slog.NewTextHandler(&logs, nil)))
+			restarted.cache = s.cache
+			t.Cleanup(func() { _ = restarted.auditDB.Close() })
+			if cs.listCalls.Load() == 0 {
+				t.Fatal("test requires a failed pool listing during the first snapshot build")
+			}
+			dates, err := restarted.auditDB.AptMirrorRewriteDates(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := dates[hideGroupBase]; ok != held {
+				t.Fatalf("recorded rewrite date present=%t, want %t", ok, held)
+			}
+			for file, archiveBody := range upstream {
+				code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/"+file)
+				if held {
+					if code != http.StatusServiceUnavailable {
+						t.Errorf("%s after startup pool-list failure = %d, want 503", file, code)
+					}
+					if !strings.Contains(string(body), hideGroupBase) || !strings.Contains(string(body), "AccessDenied") {
+						t.Errorf("%s must name the held group and pool-list cause; body=%q", file, body)
+					}
+					if string(body) == archiveBody {
+						t.Errorf("%s returned upstream bytes while the recorded rewrite is held", file)
+					}
+				} else if code != http.StatusOK || string(body) != archiveBody {
+					t.Errorf("unheld %s must remain proxied: code=%d body=%q", file, code, body)
+				}
+			}
+			if code, _ := mirrorGet(t, restarted, "/apt/dists/local/Release"); code != http.StatusServiceUnavailable {
+				t.Errorf("local Release before any snapshot = %d, want 503", code)
+			}
+			if held {
+				t.Logf("startup logs: %s", logs.String())
+				warnings := 0
+				for line := range strings.Lines(logs.String()) {
+					if strings.Contains(line, "level=WARN") && strings.Contains(line, "group="+hideGroupBase) {
+						warnings++
+					}
+				}
+				if warnings != 1 {
+					t.Errorf("held-group warnings = %d, want 1", warnings)
+				}
+			}
+			if code, _ := mirrorGet(t, restarted, "/apt/pool/main/h/htop/htop_1.0-1_amd64.deb"); code != http.StatusForbidden {
+				t.Errorf("hidden pool version = %d, want 403", code)
+			}
+			cs.failList.Store(false)
+			restarted.rebuildAptSnapshot(ctx)
+			servedRewriteDate(t, restarted, "after pool listing recovers")
+		})
+	}
+}
+
+func TestReviewB215StartupHoldSurvivesUnreadableDates(t *testing.T) {
+	for _, held := range []bool{true, false} {
+		for _, poolRecovers := range []bool{false, true} {
+			t.Run(fmt.Sprintf("held=%t/poolRecovers=%t", held, poolRecovers), func(t *testing.T) {
+				ctx := t.Context()
+				s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+				recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+				if held {
+					s.rebuildAptSnapshot(ctx)
+					servedRewriteDate(t, s, "before restart")
+				}
+				seedFallbackEntry(t, s)
+				archive.setObject("dists/"+hideGroupBase+"/InRelease", "upstream InRelease sentinel")
+				archive.setObject("dists/"+hideGroupBase+"/Release.gpg", "upstream Release.gpg sentinel")
+				release, _ := archive.object(rel)
+				upstream := map[string]string{
+					"InRelease":   "upstream InRelease sentinel",
+					"Release":     release,
+					"Release.gpg": "upstream Release.gpg sentinel",
+				}
+				cs := &ctxStore{Memory: storage.NewMemory()}
+				cs.failList.Store(true)
+				cfg := *s.cfg
+				var logs bytes.Buffer
+				restarted := newServer(&cfg, s.store, storage.NewSingle(cs), "127.0.0.1:0", slog.New(slog.NewTextHandler(&logs, nil)))
+				restarted.cache = s.cache
+				t.Cleanup(func() { _ = restarted.auditDB.Close() })
+				if restarted.aptSnap.Load() != nil || cs.listCalls.Load() == 0 {
+					t.Fatal("test requires startup pool failure without a snapshot")
+				}
+				want := http.StatusOK
+				if held {
+					want = http.StatusServiceUnavailable
+				}
+				if code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/InRelease"); code != want {
+					t.Fatalf("initial InRelease = %d, want %d; body=%q", code, want, body)
+				}
+				db, err := sql.Open("sqlite", s.cfg.AuditDB+"?_pragma=busy_timeout(5000)")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				if _, err := db.Exec("ALTER TABLE apt_mirror_rewrite_dates RENAME TO review_b215_saved_dates"); err != nil {
+					t.Fatal(err)
+				}
+				logs.Reset()
+				cs.failList.Store(!poolRecovers)
+				restarted.rebuildAptSnapshot(ctx)
+				if got := restarted.aptSnap.Load() != nil; got != poolRecovers {
+					t.Errorf("complete snapshot present=%t, want %t", got, poolRecovers)
+				}
+				for file, archiveBody := range upstream {
+					code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/"+file)
+					if code != want {
+						t.Errorf("%s after unreadable dates = %d, want %d", file, code, want)
+					}
+					if held {
+						cause := "AccessDenied"
+						if poolRecovers {
+							cause = "apt_mirror_rewrite_dates"
+						}
+						if !strings.Contains(string(body), hideGroupBase) || !strings.Contains(string(body), cause) {
+							t.Errorf("%s must name the held group and cause %q; body=%q", file, cause, body)
+						}
+						if string(body) == archiveBody {
+							t.Errorf("%s returned upstream bytes after forgetting the startup hold", file)
+						}
+					} else if string(body) != archiveBody {
+						t.Errorf("unheld %s must remain proxied; body=%q", file, body)
+					}
+				}
+				if held {
+					warnings := 0
+					for line := range strings.Lines(logs.String()) {
+						if strings.Contains(line, "level=WARN") && strings.Contains(line, "group="+hideGroupBase) {
+							warnings++
+						}
+					}
+					if warnings != 1 {
+						t.Errorf("held-group warnings = %d, want 1; logs=%s", warnings, logs.String())
+					}
+				}
+				if !poolRecovers {
+					if code, _ := mirrorGet(t, restarted, "/apt/dists/local/Release"); code != http.StatusServiceUnavailable {
+						t.Errorf("local Release before any snapshot = %d, want 503", code)
+					}
+				}
+				if code, _ := mirrorGet(t, restarted, "/apt/pool/main/h/htop/htop_1.0-1_amd64.deb"); code != http.StatusForbidden {
+					t.Errorf("hidden pool version = %d, want 403", code)
+				}
+				if _, err := db.Exec("ALTER TABLE review_b215_saved_dates RENAME TO apt_mirror_rewrite_dates"); err != nil {
+					t.Fatal(err)
+				}
+				cs.failList.Store(false)
+				restarted.rebuildAptSnapshot(ctx)
+				servedRewriteDate(t, restarted, "after recovery")
+			})
+		}
+	}
+}
+
+func TestReviewB215SnapshotHoldReportsEnclosingBuildFailure(t *testing.T) {
+	for _, state := range []string{"held-unavailable", "held-rewrite", "unheld"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := t.Context()
+			s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+			recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+			if state != "unheld" {
+				s.rebuildAptSnapshot(ctx)
+				servedRewriteDate(t, s, "before restart")
+			}
+			seedFallbackEntry(t, s)
+			dated, _ := archive.object(rel)
+			archive.setObject("dists/"+hideGroupBase+"/InRelease", "upstream InRelease sentinel")
+			archive.setObject("dists/"+hideGroupBase+"/Release.gpg", "upstream Release.gpg sentinel")
+			if state != "held-rewrite" {
+				archive.removeObject(rel)
+			}
+			cs := &ctxStore{Memory: storage.NewMemory()}
+			cfg := *s.cfg
+			var logs bytes.Buffer
+			restarted := newServer(&cfg, s.store, storage.NewSingle(cs), "127.0.0.1:0", slog.New(slog.NewTextHandler(&logs, nil)))
+			restarted.cache = s.cache
+			t.Cleanup(func() { _ = restarted.auditDB.Close() })
+			if restarted.aptSnap.Load() == nil || cs.listCalls.Load() == 0 {
+				t.Fatal("test requires a complete snapshot and a startup pool listing")
+			}
+			want := http.StatusOK
+			if state == "held-unavailable" {
+				want = http.StatusServiceUnavailable
+			}
+			previous := map[string][]byte{}
+			for _, file := range []string{"InRelease", "Release", "Release.gpg"} {
+				code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/"+file)
+				if state != "unheld" && code != want {
+					t.Fatalf("initial %s = %d, want %d", file, code, want)
+				}
+				previous[file] = body
+			}
+			archive.setObject(rel, dated)
+			upstream := map[string]string{
+				"InRelease":   "upstream InRelease sentinel",
+				"Release":     dated,
+				"Release.gpg": "upstream Release.gpg sentinel",
+			}
+			_, localBefore := mirrorGet(t, restarted, "/apt/dists/local/Release")
+			restarted.aptUpstreamIdx.Clear()
+			cs.failList.Store(true)
+			for attempt := range 2 {
+				restarted.reloadManifests(ctx)
+				beforeCalls := cs.listCalls.Load()
+				logs.Reset()
+				restarted.rebuildAptSnapshot(ctx)
+				if cs.listCalls.Load() <= beforeCalls || !strings.Contains(logs.String(), "AccessDenied") {
+					t.Fatal("test requires the enclosing build to fail on pool listing")
+				}
+				for _, file := range []string{"InRelease", "Release", "Release.gpg"} {
+					code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/"+file)
+					if code != want {
+						t.Errorf("attempt %d: %s = %d, want %d", attempt, file, code, want)
+					}
+					if state == "held-unavailable" {
+						if !strings.Contains(string(body), hideGroupBase) || !strings.Contains(string(body), "AccessDenied") {
+							t.Errorf("attempt %d: %s must name the held group and current build cause AccessDenied; body=%q", attempt, file, body)
+						}
+					} else if state == "unheld" && string(body) != upstream[file] {
+						t.Errorf("attempt %d: unheld %s must remain proxied; body=%q", attempt, file, body)
+					} else if state == "held-rewrite" && !bytes.Equal(body, previous[file]) {
+						t.Errorf("attempt %d: %s did not retain the complete previous rewrite", attempt, file)
+					}
+				}
+				if state == "held-unavailable" {
+					warnings := 0
+					for line := range strings.Lines(logs.String()) {
+						if strings.Contains(line, "level=WARN") && strings.Contains(line, "group="+hideGroupBase) {
+							warnings++
+						}
+					}
+					if warnings != 1 {
+						t.Errorf("attempt %d: held-group warnings = %d, want 1; logs=%s", attempt, warnings, logs.String())
+					}
+				}
+				if code, body := mirrorGet(t, restarted, "/apt/dists/local/Release"); code != http.StatusOK || !bytes.Equal(body, localBefore) {
+					t.Errorf("local Release = %d, want the previous complete snapshot's bytes with 200", code)
+				}
+				if code, _ := mirrorGet(t, restarted, "/apt/pool/main/h/htop/htop_1.0-1_amd64.deb"); code != http.StatusForbidden {
+					t.Errorf("hidden pool version = %d, want 403", code)
+				}
+			}
+			cs.failList.Store(false)
+			restarted.rebuildAptSnapshot(ctx)
+			servedRewriteDate(t, restarted, "after pool listing recovers")
+		})
 	}
 }
