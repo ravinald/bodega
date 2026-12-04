@@ -215,14 +215,16 @@ uninstall:
 # 462s on CI with -race and -coverprofile in October 2026, and crossed go test's
 # 10m default once tests were added rather than any one of them hanging. By
 # November it took about 19.5 minutes, so 20m failed runs that had not hung,
-# with a test 0s into its run named at the timeout. ci.yml
+# with a test 0s into its run named at the timeout. At 30m the same thing
+# happened again: main alone took 1,739s on CI, and the next branch to add
+# tests timed out with nothing hung. ci.yml
 # runs both targets through make, so CI and a local run share this value.
 # The test-freebsd job is the exception: these targets are built on -race,
 # which that job cannot run, so it calls go test directly and carries the same
 # value on its own line. A change to one is made to both; `harness` fails when
 # they differ.
 # TEST_FLAGS carries what only CI adds, such as -coverprofile.
-GO_TEST_TIMEOUT := 30m
+GO_TEST_TIMEOUT := 45m
 TEST_FLAGS ?=
 
 ## test: Run every package but internal/server, with the race detector
