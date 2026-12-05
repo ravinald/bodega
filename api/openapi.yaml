@@ -941,6 +941,79 @@ paths:
         "413":
           description: Body over the source's max_body_bytes
 
+  /api/v1/inventory:
+    get:
+      summary: The hosts bodega holds inventory reports for
+      description: >
+        Every identity the host mapping knows, including mapped hosts that
+        never reported, sorted by identity, as `bodega inventory hosts --json`
+        prints them: each source instance mapped to the host with its last
+        report and whether it is stale, and the host's component counts by
+        class. Needs the admin scope and an address in admin_permit_cidr, and
+        writes an audit row naming the reader.
+      operationId: listInventoryHosts
+      tags: [inventory]
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: One entry per mapped host
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/InventoryHostSummary"
+        "401":
+          description: No credential, and admin_permit_cidr reaches beyond this host
+        "403":
+          description: Caller is not in admin_permit_cidr, or its token lacks admin
+        "503":
+          description: Audit database not configured
+
+  /api/v1/inventory/by-package/{type}/{name}:
+    get:
+      summary: The hosts whose latest report holds a package
+      description: >
+        One entry per mapped host and source instance whose latest report
+        holds the package, with the installed version, the instance that
+        reported it and when that report arrived, as `bodega inventory
+        by-package --json` prints them. The answer to which hosts may be
+        running a vulnerable version. Names and versions compare the way
+        classification compares them. Needs the admin scope and an address in
+        admin_permit_cidr, and writes an audit row naming the reader and the
+        package.
+      operationId: listInventoryHostsByPackage
+      tags: [inventory]
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "#/components/parameters/PackageType"
+        - $ref: "#/components/parameters/PackageName"
+        - name: version
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Only hosts holding this version
+      responses:
+        "200":
+          description: The hosts holding the package, sorted by identity and instance
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/InventoryPackageHost"
+        "401":
+          description: No credential, and admin_permit_cidr reaches beyond this host
+        "403":
+          description: Caller is not in admin_permit_cidr, or its token lacks admin
+        "404":
+          description: Unknown package type
+        "503":
+          description: Audit database not configured
+
   /api/v1/inventory/{identity}:
     get:
       summary: A host's installed set, classified against what bodega served it
@@ -956,7 +1029,8 @@ paths:
         and another enabled instance covering that ecosystem omits. alert is
         true when a component is refused, unknown or unclassified, or there is
         a disagreement, which is when `bodega inventory report` exits 1.
-        Admin-gated like the other /api/v1 reads.
+        Needs the admin scope and an address in admin_permit_cidr, and writes
+        an audit row naming the reader and the identity.
       operationId: getInventoryHost
       tags: [inventory]
       security:
@@ -975,8 +1049,10 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/InventoryHostReport"
+        "401":
+          description: No credential, and admin_permit_cidr reaches beyond this host
         "403":
-          description: Caller is not in admin_permit_cidr
+          description: Caller is not in admin_permit_cidr, or its token lacks admin
         "404":
           description: No inventory source maps this identity
         "503":
@@ -3105,6 +3181,12 @@ components:
           type: string
         metadata:
           type: object
+          description: >-
+            The `_origin` key, the hosts a captured version was cataloged
+            from, is present only for a caller holding the admin scope: a
+            token or web session carrying it, or a tokenless caller inside a
+            localhost-only admin_permit_cidr. Every other caller gets the
+            metadata without it.
           additionalProperties:
             type: string
 
@@ -3883,6 +3965,45 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/InventorySourceDisagreement"
+
+    InventoryHostSummary:
+      type: object
+      properties:
+        identity:
+          type: string
+        alert:
+          type: boolean
+          description: A component is refused, unknown or unclassified, or two sources disagree
+        counts:
+          type: object
+          description: Components per class, and stale instances under "stale"
+          additionalProperties:
+            type: integer
+        sources:
+          type: array
+          items:
+            $ref: "#/components/schemas/InventorySourceState"
+
+    InventoryPackageHost:
+      type: object
+      properties:
+        identity:
+          type: string
+        ecosystem:
+          type: string
+        name:
+          type: string
+          description: The name as the report spells it
+        version:
+          type: string
+        source:
+          type: string
+          description: The source instance whose latest report holds it
+        report_id:
+          type: integer
+        reported_at:
+          type: string
+          format: date-time
 
     InventorySourceState:
       type: object

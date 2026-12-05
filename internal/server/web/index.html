@@ -406,6 +406,7 @@ details.notes { margin: 2px 0 6px; font-size: 12px; }
     <button class="tree-action-btn" onclick="expandAll()" title="Expand all">&#9660; all</button>
     <button class="tree-action-btn" onclick="collapseAll()" title="Collapse all">&#9654; all</button>
     <button class="tree-action-btn active" id="badge-toggle" onclick="toggleBadges()" aria-pressed="true" title="Hide advisory counts">! counts</button>
+    <span id="admin-nav"></span>
   </div>
   </div>
   <div id="tree"></div>
@@ -795,6 +796,7 @@ function showDetail(type, entry) {
   }
 
   if (!entryVersion(type, entry)) html += versionTableHtml(type, entry.name);
+  if (isAdminSession() && entryVersion(type, entry) && !isPolicyEntry) html += '<div class="inventory-hosts"></div>';
 
   html += '<details class="json-section"><summary><h3>Package JSON Config ' +
     '<span class="copy-link copy-json" title="Copy JSON">\u{1F517}</span>' +
@@ -818,6 +820,7 @@ function showDetail(type, entry) {
     if (el) el.innerHTML = clientConfigHtml(type, entry, (p && p.client_config) || []);
   });
   var scopedVer = entryVersion(type, entry);
+  if (d.querySelector('.inventory-hosts')) fillRunningHosts(d, gen, type, entry.name, scopedVer);
   var manifestReq = (scopedVer && scopedVer !== '*')
     ? fetch(url + '/' + encodeURIComponent(scopedVer))
         .then(function(r) { return r.ok ? r.json() : entry; })
@@ -905,6 +908,7 @@ function entryMatches(type, e, terms) {
       if (v === 'frozen') return !!e.frozen;
       return false;
     case 'host':
+      if (!hasCaptureData()) return true;
       return entryHosts(e).some(function(h) { return h.toLowerCase().includes(v); });
     case 'adv':
       return entryAdvisories(e).some(function(a) { return a.toLowerCase().includes(v); });
@@ -965,6 +969,7 @@ document.getElementById('detail').addEventListener('click', function(ev) {
   if (!a) return;
   ev.preventDefault();
   if (a.dataset.filter) setFilter(a.dataset.filter);
+  else if (a.dataset.inventory) showInventoryHost(a.dataset.inventory);
   else if (a.dataset.host) showHost(a.dataset.host);
   else if (a.dataset.type) openEntry(a.dataset.type, a.dataset.name, a.dataset.version || '');
 });
@@ -994,12 +999,21 @@ function hostsSection() {
   return html + '</tbody></table></div>';
 }
 
+// hasCaptureData reports whether the catalog this page loaded names any
+// capture host. The read routes send _origin only to a caller holding admin,
+// so for everyone else the capture views have nothing to show and stay out.
+function hasCaptureData() { return Object.keys(hostIndex()).length > 0; }
+
 // showHost lists what one host's capture reported, flagged versions first.
 function showHost(h) {
   detailGen++;
-  location.hash = encodeURIComponent('capture:' + h);
   selectedKey = null;
   render();
+  if (!(hostIndex()[h] || []).length) {
+    showSignInNeeded('Capture hosts are shown to a signed-in token holding admin.');
+    return;
+  }
+  location.hash = encodeURIComponent('capture:' + h);
   var items = (hostIndex()[h] || []).slice().sort(function(a, b) {
     return advisoryCount(b.e) - advisoryCount(a.e) || a.e.name.localeCompare(b.e.name);
   });
@@ -1020,17 +1034,188 @@ function showHost(h) {
   document.getElementById('detail').innerHTML = html + '</tbody></table>';
 }
 
+// ---- Host inventory --------------------------------------------------------
+//
+// Everything below reads /api/v1/inventory, which names real hosts. The
+// operator's rule is that nobody who has not signed in sees one, so the page
+// requests it only through inventoryFetch, and inventoryFetch only for a
+// session whose token holds admin. The server refuses the rest anyway; this
+// keeps a signed-out page from asking, so the refusal never reads as a fault.
+
+// isAdminSession reports whether the signed-in token holds the admin scope.
+function isAdminSession() {
+  if (!authState) return false;
+  return String(authState.scopes || '').split(/[\s,]+/).indexOf('admin') >= 0;
+}
+
+// inventoryFetch is the one place the page requests an inventory route. It
+// answers {status, body, cidr}: cidr is true when the server refused the
+// address rather than the credential, which the page reports by name.
+async function inventoryFetch(path) {
+  if (!isAdminSession()) return null;
+  var res;
+  try {
+    res = await fetch('/api/v1/inventory' + path, { credentials: 'same-origin' });
+  } catch (e) {
+    return {status: 0, body: null, cidr: false, error: e.message};
+  }
+  if (res.ok) return {status: res.status, body: await res.json(), cidr: false};
+  var text = res.text ? await res.text().catch(function() { return ''; }) : '';
+  return {status: res.status, body: null, cidr: res.status === 403 && text.indexOf('admin_permit_cidr') >= 0, error: text};
+}
+
+// inventoryRefusal is the message for a refused inventory read.
+function inventoryRefusal(r) {
+  if (!r) return 'Sign in with a token holding admin to see host inventory.';
+  if (r.cidr) return 'This address is outside admin_permit_cidr, so the server refuses every admin read from it whatever the token. Sign-in itself worked.';
+  if (r.status === 401 || r.status === 403) return 'The server refused the signed-in token for this read (HTTP ' + r.status + ').';
+  return 'Could not read the inventory' + (r.status ? ' (HTTP ' + r.status + ')' : '') + (r.error ? ': ' + r.error : '') + '.';
+}
+
+// showSignInNeeded replaces the detail pane with the sign-in control and a
+// note. It names nothing from the link that opened it.
+function showSignInNeeded(note) {
+  detailGen++;
+  var d = document.getElementById('detail');
+  d.className = 'detail-empty';
+  d.textContent = note + ' ';
+  renderAuthState('');
+}
+
+function renderAdminNav() {
+  var nav = document.getElementById('admin-nav');
+  if (!nav) return;
+  nav.innerHTML = '';
+  if (!isAdminSession()) return;
+  var b = document.createElement('button');
+  b.className = 'tree-action-btn';
+  b.textContent = 'Hosts';
+  b.title = 'Hosts bodega holds inventory reports for';
+  b.onclick = showInventoryHosts;
+  nav.appendChild(b);
+}
+
+function inventoryLink(id) { return openLink(id, {inventory: id}); }
+
+function latestReport(sources) {
+  var t = '';
+  for (const st of sources || []) if (st.last_report && st.last_report > t) t = st.last_report;
+  return t;
+}
+
+function classCounts(counts) {
+  var order = ['refused', 'foreign-origin', 'unknown', 'unclassified', 'unattributed', 'served', 'baseline'];
+  return order.filter(function(c) { return counts && counts[c]; }).map(function(c) { return counts[c] + ' ' + c; }).join(', ');
+}
+
+// showInventoryHosts lists every host bodega holds reports for, the hosts
+// with a finding first.
+async function showInventoryHosts() {
+  const gen = ++detailGen;
+  selectedKey = null;
+  render();
+  if (!isAdminSession()) { showSignInNeeded('Sign in with a token holding admin to see host inventory.'); return; }
+  location.hash = 'hosts';
+  var d = document.getElementById('detail');
+  d.className = '';
+  d.innerHTML = '<div class="detail-title">Hosts</div><div class="detail-empty">Loading...</div>';
+  var r = await inventoryFetch('');
+  if (gen !== detailGen) return;
+  if (!r || !r.body) { d.innerHTML = '<div class="detail-title">Hosts</div><div class="detail-empty">' + escapeHtml(inventoryRefusal(r)) + '</div>'; return; }
+  var hosts = r.body.slice().sort(function(a, b) { return (b.alert ? 1 : 0) - (a.alert ? 1 : 0) || a.identity.localeCompare(b.identity); });
+  var html = '<div class="detail-title">Hosts (' + hosts.length + ')</div>';
+  if (!hosts.length) { d.innerHTML = html + '<div class="detail-empty">No hosts are mapped. <code>bodega inventory unbound</code> lists the ids waiting for a binding.</div>'; return; }
+  html += '<table class="advisories inventory-table"><thead><tr><th>Identity</th><th>Sources</th><th>Latest report</th><th>Silent</th><th>Findings</th></tr></thead><tbody>';
+  for (const h of hosts) {
+    var stale = (h.sources || []).filter(function(st) { return st.stale; }).map(function(st) { return st.instance; });
+    html += '<tr><td>' + inventoryLink(h.identity) + '</td><td>' + escapeHtml((h.sources || []).map(function(st) { return st.instance; }).join(', ')) +
+      '</td><td>' + escapeHtml(latestReport(h.sources) || 'never') + '</td><td>' + (stale.length ? '<span class="flag" title="no report within twice the interval">' + escapeHtml(stale.join(', ')) + '</span>' : '') +
+      '</td><td>' + escapeHtml(classCounts(h.counts)) + '</td></tr>';
+  }
+  d.innerHTML = html + '</tbody></table>';
+}
+
+// componentAdvisories counts the advisories the catalog records against the
+// version a host reports, which is what puts a component at the top.
+function componentAdvisories(c) {
+  var e = entriesForType(c.ecosystem).find(function(x) { return x.name === c.name && entryVersion(c.ecosystem, x) === c.version; });
+  return e ? advisoryCount(e) : 0;
+}
+
+// showInventoryHost shows one host's report as `bodega inventory report`
+// prints it, components that carry advisories first.
+async function showInventoryHost(id) {
+  const gen = ++detailGen;
+  selectedKey = null;
+  render();
+  if (!isAdminSession()) { showSignInNeeded('Sign in with a token holding admin to see host inventory.'); return; }
+  location.hash = encodeURIComponent('host:' + id);
+  var d = document.getElementById('detail');
+  d.className = '';
+  d.innerHTML = '<div class="detail-title"><span class="type-badge">host</span> ' + escapeHtml(id) + '</div><div class="detail-empty">Loading...</div>';
+  var r = await inventoryFetch('/' + encodeURIComponent(id));
+  if (gen !== detailGen) return;
+  var html = '<div class="detail-title"><span class="type-badge">host</span> ' + escapeHtml(id) + '</div>';
+  if (!r || !r.body) { d.innerHTML = html + '<div class="detail-empty">' + escapeHtml(inventoryRefusal(r)) + '</div>'; return; }
+  var rep = r.body;
+  var comps = (rep.components || []).map(function(c, i) { return {c: c, i: i, adv: componentAdvisories(c)}; });
+  comps.sort(function(a, b) { return (b.adv > 0) - (a.adv > 0) || a.i - b.i; });
+  html += '<div class="dash-tiles-inline">' + escapeHtml(classCounts(rep.counts) || 'no components') + ', ' + (rep.disagreements || []).length + ' source-disagreement</div>';
+  html += '<table class="advisories inventory-report"><thead><tr><th>Class</th><th>Package</th><th>Version</th><th>Advisories</th><th>Sources</th><th>Reason</th></tr></thead><tbody>';
+  for (const x of comps) {
+    var c = x.c, known = allData && allData[c.ecosystem];
+    var pkg = known ? openLink(c.ecosystem + ' ' + c.name, {type: c.ecosystem, name: c.name}) : escapeHtml(c.ecosystem + ' ' + c.name);
+    var ver = known && c.version ? openLink(c.version, {type: c.ecosystem, name: c.name, version: c.version}) : escapeHtml(c.version || '-');
+    html += '<tr><td>' + escapeHtml(c.class) + '</td><td>' + pkg + '</td><td>' + ver + '</td><td>' + (x.adv || '') +
+      '</td><td>' + escapeHtml((c.sources || []).join(',')) + '</td><td>' + escapeHtml(c.reason || '') +
+      ((c.paths || []).length ? '<br>path: ' + escapeHtml(c.paths.join(', ')) : '') + '</td></tr>';
+  }
+  html += '</tbody></table>';
+  html += '<div class="dash-section"><h3>Sources</h3><table class="advisories"><thead><tr><th>Instance</th><th>Mode</th><th>Interval</th><th>Last report</th><th>Report</th><th>Stale</th></tr></thead><tbody>';
+  for (const st of rep.sources || []) {
+    html += '<tr><td>' + escapeHtml(st.instance) + '</td><td>' + escapeHtml(st.mode || '-') + '</td><td>' + escapeHtml(st.interval || '-') +
+      '</td><td>' + escapeHtml(st.last_report || '-') + '</td><td>' + (st.report_id || '-') + '</td><td>' + (st.stale ? 'yes: ' + escapeHtml(st.reason || '') : 'no') + '</td></tr>';
+  }
+  html += '</tbody></table></div>';
+  if ((rep.disagreements || []).length) {
+    html += '<div class="dash-section"><h3>Source disagreement</h3><table class="advisories"><tbody>';
+    for (const g of rep.disagreements) {
+      html += '<tr><td>' + escapeHtml(g.ecosystem + ' ' + g.name + ' ' + (g.version || '-')) + '</td><td>reported by ' + escapeHtml(g.reported_by) +
+        ' (report ' + g.reported_in + '), absent from ' + escapeHtml(g.absent_from) + ' (report ' + g.absent_in + ')</td></tr>';
+    }
+    html += '</tbody></table></div>';
+  }
+  d.innerHTML = html;
+}
+
+// fillRunningHosts draws a version's Hosts running this version list.
+async function fillRunningHosts(d, gen, type, name, version) {
+  var r = await inventoryFetch('/by-package/' + encodeURIComponent(type) + '/' + encodeURIComponent(name) + '?version=' + encodeURIComponent(version));
+  if (gen !== detailGen) return;
+  var el = d.querySelector('.inventory-hosts');
+  if (!el) return;
+  var html = '<div style="margin-top:12px;margin-bottom:4px;font-size:12px;font-weight:bold;text-align:left">Hosts running this version</div>';
+  if (!r || !r.body) { el.innerHTML = html + '<div class="detail-note">' + escapeHtml(inventoryRefusal(r)) + '</div>'; return; }
+  if (!r.body.length) { el.innerHTML = html + '<div class="detail-note">No host\'s latest report holds this version.</div>'; return; }
+  html += '<table class="advisories"><thead><tr><th>Host</th><th>Version</th><th>Source</th><th>Reported</th></tr></thead><tbody>';
+  for (const h of r.body) {
+    html += '<tr><td>' + inventoryLink(h.identity) + '</td><td>' + escapeHtml(h.version || '-') + '</td><td>' + escapeHtml(h.source) + '</td><td>' + escapeHtml(h.reported_at) + '</td></tr>';
+  }
+  el.innerHTML = html + '</tbody></table>';
+}
+
 // versionTableHtml is a package's versions in one table, for a package whose
 // versions the tree would otherwise list one row at a time.
 function versionTableHtml(type, name) {
   var vs = entriesForType(type).filter(function(e) { return e.name === name && entryVersion(type, e); });
   if (!vs.length) return '';
+  var captures = hasCaptureData();
   var html = '<div style="margin-top:12px;margin-bottom:4px;font-size:12px;font-weight:bold;text-align:left">Versions (' + vs.length + ')</div>' +
-    '<table class="advisories"><thead><tr><th>Version</th><th>Release</th><th>Captures</th><th>Advisories</th><th>State</th></tr></thead><tbody>';
+    '<table class="advisories"><thead><tr><th>Version</th><th>Release</th>' + (captures ? '<th>Captures</th>' : '') + '<th>Advisories</th><th>State</th></tr></thead><tbody>';
   for (const e of vs) {
     var v = entryVersion(type, e), state = [e.frozen ? 'frozen' : '', e.hidden ? 'hidden' : ''].filter(Boolean).join(', ');
     html += '<tr><td>' + openLink(v, {type: type, name: name, version: v}) + '</td><td>' + escapeHtml(e.capture_suite || (e.suites || []).join(', ')) +
-      '</td><td>' + entryHosts(e).length + '</td><td>' + (advisoryCount(e) || '') + '</td><td>' + escapeHtml(state) + '</td></tr>';
+      '</td>' + (captures ? '<td>' + entryHosts(e).length + '</td>' : '') + '<td>' + (advisoryCount(e) || '') + '</td><td>' + escapeHtml(state) + '</td></tr>';
   }
   return html + '</tbody></table>';
 }
@@ -1538,6 +1723,7 @@ async function loadAuthState() {
 // sign-out control. Built with textContent: a token id and scopes come from
 // the server, and nothing here is parsed as markup.
 function renderAuthState(errorText) {
+  renderAdminNav();
   var bar = document.getElementById('session-bar');
   if (!bar) return;
   bar.innerHTML = '';
@@ -1601,6 +1787,7 @@ async function authSignIn(ev) {
   }
   if (field) field.value = '';
   renderAuthState(errorText);
+  if (isAdminSession()) openHostLink();
 }
 
 async function authSignOut() {
@@ -1614,12 +1801,29 @@ async function authSignOut() {
   } catch (e) { /* the cookie is cleared or stale either way */ }
   authState = null;
   renderAuthState('');
+  // A host view or a version's host list on screen came from the session
+  // that just ended; it goes with it.
+  var h = decodeURIComponent(location.hash.slice(1));
+  if (h === 'hosts' || h.startsWith('host:') || document.querySelector && document.querySelector('.inventory-hosts')) {
+    location.hash = '';
+    showSignInNeeded('Signed out.');
+  }
+}
+
+// openHostLink opens the inventory view a #hosts or #host:{identity} link
+// names, and reports whether the fragment was one.
+function openHostLink() {
+  var path = decodeURIComponent(location.hash.slice(1));
+  if (path === 'hosts') { showInventoryHosts(); return true; }
+  if (path.startsWith('host:')) { showInventoryHost(path.slice('host:'.length)); return true; }
+  return false;
 }
 
 async function init() {
-  loadAuthState();
+  var auth = loadAuthState();
   var gen = detailGen;
   if (!await load()) return;
+  await auth;
   // A selection made while the first load was in flight wins over the
   // default view: drawing the dashboard now would replace what was opened.
   if (gen !== detailGen) return;
@@ -1628,6 +1832,13 @@ async function init() {
     showDashboard();
   } else if (location.hash) {
     var path = decodeURIComponent(location.hash.slice(1));
+    // #hosts and #host:{identity} are the inventory views; signed out they
+    // show the sign-in control and nothing the link names.
+    if (path === 'hosts' || path.startsWith('host:')) {
+      render();
+      openHostLink();
+      return;
+    }
     // A capture page is #capture:{host}. The colon keeps it apart from every
     // #type/name link, since no package type contains one.
     if (path.startsWith('capture:')) {

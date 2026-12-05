@@ -1338,8 +1338,12 @@ func (s *Server) registerRoutes() {
 	// exempt from the admin gate.
 	m.HandleFunc("POST /api/v1/inventory/sources/{instance}/{route...}", s.handleInventoryPush)
 
-	// One host's installed set, classified against what bodega served it.
+	// The hosts bodega holds reports for, one host's installed set
+	// classified against what bodega served it, and the hosts whose latest
+	// report holds a package. Admin reads: each names hosts.
+	m.HandleFunc("GET /api/v1/inventory", s.handleAPIInventoryHosts)
 	m.HandleFunc("GET /api/v1/inventory/{identity}", s.handleAPIInventory)
+	m.HandleFunc("GET /api/v1/inventory/by-package/{type}/{name}", s.handleAPIInventoryByPackage)
 
 	// Upstream allow-list policies (mutation-gated)
 	m.HandleFunc("GET /api/v1/policies", s.handleListPolicies)
@@ -1380,22 +1384,65 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("DELETE "+authSessionPath, s.handleSessionDelete)
 }
 
-// requireAdmin gates the sensitive read endpoints, writing the 403 and the
-// audit row when the caller is not permitted. It exists so that refusing a
-// read of the audit trail is itself in the audit trail: these handlers sit
+// requireAdmin gates the sensitive read endpoints, writing the refusal and
+// the audit row when the caller is not permitted. It exists so that refusing
+// a read of the audit trail is itself in the audit trail: these handlers sit
 // behind the mutation middleware, not inside it, so nothing else would record
 // them.
 //
+// Two conditions, in this order. The address must be in admin_permit_cidr,
+// and the 403 says so by name, because a browser signed in with an admin
+// token reads that refusal and must not report it as a failed sign-in. Then
+// the caller must hold the scope: a token or session the gate already held
+// to routeScope, or the localhost-only posture, where the gate admits a
+// tokenless caller to every admin mutation and so to these reads. Once the
+// list is widened a tokenless read is refused with 401, as a tokenless
+// mutation is: every admin read can name a host, and the operator's rule is
+// that nobody who has not authenticated sees one.
+//
 // Returns true when the request may proceed.
 func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
-	if s.isAdminRequest(r) {
+	if !s.isAdminRequest(r) {
+		s.logger.Warn("admin endpoint blocked: IP not in admin_permit_cidr",
+			"client_ip", ClientIP(r), "method", r.Method, "path", r.URL.Path)
+		recordDenial(s.auditDB, r, audit.DenialAdminOnly, nil)
+		http.Error(w, "Forbidden: "+ClientIP(r)+" is outside admin_permit_cidr, which every admin read requires whatever the credential", http.StatusForbidden)
+		return false
+	}
+	if _, ok := tokenScopesOf(r); ok || LocalhostOnly(s.aclNow().admin) {
 		return true
 	}
-	s.logger.Warn("admin endpoint blocked: IP not in admin_permit_cidr",
+	s.logger.Warn("admin endpoint blocked: no credential",
 		"client_ip", ClientIP(r), "method", r.Method, "path", r.URL.Path)
-	recordDenial(s.auditDB, r, audit.DenialAdminOnly, nil)
-	http.Error(w, "Forbidden", http.StatusForbidden)
+	recordDenial(s.auditDB, r, audit.DenialTokenMissing, map[string]string{"route": "admin-read"})
+	http.Error(w, "Unauthorized: "+r.Method+" "+r.URL.Path+" needs a token holding admin, sent as Authorization: Bearer <token> or through a web sign-in, "+
+		"because admin_permit_cidr reaches beyond this host", http.StatusUnauthorized)
 	return false
+}
+
+// holdsAdmin reports whether the caller holds the admin scope: a token or
+// session carrying it, or no credential at all from inside a localhost-only
+// admin_permit_cidr, the posture that already lets such a caller mutate
+// anything without one. A presented token decides by its own scopes.
+func (s *Server) holdsAdmin(r *http.Request) bool {
+	if sc, ok := tokenScopesOf(r); ok {
+		return sc.Allows(audit.ScopeAdmin, "")
+	}
+	nets := s.aclNow().admin
+	return LocalhostOnly(nets) && AdminPermits(nets, net.ParseIP(ClientIP(r)))
+}
+
+// withoutOrigin drops the admit.MetaOrigin key, the hosts a capture came
+// from, from every version of pm unless the caller holds admin. pm must be a
+// copy manifest.PackageManifest.Public made, whose metadata maps are its own.
+func (s *Server) withoutOrigin(r *http.Request, pm *manifest.PackageManifest) *manifest.PackageManifest {
+	if pm == nil || s.holdsAdmin(r) {
+		return pm
+	}
+	for i := range pm.Versions {
+		delete(pm.Versions[i].Metadata, admit.MetaOrigin)
+	}
+	return pm
 }
 
 // isAdminRequest checks whether the request originates from an IP in
@@ -1429,6 +1476,9 @@ func (s *Server) handleAPIPackages(w http.ResponseWriter, r *http.Request) {
 	resp := make(packagesResponse, len(manifest.AllTypes))
 	for _, typ := range manifest.AllTypes {
 		pkgs := loadPublicPackages(ctx, s.store, typ, []byte(s.pepper))
+		for _, pm := range pkgs {
+			s.withoutOrigin(r, pm)
+		}
 		if summary {
 			pkgs = summarizePackages(pkgs)
 		}
@@ -1461,7 +1511,11 @@ func (s *Server) handleAPIPackagesByType(w http.ResponseWriter, r *http.Request)
 		})
 		return
 	}
-	writeJSON(w, http.StatusOK, loadPublicPackages(ctx, s.store, t, []byte(s.pepper)))
+	pkgs := loadPublicPackages(ctx, s.store, t, []byte(s.pepper))
+	for _, pm := range pkgs {
+		s.withoutOrigin(r, pm)
+	}
+	writeJSON(w, http.StatusOK, pkgs)
 }
 
 func (s *Server) handleAPIPackage(w http.ResponseWriter, r *http.Request) {
@@ -1486,7 +1540,7 @@ func (s *Server) handleAPIPackage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, packageResponse{
-		PackageManifest: pm.Public([]byte(s.pepper)),
+		PackageManifest: s.withoutOrigin(r, pm.Public([]byte(s.pepper))),
 		ClientConfig:    s.clientFiles(r, t, pm),
 	})
 }
@@ -1637,7 +1691,7 @@ func (s *Server) handleAPIPackageVersion(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "package not found"})
 		return
 	}
-	scoped := pm.Public([]byte(s.pepper)).ScopeToVersion(version)
+	scoped := s.withoutOrigin(r, pm.Public([]byte(s.pepper))).ScopeToVersion(version)
 	if scoped == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{
 			"error": fmt.Sprintf("version %q not found in %s/%s", version, t, name),

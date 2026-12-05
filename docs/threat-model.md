@@ -456,13 +456,16 @@ behind, and a bearer token decides only the last of them:
   index under `pypi_upstream`, cut through `manifest.PublicURL`, so a
   private index's userinfo, query and fragment never reach the body; the
   refusal log names the index with the password masked.
-- **Admin range: no token needed.** Inside `admin_permit_cidr` the
-  `/api/v1/status` fields above are returned in full with no
-  `Authorization` header. `/api/v1/audit` is gated the same way and
-  returns the before and after manifest JSON a mutation recorded, as
-  written; `/api/v1/config`, `/api/v1/policies`,
-  `/api/v1/inventory/{identity}`, `/api/v1/profiles/{name}/pins` and
-  `GET /api/v1/queue` share the gate and emit no version `url`.
+- **Admin range: no token needed on a loopback-only server.** Inside
+  `admin_permit_cidr` the `/api/v1/status` fields above are returned in
+  full with no `Authorization` header. `/api/v1/audit` is gated by the
+  address too and returns the before and after manifest JSON a mutation
+  recorded, as written; `/api/v1/config`, `/api/v1/policies`, the three
+  `/api/v1/inventory` reads, `/api/v1/profiles/{name}/pins` and
+  `GET /api/v1/queue` share the gate and emit no version `url`. Once
+  `admin_permit_cidr` reaches past loopback, those admin reads also need
+  a token or web session holding their scope and answer `401` without
+  one, because each can name a host.
   `admin_permit_cidr` is therefore the boundary for the stored credential
   on reads, not the token. The token list (`GET /api/v1/tokens`) is not
   among them: it needs a token holding `superadmin` as well as an address
@@ -832,8 +835,10 @@ token written to a client host by `bodega doctor --write-credentials`
 cannot `POST` or `DELETE` from that host even inside
 `admin_permit_cidr`. `admin` covers the policy, audit, config, inventory
 and profile routes: `/api/v1/policies`, `/api/v1/audit`,
-`/api/v1/config`, `/api/v1/inventory/{identity}` and
-`/api/v1/profiles/{name}/pins`. The token routes (`/api/v1/tokens`) need
+`/api/v1/config`, the three `/api/v1/inventory` reads and
+`/api/v1/profiles/{name}/pins`, and only a caller holding it gets the
+`_origin` key, the hosts a capture came from, on the package reads. The
+token routes (`/api/v1/tokens`) need
 `superadmin`. Override votes (`/api/v1/overrides/{id}/approve` and
 `/reject`) and queue approve and dismiss (`/api/v1/queue/{id}/approve`
 and `/dismiss`) need `approve`, so a CI token refused a package cannot
@@ -841,11 +846,12 @@ approve its own queue row into an allow-list rule. The override and
 queue lists (`GET /api/v1/overrides`, `GET /api/v1/queue`) take either
 `admin` or `approve`. `admin` implies neither `approve` nor
 `superadmin`. What scopes do not limit:
-- _A request that presents no token._ The read path stays open. Inside
-  `admin_permit_cidr` a request with no token gets the admin reads
-  (audit, config, policies, `inventory/{identity}`,
-  `profiles/{name}/pins` and the queue list), and a loopback-only server
-  takes mutations from localhost with no token. `admin_permit_cidr` stays
+- _A request that presents no token._ The read path stays open, without
+  `_origin`. A loopback-only server gives a request with no token from
+  localhost the admin reads (audit, config, policies, the inventory
+  reads, `profiles/{name}/pins` and the queue list) and takes its
+  mutations; once `admin_permit_cidr` reaches past loopback, an admin read
+  with no token gets `401`. `admin_permit_cidr` stays
   the boundary for those. The token routes are the exception in either
   posture: listing, minting and revoking a token (`/api/v1/tokens`)
   answer `401` to a request with no token, one that matches no token or

@@ -11,14 +11,17 @@ import (
 	"time"
 )
 
-// EventInventory is a reconciliation finding on an inventory report. Status
-// says which: InventoryBypass when the report holds a refused or unknown
-// component, InventoryDisagreement when two sources disagree about the host.
+// EventInventory is a reconciliation finding on an inventory report, or a
+// read of the host inventory over the API. Status says which: InventoryBypass
+// when the report holds a refused or unknown component, InventoryDisagreement
+// when two sources disagree about the host, InventoryRead when a caller read
+// which hosts run what.
 const EventInventory EventType = "inventory"
 
 const (
 	InventoryBypass       = "bypass"
 	InventoryDisagreement = "source_disagreement"
+	InventoryRead         = "read"
 )
 
 // ClassifiedComponent is one component of a report with the class it was

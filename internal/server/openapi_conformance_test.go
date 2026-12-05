@@ -268,6 +268,8 @@ var schemaStructs = map[string]any{
 	"ProfilePinOSV":      pins.OSVState{},
 
 	"InventoryHostReport":         reconcile.HostReport{},
+	"InventoryHostSummary":        reconcile.HostSummary{},
+	"InventoryPackageHost":        reconcile.PackageHost{},
 	"InventorySourceState":        reconcile.SourceState{},
 	"InventoryComponent":          reconcile.Component{},
 	"InventorySourceDisagreement": audit.SourceDisagreement{},

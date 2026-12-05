@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,6 +12,8 @@ import (
 	"github.com/ravinald/bodega/internal/admit"
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/config"
+	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/policy"
 )
 
 func typeKeys(v *queueView, s string) {
@@ -81,5 +84,70 @@ func TestQKeyOpensTheQueue(t *testing.T) {
 	next, _ = am.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
 	if closed := next.(appModel); closed.popup.Active() {
 		t.Error("Esc left the queue open")
+	}
+}
+
+// Requirement 7(e): i opens the inventory popup, which lists both mapped
+// hosts, opens the selected one's report with the component the catalog
+// flags first, and steps back to the hosts on Esc.
+func TestInventoryPopupListsHostsAndOpensAReport(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	adb, err := audit.Open(filepath.Join(dir, "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = adb.Close() })
+	store := manifest.NewLocalStore(filepath.Join(dir, "manifests"))
+	if err := store.AddVersion(ctx, manifest.TypeApt, "openssl", manifest.VersionEntry{
+		Version: "3.0.13", Metadata: map[string]string{policy.OSVMetaVulns: "UBUNTU-CVE-2026-1,UBUNTU-CVE-2026-2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []string{"web-01", "db-02"} {
+		if _, err := adb.BindInventoryHost(ctx, "cdx", h, h); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := adb.AppendInventoryReport(ctx, audit.InventoryReport{Source: "cdx", ExternalID: h, Identity: h, ObservedAt: time.Now(),
+			Components: []audit.InventoryComponent{
+				{Ecosystem: manifest.TypeApt, Name: "adduser", Version: "3.137"},
+				{Ecosystem: manifest.TypeApt, Name: "openssl", Version: "3.0.13"},
+			}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := &config.Config{InventorySources: map[string]config.InventorySource{"cdx": {"type": "cyclonedx", "enabled": true}}}
+	m := newAppModel(cfg, store, nil, nil, adb)
+	next, _ := m.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	am := next.(appModel)
+	if am.popup.kind != popupInventory || am.popup.inventory == nil {
+		t.Fatalf("i opened popup kind %d", am.popup.kind)
+	}
+	list := am.popup.View(160, 50)
+	for _, want := range []string{"Host inventory: 2 hosts", "web-01", "db-02", "cdx"} {
+		if !strings.Contains(list, want) {
+			t.Errorf("hosts table lacks %q:\n%s", want, list)
+		}
+	}
+	next, _ = am.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	am = next.(appModel)
+	report := am.popup.View(160, 50)
+	if !strings.Contains(report, "db-02:") {
+		t.Fatalf("Enter did not open the first host's report:\n%s", report)
+	}
+	if i, j := strings.Index(report, "apt openssl"), strings.Index(report, "apt adduser"); i < 0 || j < 0 || i > j {
+		t.Errorf("the flagged component should come first:\n%s", report)
+	}
+	next, _ = am.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
+	am = next.(appModel)
+	if am.popup.kind != popupInventory || !strings.Contains(am.popup.View(160, 50), "Host inventory") {
+		t.Errorf("Esc on a report should return to the hosts table")
+	}
+	next, _ = am.handleKey(tea.KeyMsg{Type: tea.KeyEsc})
+	if next.(appModel).popup.kind != popupNone {
+		t.Error("Esc on the hosts table should close the popup")
+	}
+	if !strings.Contains(helpText, "Host inventory") || !strings.Contains(helpText, "\n  i ") {
+		t.Error("the help text does not list the i key")
 	}
 }

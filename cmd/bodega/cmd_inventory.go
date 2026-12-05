@@ -38,6 +38,7 @@ Examples:
   bodega inventory unbind osquery-a 5f1c0e...
   bodega inventory report web-01
   bodega inventory hosts
+  bodega inventory by-package apt openssl --version 3.0.13-0ubuntu3.4
   bodega inventory accept web-01 --comment "golden image"
   bodega inventory baseline web-01`,
 	}
@@ -48,6 +49,7 @@ Examples:
 		newInventoryUnboundCmd(gf),
 		newInventoryReportCmd(gf),
 		newInventoryHostsCmd(gf),
+		newInventoryByPackageCmd(gf),
 		newInventoryAcceptCmd(gf),
 		newInventoryBaselineCmd(gf),
 	)

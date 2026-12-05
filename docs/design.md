@@ -465,7 +465,7 @@ The default is wide on purpose, because the common deployment puts a proxy on th
 `admin_permit_cidr` gates the whole admin surface, which is two sets of endpoints:
 
 - **The mutation API**: POST, DELETE and PATCH on `/api/v1/...`, gated by `MutationAuthMiddleware`.
-- **The eight admin reads**: `GET /api/v1/audit`, `/api/v1/config`, `/api/v1/policies`, `/api/v1/tokens`, `/api/v1/inventory/{identity}`, `/api/v1/profiles/{name}/pins`, `/api/v1/overrides` and `/api/v1/queue`, gated by `requireAdmin` inside each handler. They sit outside the mutation middleware, which passes GET through so apt, pip, go and npm can fetch packages with no credential. The token list is the one admin read the middleware does gate: see [Token scopes and OIDC exchange](#token-scopes-and-oidc-exchange).
+- **The ten admin reads**: `GET /api/v1/audit`, `/api/v1/config`, `/api/v1/policies`, `/api/v1/tokens`, `/api/v1/inventory`, `/api/v1/inventory/{identity}`, `/api/v1/inventory/by-package/{type}/{name}`, `/api/v1/profiles/{name}/pins`, `/api/v1/overrides` and `/api/v1/queue`, gated by `requireAdmin` inside each handler. They sit outside the mutation middleware, which passes GET through so apt, pip, go and npm can fetch packages with no credential. `requireAdmin` checks the address first, then, once `admin_permit_cidr` reaches past loopback, that a token or session the middleware held to the route's scope came with the request: every one of these reads can name a host, and a host is shown only to a caller who authenticated. The token list is the one admin read the middleware does gate: see [Token scopes and OIDC exchange](#token-scopes-and-oidc-exchange).
 
 Two callers, one predicate: `server.AdminPermits`. They read the same list and used to answer separately, which is how they came to disagree about what an empty list means.
 
@@ -479,7 +479,7 @@ Both layers read the client IP that `trusted_proxies` resolved, so a permissive 
 
 #### An empty admin list permits nobody
 
-An empty `admin_permit_cidr` refuses every mutation **and** all eight admin reads, from localhost included. It is a list an operator can empty, never a statement that there is nothing to control: reading it as "no restriction" left `/api/v1/audit` and `/api/v1/tokens` open to every source address that could reach the listener, while every mutation from the same address was refused.
+An empty `admin_permit_cidr` refuses every mutation **and** all ten admin reads, from localhost included. It is a list an operator can empty, never a statement that there is nothing to control: reading it as "no restriction" left `/api/v1/audit` and `/api/v1/tokens` open to every source address that could reach the listener, while every mutation from the same address was refused.
 
 Three ways the list can end up empty, and what each gets:
 

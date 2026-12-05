@@ -25,6 +25,7 @@ const (
 	popupChoice                 // pick one of several named options
 	popupInitPending            // I key — waiting on a backend's dial
 	popupQueue                  // Q key — the refusal review queue
+	popupInventory              // i key — host inventory and each host's report
 )
 
 // choicePurpose names what a choice popup is choosing.
@@ -116,6 +117,9 @@ type popupModel struct {
 
 	// --- refusal queue ---
 	queue *queueView
+
+	// --- host inventory ---
+	inventory *inventoryView
 
 	// --- audit results table ---
 	auditTable table.Model
@@ -235,6 +239,7 @@ Storage operations:
 Audit:
   L          Query audit log (with filters)
   Q          Refusal queue: a=approve  x=dismiss
+  i          Host inventory: Enter=host report  Esc=back
 
 Integrations:
   G          Pick an external check type and configure it
@@ -402,6 +407,9 @@ func (p *popupModel) View(screenWidth, screenHeight int) string {
 
 	case popupQueue:
 		content = p.queue.render()
+
+	case popupInventory:
+		content = p.inventory.render()
 	}
 
 	box := popupStyle.Render(content)

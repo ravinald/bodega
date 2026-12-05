@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/ravinald/bodega/internal/audit"
@@ -68,8 +69,23 @@ func TestPoisonedRowIsSkippedNotFatal(t *testing.T) {
 	if len(admin) != 2 {
 		t.Fatalf("admin nets = %v, want the two readable rows with the bad one skipped", admin)
 	}
+	// The list now reaches past loopback, so an admin read needs a token as
+	// well as the address; the address is what this test is about.
+	const opToken = "bodega_ak_poison_op" //nolint:gosec // G101: test fixture, not a credential.
+	s.pepper = "poison-test-pepper"
+	if err := s.auditDB.InsertToken(ctx, "op", "op", audit.HashToken(opToken, s.pepper), "", nil); err != nil {
+		t.Fatal(err)
+	}
 	h := s.handler()
-	if code := getPath(t, h, "/api/v1/config", "192.0.2.5:1234"); code != http.StatusOK {
+	getConfig := func() int {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/config", nil)
+		req.RemoteAddr = "192.0.2.5:1234"
+		req.Header.Set("Authorization", "Bearer "+opToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := getConfig(); code != http.StatusOK {
 		t.Errorf("/api/v1/config from a row added after the poisoning = %d, want 200", code)
 	}
 
@@ -78,7 +94,7 @@ func TestPoisonedRowIsSkippedNotFatal(t *testing.T) {
 		t.Fatalf("remove: %v", err)
 	}
 	_ = s.refreshACLs(ctx)
-	if code := getPath(t, h, "/api/v1/config", "192.0.2.5:1234"); code != http.StatusForbidden {
+	if code := getConfig(); code != http.StatusForbidden {
 		t.Errorf("/api/v1/config after removing that row = %d, want 403: the change was inert", code)
 	}
 }

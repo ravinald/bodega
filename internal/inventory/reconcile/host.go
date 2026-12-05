@@ -302,3 +302,64 @@ func boolKeys[V any](m map[string]V) map[string]bool {
 	}
 	return out
 }
+
+// PackageHost is one source's latest report on one host holding a component:
+// a line of `bodega inventory by-package`.
+type PackageHost struct {
+	Identity   string    `json:"identity"`
+	Ecosystem  string    `json:"ecosystem"`
+	Name       string    `json:"name"`
+	Version    string    `json:"version,omitempty"`
+	Source     string    `json:"source"`
+	ReportID   int64     `json:"report_id"`
+	ReportedAt time.Time `json:"reported_at"`
+}
+
+// HostsRunning lists every mapped host whose latest report from some source
+// holds eco/name, at version when version is not empty, one entry per host
+// and source, sorted by identity, source and version. Names and versions
+// compare the way classification compares them, so a pypi name in another
+// spelling or an apt version without its epoch still matches.
+func (r *Reconciler) HostsRunning(ctx context.Context, eco, name, version string) ([]PackageHost, error) {
+	hosts, err := r.DB.ListInventoryHosts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	identities := map[string]bool{}
+	for _, h := range hosts {
+		identities[h.Identity] = true
+	}
+	want := nameKey(eco, name)
+	out := []PackageHost{}
+	for _, id := range sortedKeys(identities) {
+		latest, err := r.DB.LatestInventoryReports(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", id, err)
+		}
+		for _, rep := range latest {
+			seen := map[string]bool{}
+			for _, c := range rep.Components {
+				if nameKey(c.Ecosystem, c.Name) != want || (version != "" && normVersion(eco, c.Version) != normVersion(eco, version)) {
+					continue
+				}
+				if seen[c.Version] {
+					continue
+				}
+				seen[c.Version] = true
+				out = append(out, PackageHost{Identity: id, Ecosystem: c.Ecosystem, Name: c.Name, Version: c.Version,
+					Source: rep.Source, ReportID: rep.ID, ReportedAt: rep.ReceivedAt})
+			}
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if a.Identity != b.Identity {
+			return a.Identity < b.Identity
+		}
+		if a.Source != b.Source {
+			return a.Source < b.Source
+		}
+		return a.Version < b.Version
+	})
+	return out, nil
+}

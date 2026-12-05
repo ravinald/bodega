@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/ravinald/bodega/internal/inventory"
 	"github.com/ravinald/bodega/internal/inventory/reconcile"
 	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/server"
 )
 
 // invCLI is a config on disk with one cyclonedx source, and the frame a
@@ -238,5 +242,109 @@ func TestDiscoverPromoteFromInventory(t *testing.T) {
 	}
 	if _, err := run("pypi", "left-pad", "--inventory", "web-01", "--as", "policy"); err == nil {
 		t.Error("--inventory with --as policy was accepted")
+	}
+}
+
+// Requirement 7(c), the CLI half: GET /api/v1/inventory and the by-package
+// route answer what `bodega inventory hosts --json` and `bodega inventory
+// by-package --json` print for the same store.
+func TestInventoryRoutesMatchTheCLI(t *testing.T) {
+	c := newInvCLI(t)
+	c.push(t, "web-01", cdxComp("pkg:deb/ubuntu/openssl@3.0.13-0ubuntu3.4?arch=amd64", "openssl", "3.0.13-0ubuntu3.4"))
+	c.push(t, "db-02", cdxComp("pkg:deb/ubuntu/openssl@3.0.13-0ubuntu3.4?arch=amd64", "openssl", "3.0.13-0ubuntu3.4"),
+		cdxComp("pkg:pypi/requests@2.31.0", "requests", "2.31.0"))
+	cfg, err := config.Load("", "", "", "", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(cfg, manifest.NewLocalStore(c.manifests), nil, "127.0.0.1:0", nil)
+	h := srv.Handler()
+	rc := c.reconciler(t)
+	ctx := context.Background()
+
+	for _, tc := range []struct {
+		path string
+		cli  func(*bytes.Buffer) error
+	}{
+		{"/api/v1/inventory", func(b *bytes.Buffer) error { return runInventoryHosts(ctx, b, rc, true) }},
+		{"/api/v1/inventory/by-package/apt/openssl?version=3.0.13-0ubuntu3.4", func(b *bytes.Buffer) error {
+			return runInventoryByPackage(ctx, b, rc, "apt", "openssl", "3.0.13-0ubuntu3.4", true)
+		}},
+		{"/api/v1/inventory/by-package/pypi/Requests", func(b *bytes.Buffer) error {
+			return runInventoryByPackage(ctx, b, rc, "pypi", "Requests", "", true)
+		}},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		req.RemoteAddr = "127.0.0.1:40000"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", tc.path, rec.Code, rec.Body)
+		}
+		var cli bytes.Buffer
+		if err := tc.cli(&cli); err != nil {
+			t.Fatal(err)
+		}
+		var fromAPI, fromCLI any
+		if err := json.Unmarshal(rec.Body.Bytes(), &fromAPI); err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(cli.Bytes(), &fromCLI); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(fromAPI, fromCLI) {
+			t.Errorf("GET %s = %s\nCLI printed %s", tc.path, rec.Body, cli.String())
+		}
+		if !strings.Contains(cli.String(), "web-01") && !strings.Contains(cli.String(), "db-02") {
+			t.Errorf("%s: the fixture's hosts are missing from both: %s", tc.path, cli.String())
+		}
+	}
+
+	var out bytes.Buffer
+	if err := runInventoryByPackage(ctx, &out, rc, "apt", "openssl", "", false); err != nil {
+		t.Fatal(err)
+	}
+	if text := out.String(); !strings.Contains(text, "IDENTITY") || !strings.Contains(text, "db-02") || !strings.Contains(text, "web-01") {
+		t.Errorf("by-package table:\n%s", text)
+	}
+}
+
+// Requirement 8: docs/usage.md documents the two routes and the redaction
+// under Inventory, the popup under TUI, and what each web reader sees.
+func TestUsageDocumentsHostInventoryViews(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(raw)
+	section := func(heading, next string) string {
+		i := strings.Index(doc, "\n"+heading+"\n")
+		if i < 0 {
+			t.Fatalf("docs/usage.md has no %q heading", heading)
+		}
+		rest := doc[i+len(heading)+2:]
+		if j := strings.Index(rest, "\n"+next); j >= 0 {
+			rest = rest[:j]
+		}
+		return rest
+	}
+	inventory := section("## Inventory", "## ")
+	for _, want := range []string{"`GET /api/v1/inventory`", "`GET /api/v1/inventory/by-package/{type}/{name}[?version=v]`",
+		"`bodega inventory hosts --json`", "`bodega inventory by-package <type> <name> --json`", "drop the `_origin` metadata key", "status `read`"} {
+		if !strings.Contains(inventory, want) {
+			t.Errorf("the Inventory section lacks %q", want)
+		}
+	}
+	tui := section("## TUI", "## ")
+	for _, want := range []string{"| `i`", "### Inventory popup", "needs no sign-in"} {
+		if !strings.Contains(tui, want) {
+			t.Errorf("the TUI section lacks %q", want)
+		}
+	}
+	readers := section("#### What each reader sees", "### ")
+	for _, want := range []string{"| Anonymous ", "| Signed in with a `read` token ", "| Signed in with a token holding `admin` ", "outside `admin_permit_cidr`"} {
+		if !strings.Contains(readers, want) {
+			t.Errorf("What each reader sees lacks %q", want)
+		}
 	}
 }

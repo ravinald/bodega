@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -637,5 +638,175 @@ func TestWebPageSignInControl(t *testing.T) {
 	src := webIndex(t)
 	if n := strings.Count(src, "method:"); n != 2 {
 		t.Errorf("index.html names a request method %d times, want 2 (sign-in and sign-out)", n)
+	}
+}
+
+// inventoryPageProbe loads the page signed out, signed in without admin or
+// signed in with admin (HARNESS_AUTH), under the hash HARNESS_HASH, then opens
+// the hosts view and a version's detail directly. It reports what the pane
+// and the navigation show and every URL the page requested.
+// HARNESS_CIDR=1 answers every inventory read with the admin_permit_cidr 403.
+const inventoryPageProbe = `
+const __calls = [];
+const __mode = process.env.HARNESS_AUTH;
+const __ok = body => ({ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body)});
+globalThis.fetch = async (url) => {
+  __calls.push(url);
+  if (url === '/api/v1/auth/session') {
+    if (__mode === 'out') return __ok({authenticated: false});
+    return __ok({authenticated: true, token_id: 't1', scopes: __mode === 'admin' ? 'read,write:npm,admin' : 'read,write:npm', csrf: 'c'});
+  }
+  if (url.startsWith('/api/v1/inventory')) {
+    if (process.env.HARNESS_CIDR === '1') {
+      return {ok: false, status: 403, json: async () => null,
+        text: async () => 'Forbidden: 198.51.100.7 is outside admin_permit_cidr, which every admin read requires whatever the credential'};
+    }
+    if (url === '/api/v1/inventory') return __ok([
+      {identity: 'web-01', alert: true, counts: {unknown: 2, served: 3}, sources: [{instance: 'cdx', last_report: '2026-12-04T10:00:00Z', stale: true}]},
+      {identity: 'db-02', alert: false, counts: {served: 1}, sources: [{instance: 'cdx', last_report: '2026-12-04T11:00:00Z', stale: false}]}]);
+    if (url.startsWith('/api/v1/inventory/by-package/apt/openssl')) return __ok([
+      {identity: 'web-01', ecosystem: 'apt', name: 'openssl', version: '3.0.13', source: 'cdx', report_id: 7, reported_at: '2026-12-04T10:00:00Z'}]);
+    if (url === '/api/v1/inventory/web-01') return __ok({identity: 'web-01', counts: {unknown: 1, served: 1}, disagreements: [],
+      sources: [{instance: 'cdx', mode: 'push', interval: '1h0m0s', last_report: '2026-12-04T10:00:00Z', report_id: 7, stale: false}],
+      components: [{ecosystem: 'apt', name: 'adduser', version: '3.137', class: 'unknown', sources: ['cdx'], reason: 'r1'},
+                   {ecosystem: 'apt', name: 'openssl', version: '3.0.13', class: 'served', sources: ['cdx'], reason: 'r2'}]});
+  }
+  if (url.startsWith('/api/v1/packages')) return __ok({apt: [{name: 'openssl', type: 'apt', versions: [
+    {version: '3.0.13', metadata: {'vetting.osv.vulns': 'UBUNTU-CVE-2026-1'}}]}]});
+  if (url.startsWith('/api/v1/status')) return __ok({entry_count: {apt: 1}});
+  return {ok: false, status: 404, json: async () => null, text: async () => ''};
+};
+const __d = document.getElementById('detail');
+const __hosts = document.createElement('div');
+__d.querySelector = s => s === '.inventory-hosts' ? __hosts : null;
+const __tick = async () => { for (let i = 0; i < 5; i++) await new Promise(setImmediate); };
+(async () => {
+  await init();
+  await __tick();
+  const deep = __d.textContent + __d._html;
+  const nav = document.getElementById('admin-nav').childNodes.map(n => n.textContent);
+  const signIn = document.getElementById('session-bar').childNodes.some(n => (n.childNodes || []).some(k => k.type === 'password'));
+  await showInventoryHosts();
+  const hosts = __d.textContent + __d._html;
+  showDetail('apt', {name: 'openssl', type: 'apt', version: '3.0.13', metadata: {'vetting.osv.vulns': 'UBUNTU-CVE-2026-1'}});
+  await __tick();
+  console.log(JSON.stringify({deep, nav, signIn, hosts, running: __hosts._html, calls: __calls}));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+// Requirements 3 and 4, against the page's own script: signed out or signed
+// in without admin, the page sends no request under /api/v1/inventory, shows
+// no navigation to the host views, and a deep link to one shows the sign-in
+// control and nothing about the host. Signed in with admin, it shows the
+// hosts, a host's report with the flagged component first and a version's
+// hosts, and a refusal for the address names admin_permit_cidr.
+func TestWebPageHostViewsOnlyForAdmin(t *testing.T) {
+	type result struct {
+		Deep, Hosts, Running string
+		Nav                  []string
+		SignIn               bool
+		Calls                []string
+	}
+	run := func(t *testing.T, auth, cidr string) result {
+		t.Helper()
+		var got result
+		out := runScript(t, inventoryPageProbe, "HARNESS_AUTH="+auth, "HARNESS_CIDR="+cidr, "HARNESS_HASH=#host%3Aweb-01")
+		if err := json.Unmarshal(out, &got); err != nil {
+			t.Fatalf("decode %q: %v", out, err)
+		}
+		return got
+	}
+	for _, auth := range []string{"out", "read"} {
+		t.Run("signed "+auth, func(t *testing.T) {
+			got := run(t, auth, "")
+			for _, u := range got.Calls {
+				if strings.HasPrefix(u, "/api/v1/inventory") {
+					t.Errorf("the page requested %s", u)
+				}
+			}
+			if len(got.Nav) != 0 {
+				t.Errorf("navigation offers %v", got.Nav)
+			}
+			for what, text := range map[string]string{"deep link": got.Deep, "hosts view": got.Hosts, "version detail": got.Running} {
+				if strings.Contains(text, "web-01") || strings.Contains(text, "db-02") {
+					t.Errorf("%s names a host: %.300s", what, text)
+				}
+			}
+			if !strings.Contains(got.Deep, "Sign in with a token holding admin") {
+				t.Errorf("deep link shows %q, want the sign-in note", got.Deep)
+			}
+			if auth == "out" && !got.SignIn {
+				t.Error("deep link signed out: no sign-in field")
+			}
+		})
+	}
+	t.Run("signed in with admin", func(t *testing.T) {
+		got := run(t, "admin", "")
+		if len(got.Nav) != 1 || got.Nav[0] != "Hosts" {
+			t.Errorf("navigation = %v, want Hosts", got.Nav)
+		}
+		if i, j := strings.Index(got.Deep, "openssl"), strings.Index(got.Deep, "adduser"); !strings.Contains(got.Deep, "web-01") || i < 0 || j < 0 || i > j {
+			t.Errorf("host report should name web-01 and put openssl, which carries an advisory, first: %.600s", got.Deep)
+		}
+		for _, want := range []string{"web-01", "db-02", "cdx", "2026-12-04T10:00:00Z", `class="flag"`, "2 unknown, 3 served"} {
+			if !strings.Contains(got.Hosts, want) {
+				t.Errorf("hosts view lacks %q: %.600s", want, got.Hosts)
+			}
+		}
+		if !strings.Contains(got.Running, "Hosts running this version") || !strings.Contains(got.Running, "web-01") {
+			t.Errorf("version detail hosts = %.300s", got.Running)
+		}
+		var byPackage bool
+		for _, u := range got.Calls {
+			byPackage = byPackage || u == "/api/v1/inventory/by-package/apt/openssl?version=3.0.13"
+		}
+		if !byPackage {
+			t.Errorf("no by-package request with the version: %v", got.Calls)
+		}
+	})
+	t.Run("admin from outside admin_permit_cidr", func(t *testing.T) {
+		got := run(t, "admin", "1")
+		for what, text := range map[string]string{"deep link": got.Deep, "hosts view": got.Hosts, "version detail": got.Running} {
+			if !strings.Contains(text, "outside admin_permit_cidr") || strings.Contains(strings.ToLower(text), "sign-in failed") {
+				t.Errorf("%s = %.300s, want the admin_permit_cidr refusal", what, text)
+			}
+		}
+	})
+}
+
+// Requirement 7(f): the script requests an inventory route in one place,
+// inventoryFetch, whose first statement returns unless the session holds
+// admin, and nowhere else.
+func TestWebPageRequestsInventoryOnlyBehindAdmin(t *testing.T) {
+	src := webIndex(t)
+	start, end := strings.Index(src, "<script>"), strings.LastIndex(src, "</script>")
+	script := src[start:end]
+	const head = "async function inventoryFetch(path) {\n"
+	i := strings.Index(script, head)
+	if i < 0 {
+		t.Fatal("no inventoryFetch in the page script")
+	}
+	body := script[i+len(head):]
+	body = body[:strings.Index(body, "\n}\n")]
+	if first := strings.TrimSpace(strings.SplitN(body, "\n", 2)[0]); first != "if (!isAdminSession()) return null;" {
+		t.Errorf("inventoryFetch opens with %q, want the admin check", first)
+	}
+	if !regexp.MustCompile(`function isAdminSession\(\) \{\s*if \(!authState\) return false;\s*return String\(authState\.scopes \|\| ''\)\.split\(/\[\\s,\]\+/\)\.indexOf\('admin'\) >= 0;`).MatchString(script) {
+		t.Error("isAdminSession does not read the admin scope from the session")
+	}
+	// Comments may name the route; code outside inventoryFetch may not.
+	outside := regexp.MustCompile(`(?m)^\s*//.*$`).ReplaceAllString(strings.Replace(script, body, "", 1), "")
+	for _, banned := range []string{"/api/v1/inventory", "api/v1/' + 'inventory", "'/inventory"} {
+		if strings.Contains(outside, banned) {
+			t.Errorf("the script names %q outside inventoryFetch", banned)
+		}
+	}
+	if !strings.Contains(body, "fetch('/api/v1/inventory' + path") {
+		t.Error("inventoryFetch does not make the request itself")
+	}
+	for _, m := range regexp.MustCompile(`fetch\(([^,)]*)`).FindAllStringSubmatch(outside, -1) {
+		if strings.Contains(strings.ToLower(m[1]), "inventor") {
+			t.Errorf("fetch(%s) outside inventoryFetch", m[1])
+		}
 	}
 }

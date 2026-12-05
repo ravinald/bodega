@@ -4,14 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/ravinald/bodega/internal/admit"
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/manifest"
@@ -237,7 +242,10 @@ func TestInventoryReportRouteServesTheClassifiedHost(t *testing.T) {
 	if rec := send(s, http.MethodGet, "/api/v1/inventory/web-01", outsideAddr, "", ""); rec.Code != http.StatusForbidden {
 		t.Errorf("from outside admin_permit_cidr: status = %d, want 403", rec.Code)
 	}
-	rec := send(s, http.MethodGet, "/api/v1/inventory/web-01", adminAddr, "", "")
+	if rec := send(s, http.MethodGet, "/api/v1/inventory/web-01", adminAddr, "", ""); rec.Code != http.StatusUnauthorized {
+		t.Errorf("tokenless from inside a widened admin_permit_cidr: status = %d, want 401", rec.Code)
+	}
+	rec := send(s, http.MethodGet, "/api/v1/inventory/web-01", adminAddr, fullToken, "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body %s; want 200", rec.Code, rec.Body)
 	}
@@ -257,7 +265,282 @@ func TestInventoryReportRouteServesTheClassifiedHost(t *testing.T) {
 		got.Components[0].Class != "served" || got.Components[0].Sources[0] != "hosts" {
 		t.Errorf("report = %s, want curl served through hosts and no alert", rec.Body)
 	}
-	if rec := send(s, http.MethodGet, "/api/v1/inventory/nobody", adminAddr, "", ""); rec.Code != http.StatusNotFound {
+	if rec := send(s, http.MethodGet, "/api/v1/inventory/nobody", adminAddr, fullToken, ""); rec.Code != http.StatusNotFound {
 		t.Errorf("unmapped identity: status = %d, want 404", rec.Code)
+	}
+}
+
+//nolint:gosec // G101: test fixtures, not credentials.
+const (
+	hostAlpha     = "db-alpha-17.oak.example"
+	hostBravo     = "web-bravo-42.oak.example"
+	readOnlyToken = "bodega_ak_readonly"
+	sweepVersion  = "8.5.0-2ubuntu10"
+)
+
+// newHostFixture is newInventoryServer holding two named hosts, each with a
+// capture naming it in an apt version's _origin and a pushed inventory
+// report, so the audit trail names them too, plus a read-only token.
+func newHostFixture(t *testing.T, adminCIDR []string) *Server {
+	t.Helper()
+	s := newInventoryServer(t, adminCIDR)
+	ctx := context.Background()
+	if err := s.auditDB.InsertScopedToken(ctx, "ro", "ro", audit.HashToken(readOnlyToken, invPepper), "", audit.ScopeRead, "test-operator", nil); err != nil {
+		t.Fatal(err)
+	}
+	hosts := []string{hostAlpha, hostBravo}
+	for i, h := range hosts {
+		id := fmt.Sprintf("inv-host-%d", i)
+		if err := s.auditDB.InsertScopedToken(ctx, id, h, audit.HashToken("bodega_ak_"+id, invPepper), "", audit.ScopeInventory, "test-operator", nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.auditDB.AddIdentityBinding(ctx, audit.IdentityBinding{Kind: audit.BindToken, Key: id, Identity: h}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = s.refreshIdentities(ctx)
+	if err := s.store.AddVersion(ctx, manifest.TypeApt, "curl", manifest.VersionEntry{
+		Version: sweepVersion, Metadata: map[string]string{admit.MetaOrigin: hostAlpha + "," + hostBravo},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// An uncataloged component makes each report a bypass finding, whose
+	// audit row names the host.
+	doc := strings.Replace(cdxDoc, `"components":[`, `"components":[{"name":"zz-uncataloged","version":"0.1","purl":"pkg:pypi/zz-uncataloged@0.1"},`, 1)
+	for i := range hosts {
+		if rec := send(s, http.MethodPost, "/api/v1/inventory/sources/hosts/bom", outsideAddr, fmt.Sprintf("bodega_ak_inv-host-%d", i), doc); rec.Code != http.StatusAccepted {
+			t.Fatalf("push for %s: %d %s", hosts[i], rec.Code, rec.Body)
+		}
+	}
+	return s
+}
+
+// registeredRoutes is every pattern server.go registers, "METHOD /path".
+func registeredRoutes(t *testing.T) []string {
+	t.Helper()
+	src, err := os.ReadFile("server.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	consts := map[string]string{"RevetWebhookPath": RevetWebhookPath, "authExchangePath": authExchangePath, "authPathPrefix": authPathPrefix, "authSessionPath": authSessionPath}
+	re := regexp.MustCompile(`m\.HandleFunc\("([A-Z]+ [^"]*)"((?:\s*\+\s*(?:\w+|"[^"]*"))*)`)
+	var out []string
+	for _, m := range re.FindAllStringSubmatch(string(src), -1) {
+		pattern := m[1]
+		for _, part := range regexp.MustCompile(`\w+|"[^"]*"`).FindAllString(m[2], -1) {
+			if lit, ok := strings.CutPrefix(part, `"`); ok {
+				pattern += strings.TrimSuffix(lit, `"`)
+			} else if v, ok := consts[part]; ok {
+				pattern += v
+			} else {
+				t.Fatalf("route %q concatenates %s, which this test cannot resolve", m[0], part)
+			}
+		}
+		out = append(out, pattern)
+	}
+	if len(out) < 50 {
+		t.Fatalf("found %d routes in server.go; the pattern and the file have drifted", len(out))
+	}
+	return out
+}
+
+// concreteRoute fills a pattern's wildcards with the fixture's names, so a
+// package route reads the captured version and an inventory route the host.
+func concreteRoute(pattern, identity string) (method, path string) {
+	method, path, _ = strings.Cut(pattern, " ")
+	fill := map[string]string{"{type}": manifest.TypeApt, "{name}": "curl", "{version}": sweepVersion,
+		"{identity}": identity, "{instance}": "hosts", "{route...}": "bom"}
+	return method, regexp.MustCompile(`\{[^}]*\}`).ReplaceAllStringFunc(path, func(seg string) string {
+		if v, ok := fill[seg]; ok {
+			return v
+		}
+		return "x"
+	})
+}
+
+// sweepBodies calls every registered route as one caller and returns each
+// response body by "METHOD path".
+func sweepBodies(t *testing.T, s *Server, remote, token string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, pattern := range registeredRoutes(t) {
+		for _, id := range []string{hostAlpha, hostBravo} {
+			method, path := concreteRoute(pattern, id)
+			for _, q := range []string{"", "?summary=true&version=" + sweepVersion} {
+				rec := send(s, method, path+q, remote, token, "")
+				// A refusal may quote the path it refused, which is the
+				// caller's own text and not something the server knew.
+				out[method+" "+path+q] = strings.ReplaceAll(rec.Body.String(), path, "{path}")
+			}
+		}
+	}
+	return out
+}
+
+// Requirement 7(a): no registered route names either host to an anonymous
+// reader or a read-only token, from inside or outside admin_permit_cidr,
+// in either posture. The fixture puts both names in a capture's _origin, in
+// inventory reports and in the audit rows those reports wrote.
+func TestNoRouteNamesAHostWithoutAdmin(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cidr   []string
+		remote string
+		token  string
+	}{
+		{"anonymous inside a widened admin_permit_cidr", []string{"10.0.0.0/8"}, adminAddr, ""},
+		{"anonymous outside admin_permit_cidr", []string{"10.0.0.0/8"}, outsideAddr, ""},
+		{"read token inside a widened admin_permit_cidr", []string{"10.0.0.0/8"}, adminAddr, readOnlyToken},
+		{"read token outside admin_permit_cidr", []string{"10.0.0.0/8"}, outsideAddr, readOnlyToken},
+		{"anonymous off this host, localhost-only posture", []string{"127.0.0.1/32"}, outsideAddr, ""},
+		{"read token on this host, localhost-only posture", []string{"127.0.0.1/32"}, "127.0.0.1:40000", readOnlyToken},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newHostFixture(t, tc.cidr)
+			for route, body := range sweepBodies(t, s, tc.remote, tc.token) {
+				for _, h := range []string{hostAlpha, hostBravo} {
+					if strings.Contains(body, h) {
+						t.Errorf("%s names %s: %.300s", route, h, body)
+					}
+				}
+			}
+		})
+	}
+}
+
+// Requirement 7(b): the same sweep with an admin token returns both hosts
+// from the package reads and from every inventory read.
+func TestAdminSweepNamesTheHosts(t *testing.T) {
+	s := newHostFixture(t, []string{"10.0.0.0/8"})
+	bodies := sweepBodies(t, s, adminAddr, fullToken)
+	want := []string{
+		"GET /api/v1/packages", "GET /api/v1/packages?summary=true&version=" + sweepVersion,
+		"GET /api/v1/packages/apt", "GET /api/v1/packages/apt/curl", "GET /api/v1/packages/apt/curl/" + sweepVersion,
+		"GET /api/v1/inventory", "GET /api/v1/inventory/by-package/apt/curl", "GET /api/v1/inventory/by-package/apt/curl?summary=true&version=" + sweepVersion,
+		"GET /api/v1/audit",
+	}
+	for _, route := range want {
+		for _, h := range []string{hostAlpha, hostBravo} {
+			if !strings.Contains(bodies[route], h) {
+				t.Errorf("%s does not name %s for an admin: %.300s", route, h, bodies[route])
+			}
+		}
+	}
+	for _, h := range []string{hostAlpha, hostBravo} {
+		var rep struct{ Identity string }
+		rec := send(s, http.MethodGet, "/api/v1/inventory/"+h, adminAddr, fullToken, "")
+		if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil || rep.Identity != h {
+			t.Errorf("GET /api/v1/inventory/%s for an admin: %d %.300s", h, rec.Code, rec.Body)
+		}
+	}
+	// A tokenless caller on the bodega host itself, in the localhost-only
+	// posture, holds admin: the gate lets it mutate anything without a token.
+	local := newHostFixture(t, []string{"127.0.0.1/32"})
+	if body := send(local, http.MethodGet, "/api/v1/packages/apt/curl", "127.0.0.1:40000", "", "").Body.String(); !strings.Contains(body, hostAlpha) {
+		t.Errorf("tokenless loopback, localhost-only: _origin withheld: %.300s", body)
+	}
+}
+
+// Requirement 7(c), the refusals: both new reads need admin, and an
+// address in admin_permit_cidr, and say which one failed.
+func TestInventoryReadsRefuseWithoutAdmin(t *testing.T) {
+	s := newHostFixture(t, []string{"10.0.0.0/8"})
+	for _, path := range []string{"/api/v1/inventory", "/api/v1/inventory/by-package/apt/curl?version=" + sweepVersion} {
+		if rec := send(s, http.MethodGet, path, adminAddr, readOnlyToken, ""); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `lacks scope "admin"`) {
+			t.Errorf("%s with a read token: %d %s, want 403 naming admin", path, rec.Code, rec.Body)
+		}
+		if rec := send(s, http.MethodGet, path, adminAddr, "", ""); rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s tokenless inside a widened admin_permit_cidr: %d, want 401", path, rec.Code)
+		}
+		rec := send(s, http.MethodGet, path, outsideAddr, fullToken, "")
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "outside admin_permit_cidr") {
+			t.Errorf("%s with admin from outside admin_permit_cidr: %d %s, want 403 naming admin_permit_cidr", path, rec.Code, rec.Body)
+		}
+		if rec := send(s, http.MethodGet, path, adminAddr, fullToken, ""); rec.Code != http.StatusOK {
+			t.Errorf("%s with admin: %d %s", path, rec.Code, rec.Body)
+		}
+	}
+	var hosts []struct {
+		Identity, Version, Source string
+		ReportID                  int64 `json:"report_id"`
+	}
+	rec := send(s, http.MethodGet, "/api/v1/inventory/by-package/apt/curl?version=1:"+sweepVersion, adminAddr, fullToken, "")
+	if err := json.Unmarshal(rec.Body.Bytes(), &hosts); err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts) != 2 || hosts[0].Identity != hostAlpha || hosts[1].Identity != hostBravo || hosts[0].Source != "hosts" || hosts[0].ReportID == 0 {
+		t.Errorf("by-package with an epoch-spelled version = %s, want both hosts through hosts", rec.Body)
+	}
+	if rec := send(s, http.MethodGet, "/api/v1/inventory/by-package/apt/curl?version=9.9", adminAddr, fullToken, ""); rec.Body.String() != "[]\n" && rec.Body.String() != "[]" {
+		t.Errorf("by-package for a version no host holds = %q, want []", rec.Body)
+	}
+}
+
+// Requirement 7(d): each inventory read through a token or a session writes
+// a row naming the reader, the route and what was asked about.
+func TestInventoryReadsWriteAuditRows(t *testing.T) {
+	s := newHostFixture(t, []string{"10.0.0.0/8"})
+	ctx := context.Background()
+	p := audit.Principal{Subject: "alice@example.com", Issuer: "https://idp.example"}
+	if err := s.auditDB.InsertExchangedToken(ctx, "ex-admin", "alice", audit.HashToken("bodega_ex_admin", invPepper), "read,admin",
+		time.Now().Add(time.Hour), p); err != nil {
+		t.Fatal(err)
+	}
+	h := s.handler()
+	cookie, _, rec := signIn(t, h, adminAddr, fullToken)
+	if cookie == "" {
+		t.Fatalf("sign-in: %d %s", rec.Code, rec.Body)
+	}
+	reads := []struct {
+		path, token, cookie, wantName, wantVersion, wantTokenID string
+	}{
+		{"/api/v1/inventory", fullToken, "", "*", "", "full1"},
+		{"/api/v1/inventory/" + hostAlpha, "", cookie, hostAlpha, "", "full1"},
+		{"/api/v1/inventory/by-package/apt/curl?version=" + sweepVersion, "bodega_ex_admin", "", "apt/curl", sweepVersion, "ex-admin"},
+	}
+	for _, rd := range reads {
+		r := sessReq(http.MethodGet, rd.path, adminAddr, rd.cookie, "")
+		if rd.token != "" {
+			r.Header.Set("Authorization", "Bearer "+rd.token)
+		}
+		if rec := serve(h, r); rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", rd.path, rec.Code, rec.Body)
+		}
+	}
+	events, err := s.auditDB.Query(ctx, audit.Filter{EventType: audit.EventInventory, Limit: 50})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rows []audit.StoredEvent
+	for _, e := range events {
+		if e.Status == audit.InventoryRead {
+			rows = append(rows, e)
+		}
+	}
+	if len(rows) != len(reads) {
+		t.Fatalf("%d inventory read rows, want %d: %+v", len(rows), len(reads), rows)
+	}
+	for _, rd := range reads {
+		var row *audit.StoredEvent
+		for i := range rows {
+			if rows[i].PkgName == rd.wantName {
+				row = &rows[i]
+			}
+		}
+		if row == nil {
+			t.Errorf("no read row names %q", rd.wantName)
+			continue
+		}
+		var details map[string]string
+		_ = json.Unmarshal([]byte(row.Details), &details)
+		if details["token_id"] != rd.wantTokenID || !strings.HasPrefix(details["route"], "GET /api/v1/inventory") || row.PkgVersion != rd.wantVersion {
+			t.Errorf("row for %s: version %q details %v, want token %s and the route", rd.path, row.PkgVersion, details, rd.wantTokenID)
+		}
+		if rd.cookie != "" && details["session_method"] != audit.SessionMethodToken {
+			t.Errorf("session read row lacks session_method: %v", details)
+		}
+		if rd.token == "bodega_ex_admin" && (row.Actor != p.Subject || row.Identity != p.Issuer) {
+			t.Errorf("exchanged-token read row: actor %q identity %q, want the subject and issuer", row.Actor, row.Identity)
+		}
 	}
 }

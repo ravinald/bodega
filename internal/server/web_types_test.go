@@ -670,8 +670,10 @@ func TestWebPermalinkResolvesSlashedNames(t *testing.T) {
 	packages := map[string]any{"git": []map[string]any{
 		{"name": "github/mailcow/mailcow-dockerized", "type": "git", "versions": []any{}},
 		{"name": "github/acme/tool", "type": "git", "versions": []map[string]any{{"ref": "v1.2.0"}, {"ref": "release/2.0"}}},
+	}, "apt": []map[string]any{
+		{"name": "curl", "type": "apt", "versions": []map[string]any{{"version": "8.5.0", "metadata": map[string]string{"_origin": "web"}}}},
 	}}
-	status := map[string]any{"entry_count": map[string]int{"git": 2}}
+	status := map[string]any{"entry_count": map[string]int{"git": 2, "apt": 1}}
 	cases := []struct {
 		hash, selected, detail string
 	}{
@@ -681,6 +683,9 @@ func TestWebPermalinkResolvesSlashedNames(t *testing.T) {
 		{"#git%2Fgithub%2Facme%2Ftool%2Frelease%2F2.0", "git/github/acme/tool/release/2.0", ""},
 		{"#git%2Fgithub%2Fnobody%2Fthere", "", "github/nobody/there, which this server does not hold"},
 		{"#capture%3Aweb", "", "Captured from web"},
+		// No version names db as its origin, which is also what a reader
+		// without admin sees for every host: the read routes drop _origin.
+		{"#capture%3Adb", "", "signed-in token holding admin"},
 	}
 	canned, err := json.Marshal(map[string]any{"/api/v1/packages": packages, "/api/v1/status": status})
 	if err != nil {

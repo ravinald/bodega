@@ -1260,7 +1260,7 @@ func bearerOf(r *http.Request) (string, bool) {
 // the approve scope separates from the first.
 var adminPrefixes = []string{
 	"/api/v1/policies", "/api/v1/audit", "/api/v1/config",
-	"/api/v1/inventory/", "/api/v1/profiles/", "/api/v1/overrides/", "/api/v1/queue",
+	"/api/v1/inventory", "/api/v1/profiles/", "/api/v1/overrides/", "/api/v1/queue",
 }
 
 // superadminPrefixes are token minting, listing and revocation. Whoever can
@@ -1412,7 +1412,17 @@ func withToken(r *http.Request, tok audit.TokenHash) *http.Request {
 	if p, ok := tok.Principal(); ok {
 		ctx = audit.WithPrincipal(ctx, p)
 	}
+	ctx = context.WithValue(ctx, tokenIDKey{}, tok.ID)
 	return r.WithContext(ctx)
+}
+
+type tokenIDKey struct{}
+
+// tokenIDOf returns the id of the token, presented or behind a session, that
+// authenticated r, and "" when none did.
+func tokenIDOf(r *http.Request) string {
+	id, _ := r.Context().Value(tokenIDKey{}).(string)
+	return id
 }
 
 // principalMiddleware attaches the principal of an exchanged token to the
