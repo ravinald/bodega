@@ -216,7 +216,7 @@ jobs:
   # jobs carry it, and here it would double a run already inside a VM.
   test-freebsd:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
@@ -246,7 +246,7 @@ jobs:
           # file is wheel, which a one-group account cannot set setgid on, and
           # the storage tests that restate a group find nothing to restate.
           run: |
-            su -m bodega-ci -c 'env HOME=/home/bodega-ci TMPDIR=/home/bodega-ci/tmp PATH=/usr/local/go126/bin:$PATH sh -c "go version && go test -count=1 -timeout 45m ./..."'
+            su -m bodega-ci -c 'env HOME=/home/bodega-ci TMPDIR=/home/bodega-ci/tmp PATH=/usr/local/go126/bin:$PATH sh -c "go version && go test -count=1 -timeout 60m ./..."'
 
   # Two release builds of one commit, compared byte for byte through the
   # checksum file every release artifact is listed in. A timestamp or random
