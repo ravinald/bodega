@@ -161,6 +161,10 @@ const (
 	DenialSignature    = "signature_invalid"    // re-vet webhook body unsigned, mis-signed, stale or replayed
 	DenialOIDCRefused  = "oidc_refused"         // ID token presented for exchange failed verification or matched no rule
 
+	// Web sign-in (POST /api/v1/auth/session) and the session it starts.
+	DenialSessionRefused = "session_refused" // sign-in refused; details.reason says why
+	DenialSessionCSRF    = "session_csrf"    // cookie-authorized mutation without a matching Origin and X-Bodega-CSRF
+
 	// Refusals decided inside a handler rather than by the middleware chain.
 	// They reach the same table because an operator asking "who was turned
 	// away" is asking one question, and a refusal that answers it only from

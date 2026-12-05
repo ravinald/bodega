@@ -42,6 +42,8 @@ info:
 
     Three routes authenticate by something other than a bodega token and sit outside `admin_permit_cidr`: `POST /api/v1/auth/exchange` takes an OIDC ID token, `POST /api/v1/policy/revet` takes an HMAC signature over its body, and the inventory push routes take a token scoped `inventory` or the source's own credential.
 
+    A browser signs in with `POST /api/v1/auth/session`, which takes a bodega token and sets a session cookie that stands in for it. A request carrying the cookie and no `Authorization` header is held to that token's scopes and to `admin_permit_cidr` exactly as the token would be, and a cookie-authorized `POST`, `PATCH` or `DELETE` also needs this server's `Origin` and the session's `X-Bodega-CSRF` value.
+
     ### Making a token
 
     On the bodega host:
@@ -1490,6 +1492,129 @@ paths:
                     token_endpoint:
                       type: string
 
+  /api/v1/auth/session:
+    get:
+      summary: Report the browser session the request carries
+      description: |
+        Answers anyone. A caller with no session, or one whose session ended
+        (its own web_session_ttl, its token's expiry, or the token's
+        revocation), gets `{"authenticated": false}` and nothing else. A
+        signed-in caller gets the token the session stands in for, its
+        scopes, when the session ends and the CSRF value every
+        cookie-authorized POST, PATCH and DELETE must send as X-Bodega-CSRF.
+        The cookie is read only when the request has no Authorization header.
+      operationId: authSessionGet
+      tags: [auth]
+      security: []
+      responses:
+        "200":
+          description: The caller's session, or authenticated false
+          content:
+            application/json:
+              example:
+                authenticated: true
+                method: token
+                token_id: 5b0c2e9f7a1d4c6830b5e2f1a9d7c483
+                scopes: read,admin
+                expires_at: '2026-12-04T23:00:00Z'
+                csrf: 3f9a1c0e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f
+              schema:
+                $ref: "#/components/schemas/WebSession"
+    post:
+      summary: Sign in with a bodega token
+      description: |
+        Verifies a bodega token as a bearer credential is verified and starts
+        a session that stands in for it, set as the cookie
+        `__Host-bodega_session` (HttpOnly, Secure, SameSite=Lax, Path=/). The
+        session lasts web_session_ttl (default 8h) and ends sooner when the
+        token expires or is revoked. A session reaches exactly what its token
+        reaches: its scopes and admin_permit_cidr apply unchanged.
+
+        Exempt from the admin_permit_cidr gate: the token is the credential.
+        Refused over plain HTTP from a non-loopback address, because the
+        cookie is Secure and the token would cross the network in clear text.
+        After 10 refused sign-ins from one address in 10 minutes the route
+        answers 429 until the window passes. The token is never echoed or
+        logged.
+      operationId: authSessionCreate
+      tags: [auth]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            example:
+              token: bodega_ak_9d1e7c3a5b0f2468ace013579bdf24689d1e7c3a5b0f2468ace013579bdf2468
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                  description: A bodega token holding any scope but inventory alone
+      responses:
+        "200":
+          description: Session started; the cookie is in Set-Cookie
+          content:
+            application/json:
+              example:
+                authenticated: true
+                method: token
+                token_id: 5b0c2e9f7a1d4c6830b5e2f1a9d7c483
+                scopes: read,admin
+                expires_at: '2026-12-04T23:00:00Z'
+                csrf: 3f9a1c0e8b7d6a5f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f
+              schema:
+                $ref: "#/components/schemas/WebSession"
+        "400":
+          description: The body is not {"token":"..."}
+        "401":
+          description: The token matches no token on this server, or has expired
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          description: >
+            The token holds only inventory, which is a host's push credential;
+            the request arrived over plain HTTP from a non-loopback address
+            (the message names TLS and public_url as the fix), or its Origin
+            names another site
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: Too many refused sign-ins from this address; Retry-After says how long to wait
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+              description: Seconds until the oldest counted refusal leaves the 10-minute window
+        "503":
+          description: The audit store or the pepper is not loaded
+    delete:
+      summary: Sign out
+      description: |
+        Ends the caller's session and clears the cookie. The token the session
+        stood in for stays valid. Like every cookie-authorized DELETE it needs
+        an Origin naming this server (or Sec-Fetch-Site same-origin) and the
+        session's X-Bodega-CSRF value, and is refused with 403 without them.
+      operationId: authSessionDelete
+      tags: [auth]
+      security: []
+      responses:
+        "200":
+          description: Signed out, answering authenticated false
+          content:
+            application/json:
+              example:
+                authenticated: false
+              schema:
+                $ref: "#/components/schemas/WebSession"
+        "403":
+          description: The Origin or the X-Bodega-CSRF header did not match the session
+
   /api/v1/policies:
     get:
       summary: List upstream allow-list rules
@@ -2399,6 +2524,31 @@ components:
         resolution_reason: typo of leftpad; nothing to admit
 
   schemas:
+    WebSession:
+      type: object
+      required: [authenticated]
+      properties:
+        authenticated:
+          type: boolean
+        method:
+          type: string
+          description: How the session started; `token` for a pasted bodega token
+        token_id:
+          type: string
+        subject:
+          type: string
+          description: Set when the token was minted by an OIDC exchange
+        issuer:
+          type: string
+        scopes:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+          description: The session's own expiry or its token's, whichever is first
+        csrf:
+          type: string
+          description: Send as X-Bodega-CSRF on every cookie-authorized POST, PATCH and DELETE
     Error:
       type: object
       properties:

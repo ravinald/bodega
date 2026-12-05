@@ -398,6 +398,11 @@ type Config struct {
 	OIDCProviders []OIDCProvider `json:"oidc_providers,omitempty"`
 	OIDCTokenTTL  string         `json:"oidc_token_ttl,omitempty"`
 
+	// WebSessionTTL is the lifetime of a web page sign-in (default 8h). A
+	// session also ends when the token it stands in for expires or is
+	// revoked.
+	WebSessionTTL string `json:"web_session_ttl,omitempty"`
+
 	LocalConfig bool `json:"-"`
 	Verbose     bool `json:"-"`
 
@@ -2248,6 +2253,9 @@ func Load(manifestDir, flagBucket, flagRegion, flagBuildRoot string, localConfig
 	if err := cfg.validateOIDC(); err != nil {
 		return nil, err
 	}
+	if err := cfg.validateWebSessionTTL(); err != nil {
+		return nil, err
+	}
 
 	// Mutation allow-list: default to localhost only.
 	if len(cfg.AdminPermitCIDR) == 0 {
@@ -3234,6 +3242,9 @@ func defaultConfigContent() []byte {
 
   "_comment_trusted": "trusted_proxies: peers whose X-Real-IP/X-Forwarded-For/X-Forwarded-Proto are believed. null uses the built-in loopback+RFC1918 default; [] trusts no header from anyone; a list trusts exactly those. Name your proxy here when bodega sits behind one on a shared network.",
   "trusted_proxies": null,
+
+  "_comment_web_session": "web_session_ttl: how long a web page sign-in lasts (default 8h). A session stands in for the bodega token pasted at sign-in and ends sooner when that token expires or is revoked. Sign-in needs https, or a loopback address.",
+  "web_session_ttl": "8h",
 
   "_comment_tls_min": "tls_min_version: floor for bodega's own listener, \"1.2\" or \"1.3\" (default 1.3). Irrelevant when a proxy terminates TLS.",
   "tls_min_version": "1.3"

@@ -303,6 +303,9 @@ details.notes { margin: 2px 0 6px; font-size: 12px; }
   line-height: 1;
 }
 .theme-btn:hover { color: var(--accent); border-color: var(--accent); }
+.session-bar { display: flex; gap: 4px; align-items: center; margin-right: 8px; font-size: 12px; color: var(--fg-dim); }
+.session-bar input { width: 16em; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 4px; color: var(--fg); font-family: var(--font); font-size: 12px; padding: 3px 6px; }
+.session-bar .session-error { color: var(--red); }
 .theme-btn.active { color: var(--accent); border-color: var(--accent); background: var(--bg); }
 
 /* Copy link button */
@@ -389,6 +392,7 @@ details.notes { margin: 2px 0 6px; font-size: 12px; }
 <body>
 
 <div class="theme-toggle">
+  <div class="session-bar" id="session-bar"></div>
   <button class="theme-btn" onclick="setTheme('light')" title="Light">&#9788;</button>
   <button class="theme-btn" onclick="setTheme('dark')" title="Dark">&#9790;</button>
   <button class="theme-btn" onclick="setTheme('auto')" title="Auto">&#9881;</button>
@@ -1514,7 +1518,106 @@ async function refresh() {
   if (await load() && gen === detailGen) showDashboard();
 }
 
+// authState is what GET /api/v1/auth/session last reported for a signed-in
+// browser, null while signed out. Signed out, the page reads only the public
+// package and advisory routes and offers nothing that changes server state.
+var authState = null;
+
+async function loadAuthState() {
+  try {
+    var res = await fetch('/api/v1/auth/session', { credentials: 'same-origin' });
+    var body = res.ok ? await res.json() : null;
+    authState = body && body.authenticated ? body : null;
+  } catch (e) {
+    authState = null;
+  }
+  renderAuthState('');
+}
+
+// renderAuthState draws the sign-in field, or the signed-in token and a
+// sign-out control. Built with textContent: a token id and scopes come from
+// the server, and nothing here is parsed as markup.
+function renderAuthState(errorText) {
+  var bar = document.getElementById('session-bar');
+  if (!bar) return;
+  bar.innerHTML = '';
+  if (authState) {
+    var who = document.createElement('span');
+    who.textContent = 'token ' + authState.token_id + ' (' + authState.scopes + ')';
+    who.title = 'Signed in until ' + authState.expires_at;
+    bar.appendChild(who);
+    var out = document.createElement('button');
+    out.className = 'theme-btn';
+    out.textContent = 'sign out';
+    out.onclick = authSignOut;
+    bar.appendChild(out);
+    return;
+  }
+  var form = document.createElement('form');
+  form.className = 'session-bar';
+  var field = document.createElement('input');
+  field.type = 'password';
+  field.id = 'session-token';
+  field.placeholder = 'bodega token';
+  field.autocomplete = 'off';
+  field.setAttribute('aria-label', 'bodega token');
+  form.appendChild(field);
+  var go = document.createElement('button');
+  go.className = 'theme-btn';
+  go.type = 'submit';
+  go.textContent = 'sign in';
+  form.appendChild(go);
+  if (errorText) {
+    var err = document.createElement('span');
+    err.className = 'session-error';
+    err.textContent = errorText;
+    form.appendChild(err);
+  }
+  form.onsubmit = authSignIn;
+  bar.appendChild(form);
+}
+
+async function authSignIn(ev) {
+  ev.preventDefault();
+  var field = document.getElementById('session-token');
+  var token = field ? field.value.trim() : '';
+  if (!token) return;
+  var errorText = '';
+  try {
+    var res = await fetch('/api/v1/auth/session', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: token }),
+    });
+    var body = await res.json().catch(function() { return {}; });
+    if (res.ok && body.authenticated) {
+      authState = body;
+    } else {
+      errorText = body.error || ('sign-in answered HTTP ' + res.status);
+    }
+  } catch (e) {
+    errorText = 'sign-in failed: ' + e.message;
+  }
+  if (field) field.value = '';
+  renderAuthState(errorText);
+}
+
+async function authSignOut() {
+  var csrf = authState ? authState.csrf : '';
+  try {
+    await fetch('/api/v1/auth/session', {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      headers: { 'X-Bodega-CSRF': csrf },
+    });
+  } catch (e) { /* the cookie is cleared or stale either way */ }
+  authState = null;
+  renderAuthState('');
+}
+
 async function init() {
+  loadAuthState();
   var gen = detailGen;
   if (!await load()) return;
   // A selection made while the first load was in flight wins over the

@@ -72,6 +72,32 @@ func (c *Config) ResolveOIDCTokenTTL() time.Duration {
 	return d
 }
 
+// DefaultWebSessionTTL is web_session_ttl when unset: a working day.
+const DefaultWebSessionTTL = 8 * time.Hour
+
+// ResolveWebSessionTTL returns web_session_ttl, or the default when unset.
+// Load has already refused a value that is not a positive duration.
+func (c *Config) ResolveWebSessionTTL() time.Duration {
+	if c == nil || c.WebSessionTTL == "" {
+		return DefaultWebSessionTTL
+	}
+	d, err := time.ParseDuration(c.WebSessionTTL)
+	if err != nil || d <= 0 {
+		return DefaultWebSessionTTL
+	}
+	return d
+}
+
+func (c *Config) validateWebSessionTTL() error {
+	if c.WebSessionTTL == "" {
+		return nil
+	}
+	if d, err := time.ParseDuration(c.WebSessionTTL); err != nil || d <= 0 {
+		return fmt.Errorf("invalid web_session_ttl %q (want a positive Go duration, e.g. \"8h\")", c.WebSessionTTL)
+	}
+	return nil
+}
+
 // validateOIDC refuses a provider list the exchange could only misread. Every
 // failure here would otherwise surface as a 401 on a CI job, far from the
 // config line that caused it.

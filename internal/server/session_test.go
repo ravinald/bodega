@@ -1,0 +1,636 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ravinald/bodega/internal/audit"
+	"github.com/ravinald/bodega/internal/config"
+	"github.com/ravinald/bodega/internal/logging"
+	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/storage"
+)
+
+//nolint:gosec // G101: test fixtures, not credentials.
+const (
+	sessReadToken  = "bodega_ak_session_reader"
+	sessAdminToken = "bodega_ak_session_admin"
+	sessSuperToken = "bodega_ak_session_super"
+	sessInvToken   = "bodega_ak_session_inventory"
+	sessOldToken   = "bodega_ak_session_expired"
+	sessOrigin     = "https://bodega.example"
+)
+
+// newSessionServer builds a server whose admin_permit_cidr is 10.0.0.0/8, so
+// a token is required there, holding a token per scope the tests need.
+func newSessionServer(t *testing.T, logger *slog.Logger, edit func(*config.Config)) *Server {
+	t.Helper()
+	dir := t.TempDir()
+	cfg := &config.Config{
+		AptCodename:     "noble",
+		LogDir:          dir,
+		StoragePath:     dir,
+		AuditDB:         filepath.Join(dir, "audit.db"),
+		AdminPermitCIDR: []string{"10.0.0.0/8"},
+		AllowPlaintext:  true,
+	}
+	if edit != nil {
+		edit(cfg)
+	}
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+	s := newServer(cfg, manifest.NewLocalStore(t.TempDir()), storage.NewSingle(storage.NewMemory()), "127.0.0.1:0", logger)
+	if s.auditDB == nil {
+		t.Fatal("server built without an audit db")
+	}
+	t.Cleanup(func() { _ = s.auditDB.Close() })
+	s.pepper = invPepper
+	ctx := context.Background()
+	past := time.Now().Add(-time.Hour)
+	for _, tk := range []struct {
+		id, token, scope string
+		exp              *time.Time
+	}{
+		{"reader", sessReadToken, "read", nil},
+		{"admin", sessAdminToken, "read,admin", nil},
+		{"super", sessSuperToken, "superadmin", nil},
+		{"inv", sessInvToken, audit.ScopeInventory, nil},
+		{"old", sessOldToken, "read", &past},
+	} {
+		if err := s.auditDB.InsertScopedToken(ctx, tk.id, tk.id, audit.HashToken(tk.token, invPepper), "", tk.scope, "test-operator", tk.exp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.auditDB.AddIdentityBinding(ctx, audit.IdentityBinding{Kind: audit.BindToken, Key: "super", Identity: "ops"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.refreshIdentities(ctx)
+	return s
+}
+
+// sessReq builds a request to path over https from remote, carrying the
+// session cookie when one is given.
+func sessReq(method, path, remote, cookie, body string) *http.Request {
+	r := httptest.NewRequest(method, sessOrigin+path, strings.NewReader(body))
+	r.RemoteAddr = remote
+	if cookie != "" {
+		r.AddCookie(&http.Cookie{Name: sessionCookieName, Value: cookie, Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	}
+	return r
+}
+
+func serve(h http.Handler, r *http.Request) *httptest.ResponseRecorder {
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	return rec
+}
+
+// signIn posts token to the sign-in route and returns the session cookie's
+// value and the decoded answer, "" when no session started.
+func signIn(t *testing.T, h http.Handler, remote, token string) (string, sessionResponse, *httptest.ResponseRecorder) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"token": token})
+	rec := serve(h, sessReq(http.MethodPost, authSessionPath, remote, "", string(body)))
+	var out sessionResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName && c.Value != "" {
+			return c.Value, out, rec
+		}
+	}
+	return "", out, rec
+}
+
+func sessionState(t *testing.T, h http.Handler, cookie string) sessionResponse {
+	t.Helper()
+	rec := serve(h, sessReq(http.MethodGet, authSessionPath, outsideAddr, cookie, ""))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s = %d %s", authSessionPath, rec.Code, rec.Body)
+	}
+	var out sessionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func rawAuditDB(t *testing.T, s *Server) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", s.cfg.AuditDB+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+// 7(a): a token starts a session from outside admin_permit_cidr; the cookie
+// carries the attributes requirement 1 names and the store holds only its
+// keyed hash. An inventory-only, an expired, a revoked and an unknown token
+// start none.
+func TestSessionSigninStartsSessionForToken(t *testing.T) {
+	s := newSessionServer(t, nil, func(c *config.Config) { c.WebSessionTTL = "2h" })
+	h := s.handler()
+
+	id, out, rec := signIn(t, h, outsideAddr, sessReadToken)
+	if rec.Code != http.StatusOK || id == "" {
+		t.Fatalf("sign-in = %d %s, cookie %q; want 200 and a session", rec.Code, rec.Body, id)
+	}
+	if !out.Authenticated || out.TokenID != "reader" || out.Scopes != "read" || out.CSRF == "" || out.Method != audit.SessionMethodToken {
+		t.Errorf("sign-in answer = %+v", out)
+	}
+	set := rec.Header().Get("Set-Cookie")
+	for _, attr := range []string{sessionCookieName + "=", "Path=/", "HttpOnly", "Secure", "SameSite=Lax"} {
+		if !strings.Contains(set, attr) {
+			t.Errorf("Set-Cookie %q lacks %s", set, attr)
+		}
+	}
+	if strings.Contains(strings.ToLower(set), "domain=") {
+		t.Errorf("Set-Cookie %q names a Domain, which __Host- forbids", set)
+	}
+	if raw, err := decodeLen(id); err != nil || raw != 32 {
+		t.Errorf("session id decodes to %d bytes (%v), want 32", raw, err)
+	}
+	exp, err := time.Parse(time.RFC3339, out.ExpiresAt)
+	if left := time.Until(exp); err != nil || left > 2*time.Hour || left < 2*time.Hour-time.Minute {
+		t.Errorf("expires_at = %q, want about 2h from now (web_session_ttl)", out.ExpiresAt)
+	}
+
+	var stored, method string
+	if err := rawAuditDB(t, s).QueryRow("SELECT id_hash, method FROM web_sessions").Scan(&stored, &method); err != nil {
+		t.Fatal(err)
+	}
+	if stored == id || stored != sessionIDHash(id, invPepper) || method != audit.SessionMethodToken {
+		t.Errorf("stored id_hash %q method %q; want the peppered hash of the cookie and %q", stored, method, audit.SessionMethodToken)
+	}
+	if got := sessionState(t, h, id); !got.Authenticated || got.TokenID != "reader" || got.CSRF != out.CSRF {
+		t.Errorf("GET with the cookie = %+v", got)
+	}
+	if got := sessionState(t, h, ""); got.Authenticated || got.TokenID != "" || got.CSRF != "" {
+		t.Errorf("GET without a cookie = %+v, want authenticated false and nothing else", got)
+	}
+
+	if ok, err := s.auditDB.DeleteToken(context.Background(), "admin"); err != nil || !ok {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, token string
+		code        int
+	}{
+		{"inventory only", sessInvToken, http.StatusForbidden},
+		{"expired", sessOldToken, http.StatusUnauthorized},
+		{"revoked", sessAdminToken, http.StatusUnauthorized},
+		{"unknown", "bodega_ak_nobody", http.StatusUnauthorized},
+	} {
+		id, _, rec := signIn(t, h, outsideAddr, tc.token)
+		if rec.Code != tc.code || id != "" {
+			t.Errorf("%s: sign-in = %d, cookie %q; want %d and none", tc.name, rec.Code, id, tc.code)
+		}
+	}
+}
+
+func decodeLen(id string) (int, error) {
+	b, err := base64.RawURLEncoding.DecodeString(id)
+	return len(b), err
+}
+
+// 7(b): a session reaches what its token reaches as a bearer credential, from
+// inside and outside admin_permit_cidr, and nothing more.
+func TestSessionReachesWhatItsTokenReaches(t *testing.T) {
+	s := newSessionServer(t, nil, nil)
+	h := s.handler()
+	reader, _, _ := signIn(t, h, outsideAddr, sessReadToken)
+	admin, _, _ := signIn(t, h, outsideAddr, sessAdminToken)
+	if reader == "" || admin == "" {
+		t.Fatal("sign-in started no session")
+	}
+	cases := []struct {
+		name, path, remote, cookie, token string
+		want                              int
+	}{
+		{"read token, read route, outside", "/api/v1/packages", outsideAddr, reader, sessReadToken, http.StatusOK},
+		{"read token, admin route, inside", "/api/v1/config", adminAddr, reader, sessReadToken, http.StatusForbidden},
+		{"admin token, admin route, inside", "/api/v1/config", adminAddr, admin, sessAdminToken, http.StatusOK},
+		{"admin token, admin route, outside", "/api/v1/config", outsideAddr, admin, sessAdminToken, http.StatusForbidden},
+	}
+	for _, tc := range cases {
+		byCookie := serve(h, sessReq(http.MethodGet, tc.path, tc.remote, tc.cookie, ""))
+		bearer := sessReq(http.MethodGet, tc.path, tc.remote, "", "")
+		bearer.Header.Set("Authorization", "Bearer "+tc.token)
+		byBearer := serve(h, bearer)
+		if byCookie.Code != tc.want || byBearer.Code != tc.want {
+			t.Errorf("%s: session %d, bearer %d; want both %d (%s)", tc.name, byCookie.Code, byBearer.Code, tc.want, byCookie.Body)
+		}
+	}
+	// The header decides when both arrive: a cookie for an admin token does
+	// not lift a request whose bearer token holds read alone.
+	both := sessReq(http.MethodGet, "/api/v1/config", adminAddr, admin, "")
+	both.Header.Set("Authorization", "Bearer "+sessReadToken)
+	if rec := serve(h, both); rec.Code != http.StatusForbidden {
+		t.Errorf("admin cookie beside a read bearer token = %d, want 403: the header decides", rec.Code)
+	}
+}
+
+// 7(c): revoking the token, passing the token's expiry or passing the
+// session's own ends the session on the next request.
+func TestSessionEndsWithTokenOrExpiry(t *testing.T) {
+	s := newSessionServer(t, nil, nil)
+	h := s.handler()
+	db := rawAuditDB(t, s)
+	ctx := context.Background()
+	stillIn := func(cookie string) bool {
+		t.Helper()
+		return sessionState(t, h, cookie).Authenticated
+	}
+
+	revoked, _, _ := signIn(t, h, outsideAddr, sessReadToken)
+	if !stillIn(revoked) {
+		t.Fatal("fresh session not authenticated")
+	}
+	if ok, err := s.auditDB.DeleteToken(ctx, "reader"); err != nil || !ok {
+		t.Fatal(err)
+	}
+	if stillIn(revoked) {
+		t.Error("session survived its token's revocation")
+	}
+
+	tokenExpiry, _, _ := signIn(t, h, outsideAddr, sessAdminToken)
+	if !stillIn(tokenExpiry) {
+		t.Fatal("fresh session not authenticated")
+	}
+	if _, err := db.Exec("UPDATE api_tokens SET expires_at = ? WHERE id = 'admin'", time.Now().Add(-time.Second).UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	if stillIn(tokenExpiry) {
+		t.Error("session survived its token's expiry")
+	}
+
+	own, _, _ := signIn(t, h, outsideAddr, sessSuperToken)
+	if !stillIn(own) {
+		t.Fatal("fresh session not authenticated")
+	}
+	if _, err := db.Exec("UPDATE web_sessions SET expires_at = ? WHERE id_hash = ?",
+		time.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano), sessionIDHash(own, invPepper)); err != nil {
+		t.Fatal(err)
+	}
+	if stillIn(own) {
+		t.Error("session survived its own expiry")
+	}
+}
+
+// 7(d): a cookie-authorized mutation needs this server's Origin (or
+// Sec-Fetch-Site: same-origin) and the issued CSRF value; a bearer request
+// needs neither.
+func TestSessionMutationNeedsCSRFAndOrigin(t *testing.T) {
+	s := newSessionServer(t, nil, nil)
+	h := s.handler()
+	cookie, out, _ := signIn(t, h, outsideAddr, sessSuperToken)
+	if cookie == "" {
+		t.Fatal("no session")
+	}
+	n := 0
+	mint := func(cookie, bearer string, hdr map[string]string) int {
+		n++
+		r := sessReq(http.MethodPost, "/api/v1/tokens", adminAddr, cookie,
+			`{"label":"minted-`+strconv.Itoa(n)+`","scope":"read","expiry":"30d"}`)
+		r.Header.Set("Content-Type", "application/json")
+		if bearer != "" {
+			r.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		for k, v := range hdr {
+			r.Header.Set(k, v)
+		}
+		return serve(h, r).Code
+	}
+	cases := []struct {
+		name string
+		hdr  map[string]string
+		ok   bool
+	}{
+		{"no CSRF header", map[string]string{"Origin": sessOrigin}, false},
+		{"wrong CSRF header", map[string]string{"Origin": sessOrigin, csrfHeader: "nope"}, false},
+		{"foreign Origin", map[string]string{"Origin": "https://evil.example", csrfHeader: out.CSRF}, false},
+		{"no Origin, cross-site", map[string]string{"Sec-Fetch-Site": "cross-site", csrfHeader: out.CSRF}, false},
+		{"Origin and CSRF", map[string]string{"Origin": sessOrigin, csrfHeader: out.CSRF}, true},
+		{"same-origin fetch and CSRF", map[string]string{"Sec-Fetch-Site": "same-origin", csrfHeader: out.CSRF}, true},
+	}
+	for _, tc := range cases {
+		code := mint(cookie, "", tc.hdr)
+		if tc.ok && (code < 200 || code > 299) || !tc.ok && code != http.StatusForbidden {
+			t.Errorf("%s: cookie mutation = %d, want ok=%v", tc.name, code, tc.ok)
+		}
+		if !tc.ok {
+			if code := mint("", sessSuperToken, tc.hdr); code < 200 || code > 299 {
+				t.Errorf("%s: the same request with a bearer token = %d, want 2xx", tc.name, code)
+			}
+		}
+	}
+	// Sign-in itself refuses another site's page, so a hostile page cannot
+	// sign this browser into a token its author holds.
+	cross := sessReq(http.MethodPost, authSessionPath, outsideAddr, "", `{"token":"`+sessReadToken+`"}`)
+	cross.Header.Set("Origin", "https://evil.example")
+	if rec := serve(h, cross); rec.Code != http.StatusForbidden || rec.Header().Get("Set-Cookie") != "" {
+		t.Errorf("sign-in from a foreign Origin = %d, Set-Cookie %q; want 403 and no cookie", rec.Code, rec.Header().Get("Set-Cookie"))
+	}
+	same := sessReq(http.MethodPost, authSessionPath, outsideAddr, "", `{"token":"`+sessReadToken+`"}`)
+	same.Header.Set("Origin", sessOrigin)
+	if rec := serve(h, same); rec.Code != http.StatusOK {
+		t.Errorf("sign-in from this server's Origin = %d, want 200", rec.Code)
+	}
+
+	// The bound identity mints for a session exactly as for its bearer token.
+	toks, err := s.auditDB.ListTokens(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	minted := 0
+	for _, tk := range toks {
+		if strings.HasPrefix(tk.Label, "minted-") {
+			minted++
+			if tk.CreatedBy != "ops" {
+				t.Errorf("token %s created by %q, want the bound identity ops", tk.Label, tk.CreatedBy)
+			}
+		}
+	}
+	if minted != 6 {
+		t.Errorf("%d tokens minted, want 6 (2 by session, 4 by bearer)", minted)
+	}
+	var rows int
+	if err := rawAuditDB(t, s).QueryRow("SELECT COUNT(*) FROM events WHERE status = ?", audit.DenialSessionCSRF).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if rows != 4 {
+		t.Errorf("%d session_csrf rows, want 4", rows)
+	}
+}
+
+// 7(e): ten refused sign-ins from one address in ten minutes, and the
+// eleventh attempt is answered 429 with Retry-After, even with a good token.
+// Another address is unaffected.
+func TestSessionSigninRateLimited(t *testing.T) {
+	s := newSessionServer(t, nil, nil)
+	h := s.handler()
+	for i := range signinFailureLimit {
+		if _, _, rec := signIn(t, h, outsideAddr, "bodega_ak_guess_"+strconv.Itoa(i)); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("guess %d = %d, want 401", i+1, rec.Code)
+		}
+	}
+	id, _, rec := signIn(t, h, outsideAddr, sessReadToken)
+	if rec.Code != http.StatusTooManyRequests || id != "" {
+		t.Fatalf("11th attempt = %d, cookie %q; want 429 and no session", rec.Code, id)
+	}
+	if secs, err := strconv.Atoi(rec.Header().Get("Retry-After")); err != nil || secs <= 0 || secs > int(signinFailureWindow/time.Second) {
+		t.Errorf("Retry-After = %q, want seconds within the window", rec.Header().Get("Retry-After"))
+	}
+	if id, _, rec := signIn(t, h, "198.51.100.8:40000", sessReadToken); rec.Code != http.StatusOK || id == "" {
+		t.Errorf("another address = %d, want 200", rec.Code)
+	}
+
+	var l signinLimiter
+	now := time.Now()
+	for range signinFailureLimit {
+		l.fail("192.0.2.1", now)
+	}
+	if l.retryAfter("192.0.2.1", now.Add(signinFailureWindow)) != 0 {
+		t.Error("the limit outlived its window")
+	}
+}
+
+// 7(f): sign-in, a refused sign-in and sign-out each write one row naming the
+// method, the token id and the address; neither the pasted token nor the
+// session id reaches a row or a log line at trace level; and the session
+// cookie is not forwarded to an upstream.
+func TestSessionAuditRowsAndNoLeak(t *testing.T) {
+	allowLoopbackUpstream(t)
+	var mu sync.Mutex
+	var upstreamCookies []string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		upstreamCookies = append(upstreamCookies, r.Header.Get("Cookie"))
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, `{"name":"anyhow","vers":"1.0.0","cksum":"x","deps":[],"yanked":false,"features":{}}`+"\n")
+	}))
+	t.Cleanup(up.Close)
+
+	logs := &syncBuffer{}
+	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: logging.LevelTrace}))
+	s := newSessionServer(t, logger, func(c *config.Config) {
+		c.CargoUpstream = up.URL
+		c.ProxyCacheEnabled = true
+		c.SpoolDir = filepath.Join(c.StoragePath, "spool")
+	})
+	h := s.handler()
+
+	cookie, out, _ := signIn(t, h, outsideAddr, sessReadToken)
+	if cookie == "" {
+		t.Fatal("no session")
+	}
+	if _, _, rec := signIn(t, h, outsideAddr, sessInvToken); rec.Code != http.StatusForbidden {
+		t.Fatalf("inventory sign-in = %d", rec.Code)
+	}
+	proxied := sessReq(http.MethodGet, "/cargo/an/yh/anyhow", "127.0.0.1:40000", cookie, "")
+	if rec := serve(h, proxied); rec.Code != http.StatusOK {
+		t.Fatalf("proxied GET with the session cookie = %d %s", rec.Code, rec.Body)
+	}
+	out2 := sessReq(http.MethodDelete, authSessionPath, outsideAddr, cookie, "")
+	out2.Header.Set("Origin", sessOrigin)
+	out2.Header.Set(csrfHeader, out.CSRF)
+	rec := serve(h, out2)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Set-Cookie"), "Max-Age=0") {
+		t.Fatalf("sign-out = %d, Set-Cookie %q; want 200 clearing the cookie", rec.Code, rec.Header().Get("Set-Cookie"))
+	}
+	if sessionState(t, h, cookie).Authenticated {
+		t.Error("session survived sign-out")
+	}
+	if probe := serve(h, func() *http.Request {
+		r := sessReq(http.MethodGet, "/api/v1/packages", outsideAddr, "", "")
+		r.Header.Set("Authorization", "Bearer "+sessReadToken)
+		return r
+	}()); probe.Code != http.StatusOK {
+		t.Errorf("token after sign-out = %d, want 200: sign-out leaves the token valid", probe.Code)
+	}
+
+	mu.Lock()
+	if len(upstreamCookies) == 0 {
+		t.Error("the upstream saw no request; the test proved nothing")
+	}
+	for _, c := range upstreamCookies {
+		if c != "" {
+			t.Errorf("upstream received Cookie %q", c)
+		}
+	}
+	mu.Unlock()
+
+	events, err := s.auditDB.Query(context.Background(), audit.Filter{Limit: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var created, refused, deleted int
+	var all strings.Builder
+	for _, e := range events {
+		blob, _ := json.Marshal(e)
+		all.Write(blob)
+		if e.PkgType == "session" || e.Status == audit.DenialSessionRefused {
+			var d map[string]string
+			_ = json.Unmarshal([]byte(e.Details), &d)
+			if d["session_method"] != audit.SessionMethodToken || e.ClientIP != "198.51.100.7" {
+				t.Errorf("session row %+v lacks the method or the address", e)
+			}
+			switch {
+			case e.EventType == audit.EventCreate && e.PkgName == "reader" && d["token_id"] == "reader":
+				created++
+			case e.EventType == audit.EventDelete && e.PkgName == "reader" && d["token_id"] == "reader":
+				deleted++
+			case e.Status == audit.DenialSessionRefused && d["token_id"] == "inv" && d["reason"] == signinReasonInventoryOnly:
+				refused++
+			}
+		}
+	}
+	if created != 1 || refused != 1 || deleted != 1 {
+		t.Errorf("rows: %d sign-in, %d refused, %d sign-out; want one each", created, refused, deleted)
+	}
+	if !strings.Contains(logs.String(), "web session started") {
+		t.Fatal("the log captured nothing from the server; the leak check would prove nothing")
+	}
+	for name, secret := range map[string]string{"pasted token": sessReadToken, "refused token": sessInvToken, "session id": cookie} {
+		if strings.Contains(all.String(), secret) {
+			t.Errorf("the %s appears in an audit row", name)
+		}
+		if strings.Contains(logs.String(), secret) {
+			t.Errorf("the %s appears in the log", name)
+		}
+	}
+}
+
+// 7(g): sign-in over plain HTTP is refused from a non-loopback address, naming
+// TLS and public_url; loopback over http, and an https public_url behind a
+// proxy, sign in.
+func TestSessionSigninRefusedOverPlaintext(t *testing.T) {
+	s := newSessionServer(t, nil, nil)
+	h := s.handler()
+	post := func(target, remote string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, target, strings.NewReader(`{"token":"`+sessReadToken+`"}`))
+		r.RemoteAddr = remote
+		return serve(h, r)
+	}
+	rec := post("http://bodega.example"+authSessionPath, outsideAddr)
+	if rec.Code != http.StatusForbidden || rec.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("plain HTTP from %s = %d, Set-Cookie %q; want 403 and no cookie", outsideAddr, rec.Code, rec.Header().Get("Set-Cookie"))
+	}
+	for _, want := range []string{"TLS", "public_url"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Errorf("refusal %q does not name %s", rec.Body, want)
+		}
+	}
+	if rec := post("http://127.0.0.1:8080"+authSessionPath, "127.0.0.1:40000"); rec.Code != http.StatusOK {
+		t.Errorf("plain HTTP from loopback = %d %s, want 200", rec.Code, rec.Body)
+	}
+
+	proxied := newSessionServer(t, nil, func(c *config.Config) { c.PublicURL = "https://bodega.example" })
+	r := httptest.NewRequest(http.MethodPost, "http://bodega.example"+authSessionPath, strings.NewReader(`{"token":"`+sessReadToken+`"}`))
+	r.RemoteAddr = outsideAddr
+	if rec := serve(proxied.handler(), r); rec.Code != http.StatusOK {
+		t.Errorf("behind an https public_url = %d %s, want 200", rec.Code, rec.Body)
+	}
+}
+
+// sessionPageProbe drives the page's sign-in control against a canned
+// /api/v1/auth/session: signed out, signed in through the field, signed out
+// again. It prints each state and every request the control made.
+const sessionPageProbe = `
+const __calls = [];
+globalThis.fetch = async (url, opts) => {
+  opts = opts || {};
+  const method = opts.method || 'GET';
+  __calls.push({url, method, headers: opts.headers || {}, body: opts.body || ''});
+  if (url === '/api/v1/auth/session' && method === 'POST') {
+    return {ok: true, status: 200, json: async () => ({authenticated: true, token_id: 'tok123', scopes: 'read,admin', expires_at: '2026-12-04T23:00:00Z', csrf: 'c5rf'})};
+  }
+  if (url === '/api/v1/auth/session') return {ok: true, status: 200, json: async () => ({authenticated: false})};
+  return {ok: false, status: 404, json: async () => null};
+};
+const __describe = el => (el.childNodes || []).map(c => ({tag: c.tagName, type: c.type || '', text: c.textContent || '', kids: __describe(c)}));
+(async () => {
+  await loadAuthState();
+  const signedOut = __describe(document.getElementById('session-bar'));
+  document.getElementById('session-token').value = 'bodega_ak_pasted';
+  await authSignIn({preventDefault() {}});
+  const signedIn = __describe(document.getElementById('session-bar'));
+  await authSignOut();
+  const after = __describe(document.getElementById('session-bar'));
+  console.log(JSON.stringify({signedOut, signedIn, after, calls: __calls}));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+// Requirement 6: the page offers a token field signed out, shows the token id
+// and scopes with a sign-out control signed in, and its only requests that
+// change server state are the sign-in and sign-out themselves.
+func TestWebPageSignInControl(t *testing.T) {
+	type node struct {
+		Tag, Type, Text string
+		Kids            []node
+	}
+	var got struct {
+		SignedOut, SignedIn, After []node
+		Calls                      []struct {
+			URL, Method, Body string
+			Headers           map[string]string
+		}
+	}
+	if err := json.Unmarshal(runScript(t, sessionPageProbe), &got); err != nil {
+		t.Fatal(err)
+	}
+	var flat func([]node) string
+	flat = func(ns []node) string {
+		var b strings.Builder
+		for _, n := range ns {
+			b.WriteString("<" + n.Tag + " " + n.Type + ">" + n.Text + flat(n.Kids))
+		}
+		return b.String()
+	}
+	out, in, after := flat(got.SignedOut), flat(got.SignedIn), flat(got.After)
+	if !strings.Contains(out, "<input password>") || !strings.Contains(out, "sign in") || strings.Contains(out, "sign out") {
+		t.Errorf("signed out, the control is %q; want a password field and a sign-in button", out)
+	}
+	if !strings.Contains(in, "tok123") || !strings.Contains(in, "read,admin") || !strings.Contains(in, "sign out") || strings.Contains(in, "<input") {
+		t.Errorf("signed in, the control is %q; want the token id, its scopes and sign out", in)
+	}
+	if after != out {
+		t.Errorf("after sign-out the control is %q, want the signed-out %q", after, out)
+	}
+	var post, del bool
+	for _, c := range got.Calls {
+		switch {
+		case c.Method == http.MethodGet:
+		case c.Method == http.MethodPost && c.URL == authSessionPath:
+			post = strings.Contains(c.Body, `"token":"bodega_ak_pasted"`) && c.Headers["Content-Type"] == "application/json"
+		case c.Method == http.MethodDelete && c.URL == authSessionPath:
+			del = c.Headers[csrfHeader] == "c5rf"
+		default:
+			t.Errorf("the control made %s %s", c.Method, c.URL)
+		}
+	}
+	if !post || !del {
+		t.Errorf("sign-in posted the token as JSON: %v; sign-out sent the CSRF value: %v (%+v)", post, del, got.Calls)
+	}
+
+	// Nothing else on the page names a method: every other fetch is a GET.
+	src := webIndex(t)
+	if n := strings.Count(src, "method:"); n != 2 {
+		t.Errorf("index.html names a request method %d times, want 2 (sign-in and sign-out)", n)
+	}
+}

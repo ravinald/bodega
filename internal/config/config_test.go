@@ -247,7 +247,8 @@ func fillConfig(t *testing.T, cfg *config.Config) {
 			Name: "github", Issuer: "https://token.actions.githubusercontent.com", Audience: "https://bodega.example",
 			Rules: []config.OIDCRule{{Claims: map[string]string{"repository": "acme/app"}, Scopes: "read,write:npm"}},
 		}},
-		"oidc_token_ttl": "10m",
+		"oidc_token_ttl":  "10m",
+		"web_session_ttl": "4h",
 		// Load requires an https URL.
 		"gomod_sumdb_url": "https://sum.example.com",
 		// Load requires a verifier key naming sum.golang.org, and patterns

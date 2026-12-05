@@ -47,6 +47,32 @@ func TestResolveOIDCTokenTTL(t *testing.T) {
 	}
 }
 
+// web_session_ttl defaults to 8h and Load refuses one that is not a positive
+// duration.
+func TestLoadValidatesWebSessionTTL(t *testing.T) {
+	if got := (&config.Config{}).ResolveWebSessionTTL(); got != 8*time.Hour {
+		t.Errorf("default = %s, want 8h", got)
+	}
+	cases := []struct{ body, err string }{
+		{`{"web_session_ttl":"30m"}`, ""},
+		{`{"web_session_ttl":"soon"}`, `invalid web_session_ttl "soon"`},
+		{`{"web_session_ttl":"0s"}`, `invalid web_session_ttl "0s"`},
+		{`{"web_session_ttl":"-1h"}`, `invalid web_session_ttl "-1h"`},
+	}
+	for _, tc := range cases {
+		writeConfig(t, tc.body)
+		cfg, err := config.Load(t.TempDir(), "", "", "", false, false)
+		switch {
+		case tc.err == "" && err != nil:
+			t.Errorf("%s: %v", tc.body, err)
+		case tc.err == "" && cfg.ResolveWebSessionTTL() != 30*time.Minute:
+			t.Errorf("%s: resolved %s, want 30m", tc.body, cfg.ResolveWebSessionTTL())
+		case tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)):
+			t.Errorf("%s: err = %v, want one containing %q", tc.body, err, tc.err)
+		}
+	}
+}
+
 // The credentials file is 0600 in a 0700 directory, a wider file is narrowed
 // on the next save, and an expired credential is not used.
 func TestLoginCredentialStore(t *testing.T) {

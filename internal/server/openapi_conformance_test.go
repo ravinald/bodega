@@ -235,6 +235,7 @@ func assertSameStrings(t *testing.T, what, wantLabel string, got, want []string)
 // naming what it documents.
 var schemaStructs = map[string]any{
 	"StatusResponse":     statusResponse{},
+	"WebSession":         sessionResponse{},
 	"SpoolStats":         spoolStats{},
 	"BackendEntryStatus": backendEntryStatus{},
 	"AttestationKey":     attestationKey{},

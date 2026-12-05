@@ -1414,6 +1414,44 @@ Lists all API tokens with their ID, label, scope, creation date, expiry, last us
 
 Signs in through one of the server's `oidc_providers` with the OAuth device flow and stores the short-lived bodega token the server issues. Without `--server` it signs in to `$BODEGA_SERVER`, then `server_url` from the config file, and fails naming all three when none is set. `--provider` picks the provider when the server offers more than one. An `http://` server is refused unless `--allow-plaintext` is passed, because the token would travel in the clear. See [Device sign-in](#device-sign-in).
 
+### Web sign-in
+
+The web page signs in with a bodega token rather than a username and password. Paste a token into the **bodega token** field at the top right and press **sign in**: the page sends it to `POST /api/v1/auth/session`, and bodega answers with a session cookie that stands in for the token. The session ends at the first of three events, each checked on every request: `web_session_ttl` passes (default `8h`), the token expires, or `bodega token revoke` removes the token. **sign out** calls `DELETE /api/v1/auth/session`, which ends the session and clears the cookie. The token stays valid, because a script may hold it too.
+
+```bash
+curl -si https://bodega.example.com/api/v1/auth/session \
+  -H 'Content-Type: application/json' -d '{"token": "bodega_ak_..."}'
+```
+
+```json
+{"authenticated": true, "method": "token", "token_id": "5b0c2e9f7a1d4c6830b5e2f1a9d7c483", "scopes": "read,admin", "expires_at": "2026-12-04T23:00:00Z", "csrf": "3f9a1c0e..."}
+```
+
+`GET /api/v1/auth/session` answers anyone with the same object, or `{"authenticated": false}` for a browser with no live session. Signed out, the page is the read-only view it has always been: packages, their versions and the advisories against them, with no control that changes server state.
+
+A session reaches exactly what its token reaches as `Authorization: Bearer`, and nothing more:
+
+- The token's [scopes](#token-scopes) decide every route, reads included.
+- `admin_permit_cidr` applies to the browser's address unchanged. A session for a `read,admin` token reads `/api/v1/config` from inside `admin_permit_cidr` and gets `403` from outside it. Sign-in, sign-out and the read routes answer from any address.
+- Audit rows name the token the way a bearer request's rows do: its `bodega identity bind token` identity, or for an [exchanged token](#ci-token-exchange) its subject and issuer.
+- A request carrying both a cookie and an `Authorization` header is decided by the header alone.
+
+A `POST`, `PATCH` or `DELETE` authorized by the cookie must also come from this server's own origin and carry the session's CSRF value: an `Origin` header matching `public_url` (or, with `public_url` unset, the scheme and host the request arrived on), or `Sec-Fetch-Site: same-origin` when the browser sent no `Origin`, plus an `X-Bodega-CSRF` header equal to the `csrf` field above. Without both, the request gets `403` and a `denied` row with status `session_csrf`. A browser attaches the cookie to a cross-site form post on its own; these two headers are what tell that post from the page's. Bearer requests need neither.
+
+Sign-in is refused:
+
+| Answer | When                                                                                                                                                                                          |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `401`  | The token matches no token on this server, which includes a revoked one, or it has expired                                                                                                    |
+| `403`  | The token holds only `inventory`. That is a host's push credential, and it does not sign in                                                                                                   |
+| `403`  | The request arrived over plain HTTP from an address that is not loopback. Serve bodega over TLS (`tls_cert` and `tls_key`), or behind a TLS proxy with `public_url` set to its `https://` URL |
+| `403`  | The request carries an `Origin` naming another site: a page elsewhere is trying to sign this browser into a token of its choosing. A script that sends no `Origin` is unaffected              |
+| `429`  | Ten sign-ins from this address were refused in the last 10 minutes. `Retry-After` says when the oldest leaves the window. The count is kept in memory, so a restart clears it                 |
+
+The cookie is `__Host-bodega_session`, set `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/`. It holds a random 256-bit session id; the audit database stores only an HMAC of it under the server's pepper, so a copy of the database cannot replay a session. A browser accepts a `Secure` cookie from `http://localhost`, which is why a loopback address may sign in over plain HTTP.
+
+Every sign-in writes a `create` row and every sign-out a `delete` row, with `pkg_type` `session`, `pkg_name` the token id, and `details` naming `session_method` (`token`) and `token_id`. Every refusal writes a `denied` row with status `session_refused` and `details.reason`: `token_unknown`, `token_expired`, `inventory_only`, `plaintext`, `cross_origin`, `rate_limited` or `malformed_request`. Neither the pasted token nor the session id appears in any row or log line: trace-level logging records no request or response body under `/api/v1/auth/`, and the cookie is never forwarded to an upstream.
+
 ### `bodega token revoke <id|label>`
 
 Revokes a token by its short ID or label, removing it from the database.
@@ -4287,6 +4325,7 @@ A default config is created on first run. All fields are optional.
   "deny_list": [],
   "admin_permit_cidr": ["127.0.0.0/8", "::1/128"],
   "trusted_proxies": null,
+  "web_session_ttl": "8h",
   "tls_min_version": "1.3"
 }
 ```
@@ -4356,6 +4395,8 @@ The longest prefix that a chart URL starts with wins, so the second entry covers
 `inventory_sources` configures the collectors that report each host's installed packages; see [Inventory](#inventory). `integrations` configures the external checks admission runs; see [Integrations](#integrations). `osquery_scan_dirs` names, per profile, the language-package trees an osquery source scans; see [The `osquery` source](#the-osquery-source).
 
 `oidc_providers` names the identity providers whose ID tokens bodega exchanges for its own, and `oidc_token_ttl` (default `15m`) bounds the lifetime of the token an exchange mints; see [OIDC providers](#oidc-providers). Both are read at startup.
+
+`web_session_ttl` (default `8h`) is how long a [web sign-in](#web-sign-in) lasts. A session ends sooner when the token it stands in for expires or is revoked. Load refuses a value that is not a positive Go duration (`30m`, `8h`). It is read at startup.
 
 Config files are written with mode `0600` (owner read/write only).
 
@@ -8832,6 +8873,8 @@ An object cached before bodega kept origins, filled by a path that fetches nothi
 | `token_expired`            | Bearer matched a token past its `expires_at`                                                                                                                                                                                                                                                                       |
 | `token_scope`              | A token presented on a route its scopes do not reach, read or mutation. `details` carries `token_id`, `scope` and `missing_scope`                                                                                                                                                                                  |
 | `oidc_refused`             | An ID token presented to `POST /api/v1/auth/exchange` failed verification or matched no rule. `details.reason` is the reason the caller was sent, never the token                                                                                                                                                  |
+| `session_refused`          | A web sign-in at `POST /api/v1/auth/session` was refused. `details.reason` says why and `details.token_id` names the token when one matched; the token itself is never recorded. See [Web sign-in](#web-sign-in)                                                                                                   |
+| `session_csrf`             | A `POST`, `PATCH` or `DELETE` authorized by a session cookie arrived without this server's `Origin` or the session's `X-Bodega-CSRF` value. `details.reason` says which                                                                                                                                            |
 | `signature_invalid`        | A `POST /api/v1/policy/revet` body that is unsigned, mis-signed, stale or replayed. `details.reason` says which. See [Re-vet webhook](#re-vet-webhook)                                                                                                                                                             |
 | `admin_only`               | One of the eight admin reads (audit, config, policies, tokens, `inventory/{identity}`, `profiles/{name}/pins`, overrides, queue) from outside `admin_permit_cidr`                                                                                                                                                  |
 | `entry_frozen`             | `DELETE` on a package whose every version is frozen. The caller cleared the admin gate, which is what makes the attempt worth a row                                                                                                                                                                                |
@@ -9707,6 +9750,7 @@ Access the dashboard at `https://bodega-host:8080/` when the server is running.
 - **Status view**: per-package build and upload status
 - **Copy utilities**: one-click copy for each client configuration file the server renders for the package (`client_config` on `GET /api/v1/packages/{type}/{name}`) and for the Package JSON Config, which leaves `client_config` out so it stays a manifest `bodega pkg import` accepts
 - **Browser-based browsing**: explore packages by type and version
+- **Sign-in**: paste a bodega token at the top right to start a session that acts as that token; signed out, the page is read-only. See [Web sign-in](#web-sign-in)
 
 An entry's detail view, reached from the tree or a `#type/name/version` permalink, puts a copy link beside each client line:
 

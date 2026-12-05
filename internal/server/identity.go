@@ -395,6 +395,12 @@ func (s *Server) identityMatchFor(r *http.Request) identityMatch {
 	if len(set.byToken) == 0 && len(set.cidr) == 0 {
 		return identityMatch{}
 	}
+	if tok, ok := sessionTokenOf(r); ok {
+		if id := set.byToken[tok.ID]; id != "" {
+			return identityMatch{Identity: id, Kind: audit.BindToken, Key: tok.ID}
+		}
+		return set.match("", ClientIP(r), s.pepper, time.Now(), cidrAddressTrusted(r))
+	}
 	cred, _ := credentialFrom(r)
 	return set.match(cred, ClientIP(r), s.pepper, time.Now(), cidrAddressTrusted(r))
 }

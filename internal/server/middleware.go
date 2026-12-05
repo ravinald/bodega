@@ -487,9 +487,13 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 
 			start := time.Now()
 
-			// Capture request body at Trace level.
+			// Capture request body at Trace level. The auth routes are left
+			// out whole: their bodies are credentials, and redactBody reads
+			// only a body that declares itself JSON, which curl and a
+			// hand-written client often do not.
+			traceBodies := logger.Enabled(r.Context(), logging.LevelTrace) && !strings.HasPrefix(r.URL.Path, authPathPrefix)
 			var reqBody []byte
-			if logger.Enabled(r.Context(), logging.LevelTrace) && r.Body != nil && !isBinaryContentType(r.Header.Get("Content-Type")) {
+			if traceBodies && r.Body != nil && !isBinaryContentType(r.Header.Get("Content-Type")) {
 				reqBody, _ = io.ReadAll(io.LimitReader(r.Body, maxBodyCapture))
 				r.Body = io.NopCloser(io.MultiReader(
 					strings.NewReader(string(reqBody)),
@@ -500,7 +504,7 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 			rec := &responseRecorder{ResponseWriter: w, statusCode: http.StatusOK}
 
 			// Capture response body at Trace level.
-			if logger.Enabled(r.Context(), logging.LevelTrace) {
+			if traceBodies {
 				rec.captureBody = true
 			}
 
@@ -997,7 +1001,12 @@ func mutationAuth(admin NetsFunc, tokens *tokenCache, auditDB *audit.DB, pepper 
 					}
 					return
 				}
-				if cred, _ := credentialFrom(r); cred != "" {
+				if tok, ok := sessionTokenOf(r); ok {
+					r = withToken(r, tok)
+					if !authorizeScope(w, r, auditDB, logger, tok) {
+						return
+					}
+				} else if cred, _ := credentialFrom(r); cred != "" {
 					if tok := tokens.match(cred, pepper, time.Now()); tok != nil {
 						r = withToken(r, *tok)
 						if !authorizeScope(w, r, auditDB, logger, *tok) {
@@ -1042,7 +1051,12 @@ func mutationAuth(admin NetsFunc, tokens *tokenCache, auditDB *audit.DB, pepper 
 				// No token is required here, but one may still be presented,
 				// and a token must not pass where its scopes would be refused
 				// on a widened server.
-				if auth, ok := bearerOf(r); ok {
+				if tok, ok := sessionTokenOf(r); ok {
+					r = withToken(r, tok)
+					if !authorizeScope(w, r, auditDB, logger, tok) {
+						return
+					}
+				} else if auth, ok := bearerOf(r); ok {
 					if tok := tokens.match(auth, pepper, time.Now()); tok != nil {
 						r = withToken(r, *tok)
 						if !authorizeScope(w, r, auditDB, logger, *tok) {
@@ -1059,38 +1073,41 @@ func mutationAuth(admin NetsFunc, tokens *tokenCache, auditDB *audit.DB, pepper 
 					return
 				}
 
-				auth, ok := bearerOf(r)
+				matched, ok := sessionTokenPtr(r)
 				if !ok {
-					logger.Warn("mutation blocked: no bearer credential",
-						"client_ip", clientIP.String(), "method", r.Method, "path", r.URL.Path)
-					recordDenial(auditDB, r, audit.DenialTokenMissing, nil)
-					http.Error(w, "Unauthorized", http.StatusUnauthorized)
-					return
-				}
+					auth, ok := bearerOf(r)
+					if !ok {
+						logger.Warn("mutation blocked: no bearer credential",
+							"client_ip", clientIP.String(), "method", r.Method, "path", r.URL.Path)
+						recordDenial(auditDB, r, audit.DenialTokenMissing, nil)
+						http.Error(w, "Unauthorized", http.StatusUnauthorized)
+						return
+					}
 
-				matched := tokens.lookup(auth, pepper)
-				if matched == nil {
-					logger.Warn("mutation blocked: invalid token",
-						"client_ip", clientIP.String(), "method", r.Method, "path", r.URL.Path)
-					// A prefix of the peppered hash, never the credential: it
-					// correlates a repeat caller across rows and is not
-					// replayable without the pepper.
-					recordDenial(auditDB, r, audit.DenialTokenInvalid,
-						map[string]string{"hash_prefix": hashPrefix(audit.HashToken(auth, pepper))})
-					http.Error(w, "Unauthorized", http.StatusUnauthorized)
-					return
-				}
+					matched = tokens.lookup(auth, pepper)
+					if matched == nil {
+						logger.Warn("mutation blocked: invalid token",
+							"client_ip", clientIP.String(), "method", r.Method, "path", r.URL.Path)
+						// A prefix of the peppered hash, never the credential: it
+						// correlates a repeat caller across rows and is not
+						// replayable without the pepper.
+						recordDenial(auditDB, r, audit.DenialTokenInvalid,
+							map[string]string{"hash_prefix": hashPrefix(audit.HashToken(auth, pepper))})
+						http.Error(w, "Unauthorized", http.StatusUnauthorized)
+						return
+					}
 
-				if matched.ExpiresAt != nil && matched.ExpiresAt.Before(time.Now()) {
-					logger.Warn("mutation blocked: token expired",
-						"token_id", matched.ID, "client_ip", clientIP.String())
-					recordDenial(auditDB, r, audit.DenialTokenExpired,
-						map[string]string{
-							"token_id":   matched.ID,
-							"expired_at": matched.ExpiresAt.UTC().Format(time.RFC3339),
-						})
-					http.Error(w, "Unauthorized — token expired", http.StatusUnauthorized)
-					return
+					if matched.ExpiresAt != nil && matched.ExpiresAt.Before(time.Now()) {
+						logger.Warn("mutation blocked: token expired",
+							"token_id", matched.ID, "client_ip", clientIP.String())
+						recordDenial(auditDB, r, audit.DenialTokenExpired,
+							map[string]string{
+								"token_id":   matched.ID,
+								"expired_at": matched.ExpiresAt.UTC().Format(time.RFC3339),
+							})
+						http.Error(w, "Unauthorized — token expired", http.StatusUnauthorized)
+						return
+					}
 				}
 
 				r = withToken(r, *matched)
@@ -1116,6 +1133,10 @@ func mutationAuth(admin NetsFunc, tokens *tokenCache, auditDB *audit.DB, pepper 
 // token, one that matches nothing, an expired one, or one without
 // superadmin. It returns the request carrying the token on success.
 func requireSuperadmin(w http.ResponseWriter, r *http.Request, tokens *tokenCache, auditDB *audit.DB, pepper string, logger *slog.Logger) (*http.Request, bool) {
+	if tok, ok := sessionTokenOf(r); ok {
+		r = withToken(r, tok)
+		return r, authorizeScope(w, r, auditDB, logger, tok)
+	}
 	auth, ok := bearerOf(r)
 	if !ok {
 		logger.Warn("token route blocked: no bearer credential",
@@ -1398,12 +1419,16 @@ func withToken(r *http.Request, tok audit.TokenHash) *http.Request {
 func principalMiddleware(tokens *tokenCache, pepper string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if cred, _ := credentialFrom(r); cred != "" {
-				if tok := tokens.match(cred, pepper, time.Now()); tok != nil {
-					if p, ok := tok.Principal(); ok {
-						ctx := audit.WithPrincipal(r.Context(), p)
-						r = r.WithContext(context.WithValue(ctx, principalTokenKey{}, *tok))
-					}
+			tok, _ := sessionTokenPtr(r)
+			if tok == nil {
+				if cred, _ := credentialFrom(r); cred != "" {
+					tok = tokens.match(cred, pepper, time.Now())
+				}
+			}
+			if tok != nil {
+				if p, ok := tok.Principal(); ok {
+					ctx := audit.WithPrincipal(r.Context(), p)
+					r = r.WithContext(context.WithValue(ctx, principalTokenKey{}, *tok))
 				}
 			}
 			next.ServeHTTP(w, r)

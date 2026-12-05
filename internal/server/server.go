@@ -206,6 +206,8 @@ type Server struct {
 	// client discovery and key fetches use, nil for the default.
 	oidc       *idp.Registry
 	oidcClient *http.Client
+	// signins counts refused web sign-ins per client address.
+	signins signinLimiter
 
 	// freeBSDCat holds each generated repository's three root files, keyed by
 	// ABI and repository. Building one reads every package object in the
@@ -663,6 +665,9 @@ func (s *Server) handler() http.Handler {
 	// downstream — the fetch, the denial, the discovery observation — names
 	// the host and not only the address.
 	h = IdentityMiddleware(s.identityFunc())(h)
+	// Outside everything that reads a credential, so each of them finds the
+	// session's token where it would otherwise hash a bearer one.
+	h = s.sessionMiddleware(h)
 	h = DenyListMiddleware(s.denyNetsFunc(), s.auditDB)(h)
 	h = ociErrorMiddleware(h)
 	h = RequestLogger(s.logger)(h)
@@ -1365,6 +1370,13 @@ func (s *Server) registerRoutes() {
 	// the credential.
 	m.HandleFunc("POST "+authExchangePath, s.handleAuthExchange)
 	m.HandleFunc("GET "+authPathPrefix+"providers", s.handleAuthProviders)
+
+	// Web sign-in: a pasted bodega token starts a cookie session that stands
+	// in for it. Exempt from the admin gate like the exchange; the token is
+	// the credential, and a session reaches only what its token would.
+	m.HandleFunc("POST "+authSessionPath, s.handleSessionCreate)
+	m.HandleFunc("GET "+authSessionPath, s.handleSessionGet)
+	m.HandleFunc("DELETE "+authSessionPath, s.handleSessionDelete)
 }
 
 // requireAdmin gates the sensitive read endpoints, writing the 403 and the
