@@ -567,6 +567,9 @@ func (m *sourcesModel) cursorToPath(path []*TreeNode) bool {
 
 // ToggleExpand expands or collapses the selected group node.
 func (m *sourcesModel) ToggleExpand() {
+	if m.cursor < 0 || m.cursor >= len(m.flatList) {
+		return
+	}
 	row := m.flatList[m.cursor]
 	if !row.node.IsGroup {
 		return

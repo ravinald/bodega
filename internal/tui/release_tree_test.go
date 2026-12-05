@@ -4,6 +4,8 @@ import (
 	"slices"
 	"testing"
 
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/manifest"
 )
 
@@ -150,5 +152,37 @@ func TestMarkedEntriesCountsAVersionOnce(t *testing.T) {
 	got := m.MarkedEntries()
 	if len(got) != 1 || got[0].Version != "8.6" {
 		t.Errorf("MarkedEntries = %d entries, want curl 8.6 once", len(got))
+	}
+}
+
+func TestReviewF128EnterAfterNoMatchingFilter(t *testing.T) {
+	for _, query := range []string{"absent-package", "release:focal", "release:noble absent-package"} {
+		t.Run(query, func(t *testing.T) {
+			defer func() {
+				if got := recover(); got != nil {
+					t.Errorf("Enter after filter %q panicked: %v", query, got)
+				}
+			}()
+			store := releaseStore(t)
+			m := newAppModel(&config.Config{AptCodename: "noble"}, store, nil, nil, nil)
+			m.sources.Refresh(store, nil)
+			keys := []tea.KeyMsg{
+				{Type: tea.KeyRunes, Runes: []rune("/")},
+				{Type: tea.KeyRunes, Runes: []rune(query)},
+				{Type: tea.KeyEnter},
+				{Type: tea.KeyEnter},
+			}
+			for _, key := range keys {
+				next, _ := m.Update(key)
+				var ok bool
+				m, ok = next.(appModel)
+				if !ok {
+					t.Fatalf("Update returned %T, want appModel", next)
+				}
+			}
+			if m.filterMode || m.sources.filter != query {
+				t.Fatalf("filter mode = %v, query = %q; want committed %q", m.filterMode, m.sources.filter, query)
+			}
+		})
 	}
 }
