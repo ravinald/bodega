@@ -359,15 +359,21 @@ func concreteRoute(pattern, identity string) (method, path string) {
 }
 
 // sweepBodies calls every registered route as one caller and returns each
-// response body by "METHOD path".
-func sweepBodies(t *testing.T, s *Server, remote, token string) map[string]string {
+// response body by "METHOD path". Reads share s; every other method runs
+// against a fresh fixture from cidr, so a DELETE earlier in the sweep cannot
+// leave a later hide or freeze answering 404 about a package it erased.
+func sweepBodies(t *testing.T, s *Server, cidr []string, remote, token string) map[string]string {
 	t.Helper()
 	out := map[string]string{}
 	for _, pattern := range registeredRoutes(t) {
 		for _, id := range []string{hostAlpha, hostBravo} {
 			method, path := concreteRoute(pattern, id)
 			for _, q := range []string{"", "?summary=true&version=" + sweepVersion} {
-				rec := send(s, method, path+q, remote, token, "")
+				target := s
+				if method != http.MethodGet {
+					target = newHostFixture(t, cidr)
+				}
+				rec := send(target, method, path+q, remote, token, "")
 				// A refusal may quote the path it refused, which is the
 				// caller's own text and not something the server knew.
 				out[method+" "+path+q] = strings.ReplaceAll(rec.Body.String(), path, "{path}")
@@ -398,7 +404,7 @@ func TestNoRouteNamesAHostWithoutAdmin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newHostFixture(t, tc.cidr)
-			for route, body := range sweepBodies(t, s, tc.remote, tc.token) {
+			for route, body := range sweepBodies(t, s, tc.cidr, tc.remote, tc.token) {
 				for _, h := range []string{hostAlpha, hostBravo} {
 					if strings.Contains(body, h) {
 						t.Errorf("%s names %s: %.300s", route, h, body)
@@ -413,7 +419,7 @@ func TestNoRouteNamesAHostWithoutAdmin(t *testing.T) {
 // from the package reads and from every inventory read.
 func TestAdminSweepNamesTheHosts(t *testing.T) {
 	s := newHostFixture(t, []string{"10.0.0.0/8"})
-	bodies := sweepBodies(t, s, adminAddr, fullToken)
+	bodies := sweepBodies(t, s, []string{"10.0.0.0/8"}, adminAddr, fullToken)
 	want := []string{
 		"GET /api/v1/packages", "GET /api/v1/packages?summary=true&version=" + sweepVersion,
 		"GET /api/v1/packages/apt", "GET /api/v1/packages/apt/curl", "GET /api/v1/packages/apt/curl/" + sweepVersion,

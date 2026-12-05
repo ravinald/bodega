@@ -14,7 +14,6 @@ import (
 	"github.com/ravinald/bodega/internal/inventory"
 	"github.com/ravinald/bodega/internal/inventory/reconcile"
 	"github.com/ravinald/bodega/internal/manifest"
-	"github.com/ravinald/bodega/internal/policy"
 )
 
 // inventoryMinRows is the fewest table rows either view shows, however short
@@ -30,29 +29,31 @@ const inventoryMinRows = 3
 const inventoryChrome = 5
 
 // inventoryView is the i popup: the hosts the inventory mapping knows, and on
-// Enter the selected host's classified report, components the catalog holds
-// advisories against first. It reads through reconcile.Reconciler as
+// Enter the selected host's classified report, components carrying
+// advisories first. It reads through reconcile.Reconciler as
 // `bodega inventory hosts` and `bodega inventory report` do, from the audit
 // database the TUI already holds open, so it needs no sign-in.
 type inventoryView struct {
-	rc    *reconcile.Reconciler
-	store *manifest.Store
+	rc *reconcile.Reconciler
 
 	hosts    []reconcile.HostSummary
 	cursor   int
 	hostsTop int // first host row on screen
 
 	// report is the open host's report, nil on the hosts table.
-	report  *reconcile.HostReport
-	flagged map[int]int // component index > advisory count
-	order   []int       // component indexes, flagged first
+	report *reconcile.HostReport
+	order  []int // component indexes, flagged first
+	// top, rows and bodyLen window the report's body: its components, then
+	// its sources and disagreements, all scrolled together so no section of
+	// any length pushes the others off the terminal.
 	top     int
-	rows    int // component rows the last render had room for
+	rows    int
+	bodyLen int
 	status  string
 }
 
 func newInventoryView(db *audit.DB, cfg *config.Config, store *manifest.Store) *inventoryView {
-	v := &inventoryView{store: store}
+	v := &inventoryView{}
 	if db == nil {
 		v.status = "No audit database is open; the inventory is recorded there."
 		return v
@@ -67,6 +68,9 @@ func newInventoryView(db *audit.DB, cfg *config.Config, store *manifest.Store) *
 		return v
 	}
 	v.rc = &reconcile.Reconciler{DB: db, Instances: insts}
+	if store != nil {
+		v.rc.Catalog = store
+	}
 	v.reload()
 	return v
 }
@@ -96,16 +100,12 @@ func (v *inventoryView) open() {
 		return
 	}
 	v.report, v.top, v.status = rep, 0, ""
-	v.flagged = map[int]int{}
 	v.order = make([]int, len(rep.Components))
-	for i, c := range rep.Components {
+	for i := range rep.Components {
 		v.order[i] = i
-		if n := v.advisories(c); n > 0 {
-			v.flagged[i] = n
-		}
 	}
 	slices.SortStableFunc(v.order, func(a, b int) int {
-		fa, fb := v.flagged[a] > 0, v.flagged[b] > 0
+		fa, fb := len(rep.Components[a].Advisories) > 0, len(rep.Components[b].Advisories) > 0
 		switch {
 		case fa && !fb:
 			return -1
@@ -114,29 +114,6 @@ func (v *inventoryView) open() {
 		}
 		return 0
 	})
-}
-
-// advisories counts the OSV advisories the catalog records against the
-// version a host reports, matched as classification matches the two.
-func (v *inventoryView) advisories(c reconcile.Component) int {
-	if v.store == nil {
-		return 0
-	}
-	ve, err := reconcile.CatalogVersion(context.Background(), v.store, c.Ecosystem, c.Name, c.Version)
-	if err != nil || ve == nil {
-		return 0
-	}
-	return len(splitIDs(ve.Metadata[policy.OSVMetaVulns]))
-}
-
-func splitIDs(s string) []string {
-	var out []string
-	for _, p := range strings.Split(s, ",") {
-		if p = strings.TrimSpace(p); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }
 
 // handleKey reports whether the popup should close.
@@ -153,7 +130,7 @@ func (v *inventoryView) handleKey(msg tea.KeyMsg) bool {
 				v.top--
 			}
 		case "down", "j":
-			if v.top+max(v.rows, inventoryMinRows) < len(v.order) {
+			if v.top+max(v.rows, inventoryMinRows) < v.bodyLen {
 				v.top++
 			}
 		}
@@ -240,37 +217,52 @@ func (v *inventoryView) render(height int) string {
 
 func (v *inventoryView) renderReport(height int) string {
 	rep := v.report
+	body := v.reportBody()
+	// title, rule, blank, column header, range, blank, footer.
+	const fixed = 7
+	v.rows = max(height-inventoryChrome-fixed, inventoryMinRows)
+	v.bodyLen = len(body)
+	v.top = min(v.top, max(len(body)-v.rows, 0))
+	end := min(len(body), v.top+v.rows)
+
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%s: %s, %d source-disagreement\n", rep.Identity, classSummary(rep.Counts), len(rep.Disagreements))
 	sb.WriteString(strings.Repeat("─", 96) + "\n\n")
-	if len(rep.Components) == 0 {
-		sb.WriteString("  No components reported.\n")
-	} else {
+	if len(rep.Components) > 0 {
 		sb.WriteString("  " + padRight("CLASS", 15) + padRight("PACKAGE", 34) + padRight("VERSION", 24) + padRight("ADV", 5) + "SOURCES\n")
-		// title, rule, blank, header, range, blank, "Sources:", one per
-		// source and disagreement, blank, footer.
-		fixed := 9 + len(rep.Sources) + len(rep.Disagreements)
-		v.rows = max(height-inventoryChrome-fixed, inventoryMinRows)
-		v.top = min(v.top, max(len(v.order)-v.rows, 0))
-		end := min(len(v.order), v.top+v.rows)
-		for _, i := range v.order[v.top:end] {
-			c := rep.Components[i]
-			adv := ""
-			if n := v.flagged[i]; n > 0 {
-				adv = fmt.Sprint(n)
-			}
-			ver := c.Version
-			if ver == "" {
-				ver = "-"
-			}
-			sb.WriteString("  " + padRight(c.Class, 15) + padRight(c.Ecosystem+" "+c.Name, 34) + padRight(ver, 24) + padRight(adv, 5) +
-				strings.Join(c.Sources, ",") + "\n")
-		}
-		if len(v.order) > v.rows {
-			fmt.Fprintf(&sb, "  (%d-%d of %d)\n", v.top+1, end, len(v.order))
-		}
 	}
-	sb.WriteString("\n  Sources:\n")
+	for _, line := range body[v.top:end] {
+		sb.WriteString(line + "\n")
+	}
+	if len(body) > v.rows {
+		fmt.Fprintf(&sb, "  (%d-%d of %d)\n", v.top+1, end, len(body))
+	}
+	sb.WriteString("\n[Up/Down] scroll   [Esc] hosts   [q] close")
+	return sb.String()
+}
+
+// reportBody is every line of the open report below the column header:
+// components flagged first, then the sources and any disagreements.
+func (v *inventoryView) reportBody() []string {
+	rep := v.report
+	var out []string
+	if len(rep.Components) == 0 {
+		out = append(out, "  No components reported.")
+	}
+	for _, i := range v.order {
+		c := rep.Components[i]
+		adv := ""
+		if n := len(c.Advisories); n > 0 {
+			adv = fmt.Sprint(n)
+		}
+		ver := c.Version
+		if ver == "" {
+			ver = "-"
+		}
+		out = append(out, "  "+padRight(c.Class, 15)+padRight(c.Ecosystem+" "+c.Name, 34)+padRight(ver, 24)+padRight(adv, 5)+
+			strings.Join(c.Sources, ","))
+	}
+	out = append(out, "", "  Sources:")
 	for _, st := range rep.Sources {
 		last := "never"
 		if st.LastReport != nil {
@@ -280,13 +272,12 @@ func (v *inventoryView) renderReport(height int) string {
 		if st.Stale {
 			stale = "yes: " + st.Reason
 		}
-		sb.WriteString("    " + padRight(st.Instance, 16) + padRight(last, 18) + "stale " + stale + "\n")
+		out = append(out, "    "+padRight(st.Instance, 16)+padRight(last, 18)+"stale "+stale)
 	}
 	for _, d := range rep.Disagreements {
-		fmt.Fprintf(&sb, "  disagreement: %s %s %s reported by %s, absent from %s\n", d.Ecosystem, d.Name, d.Version, d.ReportedBy, d.AbsentFrom)
+		out = append(out, fmt.Sprintf("  disagreement: %s %s %s reported by %s, absent from %s", d.Ecosystem, d.Name, d.Version, d.ReportedBy, d.AbsentFrom))
 	}
-	sb.WriteString("\n[Up/Down] scroll   [Esc] hosts   [q] close")
-	return sb.String()
+	return out
 }
 
 // scrollTop moves a window of rows lines over n so it holds cursor.

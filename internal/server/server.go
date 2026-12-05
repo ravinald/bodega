@@ -1399,7 +1399,8 @@ func (s *Server) registerRoutes() {
 // host, the operator's rule is that nobody who has not authenticated sees
 // one, and a browser on the bodega host itself is as anonymous as any other.
 // The localhost-only posture's tokenless mutations are a separate decision
-// the mutation gate makes; a mutation's response names what its caller sent.
+// the mutation gate makes; a mutation that answers with the stored manifest
+// passes it through the same withoutOrigin as a read.
 //
 // Returns true when the request may proceed.
 func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
@@ -2051,7 +2052,7 @@ func (s *Server) handleToggleHidden(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.store.SaveIndex(ctx)
 	s.rebuildAptIndexAfterWrite(ctx, t)
-	writeJSON(w, http.StatusOK, pm)
+	writeJSON(w, http.StatusOK, s.withoutOrigin(r, pm.Public([]byte(s.pepper))))
 }
 
 func (s *Server) handleToggleFreeze(w http.ResponseWriter, r *http.Request) {
@@ -2080,7 +2081,7 @@ func (s *Server) handleToggleFreeze(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.store.SaveIndex(ctx)
 	s.rebuildAptIndexAfterWrite(ctx, t)
-	writeJSON(w, http.StatusOK, pm)
+	writeJSON(w, http.StatusOK, s.withoutOrigin(r, pm.Public([]byte(s.pepper))))
 }
 
 // ---- Audit API -------------------------------------------------------------

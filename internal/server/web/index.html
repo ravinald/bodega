@@ -1150,7 +1150,9 @@ function componentKey(eco, name, version) {
 }
 
 // componentEntry is the catalog entry a reported component names, matched as
-// reconcile.CatalogVersion matches it, or null.
+// classification matches it, or null. The report also carries each
+// component's advisories, matched the same way on the server, so a session
+// the catalog refuses (admin without read) still sees them.
 function componentEntry(c) {
   if (!c.version) return null;
   var want = componentKey(c.ecosystem, c.name, c.version);
@@ -1177,7 +1179,7 @@ async function showInventoryHost(id) {
   var rep = r.body;
   var comps = (rep.components || []).map(function(c, i) {
     var e = componentEntry(c);
-    return {c: c, i: i, e: e, adv: e ? advisoryCount(e) : 0};
+    return {c: c, i: i, e: e, adv: Math.max((c.advisories || []).length, e ? advisoryCount(e) : 0)};
   });
   comps.sort(function(a, b) { return (b.adv > 0) - (a.adv > 0) || a.i - b.i; });
   html += '<div class="dash-tiles-inline">' + escapeHtml(classCounts(rep.counts) || 'no components') + ', ' + (rep.disagreements || []).length + ' source-disagreement</div>';

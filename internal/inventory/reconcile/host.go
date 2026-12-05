@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/inventory"
+	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/policy"
 )
 
 // SourceState is one source instance's standing on one host.
@@ -35,6 +38,9 @@ type Component struct {
 	Sources   []string `json:"sources"`
 	Class     string   `json:"class"`
 	Reason    string   `json:"reason"`
+	// Advisories are the OSV ids the catalog records today against the
+	// version this component names.
+	Advisories []string `json:"advisories,omitempty"`
 }
 
 // HostReport is a host's current installed set, classified. Alert is set when
@@ -55,8 +61,10 @@ type HostReport struct {
 var ErrUnknownIdentity = errors.New("no inventory source maps this identity")
 
 // Host assembles identity's current state from the recorded classifications
-// of the latest report from each mapped source instance. It recomputes
-// nothing: a report's classes are the ones recorded when it arrived.
+// of the latest report from each mapped source instance. A report's classes
+// are the ones recorded when it arrived; its advisories are read from the
+// catalog now, because an advisory published since applies to what the host
+// still runs.
 func (r *Reconciler) Host(ctx context.Context, identity string) (*HostReport, error) {
 	hosts, err := r.DB.ListInventoryHosts(ctx)
 	if err != nil {
@@ -106,12 +114,64 @@ func (r *Reconciler) host(ctx context.Context, identity string, mapped map[strin
 	}
 
 	out.Components = union(latest, classes)
+	if err := r.attachAdvisories(ctx, out.Components); err != nil {
+		return nil, err
+	}
 	for _, c := range out.Components {
 		out.Counts[c.Class]++
 	}
 	out.Disagreements = currentDisagreements(latest, classes)
 	out.Alert = out.Counts[ClassRefused]+out.Counts[ClassForeignOrigin]+out.Counts[ClassUnknown]+out.Counts[ClassUnclassified] > 0 || len(out.Disagreements) > 0
 	return out, nil
+}
+
+// attachAdvisories sets each component's Advisories from the catalog version
+// classification matches it to: the name canonicalized for its type and the
+// version compared with any apt or rpm epoch dropped, so dpkg's "2:9.1" finds
+// the pool entry cataloged as "9.1". Every view of a host report reads this
+// field rather than matching against the catalog itself, so a reader the
+// catalog refuses (an admin-only session) still sees the same flags.
+func (r *Reconciler) attachAdvisories(ctx context.Context, comps []Component) error {
+	if r.Catalog == nil {
+		return nil
+	}
+	listed := map[string]map[string]bool{}
+	pkgs := map[string]*manifest.PackageManifest{}
+	for i := range comps {
+		c := &comps[i]
+		if !manifest.IsKnownType(c.Ecosystem) || c.Version == "" {
+			continue
+		}
+		names, ok := listed[c.Ecosystem]
+		if !ok {
+			names = map[string]bool{}
+			for _, n := range r.Catalog.ListPackages(c.Ecosystem) {
+				names[n] = true
+			}
+			listed[c.Ecosystem] = names
+		}
+		cn := canonical(c.Ecosystem, c.Name)
+		if !names[manifest.SafeName(cn)] {
+			continue
+		}
+		k := nameKey(c.Ecosystem, cn)
+		pm, ok := pkgs[k]
+		if !ok {
+			var err error
+			if pm, err = r.Catalog.GetPackage(ctx, c.Ecosystem, cn); err != nil {
+				return fmt.Errorf("read catalog entry %s/%s: %w", c.Ecosystem, cn, err)
+			}
+			pkgs[k] = pm
+		}
+		if ve := versionEntry(pm, c.Ecosystem, c.Version); ve != nil {
+			for _, id := range strings.Split(ve.Metadata[policy.OSVMetaVulns], ",") {
+				if id = strings.TrimSpace(id); id != "" {
+					c.Advisories = append(c.Advisories, id)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // sourceState applies the staleness rule: no report within twice the

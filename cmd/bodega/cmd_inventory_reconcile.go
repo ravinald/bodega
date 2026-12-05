@@ -58,6 +58,8 @@ was given when its report arrived, worst first:
 
 A component whose report nothing classified (the audit sink could not answer,
 or the report predates reconciliation) reads unclassified.
+A component whose version the catalog records OSV advisories against lists
+them, read from the catalog now rather than when the report arrived.
 
 Then each source instance with its last report, and whether it is stale, and
 any component one source reports and another omits (source-disagreement).
@@ -77,6 +79,7 @@ Examples:
 				return err
 			}
 			defer done()
+			attachReportCatalog(gf, rc, os.Stderr)
 			alert, err := runInventoryReport(backgroundCtx(), os.Stdout, rc, args[0], classes, asJSON)
 			if err != nil {
 				return err
@@ -91,6 +94,19 @@ Examples:
 	c.Flags().BoolVar(&asJSON, "json", false, "Print JSON")
 	c.Flags().StringSliceVar(&classes, "class", nil, "Show only these classes (comma-separated): "+strings.Join(reconcile.Classes, ", "))
 	return c
+}
+
+// attachReportCatalog gives rc the catalog a report reads each component's
+// advisories from, as the server's reconciler has. A report without them still
+// answers the alert a scheduled job reads, so an unreachable store warns on
+// stderr rather than failing the report.
+func attachReportCatalog(gf *globalFlags, rc *reconcile.Reconciler, stderr io.Writer) {
+	store, err := loadStore(gf)
+	if err != nil {
+		fmt.Fprintf(stderr, "warning: catalog unavailable, so no advisories are shown: %v\n", err)
+		return
+	}
+	rc.Catalog = store
 }
 
 // runInventoryReport prints one host's report and returns whether it alerts.
@@ -129,6 +145,9 @@ func runInventoryReport(ctx context.Context, w io.Writer, rc *reconcile.Reconcil
 			fmt.Fprintf(w, "      path: %s\n", strings.Join(comp.Paths, ", "))
 		}
 		fmt.Fprintf(w, "      %s\n", comp.Reason)
+		if len(comp.Advisories) > 0 {
+			fmt.Fprintf(w, "      advisories: %s\n", strings.Join(comp.Advisories, ", "))
+		}
 	}
 
 	if len(classes) == 0 || slices.Contains(classes, reconcile.ClassStale) {

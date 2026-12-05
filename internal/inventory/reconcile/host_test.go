@@ -2,12 +2,14 @@ package reconcile
 
 import (
 	"net/http"
+	"slices"
 	"testing"
 
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/inventory"
 	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/policy"
 )
 
 // pipOnly is a third push source that sees only pypi, so a host can carry
@@ -140,5 +142,39 @@ func TestUnclassifiedAlerts(t *testing.T) {
 	}
 	if evs := h.events(audit.InventoryBypass); len(evs) != 0 {
 		t.Errorf("bypass events = %+v; an unrecorded classification writes none", evs)
+	}
+}
+
+// Requirement 3: a host report carries each component's advisories from the
+// catalog as it stands when the report is read, matched past a dpkg epoch,
+// so a view the catalog refuses can still flag them. An advisory stamped
+// after the report arrived counts; with no catalog attached none is claimed.
+func TestHostReportCarriesCatalogAdvisories(t *testing.T) {
+	h := newHarness(t)
+	h.catalog(manifest.TypeApt, "vim", manifest.VersionEntry{Version: "9.1.0016-1ubuntu7.1"})
+	h.bom("web-01",
+		purl("pkg:deb/ubuntu/vim@2:9.1.0016-1ubuntu7.1", "vim", "2:9.1.0016-1ubuntu7.1", ""),
+		purl("pkg:deb/ubuntu/adduser@3.137", "adduser", "3.137", ""))
+	h.catalog(manifest.TypeApt, "vim", manifest.VersionEntry{Version: "9.1.0016-1ubuntu7.1",
+		Metadata: map[string]string{policy.OSVMetaVulns: "CVE-2026-0001, CVE-2026-0002"}})
+
+	advisories := func() map[string][]string {
+		rep, err := h.rc.Host(h.ctx, "web-01")
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string][]string{}
+		for _, c := range rep.Components {
+			out[c.Name] = c.Advisories
+		}
+		return out
+	}
+	got := advisories()
+	if !slices.Equal(got["vim"], []string{"CVE-2026-0001", "CVE-2026-0002"}) || got["adduser"] != nil {
+		t.Errorf("advisories = %v, want vim's two and none on adduser", got)
+	}
+	h.rc.Catalog = nil
+	if got := advisories(); got["vim"] != nil {
+		t.Errorf("no catalog attached, advisories = %v", got)
 	}
 }

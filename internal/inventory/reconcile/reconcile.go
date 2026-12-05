@@ -528,27 +528,6 @@ func (r *Reconciler) cataloged(ctx context.Context, ev *evidence, typ, name stri
 	return pm, nil
 }
 
-// CatalogVersion returns the catalog entry a reported component names, found
-// the way classification finds it: the name canonicalized for its type and the
-// version compared with any apt or rpm epoch dropped (see Key). A host view
-// that looks up the advisories on what a host runs goes through this, so a
-// dpkg version carrying "2:" finds the pool entry that carries none. Nil, with
-// no error, when the catalog lacks the package or the version.
-func CatalogVersion(ctx context.Context, catalog Catalog, eco, name, version string) (*manifest.VersionEntry, error) {
-	if catalog == nil || !manifest.IsKnownType(eco) || version == "" {
-		return nil, nil
-	}
-	cn := canonical(eco, name)
-	if !slices.Contains(catalog.ListPackages(eco), manifest.SafeName(cn)) {
-		return nil, nil
-	}
-	pm, err := catalog.GetPackage(ctx, eco, cn)
-	if err != nil {
-		return nil, fmt.Errorf("read catalog entry %s/%s: %w", eco, cn, err)
-	}
-	return versionEntry(pm, eco, version), nil
-}
-
 // versionEntry returns the catalog entry naming exactly this version. A range
 // or an open entry does not count: bodega recorded nothing for a version it
 // never served under one, so a host holding such a version got it elsewhere.

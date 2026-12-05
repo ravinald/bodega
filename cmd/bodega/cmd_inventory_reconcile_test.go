@@ -18,6 +18,7 @@ import (
 	"github.com/ravinald/bodega/internal/inventory"
 	"github.com/ravinald/bodega/internal/inventory/reconcile"
 	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/policy"
 	"github.com/ravinald/bodega/internal/server"
 )
 
@@ -263,7 +264,22 @@ func TestInventoryRoutesMatchTheCLI(t *testing.T) {
 	prev := audit.DefaultPepperPaths
 	audit.DefaultPepperPaths = []string{filepath.Join(c.dir, "pepper")}
 	t.Cleanup(func() { audit.DefaultPepperPaths = prev })
-	srv := server.New(cfg, manifest.NewLocalStore(c.manifests), nil, "127.0.0.1:0", nil)
+	// The per-host report carries the advisories the catalog records, the
+	// same on both sides, for a reader the web page cannot hand the catalog.
+	ctx := context.Background()
+	store := manifest.NewLocalStore(c.manifests)
+	if err := store.LoadIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddVersion(ctx, manifest.TypeApt, "openssl", manifest.VersionEntry{
+		Version: "3.0.13-0ubuntu3.4", Metadata: map[string]string{policy.OSVMetaVulns: "CVE-2026-0001"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	srv := server.New(cfg, store, nil, "127.0.0.1:0", nil)
 	pst, err := audit.LoadOrCreatePepper(audit.DefaultPepperPaths)
 	if err != nil {
 		t.Fatal(err)
@@ -274,7 +290,6 @@ func TestInventoryRoutesMatchTheCLI(t *testing.T) {
 	}
 	h := srv.Handler()
 	rc := c.reconciler(t)
-	ctx := context.Background()
 
 	for _, tc := range []struct {
 		path string
@@ -313,6 +328,37 @@ func TestInventoryRoutesMatchTheCLI(t *testing.T) {
 		if !strings.Contains(cli.String(), "web-01") && !strings.Contains(cli.String(), "db-02") {
 			t.Errorf("%s: the fixture's hosts are missing from both: %s", tc.path, cli.String())
 		}
+	}
+
+	reportRC := c.reconciler(t)
+	var warn bytes.Buffer
+	attachReportCatalog(c.gf, reportRC, &warn)
+	if warn.Len() > 0 {
+		t.Fatalf("attachReportCatalog: %s", warn.String())
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/inventory/web-01", nil)
+	req.RemoteAddr = "127.0.0.1:40000"
+	req.Header.Set("Authorization", "Bearer "+adminToken)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	var cliReport bytes.Buffer
+	if _, err := runInventoryReport(ctx, &cliReport, reportRC, "web-01", nil, true); err != nil {
+		t.Fatal(err)
+	}
+	var fromAPI, fromCLI map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &fromAPI); err != nil {
+		t.Fatalf("GET /api/v1/inventory/web-01: %d %s", rec.Code, rec.Body)
+	}
+	if err := json.Unmarshal(cliReport.Bytes(), &fromCLI); err != nil {
+		t.Fatal(err)
+	}
+	delete(fromAPI, "generated_at")
+	delete(fromCLI, "generated_at")
+	if !reflect.DeepEqual(fromAPI, fromCLI) {
+		t.Errorf("GET /api/v1/inventory/web-01 = %s\nCLI printed %s", rec.Body, cliReport.String())
+	}
+	if comps, _ := fromCLI["components"].([]any); len(comps) != 1 || !reflect.DeepEqual(comps[0].(map[string]any)["advisories"], []any{"CVE-2026-0001"}) {
+		t.Errorf("report does not carry openssl's advisory: %s", cliReport.String())
 	}
 
 	var out bytes.Buffer
