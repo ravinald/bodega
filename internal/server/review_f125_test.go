@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -157,5 +159,46 @@ func TestReviewF125CSRFRefusalKeepsPrincipal(t *testing.T) {
 	}
 	if !seen[audit.DenialSessionCSRF] || !seen[audit.DenialTokenScope] {
 		t.Fatalf("missing refusal rows: %v", seen)
+	}
+}
+
+func TestReviewF125ReencryptedPlaintextSignin(t *testing.T) {
+	s := newSessionServer(t, nil, func(c *config.Config) {
+		c.PublicURL = sessOrigin
+		c.TrustedProxies = []string{"127.0.0.1/32"}
+	})
+	backend := httptest.NewTLSServer(s.handler())
+	defer backend.Close()
+	target, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := &httputil.ReverseProxy{
+		Transport: backend.Client().Transport,
+		Rewrite: func(p *httputil.ProxyRequest) {
+			p.SetURL(target)
+			p.Out.Header.Set("X-Forwarded-Proto", p.In.URL.Scheme)
+			p.Out.Header.Set("X-Real-IP", ClientIP(p.In))
+		},
+	}
+	for _, tc := range []struct {
+		proto string
+		want  int
+	}{
+		{"http", http.StatusForbidden},
+		{"https", http.StatusOK},
+	} {
+		t.Run(tc.proto, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, tc.proto+"://bodega.example"+authSessionPath,
+				strings.NewReader(`{"token":"`+sessReadToken+`"}`))
+			r.RemoteAddr = outsideAddr
+			rec := serve(proxy, r)
+			if rec.Code != tc.want {
+				t.Errorf("TLS backend, trusted proxy reporting %s: status=%d; want %d", tc.proto, rec.Code, tc.want)
+			}
+			if tc.want == http.StatusForbidden && rec.Header().Get("Set-Cookie") != "" {
+				t.Error("plaintext client hop issued a session cookie")
+			}
+		})
 	}
 }

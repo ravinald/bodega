@@ -1519,18 +1519,24 @@ func requestScheme(r *http.Request) string {
 	if r.TLS != nil {
 		return "https"
 	}
-	proto := r.Header.Get("X-Forwarded-Proto")
+	if p, ok := forwardedProto(r); ok && p == "https" {
+		return "https"
+	}
+	return "http"
+}
+
+// forwardedProto returns the first X-Forwarded-Proto value, lowercased, when
+// a trusted peer sent one. ok is false for an absent header or an untrusted
+// peer, whose claim decides nothing.
+func forwardedProto(r *http.Request) (proto string, ok bool) {
+	proto = r.Header.Get("X-Forwarded-Proto")
 	if proto == "" || !peerIsTrusted(r, trustedNetsFor(r)) {
-		return "http"
+		return "", false
 	}
 	if i := strings.Index(proto, ","); i >= 0 {
 		proto = proto[:i]
 	}
-	switch p := strings.ToLower(strings.TrimSpace(proto)); p {
-	case "http", "https":
-		return p
-	}
-	return "http"
+	return strings.ToLower(strings.TrimSpace(proto)), true
 }
 
 // externalScheme reports the scheme clients use to reach this server.

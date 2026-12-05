@@ -363,11 +363,17 @@ func (s *Server) handleSessionDelete(w http.ResponseWriter, r *http.Request) {
 // reached bodega over https, or is on this host.
 //
 // public_url says nothing here: it names the URL a proxy publishes, and the
-// same backend may still answer plain HTTP on the network. Only the
-// connection's own TLS, or X-Forwarded-Proto from a trusted proxy, says how
-// this request travelled.
+// same backend may still answer plain HTTP on the network. A trusted proxy's
+// X-Forwarded-Proto describes the client's own hop, so it outranks this
+// connection's TLS: a proxy that re-encrypts to bodega still received the
+// token in clear text when it reports http. Without that header the
+// connection's TLS is the only evidence.
 func (s *Server) signinTransportSecure(r *http.Request) bool {
-	if requestScheme(r) == "https" {
+	if proto, ok := forwardedProto(r); ok {
+		if proto == "https" {
+			return true
+		}
+	} else if r.TLS != nil {
 		return true
 	}
 	ip := net.ParseIP(ClientIP(r))
