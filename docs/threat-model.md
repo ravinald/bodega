@@ -456,18 +456,19 @@ behind, and a bearer token decides only the last of them:
   index under `pypi_upstream`, cut through `manifest.PublicURL`, so a
   private index's userinfo, query and fragment never reach the body; the
   refusal log names the index with the password masked.
-- **Admin range: no token needed on a loopback-only server.** Inside
+- **Admin range: an address and a token.** Inside
   `admin_permit_cidr` the `/api/v1/status` fields above are returned in
   full with no `Authorization` header. `/api/v1/audit` is gated by the
   address too and returns the before and after manifest JSON a mutation
   recorded, as written; `/api/v1/config`, `/api/v1/policies`, the three
   `/api/v1/inventory` reads, `/api/v1/profiles/{name}/pins` and
-  `GET /api/v1/queue` share the gate and emit no version `url`. Once
-  `admin_permit_cidr` reaches past loopback, those admin reads also need
-  a token or web session holding their scope and answer `401` without
-  one, because each can name a host.
-  `admin_permit_cidr` is therefore the boundary for the stored credential
-  on reads, not the token. The token list (`GET /api/v1/tokens`) is not
+  `GET /api/v1/queue` share the gate and emit no version `url`. Every one
+  of those admin reads also needs a token or web session holding its
+  scope, from every address including loopback on a loopback-only server,
+  and answers `403` without one, because each can name a host and a
+  caller on the bodega host has not authenticated either.
+  `admin_permit_cidr` and the token together are the boundary for the
+  stored credential on reads. The token list (`GET /api/v1/tokens`) is not
   among them: it needs a token holding `superadmin` as well as an address
   in the range, in either posture, and answers `401` to a request that
   presents none.
@@ -847,12 +848,14 @@ queue lists (`GET /api/v1/overrides`, `GET /api/v1/queue`) take either
 `admin` or `approve`. `admin` implies neither `approve` nor
 `superadmin`. What scopes do not limit:
 - _A request that presents no token._ The read path stays open, without
-  `_origin`. A loopback-only server gives a request with no token from
-  localhost the admin reads (audit, config, policies, the inventory
-  reads, `profiles/{name}/pins` and the queue list) and takes its
-  mutations; once `admin_permit_cidr` reaches past loopback, an admin read
-  with no token gets `401`. `admin_permit_cidr` stays
-  the boundary for those. The token routes are the exception in either
+  `_origin`. A loopback-only server takes mutations with no token from
+  localhost, and `admin_permit_cidr` stays the boundary for those. The
+  admin reads (audit, config, policies, the inventory reads,
+  `profiles/{name}/pins` and the queue list) answer `403` to a request
+  with no token in either posture, from loopback too. A token holding
+  `approve` and not `admin` reads the queue list with every requester's
+  identity and client address blank, and so does the row an approval or
+  dismissal answers with. The token routes are the exception in either
   posture: listing, minting and revoking a token (`/api/v1/tokens`)
   answer `401` to a request with no token, one that matches no token or
   an expired one, because whoever reaches them can mint a second override

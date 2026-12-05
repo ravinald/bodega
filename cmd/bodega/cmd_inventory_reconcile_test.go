@@ -257,7 +257,21 @@ func TestInventoryRoutesMatchTheCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The routes need a token holding admin from loopback too, hashed with
+	// the pepper the server loads, so the server is pointed at one this test
+	// owns.
+	prev := audit.DefaultPepperPaths
+	audit.DefaultPepperPaths = []string{filepath.Join(c.dir, "pepper")}
+	t.Cleanup(func() { audit.DefaultPepperPaths = prev })
 	srv := server.New(cfg, manifest.NewLocalStore(c.manifests), nil, "127.0.0.1:0", nil)
+	pst, err := audit.LoadOrCreatePepper(audit.DefaultPepperPaths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const adminToken = "bodega_ak_inventory_cli_match" //nolint:gosec // G101: test fixture, not a credential.
+	if err := c.db.InsertScopedToken(context.Background(), "inv-admin", "inv-admin", audit.HashToken(adminToken, pst.Pepper), "", audit.ScopeAdmin, "test", nil); err != nil {
+		t.Fatal(err)
+	}
 	h := srv.Handler()
 	rc := c.reconciler(t)
 	ctx := context.Background()
@@ -276,6 +290,7 @@ func TestInventoryRoutesMatchTheCLI(t *testing.T) {
 	} {
 		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
 		req.RemoteAddr = "127.0.0.1:40000"
+		req.Header.Set("Authorization", "Bearer "+adminToken)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {

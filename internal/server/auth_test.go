@@ -511,20 +511,22 @@ func TestTokenRoutesRequireSuperadminToken(t *testing.T) {
 		}
 	}
 
-	// The other admin reads need no superadmin, and a token only once the
-	// list reaches past loopback: the audit trail names hosts, which nobody
-	// unauthenticated sees, while a loopback-only server's tokenless local
-	// caller can already change everything.
+	// The other admin reads need no superadmin, and a token in either
+	// posture: the audit trail names hosts, which nobody unauthenticated
+	// sees, and a caller on the bodega host is no exception.
 	s := newInventoryServer(t, []string{"10.0.0.0/8"})
-	if rec := send(s, http.MethodGet, "/api/v1/audit", adminAddr, "", ""); rec.Code != http.StatusUnauthorized {
-		t.Errorf("tokenless GET /api/v1/audit in a widened range = %d %s, want 401", rec.Code, rec.Body)
+	if rec := send(s, http.MethodGet, "/api/v1/audit", adminAddr, "", ""); rec.Code != http.StatusForbidden {
+		t.Errorf("tokenless GET /api/v1/audit in a widened range = %d %s, want 403", rec.Code, rec.Body)
 	}
 	if rec := send(s, http.MethodGet, "/api/v1/audit", adminAddr, fullToken, ""); rec.Code != http.StatusOK {
 		t.Errorf("GET /api/v1/audit in a widened range with an admin token = %d %s, want 200", rec.Code, rec.Body)
 	}
 	local := newInventoryServer(t, []string{"127.0.0.1/32"})
-	if rec := send(local, http.MethodGet, "/api/v1/audit", localAddr, "", ""); rec.Code != http.StatusOK {
-		t.Errorf("tokenless GET /api/v1/audit from localhost, loopback-only = %d %s, want 200", rec.Code, rec.Body)
+	if rec := send(local, http.MethodGet, "/api/v1/audit", localAddr, "", ""); rec.Code != http.StatusForbidden {
+		t.Errorf("tokenless GET /api/v1/audit from localhost, loopback-only = %d %s, want 403", rec.Code, rec.Body)
+	}
+	if rec := send(local, http.MethodGet, "/api/v1/audit", localAddr, fullToken, ""); rec.Code != http.StatusOK {
+		t.Errorf("GET /api/v1/audit from localhost with an admin token = %d %s, want 200", rec.Code, rec.Body)
 	}
 }
 

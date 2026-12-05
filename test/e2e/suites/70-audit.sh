@@ -144,15 +144,24 @@ check_contains AUD-14 "the server records its own starts" "serve_start" "$E2E_OU
 
 # ---- the API view ----------------------------------------------------------
 #
-# Admin-gated, so it is read from the server's own loopback.
+# Admin-gated twice: by address, so it is read from the server's own
+# loopback, and by a token holding admin, which loopback does not stand in for
+# because the trail names hosts.
 
+e2e_bodega server "token revoke e2e-audit-reader" >/dev/null 2>&1 || true
+e2e_bodega server "token generate e2e-audit-reader expiry 1d 'e2e audit read' --scope admin" || true
+aud_token="$(printf '%s' "$E2E_OUT" | awk '!f && /^[[:space:]]*Token:/ {print $2; f = 1}')"
+e2e_on server "curl -s -o /dev/null -w '%{http_code}' --max-time 30 -H 'Authorization: Bearer $aud_token' 'http://127.0.0.1:8080/api/v1/audit?limit=5'" || true
+check_eq AUD-15 "the audit API answers an admin token" "200" "$E2E_OUT" \
+	"internal/server/server.go:1405" "GET /api/v1/audit from loopback with an admin token"
 e2e_on server "curl -s -o /dev/null -w '%{http_code}' --max-time 30 'http://127.0.0.1:8080/api/v1/audit?limit=5'" || true
-check_eq AUD-15 "the audit API answers an admin" "200" "$E2E_OUT" \
-	"internal/server/server.go:1278" "GET /api/v1/audit from loopback"
+check_eq AUD-15b "the audit API refuses a tokenless read from the server's own loopback" "403" "$E2E_OUT" \
+	"internal/server/server.go:1405" "GET /api/v1/audit from loopback with no token"
+e2e_bodega server "token revoke e2e-audit-reader" >/dev/null 2>&1 || true
 
 E2E_HOST=client
 e2e_http client "/api/v1/audit?limit=5" || true
 check_eq AUD-16 "the audit API refuses a non-admin" "403" "$E2E_OUT" \
 	"internal/server/server.go:1278" "GET /api/v1/audit from the client"
 
-unset events denials reason
+unset events denials reason aud_token

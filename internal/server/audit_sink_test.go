@@ -56,10 +56,16 @@ func TestAuditAPIRefusesUnderAWriteOnlySink(t *testing.T) {
 	if s.auditErr != nil {
 		t.Fatalf("jsonl sink did not open: %v", s.auditErr)
 	}
+	token := adminReader(t, s)
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(ts.Close)
 
-	resp, err := http.Get(ts.URL + "/api/v1/audit") //nolint:noctx // test client
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/audit", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET /api/v1/audit: %v", err)
 	}
@@ -89,10 +95,16 @@ func TestAuditAPIAnswersUnderSQLite(t *testing.T) {
 	if s.auditErr != nil {
 		t.Fatalf("sqlite sink did not open: %v", s.auditErr)
 	}
+	token := adminReader(t, s)
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(ts.Close)
 
-	resp, err := http.Get(ts.URL + "/api/v1/audit") //nolint:noctx // test client
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/audit", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET /api/v1/audit: %v", err)
 	}

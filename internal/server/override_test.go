@@ -103,8 +103,14 @@ func TestOverrideRoutesRequireABoundToken(t *testing.T) {
 			{http.MethodPost, "/api/v1/overrides/abc/approve", ""},
 			{http.MethodPost, "/api/v1/overrides/abc/reject", ""},
 		} {
-			if rec := send(s, r.method, r.path, localAddr, tc.token, r.body); rec.Code != http.StatusUnauthorized {
-				t.Errorf("%s: %s %s = %d (%s), want 401", tc.name, r.method, r.path, rec.Code, rec.Body)
+			// The list is an admin read first, which refuses a caller
+			// presenting nothing with 403 before it asks for an identity.
+			want := http.StatusUnauthorized
+			if tc.token == "" && r.method == http.MethodGet {
+				want = http.StatusForbidden
+			}
+			if rec := send(s, r.method, r.path, localAddr, tc.token, r.body); rec.Code != want {
+				t.Errorf("%s: %s %s = %d (%s), want %d", tc.name, r.method, r.path, rec.Code, rec.Body, want)
 			}
 		}
 	}

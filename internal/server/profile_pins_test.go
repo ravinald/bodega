@@ -69,7 +69,8 @@ func TestAPIProfilePinsCarriesTheDecisionAndTheAdvisories(t *testing.T) {
 			{Type: manifest.TypePypi, Name: "requests"},
 		})
 
-	status, body := getWithToken(t, s, "", "/api/v1/profiles/web/pins")
+	token := adminReader(t, s)
+	status, body := getWithToken(t, s, token, "/api/v1/profiles/web/pins")
 	if status != http.StatusOK {
 		t.Fatalf("GET /api/v1/profiles/web/pins = %d: %s", status, body)
 	}
@@ -108,7 +109,7 @@ func TestAPIProfilePinsCarriesTheDecisionAndTheAdvisories(t *testing.T) {
 
 	stale := func(path string) []pins.Pin {
 		t.Helper()
-		status, body := getWithToken(t, s, "", path)
+		status, body := getWithToken(t, s, token, path)
 		if status != http.StatusOK {
 			t.Fatalf("GET %s = %d: %s", path, status, body)
 		}
@@ -124,7 +125,7 @@ func TestAPIProfilePinsCarriesTheDecisionAndTheAdvisories(t *testing.T) {
 		t.Errorf("?stale=true returned %d pins, want the one that is overdue", n)
 	}
 
-	if status, _ := getWithToken(t, s, "", "/api/v1/profiles/nosuch/pins"); status != http.StatusNotFound {
+	if status, _ := getWithToken(t, s, token, "/api/v1/profiles/nosuch/pins"); status != http.StatusNotFound {
 		t.Errorf("an unknown profile answered %d, want 404", status)
 	}
 }
@@ -138,7 +139,7 @@ func TestAPIProfilePinsAnswersAnEmptyArray(t *testing.T) {
 		[]audit.ProfileTypeRule{closedRule(manifest.TypePypi, audit.VersionFloating, audit.ExpansionWarn)},
 		[]audit.ProfileEntry{{Type: manifest.TypePypi, Name: "requests"}})
 
-	status, body := getWithToken(t, s, "", "/api/v1/profiles/clean/pins")
+	status, body := getWithToken(t, s, adminReader(t, s), "/api/v1/profiles/clean/pins")
 	if status != http.StatusOK {
 		t.Fatalf("GET = %d: %s", status, body)
 	}
@@ -163,7 +164,7 @@ func TestAPIProfilePinsIsAdminGated(t *testing.T) {
 			Constraint: manifest.ConstraintExact, Version: "4.2.11", Reason: "5 drops the middleware",
 		}})
 
-	status, body := getWithToken(t, s, "", "/api/v1/profiles/web/pins")
+	status, body := getWithToken(t, s, adminReader(t, s), "/api/v1/profiles/web/pins")
 	if status != http.StatusForbidden {
 		t.Fatalf("an unprivileged caller read the pin report: %d %s", status, body)
 	}

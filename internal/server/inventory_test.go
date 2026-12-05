@@ -242,8 +242,8 @@ func TestInventoryReportRouteServesTheClassifiedHost(t *testing.T) {
 	if rec := send(s, http.MethodGet, "/api/v1/inventory/web-01", outsideAddr, "", ""); rec.Code != http.StatusForbidden {
 		t.Errorf("from outside admin_permit_cidr: status = %d, want 403", rec.Code)
 	}
-	if rec := send(s, http.MethodGet, "/api/v1/inventory/web-01", adminAddr, "", ""); rec.Code != http.StatusUnauthorized {
-		t.Errorf("tokenless from inside a widened admin_permit_cidr: status = %d, want 401", rec.Code)
+	if rec := send(s, http.MethodGet, "/api/v1/inventory/web-01", adminAddr, "", ""); rec.Code != http.StatusForbidden {
+		t.Errorf("tokenless from inside a widened admin_permit_cidr: status = %d, want 403", rec.Code)
 	}
 	rec := send(s, http.MethodGet, "/api/v1/inventory/web-01", adminAddr, fullToken, "")
 	if rec.Code != http.StatusOK {
@@ -393,6 +393,7 @@ func TestNoRouteNamesAHostWithoutAdmin(t *testing.T) {
 		{"read token inside a widened admin_permit_cidr", []string{"10.0.0.0/8"}, adminAddr, readOnlyToken},
 		{"read token outside admin_permit_cidr", []string{"10.0.0.0/8"}, outsideAddr, readOnlyToken},
 		{"anonymous off this host, localhost-only posture", []string{"127.0.0.1/32"}, outsideAddr, ""},
+		{"anonymous on this host, localhost-only posture", []string{"127.0.0.1/32"}, "127.0.0.1:40000", ""},
 		{"read token on this host, localhost-only posture", []string{"127.0.0.1/32"}, "127.0.0.1:40000", readOnlyToken},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -433,11 +434,11 @@ func TestAdminSweepNamesTheHosts(t *testing.T) {
 			t.Errorf("GET /api/v1/inventory/%s for an admin: %d %.300s", h, rec.Code, rec.Body)
 		}
 	}
-	// A tokenless caller on the bodega host itself, in the localhost-only
-	// posture, holds admin: the gate lets it mutate anything without a token.
+	// An admin token on the bodega host itself, in the localhost-only
+	// posture, reads them as it does from anywhere in range.
 	local := newHostFixture(t, []string{"127.0.0.1/32"})
-	if body := send(local, http.MethodGet, "/api/v1/packages/apt/curl", "127.0.0.1:40000", "", "").Body.String(); !strings.Contains(body, hostAlpha) {
-		t.Errorf("tokenless loopback, localhost-only: _origin withheld: %.300s", body)
+	if body := send(local, http.MethodGet, "/api/v1/packages/apt/curl", "127.0.0.1:40000", fullToken, "").Body.String(); !strings.Contains(body, hostAlpha) {
+		t.Errorf("admin token on loopback, localhost-only: _origin withheld: %.300s", body)
 	}
 }
 
@@ -449,8 +450,12 @@ func TestInventoryReadsRefuseWithoutAdmin(t *testing.T) {
 		if rec := send(s, http.MethodGet, path, adminAddr, readOnlyToken, ""); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `lacks scope "admin"`) {
 			t.Errorf("%s with a read token: %d %s, want 403 naming admin", path, rec.Code, rec.Body)
 		}
-		if rec := send(s, http.MethodGet, path, adminAddr, "", ""); rec.Code != http.StatusUnauthorized {
-			t.Errorf("%s tokenless inside a widened admin_permit_cidr: %d, want 401", path, rec.Code)
+		if rec := send(s, http.MethodGet, path, adminAddr, "", ""); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "needs a token holding admin") {
+			t.Errorf("%s tokenless inside a widened admin_permit_cidr: %d %s, want 403 naming the missing token", path, rec.Code, rec.Body)
+		}
+		local := newHostFixture(t, []string{"127.0.0.1/32"})
+		if rec := send(local, http.MethodGet, path, localAddr, "", ""); rec.Code != http.StatusForbidden {
+			t.Errorf("%s tokenless from loopback, localhost-only: %d, want 403", path, rec.Code)
 		}
 		rec := send(s, http.MethodGet, path, outsideAddr, fullToken, "")
 		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "outside admin_permit_cidr") {

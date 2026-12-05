@@ -239,11 +239,17 @@ ref_check() {
 	inc="$(printf '%s' "$out" | sed -n "s/.*($check, incident \([0-9a-f]\{12\}\)).*/\1/p")"
 	inc="${inc%%$'\n'*}"
 	E2E_HOST=server
-	e2e_on server "curl -s --max-time 30 'http://127.0.0.1:8080/api/v1/audit?limit=2000'" || true
+	e2e_on server "curl -s --max-time 30 -H 'Authorization: Bearer $ref_token' 'http://127.0.0.1:8080/api/v1/audit?limit=2000'" || true
 	check_contains "$id-b" "the incident $client printed is the one its audit row carries" \
 		"${inc:-<no incident in the client output>}" "$E2E_OUT" "internal/server/refusal.go" \
 		"GET /api/v1/audit | grep ${inc:-?}"
 }
+
+# ref_check reads the audit trail, an admin read that needs a token holding
+# admin from loopback too.
+e2e_bodega server "token revoke e2e-ref-audit" >/dev/null 2>&1 || true
+e2e_bodega server "token generate e2e-ref-audit expiry 1d 'e2e refusal audit read' --scope admin" || true
+ref_token="$(printf '%s' "$E2E_OUT" | awk '!f && /^[[:space:]]*Token:/ {print $2; f = 1}')"
 
 # The allow-list: one rule per type that names some other package, so a rule
 # exists and none matches. The pypi rule follows the entry above.
@@ -302,6 +308,7 @@ e2e_config_set server ".proxy_cache_enabled = ${ref_cache_was}" || true
 e2e_restart server || true
 check_eq POL-REF-05 "the server comes back with the posture restored" 0 "$E2E_RC" \
 	"test/e2e/suites/50-policy.sh" "systemctl restart bodega" "$E2E_RC"
+e2e_bodega server "token revoke e2e-ref-audit" >/dev/null 2>&1 || true
 
-unset REF_BIN REF_DIR REF_HOST ref_cache_was ref_rule eco srv_arch
+unset REF_BIN REF_DIR REF_HOST ref_cache_was ref_rule ref_token eco srv_arch
 unset -f ref_clear_caches ref_npm ref_pip ref_go ref_cargo ref_check

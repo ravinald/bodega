@@ -33,7 +33,7 @@ info:
     | Request | From an address outside `admin_permit_cidr` | From inside it, list is localhost only | From inside it, list reaches past localhost |
     | --- | --- | --- | --- |
     | Reads of packages, status and metrics | No token needed | No token needed | No token needed |
-    | The admin reads: audit, config, policies, inventory, profile pins, the override and queue lists | `403` | No token needed, except the override list | No token needed, except the override list |
+    | The admin reads: audit, config, policies, inventory, profile pins, the override and queue lists | `403` | A token holding the route's scope, and for the override list one naming an identity | A token holding the route's scope, and for the override list one naming an identity |
     | `POST`, `PATCH` and `DELETE` | `403` | No token needed | A token holding the route's scope |
     | Requesting or voting on an override, approving or dismissing a queue row | `403` | A token that names an identity | A token that names an identity |
     | `/api/v1/tokens` | `403` | A token holding `superadmin` | A token holding `superadmin` |
@@ -964,10 +964,11 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/InventoryHostSummary"
-        "401":
-          description: No credential, and admin_permit_cidr reaches beyond this host
         "403":
-          description: Caller is not in admin_permit_cidr, or its token lacks admin
+          description: >-
+            Caller is not in admin_permit_cidr, presented no token or web
+            session, or its token lacks admin. No address stands in for a
+            token, loopback included.
         "503":
           description: Audit database not configured
 
@@ -1005,10 +1006,11 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/InventoryPackageHost"
-        "401":
-          description: No credential, and admin_permit_cidr reaches beyond this host
         "403":
-          description: Caller is not in admin_permit_cidr, or its token lacks admin
+          description: >-
+            Caller is not in admin_permit_cidr, presented no token or web
+            session, or its token lacks admin. No address stands in for a
+            token, loopback included.
         "404":
           description: Unknown package type
         "503":
@@ -1049,10 +1051,11 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/InventoryHostReport"
-        "401":
-          description: No credential, and admin_permit_cidr reaches beyond this host
         "403":
-          description: Caller is not in admin_permit_cidr, or its token lacks admin
+          description: >-
+            Caller is not in admin_permit_cidr, presented no token or web
+            session, or its token lacks admin. No address stands in for a
+            token, loopback included.
         "404":
           description: No inventory source maps this identity
         "503":
@@ -2035,8 +2038,9 @@ paths:
         One row per (type, package, version, check) a client was refused,
         most recently refused first, each with the identities and client
         addresses that asked. Rows are written whatever `discover_mode` says.
-        Restricted to IPs in `admin_permit_cidr`, and a token presented must
-        hold `admin` or `approve`.
+        Restricted to IPs in `admin_permit_cidr`, and needs a token or web
+        session holding `admin` or `approve`. Each requester's `identity` and
+        `client_ip` are blank unless it holds `admin`: a requester is a host.
       operationId: listQueue
       tags: [status]
       parameters:
@@ -2346,8 +2350,8 @@ components:
       description: |
         API token generated with `bodega token generate`, or minted by
         `POST /api/v1/auth/exchange`. Required for POST, PATCH and DELETE when
-        `admin_permit_cidr` reaches past localhost, and on the token, override
-        and queue routes in every posture. The introduction's Authentication
+        `admin_permit_cidr` reaches past localhost, and on every admin read and
+        the token, override and queue routes in every posture. The introduction's Authentication
         section has the full rule.
 
   parameters:
@@ -3183,10 +3187,10 @@ components:
           type: object
           description: >-
             The `_origin` key, the hosts a captured version was cataloged
-            from, is present only for a caller holding the admin scope: a
-            token or web session carrying it, or a tokenless caller inside a
-            localhost-only admin_permit_cidr. Every other caller gets the
-            metadata without it.
+            from, is present only for a caller presenting a token or web
+            session that holds the admin scope. Every other caller, a
+            tokenless one on loopback included, gets the metadata without
+            it.
           additionalProperties:
             type: string
 

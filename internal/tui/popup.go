@@ -409,7 +409,7 @@ func (p *popupModel) View(screenWidth, screenHeight int) string {
 		content = p.queue.render()
 
 	case popupInventory:
-		content = p.inventory.render()
+		content = p.inventory.render(screenHeight)
 	}
 
 	box := popupStyle.Render(content)

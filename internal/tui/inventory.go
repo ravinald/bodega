@@ -17,9 +17,17 @@ import (
 	"github.com/ravinald/bodega/internal/policy"
 )
 
-// inventoryReportRows is how many component lines the report view shows at
-// once; Up and Down scroll the rest.
-const inventoryReportRows = 18
+// inventoryMinRows is the fewest table rows either view shows, however short
+// the terminal. Below it the popup overflows and the renderer keeps its last
+// lines, which a terminal that small has to accept.
+const inventoryMinRows = 3
+
+// inventoryChrome is the rows the popup itself takes beyond its content: the
+// border and padding above and below, and the line the renderer needs below
+// the box. Bubble Tea drops a frame's top lines when it is taller than the
+// terminal, so a view that ignores the height loses its first rows: the
+// selected host, or the first flagged component.
+const inventoryChrome = 5
 
 // inventoryView is the i popup: the hosts the inventory mapping knows, and on
 // Enter the selected host's classified report, components the catalog holds
@@ -30,14 +38,16 @@ type inventoryView struct {
 	rc    *reconcile.Reconciler
 	store *manifest.Store
 
-	hosts  []reconcile.HostSummary
-	cursor int
+	hosts    []reconcile.HostSummary
+	cursor   int
+	hostsTop int // first host row on screen
 
 	// report is the open host's report, nil on the hosts table.
 	report  *reconcile.HostReport
 	flagged map[int]int // component index > advisory count
 	order   []int       // component indexes, flagged first
 	top     int
+	rows    int // component rows the last render had room for
 	status  string
 }
 
@@ -107,21 +117,16 @@ func (v *inventoryView) open() {
 }
 
 // advisories counts the OSV advisories the catalog records against the
-// version a host reports.
+// version a host reports, matched as classification matches the two.
 func (v *inventoryView) advisories(c reconcile.Component) int {
-	if v.store == nil || !manifest.IsKnownType(c.Ecosystem) {
+	if v.store == nil {
 		return 0
 	}
-	pm, err := v.store.GetPackage(context.Background(), c.Ecosystem, c.Name)
-	if err != nil || pm == nil {
+	ve, err := reconcile.CatalogVersion(context.Background(), v.store, c.Ecosystem, c.Name, c.Version)
+	if err != nil || ve == nil {
 		return 0
 	}
-	for _, ve := range pm.Versions {
-		if ve.Version == c.Version {
-			return len(splitIDs(ve.Metadata[policy.OSVMetaVulns]))
-		}
-	}
-	return 0
+	return len(splitIDs(ve.Metadata[policy.OSVMetaVulns]))
 }
 
 func splitIDs(s string) []string {
@@ -148,7 +153,7 @@ func (v *inventoryView) handleKey(msg tea.KeyMsg) bool {
 				v.top--
 			}
 		case "down", "j":
-			if v.top+inventoryReportRows < len(v.order) {
+			if v.top+max(v.rows, inventoryMinRows) < len(v.order) {
 				v.top++
 			}
 		}
@@ -174,9 +179,10 @@ func (v *inventoryView) handleKey(msg tea.KeyMsg) bool {
 	return false
 }
 
-func (v *inventoryView) render() string {
+// render draws the view to fit a terminal height rows tall.
+func (v *inventoryView) render(height int) string {
 	if v.report != nil {
-		return v.renderReport()
+		return v.renderReport(height)
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "Host inventory: %d hosts\n", len(v.hosts))
@@ -187,7 +193,17 @@ func (v *inventoryView) render() string {
 	if len(v.hosts) > 0 {
 		sb.WriteString("  " + padRight("IDENTITY", 28) + padRight("SOURCES", 18) + padRight("LAST REPORT", 18) +
 			padRight("SILENT", 10) + "FINDINGS\n")
-		for i, h := range v.hosts {
+		// title, rule, blank, header, range, blank, footer; and the status
+		// line with its blank.
+		fixed := 7
+		if v.status != "" {
+			fixed += 2
+		}
+		rows := max(height-inventoryChrome-fixed, inventoryMinRows)
+		v.hostsTop = scrollTop(v.hostsTop, v.cursor, rows, len(v.hosts))
+		end := min(len(v.hosts), v.hostsTop+rows)
+		for i := v.hostsTop; i < end; i++ {
+			h := v.hosts[i]
 			cursor := "  "
 			if i == v.cursor {
 				cursor = "> "
@@ -210,6 +226,9 @@ func (v *inventoryView) render() string {
 			sb.WriteString(cursor + padRight(h.Identity, 28) + padRight(strings.Join(srcs, ","), 18) + padRight(lastText, 18) +
 				padRight(strings.Join(silent, ","), 10) + classSummary(h.Counts) + "\n")
 		}
+		if len(v.hosts) > rows {
+			fmt.Fprintf(&sb, "  (%d-%d of %d)\n", v.hostsTop+1, end, len(v.hosts))
+		}
 		sb.WriteByte('\n')
 	}
 	if v.status != "" {
@@ -219,7 +238,7 @@ func (v *inventoryView) render() string {
 	return sb.String()
 }
 
-func (v *inventoryView) renderReport() string {
+func (v *inventoryView) renderReport(height int) string {
 	rep := v.report
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%s: %s, %d source-disagreement\n", rep.Identity, classSummary(rep.Counts), len(rep.Disagreements))
@@ -228,7 +247,12 @@ func (v *inventoryView) renderReport() string {
 		sb.WriteString("  No components reported.\n")
 	} else {
 		sb.WriteString("  " + padRight("CLASS", 15) + padRight("PACKAGE", 34) + padRight("VERSION", 24) + padRight("ADV", 5) + "SOURCES\n")
-		end := min(len(v.order), v.top+inventoryReportRows)
+		// title, rule, blank, header, range, blank, "Sources:", one per
+		// source and disagreement, blank, footer.
+		fixed := 9 + len(rep.Sources) + len(rep.Disagreements)
+		v.rows = max(height-inventoryChrome-fixed, inventoryMinRows)
+		v.top = min(v.top, max(len(v.order)-v.rows, 0))
+		end := min(len(v.order), v.top+v.rows)
 		for _, i := range v.order[v.top:end] {
 			c := rep.Components[i]
 			adv := ""
@@ -242,7 +266,7 @@ func (v *inventoryView) renderReport() string {
 			sb.WriteString("  " + padRight(c.Class, 15) + padRight(c.Ecosystem+" "+c.Name, 34) + padRight(ver, 24) + padRight(adv, 5) +
 				strings.Join(c.Sources, ",") + "\n")
 		}
-		if len(v.order) > inventoryReportRows {
+		if len(v.order) > v.rows {
 			fmt.Fprintf(&sb, "  (%d-%d of %d)\n", v.top+1, end, len(v.order))
 		}
 	}
@@ -263,6 +287,17 @@ func (v *inventoryView) renderReport() string {
 	}
 	sb.WriteString("\n[Up/Down] scroll   [Esc] hosts   [q] close")
 	return sb.String()
+}
+
+// scrollTop moves a window of rows lines over n so it holds cursor.
+func scrollTop(top, cursor, rows, n int) int {
+	switch {
+	case cursor < top:
+		top = cursor
+	case cursor >= top+rows:
+		top = cursor - rows + 1
+	}
+	return max(min(top, n-rows), 0)
 }
 
 // classSummary is a host's counts in classification order, worst first,

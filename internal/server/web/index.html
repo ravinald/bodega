@@ -500,7 +500,8 @@ async function load() {
       loadJSON('/api/v1/packages?summary=true', ctl.signal, pending),
       loadJSON('/api/v1/status', ctl.signal, pending)
     ]);
-    allData = pkgs;
+    await authLoaded;
+    allData = forReader(pkgs);
     // /api/v1/status omits version for a caller outside admin_permit_cidr, so
     // the wordmark keeps whatever title it already had rather than announcing
     // an empty one.
@@ -1135,11 +1136,27 @@ async function showInventoryHosts() {
   d.innerHTML = html + '</tbody></table>';
 }
 
-// componentAdvisories counts the advisories the catalog records against the
-// version a host reports, which is what puts a component at the top.
-function componentAdvisories(c) {
-  var e = entriesForType(c.ecosystem).find(function(x) { return x.name === c.name && entryVersion(c.ecosystem, x) === c.version; });
-  return e ? advisoryCount(e) : 0;
+// componentKey is reconcile.Key: the ecosystem, the name as
+// manifest.CanonicalName files it, and the version with an apt or rpm epoch
+// dropped. dpkg reports "2:9.1.0016-1ubuntu7.1" for the pool file bodega
+// catalogs as "9.1.0016-1ubuntu7.1", and rpm the reverse, so a comparison of
+// the raw strings misses the advisories on what the host runs.
+function componentKey(eco, name, version) {
+  var n = eco === 'pypi' ? String(name).toLowerCase().replace(/[-_.]+/g, '-') : String(name);
+  var v = String(version || '');
+  var m = (eco === 'apt' || eco === 'rpm') && /^[0-9]+:/.exec(v);
+  if (m) v = v.slice(m[0].length);
+  return eco + '\0' + n + '\0' + v;
+}
+
+// componentEntry is the catalog entry a reported component names, matched as
+// reconcile.CatalogVersion matches it, or null.
+function componentEntry(c) {
+  if (!c.version) return null;
+  var want = componentKey(c.ecosystem, c.name, c.version);
+  return entriesForType(c.ecosystem).find(function(x) {
+    return componentKey(c.ecosystem, x.name, entryVersion(c.ecosystem, x)) === want;
+  }) || null;
 }
 
 // showInventoryHost shows one host's report as `bodega inventory report`
@@ -1158,14 +1175,17 @@ async function showInventoryHost(id) {
   var html = '<div class="detail-title"><span class="type-badge">host</span> ' + escapeHtml(id) + '</div>';
   if (!r || !r.body) { d.innerHTML = html + '<div class="detail-empty">' + escapeHtml(inventoryRefusal(r)) + '</div>'; return; }
   var rep = r.body;
-  var comps = (rep.components || []).map(function(c, i) { return {c: c, i: i, adv: componentAdvisories(c)}; });
+  var comps = (rep.components || []).map(function(c, i) {
+    var e = componentEntry(c);
+    return {c: c, i: i, e: e, adv: e ? advisoryCount(e) : 0};
+  });
   comps.sort(function(a, b) { return (b.adv > 0) - (a.adv > 0) || a.i - b.i; });
   html += '<div class="dash-tiles-inline">' + escapeHtml(classCounts(rep.counts) || 'no components') + ', ' + (rep.disagreements || []).length + ' source-disagreement</div>';
   html += '<table class="advisories inventory-report"><thead><tr><th>Class</th><th>Package</th><th>Version</th><th>Advisories</th><th>Sources</th><th>Reason</th></tr></thead><tbody>';
   for (const x of comps) {
     var c = x.c, known = allData && allData[c.ecosystem];
     var pkg = known ? openLink(c.ecosystem + ' ' + c.name, {type: c.ecosystem, name: c.name}) : escapeHtml(c.ecosystem + ' ' + c.name);
-    var ver = known && c.version ? openLink(c.version, {type: c.ecosystem, name: c.name, version: c.version}) : escapeHtml(c.version || '-');
+    var ver = x.e ? openLink(c.version, {type: c.ecosystem, name: x.e.name, version: entryVersion(c.ecosystem, x.e)}) : escapeHtml(c.version || '-');
     html += '<tr><td>' + escapeHtml(c.class) + '</td><td>' + pkg + '</td><td>' + ver + '</td><td>' + (x.adv || '') +
       '</td><td>' + escapeHtml((c.sources || []).join(',')) + '</td><td>' + escapeHtml(c.reason || '') +
       ((c.paths || []).length ? '<br>path: ' + escapeHtml(c.paths.join(', ')) : '') + '</td></tr>';
@@ -1708,6 +1728,42 @@ async function refresh() {
 // package and advisory routes and offers nothing that changes server state.
 var authState = null;
 
+// authLoaded settles once the first session read has, so a catalog that
+// arrives before it is filtered for the reader the session names.
+var authLoaded = Promise.resolve();
+
+// catalogGen orders the catalog reloads a sign-in or sign-out starts: a
+// response from an older one, the admin catalog in particular, never lands.
+var catalogGen = 0;
+
+// forReader is the catalog the current reader may see. The server sends the
+// _origin key, which names capture hosts, only to a caller holding admin;
+// a response fetched under a session that has since ended loses it here.
+function forReader(pkgs) {
+  if (!pkgs || isAdminSession()) return pkgs;
+  for (const type of Object.keys(pkgs)) {
+    for (const pm of pkgs[type] || []) {
+      for (const v of (pm && pm.versions) || []) {
+        if (v && v.metadata) delete v.metadata._origin;
+      }
+    }
+  }
+  return pkgs;
+}
+
+// reloadCatalog re-reads the package list for whoever is signed in now.
+async function reloadCatalog() {
+  var gen = ++catalogGen;
+  try {
+    var res = await fetch('/api/v1/packages?summary=true', { credentials: 'same-origin' });
+    if (!res.ok) return;
+    var pkgs = await res.json();
+    if (gen !== catalogGen) return;
+    allData = forReader(pkgs);
+    render();
+  } catch (e) { /* the catalog on screen stays, filtered for this reader */ }
+}
+
 async function loadAuthState() {
   try {
     var res = await fetch('/api/v1/auth/session', { credentials: 'same-origin' });
@@ -1787,6 +1843,7 @@ async function authSignIn(ev) {
   }
   if (field) field.value = '';
   renderAuthState(errorText);
+  if (authState) reloadCatalog();
   if (isAdminSession()) openHostLink();
 }
 
@@ -1799,13 +1856,20 @@ async function authSignOut() {
       headers: { 'X-Bodega-CSRF': csrf },
     });
   } catch (e) { /* the cookie is cleared or stale either way */ }
+  var wasAdmin = isAdminSession();
   authState = null;
+  catalogGen++;
+  allData = forReader(allData);
   renderAuthState('');
-  // A host view or a version's host list on screen came from the session
-  // that just ended; it goes with it.
+  // A host view, a capture page, a version's capture hosts or its host list
+  // on screen came from the session that just ended; they go with it. Only
+  // an admin session was ever sent any of them.
   var h = decodeURIComponent(location.hash.slice(1));
-  if (h === 'hosts' || h.startsWith('host:') || document.querySelector && document.querySelector('.inventory-hosts')) {
-    location.hash = '';
+  if (wasAdmin || h === 'hosts' || h.startsWith('host:') || h.startsWith('capture:') ||
+      document.querySelector && document.querySelector('.inventory-hosts')) {
+    if (h === 'hosts' || h.startsWith('host:') || h.startsWith('capture:')) location.hash = '';
+    selectedKey = null;
+    render();
     showSignInNeeded('Signed out.');
   }
 }
@@ -1820,9 +1884,16 @@ function openHostLink() {
 }
 
 async function init() {
-  var auth = loadAuthState();
+  var auth = authLoaded = loadAuthState();
   var gen = detailGen;
-  if (!await load()) return;
+  if (!await load()) {
+    // An admin-only token is refused the catalog, which needs read, and is
+    // still the reader the inventory views are for: a #hosts or #host: link
+    // opens whatever the catalog did.
+    await auth;
+    if (gen === detailGen && isAdminSession()) openHostLink();
+    return;
+  }
   await auth;
   // A selection made while the first load was in flight wins over the
   // default view: drawing the dashboard now would replace what was opened.

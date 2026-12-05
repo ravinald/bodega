@@ -1393,12 +1393,13 @@ func (s *Server) registerRoutes() {
 // Two conditions, in this order. The address must be in admin_permit_cidr,
 // and the 403 says so by name, because a browser signed in with an admin
 // token reads that refusal and must not report it as a failed sign-in. Then
-// the caller must hold the scope: a token or session the gate already held
-// to routeScope, or the localhost-only posture, where the gate admits a
-// tokenless caller to every admin mutation and so to these reads. Once the
-// list is widened a tokenless read is refused with 401, as a tokenless
-// mutation is: every admin read can name a host, and the operator's rule is
-// that nobody who has not authenticated sees one.
+// the caller must present a token or session, which the gate has already held
+// to routeScope. Both refusals are 403. There is no tokenless exception, not
+// even from loopback on a localhost-only server: every admin read can name a
+// host, the operator's rule is that nobody who has not authenticated sees
+// one, and a browser on the bodega host itself is as anonymous as any other.
+// The localhost-only posture's tokenless mutations are a separate decision
+// the mutation gate makes; a mutation's response names what its caller sent.
 //
 // Returns true when the request may proceed.
 func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
@@ -1409,27 +1410,22 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "Forbidden: "+ClientIP(r)+" is outside admin_permit_cidr, which every admin read requires whatever the credential", http.StatusForbidden)
 		return false
 	}
-	if _, ok := tokenScopesOf(r); ok || LocalhostOnly(s.aclNow().admin) {
+	if _, ok := tokenScopesOf(r); ok {
 		return true
 	}
 	s.logger.Warn("admin endpoint blocked: no credential",
 		"client_ip", ClientIP(r), "method", r.Method, "path", r.URL.Path)
 	recordDenial(s.auditDB, r, audit.DenialTokenMissing, map[string]string{"route": "admin-read"})
-	http.Error(w, "Unauthorized: "+r.Method+" "+r.URL.Path+" needs a token holding admin, sent as Authorization: Bearer <token> or through a web sign-in, "+
-		"because admin_permit_cidr reaches beyond this host", http.StatusUnauthorized)
+	http.Error(w, "Forbidden: "+r.Method+" "+r.URL.Path+" needs a token holding admin, sent as Authorization: Bearer <token> or through a web sign-in. "+
+		"No address stands in for one.", http.StatusForbidden)
 	return false
 }
 
-// holdsAdmin reports whether the caller holds the admin scope: a token or
-// session carrying it, or no credential at all from inside a localhost-only
-// admin_permit_cidr, the posture that already lets such a caller mutate
-// anything without one. A presented token decides by its own scopes.
+// holdsAdmin reports whether the caller presented a token or session holding
+// the admin scope. No address substitutes for one, loopback included.
 func (s *Server) holdsAdmin(r *http.Request) bool {
-	if sc, ok := tokenScopesOf(r); ok {
-		return sc.Allows(audit.ScopeAdmin, "")
-	}
-	nets := s.aclNow().admin
-	return LocalhostOnly(nets) && AdminPermits(nets, net.ParseIP(ClientIP(r)))
+	sc, ok := tokenScopesOf(r)
+	return ok && sc.Allows(audit.ScopeAdmin, "")
 }
 
 // withoutOrigin drops the admit.MetaOrigin key, the hosts a capture came

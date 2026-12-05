@@ -94,6 +94,9 @@ func (s *Server) handleListQueue(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
+	for i := range rows {
+		s.withoutRequesters(r, &rows[i])
+	}
 	writeJSON(w, http.StatusOK, rows)
 }
 
@@ -140,6 +143,7 @@ func (s *Server) handleApproveQueue(w http.ResponseWriter, r *http.Request) {
 	if len(res.Profiles) > 0 {
 		_ = s.refreshProfiles(r.Context())
 	}
+	s.withoutRequesters(r, &res.Row)
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -159,7 +163,22 @@ func (s *Server) handleDismissQueue(w http.ResponseWriter, r *http.Request) {
 		s.writeQueueError(w, err)
 		return
 	}
+	s.withoutRequesters(r, &row)
 	writeJSON(w, http.StatusOK, row)
+}
+
+// withoutRequesters blanks the identity and client address of every requester
+// on row unless the caller holds admin. A requester is the host a profile or
+// policy refused, and approve reaches the queue without admin: an approver
+// decides on the package, the check and how often it was asked for, which
+// stay, and never needs to know which hosts asked.
+func (s *Server) withoutRequesters(r *http.Request, row *audit.QueueRow) {
+	if s.holdsAdmin(r) {
+		return
+	}
+	for i := range row.Requesters {
+		row.Requesters[i].Identity, row.Requesters[i].ClientIP = "", ""
+	}
 }
 
 func decodeQueueBody(w http.ResponseWriter, r *http.Request, v any) bool {

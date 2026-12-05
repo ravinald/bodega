@@ -165,7 +165,7 @@ func TestQueueAPI(t *testing.T) {
 	}
 	list := func(query string) []audit.QueueRow {
 		t.Helper()
-		rec := send(s, http.MethodGet, "/api/v1/queue"+query, localAddr, "", "")
+		rec := send(s, http.MethodGet, "/api/v1/queue"+query, localAddr, aliceToken, "")
 		var rows []audit.QueueRow
 		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &rows) != nil {
 			t.Fatalf("GET /api/v1/queue%s = %d %s", query, rec.Code, rec.Body)
@@ -183,7 +183,7 @@ func TestQueueAPI(t *testing.T) {
 	if got := list("?check=malware"); len(got) != 1 || got[0].PkgName != "evil" {
 		t.Errorf("?check=malware = %+v", got)
 	}
-	if rec := send(s, http.MethodGet, "/api/v1/queue?check=bogus", localAddr, "", ""); rec.Code != http.StatusBadRequest {
+	if rec := send(s, http.MethodGet, "/api/v1/queue?check=bogus", localAddr, aliceToken, ""); rec.Code != http.StatusBadRequest {
 		t.Errorf("unknown check = %d", rec.Code)
 	}
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -123,16 +124,20 @@ func (s *Server) inventoryReadable(w http.ResponseWriter, r *http.Request) bool 
 	return true
 }
 
-// recordInventoryRead writes the row for an inventory read that answered:
-// which hosts run what is the record a person who reads it would rather not
-// leave, so the reader is named. audit.DB.Record puts an exchanged token's
-// subject and issuer on the row; the token id goes in details for a token or
-// a session, and the subject asked about is the host identity or the package.
-func recordInventoryRead(db *audit.DB, r *http.Request, subject map[string]string) {
+// recordInventoryRead writes the row for every inventory read past the admin
+// gate, answered or not: which hosts run what is the record a person who reads
+// it would rather not leave, and asking after a host that is gone says as much
+// about the reader as a hit does. So the reader is named, and status is the
+// HTTP status the read answered, which keeps a 404 from reading as data
+// handed over. audit.DB.Record puts an exchanged token's subject and issuer on
+// the row; the token id goes in details for a token or a session, and the
+// subject asked about is the host identity or the package.
+func recordInventoryRead(db *audit.DB, r *http.Request, status int, subject map[string]string) {
 	if db == nil {
 		return
 	}
-	details := map[string]string{"route": r.Pattern, "path": truncateField(r.URL.Path, maxDetailField)}
+	details := map[string]string{"route": r.Pattern, "path": truncateField(r.URL.Path, maxDetailField),
+		"http_status": strconv.Itoa(status)}
 	if id := tokenIDOf(r); id != "" {
 		details["token_id"] = id
 	}
@@ -169,13 +174,15 @@ func (s *Server) handleAPIInventoryHosts(w http.ResponseWriter, r *http.Request)
 	if !s.inventoryReadable(w, r) {
 		return
 	}
+	subject := map[string]string{"identity": "*"}
 	hosts, err := s.reconciler.Hosts(r.Context())
 	if err != nil {
 		s.logger.Error("could not list inventory hosts", "error", err)
+		recordInventoryRead(s.auditDB, r, http.StatusInternalServerError, subject)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not list the inventory hosts"})
 		return
 	}
-	recordInventoryRead(s.auditDB, r, map[string]string{"identity": "*"})
+	recordInventoryRead(s.auditDB, r, http.StatusOK, subject)
 	writeJSON(w, http.StatusOK, hosts)
 }
 
@@ -187,17 +194,20 @@ func (s *Server) handleAPIInventory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	identity := r.PathValue("identity")
+	subject := map[string]string{"identity": identity}
 	rep, err := s.reconciler.Host(r.Context(), identity)
 	if errors.Is(err, reconcile.ErrUnknownIdentity) {
+		recordInventoryRead(s.auditDB, r, http.StatusNotFound, subject)
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
 	if err != nil {
 		s.logger.Error("could not assemble a host's inventory", "identity", identity, "error", err)
+		recordInventoryRead(s.auditDB, r, http.StatusInternalServerError, subject)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not read the host's inventory"})
 		return
 	}
-	recordInventoryRead(s.auditDB, r, map[string]string{"identity": identity})
+	recordInventoryRead(s.auditDB, r, http.StatusOK, subject)
 	writeJSON(w, http.StatusOK, rep)
 }
 
@@ -210,17 +220,20 @@ func (s *Server) handleAPIInventoryByPackage(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	t, name, version := r.PathValue("type"), r.PathValue("name"), r.URL.Query().Get("version")
+	subject := map[string]string{"package": t + "/" + name, "version": version}
 	if !manifest.IsKnownType(t) {
+		recordInventoryRead(s.auditDB, r, http.StatusNotFound, subject)
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": fmt.Sprintf("unknown type %q", t)})
 		return
 	}
 	hosts, err := s.reconciler.HostsRunning(r.Context(), t, name, version)
 	if err != nil {
 		s.logger.Error("could not list the hosts running a package", "type", t, "name", name, "error", err)
+		recordInventoryRead(s.auditDB, r, http.StatusInternalServerError, subject)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "could not read the inventory"})
 		return
 	}
-	recordInventoryRead(s.auditDB, r, map[string]string{"package": t + "/" + name, "version": version})
+	recordInventoryRead(s.auditDB, r, http.StatusOK, subject)
 	writeJSON(w, http.StatusOK, hosts)
 }
 

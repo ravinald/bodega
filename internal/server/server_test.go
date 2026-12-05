@@ -692,6 +692,9 @@ func TestAPIStatus(t *testing.T) {
 	}
 }
 
+// An admin read takes a credential from loopback too: this server holds no
+// token at all, so its own host is refused. TestAPIConfigWithAdminToken reads
+// the body with one.
 func TestAPIConfig(t *testing.T) {
 	ts, _ := newTestServer(t)
 	resp, err := http.Get(ts.URL + "/api/v1/config")
@@ -699,23 +702,8 @@ func TestAPIConfig(t *testing.T) {
 		t.Fatalf("request failed: %v", err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Errorf("status = %d, want 200", resp.StatusCode)
-	}
-
-	var result map[string]interface{}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		t.Fatalf("decode JSON: %v", err)
-	}
-	if result["bucket"] != "test-bucket" {
-		t.Errorf("bucket = %v, want test-bucket", result["bucket"])
-	}
-	if result["region"] != "us-west-2" {
-		t.Errorf("region = %v, want us-west-2", result["region"])
-	}
-	// build_root must NOT be present — it is a sensitive filesystem path.
-	if _, ok := result["build_root"]; ok {
-		t.Error("config response must not expose build_root")
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("tokenless loopback GET /api/v1/config = %d, want 403", resp.StatusCode)
 	}
 }
 

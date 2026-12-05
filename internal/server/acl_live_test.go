@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
@@ -30,6 +31,56 @@ func newACLServer(t *testing.T, cfg *config.Config) *Server {
 	}
 	t.Cleanup(func() { _ = s.auditDB.Close() })
 	return s
+}
+
+// adminReader gives s a token holding admin and returns it. An admin read
+// needs a credential from every address, loopback included. Call it before
+// s.handler(): the chain takes the pepper when it is built.
+func adminReader(t *testing.T, s *Server) string {
+	t.Helper()
+	const token = "bodega_ak_admin_reader" //nolint:gosec // G101: test fixture, not a credential.
+	if s.pepper == "" {
+		s.pepper = "admin-reader-test-pepper"
+	}
+	insertToken(t, s, "admin-reader", token, nil)
+	return token
+}
+
+func TestAPIConfigWithAdminToken(t *testing.T) {
+	s := newACLServer(t, &config.Config{Bucket: "test-bucket", Region: "us-west-2", BuildRoot: t.TempDir(),
+		AdminPermitCIDR: []string{"127.0.0.0/8", "::1/128"}})
+	token := adminReader(t, s)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/config", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	s.handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d %s, want 200", rec.Code, rec.Body)
+	}
+	var result map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode JSON: %v", err)
+	}
+	if result["bucket"] != "test-bucket" || result["region"] != "us-west-2" {
+		t.Errorf("bucket, region = %v, %v, want test-bucket, us-west-2", result["bucket"], result["region"])
+	}
+	// build_root is a filesystem path on the server, and nobody reading the
+	// config needs it.
+	if _, ok := result["build_root"]; ok {
+		t.Error("config response must not expose build_root")
+	}
+}
+
+// getPathAs is getPath presenting token as a Bearer credential.
+func getPathAs(t *testing.T, h http.Handler, path, remote, token string) int {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	req.RemoteAddr = remote
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec.Code
 }
 
 func getStatus(t *testing.T, h http.Handler, remote string) int {
@@ -220,15 +271,6 @@ var adminReadPaths = []string{
 	"/api/v1/config",
 }
 
-func getPath(t *testing.T, h http.Handler, path, remote string) int {
-	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, path, nil)
-	req.RemoteAddr = remote
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	return rec.Code
-}
-
 // Emptying the admin list must close the admin reads, not open them. Driven
 // through the chain s.handler() builds because the defect was invisible to a
 // unit test on the predicate: the mutation middleware refused the same empty
@@ -236,17 +278,18 @@ func getPath(t *testing.T, h http.Handler, path, remote string) int {
 func TestEmptyAdminListRefusesAdminReads(t *testing.T) {
 	ctx := context.Background()
 	s := newACLServer(t, &config.Config{AdminPermitCIDR: []string{"127.0.0.0/8", "::1/128"}})
+	token := adminReader(t, s)
 	h := s.handler()
 
 	const outside = "203.0.113.5:1234"
 	for _, p := range adminReadPaths {
-		if got := getPath(t, h, p, outside); got != http.StatusForbidden {
+		if got := getPathAs(t, h, p, outside, token); got != http.StatusForbidden {
 			t.Errorf("with the list populated, GET %s from %s = %d, want 403", p, outside, got)
 		}
 	}
 	// Without this the run below proves nothing: a chain that refused every
 	// address for an unrelated reason would pass the assertions either way.
-	if got := getPath(t, h, "/api/v1/config", "127.0.0.1:1234"); got == http.StatusForbidden {
+	if got := getPathAs(t, h, "/api/v1/config", "127.0.0.1:1234", token); got == http.StatusForbidden {
 		t.Fatal("a permitted address was refused before the list was emptied; the test asserts nothing")
 	}
 
@@ -261,7 +304,7 @@ func TestEmptyAdminListRefusesAdminReads(t *testing.T) {
 	}
 
 	for _, p := range adminReadPaths {
-		if got := getPath(t, h, p, outside); got != http.StatusForbidden {
+		if got := getPathAs(t, h, p, outside, token); got != http.StatusForbidden {
 			t.Errorf("with the list empty, GET %s from %s = %d, want 403: an empty admin list permits nobody", p, outside, got)
 		}
 	}
