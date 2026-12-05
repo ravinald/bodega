@@ -84,9 +84,19 @@ func (a *DB) LookupWebSession(ctx context.Context, idHash string, now time.Time)
 	return s, true, nil
 }
 
-// DeleteWebSession ends the session stored under idHash. The token it stood
-// in for is untouched.
-func (a *DB) DeleteWebSession(ctx context.Context, idHash string) error {
-	_, err := a.writer().ExecContext(ctx, "DELETE FROM web_sessions WHERE id_hash = ?", idHash)
-	return err
+// DeleteWebSession ends the session stored under idHash, active or past its
+// expiry, and returns its token id and method. It reports false when no row
+// was stored. The token it stood in for is untouched.
+func (a *DB) DeleteWebSession(ctx context.Context, idHash string) (WebSession, bool, error) {
+	var s WebSession
+	err := a.writer().QueryRowContext(ctx,
+		"DELETE FROM web_sessions WHERE id_hash = ? RETURNING token_id, method", idHash,
+	).Scan(&s.TokenID, &s.Method)
+	if errors.Is(err, sql.ErrNoRows) {
+		return WebSession{}, false, nil
+	}
+	if err != nil {
+		return WebSession{}, false, err
+	}
+	return s, true, nil
 }

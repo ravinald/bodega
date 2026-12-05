@@ -1296,7 +1296,7 @@ var reviewLists = []string{"/api/v1/overrides", "/api/v1/queue"}
 // handleBulkImport holds each entry to the token's types.
 func routeScope(r *http.Request) (scopes []string, pkgType string) {
 	p := r.URL.Path
-	if p == "/healthz" || strings.HasPrefix(p, authPathPrefix) {
+	if p == "/healthz" || strings.HasPrefix(p, authPathPrefix) || isWebShell(r) {
 		return nil, ""
 	}
 	isRead := r.Method != http.MethodPost && r.Method != http.MethodDelete && r.Method != http.MethodPatch || isGitUploadPack(r) || isOCIRoute(p)
@@ -1322,6 +1322,16 @@ func routeScope(r *http.Request) (scopes []string, pkgType string) {
 		t = ""
 	}
 	return []string{audit.ScopeWrite}, t
+}
+
+// isWebShell reports whether r reads the web page or its favicon. Both are
+// the same embedded bytes for every caller, anonymous included, and carry no
+// package or host data; the page fetches that through the API, where scope
+// applies. Holding them to read would leave a signed-in admin-only token with
+// no page and so no sign-out control.
+func isWebShell(r *http.Request) bool {
+	return (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		(r.URL.Path == "/" || r.URL.Path == "/favicon.ico")
 }
 
 func isApproveVote(p string) bool {

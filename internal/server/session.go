@@ -92,11 +92,6 @@ func sessionCSRF(id, pepper string) string   { return audit.HashToken("csrf:"+id
 // for every gate downstream to read in place of a bearer credential. An
 // Authorization header decides when both arrive, so the cookie is not read.
 // A cookie that resolves to nothing leaves the request anonymous.
-//
-// A cookie-authorized POST, DELETE or PATCH must come from this server's own
-// origin and carry the CSRF value issued with the session: a browser attaches
-// the cookie to a cross-site form post on its own, and nothing else would
-// tell that post from the page's.
 func (s *Server) sessionMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if s.auditDB == nil || s.pepper == "" || r.Header.Get("Authorization") != "" ||
@@ -119,15 +114,30 @@ func (s *Server) sessionMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		as := &activeSession{WebSession: sess, idHash: hash, csrf: sessionCSRF(c.Value, s.pepper)}
-		r = r.WithContext(context.WithValue(r.Context(), sessionCtxKey{}, as))
-		if r.Method == http.MethodPost || r.Method == http.MethodDelete || r.Method == http.MethodPatch {
-			if reason := s.sessionMutationRefusal(r, as); reason != "" {
-				s.logger.Warn("session mutation blocked", "reason", reason, "token_id", sess.TokenID,
-					"client_ip", ClientIP(r), "method", r.Method, "path", r.URL.Path)
-				recordDenial(s.auditDB, r, audit.DenialSessionCSRF, map[string]string{"token_id": sess.TokenID, "reason": reason})
-				http.Error(w, "Forbidden: "+reason, http.StatusForbidden)
-				return
-			}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), sessionCtxKey{}, as)))
+	})
+}
+
+// sessionCSRFMiddleware refuses a cookie-authorized POST, DELETE or PATCH
+// that does not come from this server's own origin carrying the CSRF value
+// issued with the session: a browser attaches the cookie to a cross-site form
+// post on its own, and nothing else would tell that post from the page's.
+//
+// It sits inside the identity and principal middleware, so the refusal's
+// audit row names the person behind the token as a bearer refusal would.
+func (s *Server) sessionCSRFMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		as, ok := sessionOf(r)
+		if !ok || (r.Method != http.MethodPost && r.Method != http.MethodDelete && r.Method != http.MethodPatch) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if reason := s.sessionMutationRefusal(r, as); reason != "" {
+			s.logger.Warn("session mutation blocked", "reason", reason, "token_id", as.TokenID,
+				"client_ip", ClientIP(r), "method", r.Method, "path", r.URL.Path)
+			recordDenial(s.auditDB, r, audit.DenialSessionCSRF, map[string]string{"token_id": as.TokenID, "reason": reason})
+			http.Error(w, "Forbidden: "+reason, http.StatusForbidden)
+			return
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -160,13 +170,25 @@ func (s *Server) originIsOurs(r *http.Request) bool {
 }
 
 // originOf reduces a URL to scheme://host[:port], the form a browser sends
-// in Origin.
+// in Origin. A browser omits the scheme's default port, so it is dropped here
+// too: public_url https://h:443 and Origin https://h are the same origin.
 func originOf(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return raw
 	}
-	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+	scheme := strings.ToLower(u.Scheme)
+	host, port := strings.ToLower(u.Hostname()), u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	switch {
+	case port != "":
+		host = net.JoinHostPort(host, port)
+	case strings.Contains(host, ":"):
+		host = "[" + host + "]"
+	}
+	return scheme + "://" + host
 }
 
 // sessionResponse is what GET, POST and DELETE /api/v1/auth/session answer.
@@ -235,7 +257,7 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 	if !s.signinTransportSecure(r) {
 		s.refuseSignin(w, r, http.StatusForbidden, signinReasonPlaintext, "",
 			"sign-in over plain HTTP is refused from a non-loopback address, because the session cookie is Secure and the token would cross the network in clear text; "+
-				"serve bodega over TLS (tls_cert and tls_key), or behind a TLS proxy with public_url set to its https:// URL", false)
+				"serve bodega over TLS (tls_cert and tls_key), or behind a TLS proxy listed in trusted_proxies that sends X-Forwarded-Proto: https, with public_url set to its https:// URL", false)
 		return
 	}
 	var req struct {
@@ -297,16 +319,38 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 // handleSessionDelete ends the caller's session and clears the cookie. The
 // token it stood in for stays valid: signing out of a browser is not
 // revoking a credential a script may also hold.
+//
+// Every sign-out writes a row, including one whose session already ended or
+// whose cookie the browser already dropped. A cookie the middleware did not
+// resolve names a session that authorizes nothing, so its row is deleted here
+// without the CSRF check, and its token id goes on the row when the row was
+// still stored. With an Authorization header the cookie is not read, as on
+// every other route.
 func (s *Server) handleSessionDelete(w http.ResponseWriter, r *http.Request) {
+	if s.auditDB == nil || s.pepper == "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "sign-out needs the audit database and the pepper, and this server has not loaded both"})
+		return
+	}
+	var idHash string
 	if as, ok := sessionOf(r); ok {
-		if err := s.auditDB.DeleteWebSession(r.Context(), as.idHash); err != nil {
+		idHash = as.idHash
+	} else if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" && r.Header.Get("Authorization") == "" {
+		idHash = sessionIDHash(c.Value, s.pepper)
+	}
+	method, tokenID := audit.SessionMethodToken, ""
+	if idHash != "" {
+		ended, ok, err := s.auditDB.DeleteWebSession(r.Context(), idHash)
+		if err != nil {
 			s.logger.Error("sign-out: delete session failed", "error", err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 			return
 		}
-		s.recordSession(r.Context(), r, audit.EventDelete, as.TokenID, nil)
-		s.logger.Info("web session ended", "method", as.Method, "token_id", as.TokenID, "client_ip", ClientIP(r))
+		if ok {
+			method, tokenID = ended.Method, ended.TokenID
+		}
 	}
+	s.recordSession(r.Context(), r, audit.EventDelete, tokenID, map[string]string{"session_method": method})
+	s.logger.Info("web session ended", "method", method, "token_id", tokenID, "client_ip", ClientIP(r))
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookieName, Value: "", Path: "/", MaxAge: -1,
 		HttpOnly: true, Secure: true, SameSite: http.SameSiteLaxMode,
@@ -317,8 +361,13 @@ func (s *Server) handleSessionDelete(w http.ResponseWriter, r *http.Request) {
 // signinTransportSecure reports whether a sign-in may set the Secure cookie
 // without the token having crossed a network in clear text: the client
 // reached bodega over https, or is on this host.
+//
+// public_url says nothing here: it names the URL a proxy publishes, and the
+// same backend may still answer plain HTTP on the network. Only the
+// connection's own TLS, or X-Forwarded-Proto from a trusted proxy, says how
+// this request travelled.
 func (s *Server) signinTransportSecure(r *http.Request) bool {
-	if externalScheme(r, s.publicScheme()) == "https" {
+	if requestScheme(r) == "https" {
 		return true
 	}
 	ip := net.ParseIP(ClientIP(r))
@@ -346,7 +395,10 @@ func (s *Server) refuseSignin(w http.ResponseWriter, r *http.Request, status int
 }
 
 func (s *Server) recordSession(ctx context.Context, r *http.Request, ev audit.EventType, tokenID string, extra map[string]string) {
-	details := map[string]string{"session_method": audit.SessionMethodToken, "token_id": tokenID}
+	details := map[string]string{"session_method": audit.SessionMethodToken}
+	if tokenID != "" {
+		details["token_id"] = tokenID
+	}
 	if as, ok := sessionOf(r); ok {
 		details["session_method"] = as.Method
 	}
@@ -354,6 +406,15 @@ func (s *Server) recordSession(ctx context.Context, r *http.Request, ev audit.Ev
 		details[k] = v
 	}
 	blob, _ := json.Marshal(details)
+	// A sign-out row is a write any caller can cause, so it waits on the
+	// same single slot a denial row does rather than contending for SQLite's
+	// write lock.
+	select {
+	case denialWriteSlots <- struct{}{}:
+		defer func() { <-denialWriteSlots }()
+	case <-ctx.Done():
+		return
+	}
 	_ = s.auditDB.Record(ctx, audit.Event{
 		EventType: ev,
 		PkgType:   "session",

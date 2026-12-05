@@ -658,6 +658,7 @@ func (s *Server) handler() http.Handler {
 	tokens := &tokenCache{db: s.auditDB, logger: s.logger}
 	h = mutationAuth(s.adminNetsFunc(), tokens, s.auditDB, s.pepper, s.logger, s.selfAuthenticated)(h)
 	h = s.clientMiddleware(h)
+	h = s.sessionCSRFMiddleware(h)
 	h = principalMiddleware(tokens, s.pepper)(h)
 	// Inside the deny list, so a refused address costs no token hash: a
 	// deny-listed peer is the one client that can flood this server on

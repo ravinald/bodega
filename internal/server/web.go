@@ -14,7 +14,7 @@ var webFS embed.FS
 
 // registerWebUI adds the root handler that serves the embedded web UI, and
 // the favicon a browser requests beside it. Both pass through the same
-// middleware chain and read scope: routeScope exempts neither.
+// middleware chain, and routeScope exempts both from scope (isWebShell).
 func (s *Server) registerWebUI() {
 	s.mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -37,8 +37,8 @@ func (s *Server) registerWebUI() {
 			return
 		}
 		w.Header().Set("Content-Type", "image/x-icon")
-		// private: the response sat behind the read scope, so no shared
-		// cache may hand it to a caller who never authenticated.
+		// private: the response passed the deny list and client gates, so
+		// no shared cache may hand it to a caller those would refuse.
 		w.Header().Set("Cache-Control", "private, max-age=86400")
 		_, _ = w.Write(data)
 	})

@@ -540,11 +540,16 @@ func TestSessionSigninRefusedOverPlaintext(t *testing.T) {
 		t.Errorf("plain HTTP from loopback = %d %s, want 200", rec.Code, rec.Body)
 	}
 
-	proxied := newSessionServer(t, nil, func(c *config.Config) { c.PublicURL = "https://bodega.example" })
+	proxied := newSessionServer(t, nil, func(c *config.Config) {
+		c.PublicURL = "https://bodega.example"
+		c.TrustedProxies = []string{"10.1.2.3/32"}
+	})
 	r := httptest.NewRequest(http.MethodPost, "http://bodega.example"+authSessionPath, strings.NewReader(`{"token":"`+sessReadToken+`"}`))
-	r.RemoteAddr = outsideAddr
+	r.RemoteAddr = "10.1.2.3:4567"
+	r.Header.Set("X-Forwarded-Proto", "https")
+	r.Header.Set("X-Real-IP", "198.51.100.7")
 	if rec := serve(proxied.handler(), r); rec.Code != http.StatusOK {
-		t.Errorf("behind an https public_url = %d %s, want 200", rec.Code, rec.Body)
+		t.Errorf("behind a trusted proxy reporting https = %d %s, want 200", rec.Code, rec.Body)
 	}
 }
 

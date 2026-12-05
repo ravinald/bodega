@@ -1431,12 +1431,12 @@ curl -si https://bodega.example.com/api/v1/auth/session \
 
 A session reaches exactly what its token reaches as `Authorization: Bearer`, and nothing more:
 
-- The token's [scopes](#token-scopes) decide every route, reads included.
+- The token's [scopes](#token-scopes) decide every route, reads included. The page itself and its favicon are the exception, for a bearer token too: they are the same bytes an anonymous caller gets, so a session for an admin-only token still loads the page and its **sign out** control, while the package views on it answer `403`.
 - `admin_permit_cidr` applies to the browser's address unchanged. A session for a `read,admin` token reads `/api/v1/config` from inside `admin_permit_cidr` and gets `403` from outside it. Sign-in, sign-out and the read routes answer from any address.
 - Audit rows name the token the way a bearer request's rows do: its `bodega identity bind token` identity, or for an [exchanged token](#ci-token-exchange) its subject and issuer.
 - A request carrying both a cookie and an `Authorization` header is decided by the header alone.
 
-A `POST`, `PATCH` or `DELETE` authorized by the cookie must also come from this server's own origin and carry the session's CSRF value: an `Origin` header matching `public_url` (or, with `public_url` unset, the scheme and host the request arrived on), or `Sec-Fetch-Site: same-origin` when the browser sent no `Origin`, plus an `X-Bodega-CSRF` header equal to the `csrf` field above. Without both, the request gets `403` and a `denied` row with status `session_csrf`. A browser attaches the cookie to a cross-site form post on its own; these two headers are what tell that post from the page's. Bearer requests need neither.
+A `POST`, `PATCH` or `DELETE` authorized by the cookie must also come from this server's own origin and carry the session's CSRF value: an `Origin` header matching `public_url`, with the scheme's default port ignored as a browser ignores it (or, with `public_url` unset, the scheme and host the request arrived on), or `Sec-Fetch-Site: same-origin` when the browser sent no `Origin`, plus an `X-Bodega-CSRF` header equal to the `csrf` field above. Without both, the request gets `403` and a `denied` row with status `session_csrf`. A browser attaches the cookie to a cross-site form post on its own; these two headers are what tell that post from the page's. Bearer requests need neither.
 
 Sign-in is refused:
 
@@ -1444,13 +1444,13 @@ Sign-in is refused:
 | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `401`  | The token matches no token on this server, which includes a revoked one, or it has expired                                                                                                    |
 | `403`  | The token holds only `inventory`. That is a host's push credential, and it does not sign in                                                                                                   |
-| `403`  | The request arrived over plain HTTP from an address that is not loopback. Serve bodega over TLS (`tls_cert` and `tls_key`), or behind a TLS proxy with `public_url` set to its `https://` URL |
+| `403`  | The request arrived over plain HTTP from an address that is not loopback. Serve bodega over TLS (`tls_cert` and `tls_key`), or behind a TLS proxy listed in `trusted_proxies` that sends `X-Forwarded-Proto: https`, with `public_url` set to its `https://` URL. An `https://` `public_url` alone does not count: the backend may still answer plain HTTP on the network |
 | `403`  | The request carries an `Origin` naming another site: a page elsewhere is trying to sign this browser into a token of its choosing. A script that sends no `Origin` is unaffected              |
 | `429`  | Ten sign-ins from this address were refused in the last 10 minutes. `Retry-After` says when the oldest leaves the window. The count is kept in memory, so a restart clears it                 |
 
 The cookie is `__Host-bodega_session`, set `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/`. It holds a random 256-bit session id; the audit database stores only an HMAC of it under the server's pepper, so a copy of the database cannot replay a session. A browser accepts a `Secure` cookie from `http://localhost`, which is why a loopback address may sign in over plain HTTP.
 
-Every sign-in writes a `create` row and every sign-out a `delete` row, with `pkg_type` `session`, `pkg_name` the token id, and `details` naming `session_method` (`token`) and `token_id`. Every refusal writes a `denied` row with status `session_refused` and `details.reason`: `token_unknown`, `token_expired`, `inventory_only`, `plaintext`, `cross_origin`, `rate_limited` or `malformed_request`. Neither the pasted token nor the session id appears in any row or log line: trace-level logging records no request or response body under `/api/v1/auth/`, and the cookie is never forwarded to an upstream.
+Every sign-in writes a `create` row and every sign-out a `delete` row, with `pkg_type` `session`, `pkg_name` the token id, and `details` naming `session_method` (`token`) and `token_id`. A sign-out whose session already ended, or from a browser that no longer holds the cookie, still writes its row; `token_id` is left out when the session row is gone. Every refusal writes a `denied` row with status `session_refused` and `details.reason`: `token_unknown`, `token_expired`, `inventory_only`, `plaintext`, `cross_origin`, `rate_limited` or `malformed_request`. Neither the pasted token nor the session id appears in any row or log line: trace-level logging records no request or response body under `/api/v1/auth/`, and the cookie is never forwarded to an upstream.
 
 ### `bodega token revoke <id|label>`
 
