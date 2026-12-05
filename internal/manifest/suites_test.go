@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 )
 
@@ -99,5 +100,48 @@ func TestEffectiveSuitesAndInSuite(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAptReleases(t *testing.T) {
+	cases := []struct {
+		name string
+		ve   VersionEntry
+		def  string
+		want []string
+	}{
+		{"suites and pockets", VersionEntry{Suites: []string{"noble-updates", "jammy-security", "noble", "noble-backports", "jammy-proposed"}, CaptureSuite: "focal"}, "trixie", []string{"jammy", "noble"}},
+		{"vendor suite is its own release", VersionEntry{Suites: []string{"noble-auth-51", "noble-security"}}, "trixie", []string{"noble", "noble-auth-51"}},
+		{"only capture_suite", VersionEntry{CaptureSuite: "noble"}, "trixie", []string{"noble"}},
+		{"capture_suite pocket", VersionEntry{CaptureSuite: "noble-updates"}, "trixie", []string{"noble"}},
+		{"neither", VersionEntry{}, "trixie", []string{"trixie"}},
+		{"neither and no default", VersionEntry{}, "", []string{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.ve.AptReleases(tc.def)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("AptReleases(%q) = %q, want %q", tc.def, got, tc.want)
+			}
+		})
+	}
+}
+
+// Releases is computed on each read; a manifest copied from the API and
+// imported back must not store the answer.
+func TestSavePackageDropsReleases(t *testing.T) {
+	dir := t.TempDir()
+	store := NewLocalStore(dir)
+	pm := &PackageManifest{Name: "hello", Type: TypeApt, Versions: []VersionEntry{{Version: "1.0", Releases: []string{"noble"}}}}
+	if err := store.SavePackage(t.Context(), pm); err != nil {
+		t.Fatal(err)
+	}
+	store2 := NewLocalStore(dir)
+	got, err := store2.GetPackage(t.Context(), TypeApt, "hello")
+	if err != nil || got == nil {
+		t.Fatalf("GetPackage: %v %v", got, err)
+	}
+	if got.Versions[0].Releases != nil {
+		t.Errorf("stored manifest kept releases %q", got.Versions[0].Releases)
 	}
 }

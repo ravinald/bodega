@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -41,6 +42,10 @@ type TreeNode struct {
 	Frozen bool
 	// Marked is true when the user has selected this entry for a batch operation.
 	Marked bool
+	// Release is the apt release this node is filed under: set on a release
+	// node and on every package and version below it, empty everywhere else.
+	// A release node is the one with Release set and Name empty.
+	Release string
 	// BaseApp is true for pypi nodes that represent a base_requirements entry
 	// (i.e. a git repo whose requirements.txt drives the wheel build).
 	BaseApp bool
@@ -57,6 +62,13 @@ type sourcesModel struct {
 	width        int
 	height       int
 	focused      bool
+	// tree holds the root nodes every flatList row points into. Kept apart
+	// from flatList so a root a filter hides is still there when the filter
+	// clears.
+	tree []TreeNode
+	// aptDefault is the server's default apt suite, the release of an apt
+	// version that names neither suites nor capture_suite.
+	aptDefault string
 	// filter is the active search string.
 	filter string
 	// savedExpanded stores the expand/collapse state of all groups before filtering.
@@ -73,8 +85,10 @@ type flatRow struct {
 // BuildTree constructs the root-level tree nodes from the manifest store and
 // the per-entry statuses. Entries with the same name are grouped under an
 // intermediate package node so the tree has three levels: type > package >
-// version.
-func BuildTree(store *manifest.Store, statuses []inventory.EntryStatus) []TreeNode {
+// version. apt has a fourth, type > release > package > version, with
+// releases from manifest.VersionEntry.AptReleases against aptDefault, the
+// server's default suite: a version in two releases is listed under both.
+func BuildTree(store *manifest.Store, statuses []inventory.EntryStatus, aptDefault string) []TreeNode {
 	ctx := context.Background()
 
 	statusMap := make(map[string]inventory.EntryStatus, len(statuses))
@@ -102,6 +116,7 @@ func BuildTree(store *manifest.Store, statuses []inventory.EntryStatus) []TreeNo
 		name      string // entry name for lookups
 		versioned string // VersionedName for the status lookup
 		platform  string // "linux/amd64", "any", or ""
+		releases  []string
 		hidden    bool
 		frozen    bool
 	}
@@ -184,12 +199,17 @@ func BuildTree(store *manifest.Store, statuses []inventory.EntryStatus) []TreeNo
 				if rawVersion == "" {
 					rawVersion = ve.Ref
 				}
+				var releases []string
+				if typeName == manifest.TypeApt {
+					releases = ve.AptReleases(aptDefault)
+				}
 				entries = append(entries, entryInfo{
 					label:     label,
 					version:   rawVersion,
 					name:      pm.Name,
 					versioned: ve.VersionedName(pm.Name),
 					platform:  ve.Platform,
+					releases:  releases,
 					hidden:    ve.Hidden,
 					frozen:    ve.Frozen,
 				})
@@ -200,7 +220,34 @@ func BuildTree(store *manifest.Store, statuses []inventory.EntryStatus) []TreeNo
 
 	// apt
 	aptEntries := collectEntries(manifest.TypeApt, func(ve manifest.VersionEntry) string { return ve.Version })
-	roots = append(roots, buildGroup(manifest.TypeApt, aptEntries))
+	byRelease := make(map[string][]entryInfo)
+	for _, e := range aptEntries {
+		rels := e.releases
+		if len(rels) == 0 {
+			rels = []string{noRelease}
+		}
+		for _, rel := range rels {
+			byRelease[rel] = append(byRelease[rel], e)
+		}
+	}
+	releases := make([]string, 0, len(byRelease))
+	for rel := range byRelease {
+		releases = append(releases, rel)
+	}
+	sort.Strings(releases)
+	aptGroup := TreeNode{Label: manifest.TypeApt + "/", EntryType: manifest.TypeApt, IsGroup: true}
+	for _, rel := range releases {
+		pkgs := buildGroup(manifest.TypeApt, byRelease[rel]).Children
+		node := TreeNode{
+			Label:     fmt.Sprintf("%s (%d)", rel, len(pkgs)),
+			EntryType: manifest.TypeApt,
+			IsGroup:   true,
+			Children:  pkgs,
+		}
+		setRelease(&node, rel)
+		aptGroup.Children = append(aptGroup.Children, node)
+	}
+	roots = append(roots, aptGroup)
 
 	// git
 	gitEntries := collectEntries(manifest.TypeGit, func(ve manifest.VersionEntry) string { return ve.Ref })
@@ -324,6 +371,19 @@ func BuildTree(store *manifest.Store, statuses []inventory.EntryStatus) []TreeNo
 	return roots
 }
 
+// noRelease names the node holding apt versions AptReleases gave no release,
+// which happens only when the default suite is empty: listing them under a
+// name beats dropping them from the tree.
+const noRelease = "(none)"
+
+// setRelease stamps rel on n and everything below it.
+func setRelease(n *TreeNode, rel string) {
+	n.Release = rel
+	for i := range n.Children {
+		setRelease(&n.Children[i], rel)
+	}
+}
+
 // pkgBaseNameForGrouping strips version specifiers from a pip package name
 // for grouping purposes (e.g. "examplesdk==1.26.0" -> "examplesdk").
 func pkgBaseNameForGrouping(name string) string {
@@ -341,15 +401,15 @@ func pkgBaseNameForGrouping(name string) string {
 
 // newSourcesModel creates the sources pane from a set of root tree nodes.
 func newSourcesModel(roots []TreeNode) sourcesModel {
-	m := sourcesModel{}
+	m := sourcesModel{tree: roots}
 	m.flatList = flatten(roots, m.filter)
 	return m
 }
 
 // Refresh rebuilds the tree from a fresh store and status list.
 func (m *sourcesModel) Refresh(store *manifest.Store, statuses []inventory.EntryStatus) {
-	roots := BuildTree(store, statuses)
-	m.flatList = flatten(roots, m.filter)
+	m.tree = BuildTree(store, statuses, m.aptDefault)
+	m.flatList = flatten(m.tree, m.filter)
 	if m.cursor >= len(m.flatList) && len(m.flatList) > 0 {
 		m.cursor = len(m.flatList) - 1
 	}
@@ -447,70 +507,54 @@ func (m *sourcesModel) CursorToFirstChild() {
 // CursorToEntry finds an entry by type and name, expands parent groups as
 // needed, and moves the cursor to it. Returns true if found.
 func (m *sourcesModel) CursorToEntry(entryType, name string) bool {
-	// First, expand the relevant groups so the entry is visible.
-	roots := m.roots()
-	for i := range roots {
-		if roots[i].EntryType == entryType {
-			roots[i].Expanded = true
-			for j := range roots[i].Children {
-				if roots[i].Children[j].IsGroup {
-					// Check if any child matches the name.
-					for _, leaf := range roots[i].Children[j].Children {
-						if leaf.Name == name {
-							roots[i].Children[j].Expanded = true
-							break
-						}
-					}
-				}
-			}
-		}
-	}
-	m.flatList = flatten(roots, m.filter)
-
-	// Now find the entry in the flat list.
-	for i, row := range m.flatList {
-		if !row.node.IsGroup && row.node.EntryType == entryType && row.node.Name == name {
-			m.cursor = i
-			m.ensureCursorVisible()
-			return true
-		}
-	}
-	return false
+	return m.cursorToPath(pathTo(m.tree, func(n *TreeNode) bool {
+		return !n.IsGroup && n.EntryType == entryType && n.Name == name
+	}))
 }
 
 // CursorToNode moves the cursor to the package header for entryType/name, or
-// to its version leaf when version is set, expanding the groups above it.
-// Returns false, leaving the cursor where it was, when no such row exists.
+// to its version leaf when version is set, expanding the groups above it. An
+// apt package or version listed under several releases opens under the first
+// by name. Returns false, leaving the cursor where it was, when no such row
+// exists.
 func (m *sourcesModel) CursorToNode(entryType, name, version string) bool {
-	roots := m.roots()
-	var target *TreeNode
-	for i := range roots {
-		if roots[i].EntryType != entryType {
-			continue
+	return m.cursorToPath(pathTo(m.tree, func(n *TreeNode) bool {
+		if n.EntryType != entryType || n.Name != name {
+			return false
 		}
-		for j := range roots[i].Children {
-			pkg := &roots[i].Children[j]
-			if version == "" {
-				if pkg.Name == name {
-					roots[i].Expanded = true
-					target = pkg
-				}
-				continue
-			}
-			for k := range pkg.Children {
-				leaf := &pkg.Children[k]
-				if leaf.Name == name && leaf.Version == version {
-					roots[i].Expanded = true
-					pkg.Expanded = true
-					target = leaf
-				}
-			}
+		if version == "" {
+			return n.IsGroup
+		}
+		return !n.IsGroup && n.Version == version
+	}))
+}
+
+// pathTo returns the nodes from a root down to the first node, in tree order,
+// that match accepts, or nil when none does.
+func pathTo(nodes []TreeNode, match func(*TreeNode) bool) []*TreeNode {
+	for i := range nodes {
+		n := &nodes[i]
+		if match(n) {
+			return []*TreeNode{n}
+		}
+		if p := pathTo(n.Children, match); p != nil {
+			return append([]*TreeNode{n}, p...)
 		}
 	}
-	if target == nil {
+	return nil
+}
+
+// cursorToPath expands every group on path above its last node and moves the
+// cursor to that node.
+func (m *sourcesModel) cursorToPath(path []*TreeNode) bool {
+	if len(path) == 0 {
 		return false
 	}
-	m.flatList = flatten(roots, m.filter)
+	for _, n := range path[:len(path)-1] {
+		n.Expanded = true
+	}
+	m.flatList = flatten(m.tree, m.filter)
+	target := path[len(path)-1]
 	for i, row := range m.flatList {
 		if row.node == target {
 			m.cursor = i
@@ -606,11 +650,16 @@ func (m *sourcesModel) SelectAll() {
 
 // MarkedEntries returns all marked non-group nodes. If none are marked,
 // returns the currently selected entry (if it's not a group).
+// An apt version listed under two releases is one entry, returned once.
 func (m *sourcesModel) MarkedEntries() []*TreeNode {
 	var marked []*TreeNode
+	seen := make(map[string]bool)
 	for i := range m.flatList {
-		if !m.flatList[i].node.IsGroup && m.flatList[i].node.Marked {
-			marked = append(marked, m.flatList[i].node)
+		n := m.flatList[i].node
+		key := n.EntryType + "/" + n.Name + "/" + n.Version
+		if !n.IsGroup && n.Marked && !seen[key] {
+			seen[key] = true
+			marked = append(marked, n)
 		}
 	}
 	if len(marked) == 0 {
@@ -702,52 +751,79 @@ func setAllExpanded(nodes []TreeNode, state bool) {
 	}
 }
 
-// roots collects the unique root group nodes from the current flat list.
+// roots returns the tree's root nodes, filtered out or not.
 func (m *sourcesModel) roots() []TreeNode {
-	seen := make(map[string]bool)
-	var roots []TreeNode
-	for _, row := range m.flatList {
-		if row.depth == 0 && !seen[row.node.EntryType] {
-			seen[row.node.EntryType] = true
-			roots = append(roots, *row.node)
+	return m.tree
+}
+
+// filterTerm is one whitespace-separated word of the filter. kind is
+// "release" for release:{name}, which keeps the versions filed under that
+// release, and "name" for anything else, which keeps the versions whose
+// name@version contains it.
+type filterTerm struct {
+	kind  string
+	value string
+}
+
+func parseFilter(filter string) []filterTerm {
+	var terms []filterTerm
+	for _, w := range strings.Fields(strings.ToLower(filter)) {
+		if rel, ok := strings.CutPrefix(w, "release:"); ok {
+			if rel != "" {
+				terms = append(terms, filterTerm{kind: "release", value: rel})
+			}
+			continue
+		}
+		terms = append(terms, filterTerm{kind: "name", value: w})
+	}
+	return terms
+}
+
+// visible reports whether n shows under terms: a version when every term
+// matches it, a group when some version below it does.
+func visible(n *TreeNode, terms []filterTerm) bool {
+	if len(terms) == 0 {
+		return true
+	}
+	if n.IsGroup {
+		for i := range n.Children {
+			if visible(&n.Children[i], terms) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, t := range terms {
+		switch t.kind {
+		case "release":
+			if strings.ToLower(n.Release) != t.value {
+				return false
+			}
+		default:
+			if !strings.Contains(strings.ToLower(n.Name+"@"+n.Label), t.value) {
+				return false
+			}
 		}
 	}
-	// If the flat list is empty (e.g., all filtered out) we still need the roots.
-	// They are stored in-place via pointer, so the roots we got are already the
-	// canonical ones.
-	return roots
+	return true
 }
 
 // flatten converts a slice of root nodes to a flat, ordered list of visible rows.
 func flatten(roots []TreeNode, filter string) []flatRow {
 	var rows []flatRow
-	flattenNodes(roots, filter, 0, &rows)
+	flattenNodes(roots, parseFilter(filter), 0, &rows)
 	return rows
 }
 
-func flattenNodes(nodes []TreeNode, filter string, depth int, rows *[]flatRow) {
+func flattenNodes(nodes []TreeNode, terms []filterTerm, depth int, rows *[]flatRow) {
 	for i := range nodes {
 		n := &nodes[i]
-		// For leaf nodes (non-group), apply the filter.
-		if !n.IsGroup && filter != "" && !strings.Contains(strings.ToLower(n.Label), strings.ToLower(filter)) {
+		if !visible(n, terms) {
 			continue
-		}
-		// For group nodes with a filter, skip if no children match.
-		if n.IsGroup && filter != "" && len(n.Children) > 0 {
-			hasMatch := false
-			for _, c := range n.Children {
-				if c.IsGroup || strings.Contains(strings.ToLower(c.Label), strings.ToLower(filter)) {
-					hasMatch = true
-					break
-				}
-			}
-			if !hasMatch {
-				continue
-			}
 		}
 		*rows = append(*rows, flatRow{node: n, depth: depth})
 		if n.IsGroup && n.Expanded {
-			flattenNodes(n.Children, filter, depth+1, rows)
+			flattenNodes(n.Children, terms, depth+1, rows)
 		}
 	}
 }

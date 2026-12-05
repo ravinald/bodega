@@ -585,6 +585,46 @@ function entryDisplayName(type, e) {
   return v ? e.name + '@' + v : e.name;
 }
 
+// entryReleases is the releases an apt version is filed under, as the server
+// sent them in releases (manifest.VersionEntry.AptReleases). The page applies
+// no rule of its own: it groups and filters on that answer.
+function entryReleases(type, e) {
+  if (type !== 'apt') return [];
+  return e.releases && e.releases.length ? e.releases.slice().sort() : ['(none)'];
+}
+
+// treeSections splits a type's entries into the nodes under its header: one
+// per release, sorted by name, for apt, where a version in two releases is in
+// both; one unnamed section for every other type, which has no release level.
+function treeSections(type, entries) {
+  if (type !== 'apt') return [{rel: '', entries: entries}];
+  var by = {};
+  for (const e of entries) for (const r of entryReleases(type, e)) (by[r] = by[r] || []).push(e);
+  return Object.keys(by).sort().map(function(r) { return {rel: r, entries: by[r]}; });
+}
+
+// pkgKeyOf keys a package row, and with '/' and a version a version row, for
+// expansion and selection. An apt package's key names its release, so the
+// same package under two releases expands and highlights apart.
+function pkgKeyOf(type, rel, name) {
+  return (rel ? type + '@' + rel : type) + '/' + name;
+}
+
+// revealInTree expands the groups above a package, or above version e of it,
+// and selects it. An apt row opens under the release it belongs to, the first
+// by name when it belongs to several.
+function revealInTree(type, name, e) {
+  var rels = [];
+  if (e) rels = entryReleases(type, e);
+  else for (const x of entriesForType(type)) if (x.name === name) rels = rels.concat(entryReleases(type, x));
+  var rel = rels.sort()[0] || '';
+  expandedGroups.add(type);
+  if (rel) expandedGroups.add(type + '@' + rel);
+  var pkgKey = pkgKeyOf(type, rel, name);
+  expandedPkgs.add(pkgKey);
+  selectedKey = pkgKey + (e ? '/' + entryVersion(type, e) : '');
+}
+
 // Group entries by name for three-level tree.
 function groupByName(pkgType, entries) {
   var order = [];
@@ -621,17 +661,20 @@ function render() {
   const filterChanged = filter !== lastFilter;
   if (allData) lastFilter = filter;
 
+  const terms = filter ? filterTerms(filter) : [];
+  const relTerms = terms.filter(t => t.kind === 'release' && t.value).map(t => t.value.toLowerCase());
   for (const type of renderTypes(Object.keys(allData || {}))) {
     let entries = entriesForType(type);
-    if (filter) {
-      const terms = filterTerms(filter);
-      entries = entries.filter(e => entryMatches(type, e, terms));
-    }
+    if (filter) entries = entries.filter(e => entryMatches(type, e, terms));
+    const sections = treeSections(type, entries)
+      .filter(sec => relTerms.every(v => sec.rel.toLowerCase() === v));
 
     if (isFiltering && filterChanged && entries.length > 0) {
       expandedGroups.add(type);
-      const { order } = groupByName(type, entries);
-      for (const name of order) expandedPkgs.add(type + '/' + name);
+      for (const sec of sections) {
+        if (sec.rel) expandedGroups.add(type + '@' + sec.rel);
+        for (const name of groupByName(type, sec.entries).order) expandedPkgs.add(pkgKeyOf(type, sec.rel, name));
+      }
     }
 
     const group = document.createElement('div');
@@ -655,44 +698,68 @@ function render() {
     group.appendChild(header);
 
     if (expanded) {
-      const { order, map } = groupByName(type, entries);
-      for (const name of order) {
-        const versions = map[name];
-        const pkgKey = type + '/' + name;
-        const pkgExpanded = expandedPkgs.has(pkgKey);
-        const pkgHeader = document.createElement('div');
-        pkgHeader.className = 'group-header' + (selectedKey === pkgKey ? ' selected' : '');
-        pkgHeader.style.paddingLeft = '24px';
-        pkgHeader.innerHTML =
-          '<span class="arrow">' + (pkgExpanded ? '\u25BC' : '\u25B6') + '</span>' +
-          '<span class="tree-name" title="' + escapeHtml(name) + '">' + escapeHtml(name) + '</span>' +
-          '<span class="count">(' + versions.length + ')</span>' + treeBadge(versions.filter(v => advisoryCount(v) > 0).length, 'flagged version', 'flagged versions');
-        pkgHeader.onclick = () => {
-          // Toggle expansion and show the full PackageManifest in the
-          // detail pane — complements the per-version view from clicking
-          // a version row. Same shape as `bodega pkg export <type> <name>`.
-          if (expandedPkgs.has(pkgKey)) expandedPkgs.delete(pkgKey);
-          else expandedPkgs.add(pkgKey);
-          selectedKey = pkgKey;
-          render();
-          showDetail(type, { name: name, type: type });
-        };
-        group.appendChild(pkgHeader);
-        if (pkgExpanded) {
-          for (const e of versions) {
-            const row = document.createElement('div');
-            const key = type + '/' + e.name + '/' + entryVersion(type, e);
-            row.className = 'entry' + (selectedKey === key ? ' selected' : '');
-            row.style.paddingLeft = '48px';
-            row.innerHTML =
-              '<span class="status ' + (e.frozen ? 'frozen' : '') + '">' +
-              (e.frozen ? '*' : '') + '</span>' +
-              (entryVersion(type, e) === '*'
-                ? '<span class="tree-name" style="color:var(--fg-dim)" title="' + escapeHtml(e.name) + '@*">' + escapeHtml(e.name) + '@*</span>'
-                : '<span class="tree-name" title="' + escapeHtml(entryVersion(type, e) || e.name) + '">' + escapeHtml(entryVersion(type, e) || e.name) + '</span>');
-            row.innerHTML += treeBadge(advisoryCount(e), 'OSV advisory', 'OSV advisories');
-            row.onclick = () => { selectedKey = key; render(); showDetail(type, e); };
-            group.appendChild(row);
+      for (const sec of sections) {
+        const { order, map } = groupByName(type, sec.entries);
+        // An apt release is one more level: its header, then its packages
+        // indented a step further.
+        let indent = 24;
+        if (sec.rel) {
+          const relKey = type + '@' + sec.rel;
+          const relExpanded = expandedGroups.has(relKey);
+          const relHeader = document.createElement('div');
+          relHeader.className = 'group-header release-header';
+          relHeader.style.paddingLeft = '24px';
+          relHeader.innerHTML =
+            '<span class="arrow">' + (relExpanded ? '\u25BC' : '\u25B6') + '</span>' +
+            '<span class="tree-name" title="' + escapeHtml(sec.rel) + '">' + escapeHtml(sec.rel) + '</span>' +
+            '<span class="count">(' + order.length + ')</span>';
+          relHeader.onclick = () => {
+            if (expandedGroups.has(relKey)) expandedGroups.delete(relKey);
+            else expandedGroups.add(relKey);
+            render();
+          };
+          group.appendChild(relHeader);
+          if (!relExpanded) continue;
+          indent = 48;
+        }
+        for (const name of order) {
+          const versions = map[name];
+          const pkgKey = pkgKeyOf(type, sec.rel, name);
+          const pkgExpanded = expandedPkgs.has(pkgKey);
+          const pkgHeader = document.createElement('div');
+          pkgHeader.className = 'group-header' + (selectedKey === pkgKey ? ' selected' : '');
+          pkgHeader.style.paddingLeft = indent + 'px';
+          pkgHeader.innerHTML =
+            '<span class="arrow">' + (pkgExpanded ? '\u25BC' : '\u25B6') + '</span>' +
+            '<span class="tree-name" title="' + escapeHtml(name) + '">' + escapeHtml(name) + '</span>' +
+            '<span class="count">(' + versions.length + ')</span>' + treeBadge(versions.filter(v => advisoryCount(v) > 0).length, 'flagged version', 'flagged versions');
+          pkgHeader.onclick = () => {
+            // Toggle expansion and show the full PackageManifest in the
+            // detail pane — complements the per-version view from clicking
+            // a version row. Same shape as `bodega pkg export <type> <name>`.
+            if (expandedPkgs.has(pkgKey)) expandedPkgs.delete(pkgKey);
+            else expandedPkgs.add(pkgKey);
+            selectedKey = pkgKey;
+            render();
+            showDetail(type, { name: name, type: type });
+          };
+          group.appendChild(pkgHeader);
+          if (pkgExpanded) {
+            for (const e of versions) {
+              const row = document.createElement('div');
+              const key = pkgKey + '/' + entryVersion(type, e);
+              row.className = 'entry' + (selectedKey === key ? ' selected' : '');
+              row.style.paddingLeft = (indent + 24) + 'px';
+              row.innerHTML =
+                '<span class="status ' + (e.frozen ? 'frozen' : '') + '">' +
+                (e.frozen ? '*' : '') + '</span>' +
+                (entryVersion(type, e) === '*'
+                  ? '<span class="tree-name" style="color:var(--fg-dim)" title="' + escapeHtml(e.name) + '@*">' + escapeHtml(e.name) + '@*</span>'
+                  : '<span class="tree-name" title="' + escapeHtml(entryVersion(type, e) || e.name) + '">' + escapeHtml(entryVersion(type, e) || e.name) + '</span>');
+              row.innerHTML += treeBadge(advisoryCount(e), 'OSV advisory', 'OSV advisories');
+              row.onclick = () => { selectedKey = key; render(); showDetail(type, e); };
+              group.appendChild(row);
+            }
           }
         }
       }
@@ -890,10 +957,11 @@ function hostsHtml(origin) {
 
 // filterTerms splits the filter box into terms that must all match. A term
 // with a prefix narrows on something other than the name: is:flagged,
-// is:hidden, is:frozen, host:{name}, and adv: or cve: for an advisory id.
+// is:hidden, is:frozen, host:{name}, adv: or cve: for an advisory id, and
+// release:{name}, which leaves only that apt release's node.
 function filterTerms(text) {
   return text.split(/\s+/).filter(Boolean).map(function(t) {
-    var m = /^(is|host|capture|adv|cve):(.*)$/.exec(t);
+    var m = /^(is|host|capture|adv|cve|release):(.*)$/.exec(t);
     var kinds = {cve: 'adv', capture: 'host'};
     return m ? {kind: kinds[m[1]] || m[1], value: m[2]} : {kind: 'name', value: t};
   });
@@ -913,6 +981,8 @@ function entryMatches(type, e, terms) {
       return entryHosts(e).some(function(h) { return h.toLowerCase().includes(v); });
     case 'adv':
       return entryAdvisories(e).some(function(a) { return a.toLowerCase().includes(v); });
+    case 'release':
+      return !v || entryReleases(type, e).some(function(r) { return r.toLowerCase() === v; });
     default:
       return entryDisplayName(type, e).toLowerCase().includes(v);
     }
@@ -957,10 +1027,8 @@ function openLink(text, attrs) {
 function hostLink(h) { return openLink(h, {host: h}); }
 
 function openEntry(type, name, version) {
-  expandedGroups.add(type);
-  expandedPkgs.add(type + '/' + name);
   var e = version ? entriesForType(type).find(function(x) { return x.name === name && entryVersion(type, x) === version; }) : null;
-  selectedKey = type + '/' + name + (e ? '/' + version : '');
+  revealInTree(type, name, e);
   render();
   showDetail(type, e || {name: name, type: type});
 }
@@ -1236,7 +1304,7 @@ function versionTableHtml(type, name) {
     '<table class="advisories"><thead><tr><th>Version</th><th>Release</th>' + (captures ? '<th>Captures</th>' : '') + '<th>Advisories</th><th>State</th></tr></thead><tbody>';
   for (const e of vs) {
     var v = entryVersion(type, e), state = [e.frozen ? 'frozen' : '', e.hidden ? 'hidden' : ''].filter(Boolean).join(', ');
-    html += '<tr><td>' + openLink(v, {type: type, name: name, version: v}) + '</td><td>' + escapeHtml(e.capture_suite || (e.suites || []).join(', ')) +
+    html += '<tr><td>' + openLink(v, {type: type, name: name, version: v}) + '</td><td>' + escapeHtml((e.releases || []).join(', ')) +
       '</td>' + (captures ? '<td>' + entryHosts(e).length + '</td>' : '') + '<td>' + (advisoryCount(e) || '') + '</td><td>' + escapeHtml(state) + '</td></tr>';
   }
   return html + '</tbody></table>';
@@ -1577,8 +1645,10 @@ function expandAll() {
   if (!allData) { render(); return; }
   for (var t of types) {
     var entries = entriesForType(t);
-    var g = groupByName(t, entries);
-    for (var n of g.order) expandedPkgs.add(t + '/' + n);
+    for (const sec of treeSections(t, entries)) {
+      if (sec.rel) expandedGroups.add(t + '@' + sec.rel);
+      for (var n of groupByName(t, sec.entries).order) expandedPkgs.add(pkgKeyOf(t, sec.rel, n));
+    }
   }
   render();
 }
@@ -1944,13 +2014,11 @@ async function init() {
         render();
         return;
       }
-      expandedPkgs.add(type + '/' + hit.pkg);
+      revealInTree(type, hit.pkg, hit.entry || null);
       if (hit.entry) {
-        selectedKey = type + '/' + hit.pkg + '/' + entryVersion(type, hit.entry);
         render();
         showDetail(type, hit.entry);
       } else {
-        selectedKey = type + '/' + hit.pkg;
         render();
         showDetail(type, { name: hit.pkg, type: type });
       }

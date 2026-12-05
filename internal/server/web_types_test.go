@@ -639,13 +639,14 @@ func TestWebTreeNamesClipInsideTheirColumn(t *testing.T) {
 			t.Errorf(".tree-name does not declare %q: {%s}", want, m[1])
 		}
 	}
-	// The package row and both version-row forms each render the name through it,
-	// with the full text in title for the width the panel cuts off.
-	if n := strings.Count(src, `'<span class="tree-name`); n != 3 {
-		t.Errorf("%d tree rows render a .tree-name span, want 3 (package row, version row, wildcard version row)", n)
+	// The apt release row, the package row and both version-row forms each
+	// render the name through it, with the full text in title for the width
+	// the panel cuts off.
+	if n := strings.Count(src, `'<span class="tree-name`); n != 4 {
+		t.Errorf("%d tree rows render a .tree-name span, want 4 (release row, package row, version row, wildcard version row)", n)
 	}
-	if n := strings.Count(src, `class="tree-name" title="' + escapeHtml(`) + strings.Count(src, `class="tree-name" style="color:var(--fg-dim)" title="' + escapeHtml(`); n != 3 {
-		t.Errorf("%d .tree-name spans carry an escaped title, want 3", n)
+	if n := strings.Count(src, `class="tree-name" title="' + escapeHtml(`) + strings.Count(src, `class="tree-name" style="color:var(--fg-dim)" title="' + escapeHtml(`); n != 4 {
+		t.Errorf("%d .tree-name spans carry an escaped title, want 4", n)
 	}
 	for _, want := range []string{`role="separator"`, `aria-orientation="vertical"`, `tabindex="0"`, `width: var(--tree-width, 300px)`} {
 		if !strings.Contains(src, want) {
@@ -1218,7 +1219,7 @@ func TestWebFilterExpandsOnceAndCollapses(t *testing.T) {
 		if vulns != "" {
 			md["vetting.osv.vulns"] = vulns
 		}
-		return map[string]any{"version": version, "metadata": md}
+		return map[string]any{"version": version, "metadata": md, "releases": []string{"noble"}}
 	}
 	canned, _ := json.Marshal(map[string]any{
 		"/api/v1/status": map[string]any{"entry_count": map[string]int{"apt": 2, "npm": 1}},
@@ -1241,7 +1242,7 @@ func TestWebFilterExpandsOnceAndCollapses(t *testing.T) {
 	}
 	has := func(s []string, k string) bool { return slices.Contains(s, k) }
 
-	if !has(got.Filtered.Groups, "apt") || !has(got.Filtered.Pkgs, "apt/openssl") || has(got.Filtered.Pkgs, "apt/curl") {
+	if !has(got.Filtered.Groups, "apt") || !has(got.Filtered.Pkgs, "apt@noble/openssl") || has(got.Filtered.Pkgs, "apt@noble/curl") {
 		t.Errorf("setFilter('is:flagged') did not expand exactly its matches: %+v", got.Filtered)
 	}
 	if has(got.TypeClicked.Groups, "apt") {
@@ -1250,10 +1251,10 @@ func TestWebFilterExpandsOnceAndCollapses(t *testing.T) {
 	if has(got.TypeRerendered.Groups, "apt") {
 		t.Errorf("a later render re-expanded the collapsed apt header: %+v", got.TypeRerendered)
 	}
-	if has(got.PkgClicked.Pkgs, "apt/openssl") {
+	if has(got.PkgClicked.Pkgs, "apt@noble/openssl") {
 		t.Errorf("clicking the openssl header under a filter left it expanded: %+v", got.PkgClicked)
 	}
-	if has(got.PkgRerendered.Pkgs, "apt/openssl") {
+	if has(got.PkgRerendered.Pkgs, "apt@noble/openssl") {
 		t.Errorf("a later render re-expanded the collapsed openssl header: %+v", got.PkgRerendered)
 	}
 	if len(got.Collapsed.Groups) != 0 || len(got.Collapsed.Pkgs) != 0 {
@@ -1264,12 +1265,12 @@ func TestWebFilterExpandsOnceAndCollapses(t *testing.T) {
 			t.Errorf("expandAll left %s collapsed: %+v", k, got.Expanded)
 		}
 	}
-	for _, k := range []string{"apt/openssl", "apt/curl", "npm/left-pad"} {
+	for _, k := range []string{"apt@noble/openssl", "apt@noble/curl", "npm/left-pad"} {
 		if !has(got.Expanded.Pkgs, k) {
 			t.Errorf("expandAll left %s collapsed: %+v", k, got.Expanded)
 		}
 	}
-	if !has(got.Changed.Groups, "apt") || !has(got.Changed.Pkgs, "apt/curl") || has(got.Changed.Pkgs, "apt/openssl") {
+	if !has(got.Changed.Groups, "apt") || !has(got.Changed.Pkgs, "apt@noble/curl") || has(got.Changed.Pkgs, "apt@noble/openssl") {
 		t.Errorf("changing the filter to curl did not expand its new matches: %+v", got.Changed)
 	}
 	if len(got.Cleared.Groups) != len(got.Before.Groups) || len(got.Cleared.Pkgs) != len(got.Before.Pkgs) ||

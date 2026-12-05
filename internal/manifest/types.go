@@ -8,6 +8,7 @@ package manifest
 import (
 	"fmt"
 	"path"
+	"sort"
 	"strings"
 
 	"golang.org/x/mod/module"
@@ -261,6 +262,13 @@ type VersionEntry struct {
 	// field existed keep serving unchanged. The pool object is shared across
 	// every listed suite: a flat pool/ is correct Debian layout.
 	Suites []string `json:"suites,omitempty"`
+
+	// Releases is AptReleases as the package read routes compute it for an
+	// apt version, so the web UI groups by release without a copy of the rule.
+	// Derived on every read and never stored: SavePackage clears it, so a
+	// manifest copied from the API and imported back cannot pin an answer the
+	// suites no longer give.
+	Releases []string `json:"releases,omitempty"`
 
 	// --- maven-specific fields ---
 
@@ -703,6 +711,47 @@ func (ve VersionEntry) EffectiveSuites(def string) []string {
 		return nil
 	}
 	return []string{def}
+}
+
+// AptSuiteRelease names the release an apt suite is a pocket of: noble for
+// noble-updates, noble-security, noble-backports and noble-proposed, and the
+// suite itself for anything else, a vendor suite such as noble-auth-51
+// included.
+func AptSuiteRelease(suite string) string {
+	for _, pocket := range []string{"-updates", "-security", "-backports", "-proposed"} {
+		if rel, ok := strings.CutSuffix(suite, pocket); ok && rel != "" {
+			return rel
+		}
+	}
+	return suite
+}
+
+// AptReleases names the releases an apt version belongs to, sorted and
+// without repeats: the release of each suite it is published to; when it
+// names no suite, the release it was captured on; when it has neither, def,
+// the server's default suite. The web UI and the TUI both group and filter
+// the apt tree on this answer, and the server sends it with each version so
+// the page carries no second copy of the rule.
+func (ve VersionEntry) AptReleases(def string) []string {
+	var src []string
+	switch {
+	case len(ve.Suites) > 0:
+		src = ve.Suites
+	case ve.CaptureSuite != "":
+		src = []string{ve.CaptureSuite}
+	case def != "":
+		src = []string{def}
+	}
+	seen := make(map[string]bool, len(src))
+	out := make([]string, 0, len(src))
+	for _, s := range src {
+		if rel := AptSuiteRelease(s); !seen[rel] {
+			seen[rel] = true
+			out = append(out, rel)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // InSuite reports whether this entry is published to suite s, treating an

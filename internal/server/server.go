@@ -1442,6 +1442,20 @@ func (s *Server) withoutOrigin(r *http.Request, pm *manifest.PackageManifest) *m
 	return pm
 }
 
+// withAptReleases sets each apt version's Releases, the releases the web UI
+// files it under, from manifest.VersionEntry.AptReleases and the default
+// suite. Every other type is returned as it came, so its response does not
+// change. pm must be a copy manifest.PackageManifest.Public made.
+func (s *Server) withAptReleases(pm *manifest.PackageManifest) *manifest.PackageManifest {
+	if pm == nil || pm.Type != manifest.TypeApt {
+		return pm
+	}
+	for i := range pm.Versions {
+		pm.Versions[i].Releases = pm.Versions[i].AptReleases(s.cfg.AptCodename)
+	}
+	return pm
+}
+
 // isAdminRequest checks whether the request originates from an IP in
 // admin_permit_cidr. Used to gate sensitive read endpoints (audit, tokens,
 // policies, config) that don't go through the mutation middleware, and it
@@ -1474,7 +1488,7 @@ func (s *Server) handleAPIPackages(w http.ResponseWriter, r *http.Request) {
 	for _, typ := range manifest.AllTypes {
 		pkgs := loadPublicPackages(ctx, s.store, typ, []byte(s.pepper))
 		for _, pm := range pkgs {
-			s.withoutOrigin(r, pm)
+			s.withAptReleases(s.withoutOrigin(r, pm))
 		}
 		if summary {
 			pkgs = summarizePackages(pkgs)
@@ -1510,7 +1524,7 @@ func (s *Server) handleAPIPackagesByType(w http.ResponseWriter, r *http.Request)
 	}
 	pkgs := loadPublicPackages(ctx, s.store, t, []byte(s.pepper))
 	for _, pm := range pkgs {
-		s.withoutOrigin(r, pm)
+		s.withAptReleases(s.withoutOrigin(r, pm))
 	}
 	writeJSON(w, http.StatusOK, pkgs)
 }
@@ -1537,7 +1551,7 @@ func (s *Server) handleAPIPackage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, packageResponse{
-		PackageManifest: s.withoutOrigin(r, pm.Public([]byte(s.pepper))),
+		PackageManifest: s.withAptReleases(s.withoutOrigin(r, pm.Public([]byte(s.pepper)))),
 		ClientConfig:    s.clientFiles(r, t, pm),
 	})
 }
@@ -1650,10 +1664,8 @@ func (s *Server) aptSourcesForPackage(r *http.Request, pm *manifest.PackageManif
 // builds are published and which never lists a captured version. A vendor
 // suite in the default archive (noble-auth-51) is not a pocket of noble.
 func aptPocketRelease(suite string) string {
-	for _, pocket := range []string{"-updates", "-security", "-backports", "-proposed"} {
-		if rel, ok := strings.CutSuffix(suite, pocket); ok {
-			return rel
-		}
+	if rel := manifest.AptSuiteRelease(suite); rel != suite {
+		return rel
 	}
 	if strings.Contains(suite, "-") || strings.Contains(suite, "/") {
 		return ""
@@ -1688,7 +1700,7 @@ func (s *Server) handleAPIPackageVersion(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "package not found"})
 		return
 	}
-	scoped := s.withoutOrigin(r, pm.Public([]byte(s.pepper))).ScopeToVersion(version)
+	scoped := s.withAptReleases(s.withoutOrigin(r, pm.Public([]byte(s.pepper)))).ScopeToVersion(version)
 	if scoped == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{
 			"error": fmt.Sprintf("version %q not found in %s/%s", version, t, name),

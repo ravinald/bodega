@@ -124,21 +124,25 @@ func TestBuildTree(t *testing.T) {
 		{Type: manifest.TypeBinary, Name: "tool-c", Present: false},
 	}
 
-	roots := BuildTree(store, statuses)
+	roots := BuildTree(store, statuses, "noble")
 
 	if len(roots) != len(manifest.AllTypes) {
 		t.Fatalf("expected %d root groups, got %d", len(manifest.AllTypes), len(roots))
 	}
 
-	// apt group — children are now package sub-groups
+	// apt group: release nodes, then packages. pkg-a names no suite, so it
+	// sits under the default suite.
 	aptGroup := roots[0]
 	if !aptGroup.IsGroup || aptGroup.EntryType != manifest.TypeApt {
 		t.Errorf("roots[0] not apt group: %+v", aptGroup)
 	}
-	if len(aptGroup.Children) != 1 {
-		t.Fatalf("apt package groups = %d, want 1", len(aptGroup.Children))
+	if len(aptGroup.Children) != 1 || aptGroup.Children[0].Release != "noble" {
+		t.Fatalf("apt release nodes = %+v, want one for noble", aptGroup.Children)
 	}
-	aptPkg := aptGroup.Children[0]
+	if len(aptGroup.Children[0].Children) != 1 {
+		t.Fatalf("apt package groups = %d, want 1", len(aptGroup.Children[0].Children))
+	}
+	aptPkg := aptGroup.Children[0].Children[0]
 	if !aptPkg.IsGroup || aptPkg.Label != "pkg-a" {
 		t.Errorf("apt pkg group label = %q, want pkg-a", aptPkg.Label)
 	}
@@ -183,7 +187,7 @@ func TestBuildTree(t *testing.T) {
 func TestBuildTreeCoversEveryKnownType(t *testing.T) {
 	store, _ := seedClientURLTypes(t)
 
-	roots := BuildTree(store, nil)
+	roots := BuildTree(store, nil, "noble")
 
 	byType := make(map[string]TreeNode, len(roots))
 	for _, r := range roots {
@@ -222,7 +226,7 @@ func TestBuildTreeLeafMetadata(t *testing.T) {
 	_ = store.AddVersion(ctx, manifest.TypeNpm, "@scope/pkg", manifest.VersionEntry{Version: "2.0.0", Hidden: true})
 	_ = store.AddVersion(ctx, manifest.TypeGit, "repo", manifest.VersionEntry{Ref: "main", URL: "https://example.com/r.git"})
 
-	roots := BuildTree(store, nil)
+	roots := BuildTree(store, nil, "noble")
 
 	// Find npm group, then @scope/pkg package header.
 	var npmPkg *TreeNode
@@ -457,7 +461,7 @@ func TestSourcesModelNavigation(t *testing.T) {
 	ctx := t.Context()
 	_ = store.AddVersion(ctx, manifest.TypeApt, "pkg-a", manifest.VersionEntry{Version: "1.0"})
 	_ = store.AddVersion(ctx, manifest.TypeApt, "pkg-b", manifest.VersionEntry{Version: "1.0"})
-	roots := BuildTree(store, nil)
+	roots := BuildTree(store, nil, "noble")
 	m := newSourcesModel(roots)
 
 	// Initial cursor is on first row (apt/ group header).
@@ -489,7 +493,7 @@ func TestToggleExpand(t *testing.T) {
 	store := manifest.NewLocalStore(t.TempDir())
 	ctx := t.Context()
 	_ = store.AddVersion(ctx, manifest.TypeApt, "pkg-a", manifest.VersionEntry{Version: "1.0"})
-	roots := BuildTree(store, nil)
+	roots := BuildTree(store, nil, "noble")
 	m := newSourcesModel(roots)
 
 	// Initially all groups are collapsed. Row 0 = apt/ group.
@@ -1451,7 +1455,7 @@ func TestClientURLCoversEveryKnownType(t *testing.T) {
 func TestDetailsPaneRendersClientInstructionForEveryKnownType(t *testing.T) {
 	store, _ := seedClientURLTypes(t)
 	cfg := &config.Config{}
-	roots := BuildTree(store, nil)
+	roots := BuildTree(store, nil, "noble")
 
 	for _, typ := range manifest.AllTypes {
 		t.Run(typ, func(t *testing.T) {
@@ -1910,7 +1914,7 @@ func TestHelpStaysSingleColumnWhenNarrow(t *testing.T) {
 func TestCargoStanzaSurvivesANarrowPane(t *testing.T) {
 	store, _ := seedClientURLTypes(t)
 	cfg := &config.Config{PublicURL: "http://127.0.0.1:18742"}
-	leaf := firstVersionLeaf(t, BuildTree(store, nil), manifest.TypeCargo)
+	leaf := firstVersionLeaf(t, BuildTree(store, nil, "noble"), manifest.TypeCargo)
 
 	// An empty instruction splits to one empty string, which every pane
 	// contains: the guard would pass on the defect it exists to catch.
@@ -2027,7 +2031,7 @@ func TestJSONEditSaveKeepsCursorOnPackage(t *testing.T) {
 	_ = store.AddVersion(ctx, manifest.TypeNpm, pkgName, manifest.VersionEntry{Version: "1.0.0"})
 
 	m := appModel{store: store, log: &logPaneModel{}, focus: focusSources}
-	m.sources = newSourcesModel(BuildTree(store, nil))
+	m.sources = newSourcesModel(BuildTree(store, nil, "noble"))
 	m.details = newDetailsModel(store, &config.Config{})
 	if !m.sources.CursorToNode(manifest.TypeNpm, pkgName, "") {
 		t.Fatalf("%s header not in the tree", pkgName)

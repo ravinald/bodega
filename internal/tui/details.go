@@ -667,6 +667,19 @@ func (m detailsModel) renderGroupDetails() string {
 	n := m.node
 	ctx := context.Background()
 
+	if n.Release != "" && n.Name == "" {
+		_, versions := countMarkedLeaves(n)
+		sb.WriteString(field("Release", n.Release))
+		sb.WriteByte('\n')
+		sb.WriteString(field("Type", n.EntryType))
+		sb.WriteByte('\n')
+		sb.WriteString(field("Packages", fmt.Sprintf("%d", len(n.Children))))
+		sb.WriteByte('\n')
+		sb.WriteString(field("Versions", fmt.Sprintf("%d", versions)))
+		sb.WriteByte('\n')
+		return sb.String()
+	}
+
 	// Package sub-group (depth > 0): show package name, version count, description.
 	if !strings.HasSuffix(n.Label, "/") {
 		sb.WriteString(field("Package", n.Label))

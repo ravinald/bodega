@@ -3086,6 +3086,17 @@ components:
           description: Apt suites this .deb is published to. Absent means the server's default suite.
           items:
             type: string
+        releases:
+          type: array
+          readOnly: true
+          description: >-
+            The releases an apt version belongs to, sorted: each of its suites
+            with a pocket suffix (-updates, -security, -backports, -proposed)
+            removed; when it names no suite, its capture_suite; when it has
+            neither, the server's default suite. Sent by the package read
+            routes on apt versions only and never stored.
+          items:
+            type: string
         generated:
           type: boolean
           description: >-
