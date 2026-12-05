@@ -1550,9 +1550,18 @@ func TestDistfilesFetchWritesServeFetchRow(t *testing.T) {
 		t.Fatalf("open audit db: %v", err)
 	}
 	defer func() { _ = adb.Close() }()
-	rows, err := adb.Query(t.Context(), audit.Filter{EventType: audit.EventServeFetch, PkgType: manifest.TypeDistfiles})
-	if err != nil {
-		t.Fatalf("query: %v", err)
+	// serve_fetch rows are queued and written after the response, and only a
+	// read through the serving process waits for the queue. This handle is a
+	// second one, as the CLI's is, so the row is awaited here.
+	var rows []audit.StoredEvent
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		rows, err = adb.Query(t.Context(), audit.Filter{EventType: audit.EventServeFetch, PkgType: manifest.TypeDistfiles})
+		if err != nil {
+			t.Fatalf("query: %v", err)
+		}
+		if len(rows) > 0 || time.Now().After(deadline) {
+			break
+		}
 	}
 	if len(rows) != 1 || rows[0].PkgName != "pcpustat/1.6.tar.bz2" {
 		t.Fatalf("serve_fetch rows under distfiles = %+v, want one naming pcpustat/1.6.tar.bz2", rows)

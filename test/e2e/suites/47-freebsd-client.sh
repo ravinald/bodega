@@ -195,7 +195,9 @@ e2e_on freebsd "pkg -vv | awk '/^  FreeBSD-ports:/{r=1} r && /enabled/{v=\$NF; g
 check_eq FBSD-PKG-03 "the stanza turns the upstream FreeBSD-ports repository off" "no" "$E2E_OUT" \
 	"internal/pkgrepos" "pkg -vv" "$E2E_RC"
 
-e2e_on freebsd "sudo pkg update -f 2>&1 | tail -3" || true
+# The whole output, not its tail: pkg prints the line this wants once per
+# repository and follows it with a varying number of progress lines.
+e2e_on freebsd "sudo pkg update -f 2>&1" || true
 check_contains FBSD-PKG-04 "pkg update accepts the catalogue bodega served" \
 	"bodega-e2e-latest repository update completed" "$E2E_OUT" \
 	"internal/server/freebsd.go:57" "pkg update -f"

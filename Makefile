@@ -60,6 +60,19 @@ GOIMPORTS_VERSION := v0.50.0
 SHFMT := go run mvdan.cc/sh/v3/cmd/shfmt@$(SHFMT_VERSION)
 GOIMPORTS := go run golang.org/x/tools/cmd/goimports@$(GOIMPORTS_VERSION)
 
+# golangci-lint is pinned the same way. Upstream recommends its release binary
+# over a source build, because a build against other dependency versions can
+# report differently. `go run` at a version builds the dependencies that
+# release's own go.sum names, checked against the Go checksum database, so
+# every workstation and CI lint with the same code.
+GOLANGCI_VERSION := v2.14.0
+GOLANGCI := go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_VERSION)
+
+# shellcheck is Haskell, so the script fetches the release archive once into
+# .tools/ and checks it against a recorded SHA-256. Its version and digests
+# live in the script, because one cannot change without the others.
+SHELLCHECK := scripts/shellcheck.sh
+
 # Every shell file in the tree. `shfmt -f` finds them by shebang and by
 # shell= directive, so a suite added without touching this line is still
 # linted. test/e2e/results is gitignored run output, and a run or a review may
@@ -67,7 +80,7 @@ GOIMPORTS := go run golang.org/x/tools/cmd/goimports@$(GOIMPORTS_VERSION)
 E2E_SHELL = $(filter-out test/e2e/results/%,$(shell $(SHFMT) -f test/e2e 2>/dev/null))
 SETUP_SHELL := internal/server/client_setup.sh internal/server/osquery_ship.sh
 RELEASE_SHELL := scripts/verify-release.sh scripts/verify-release_test.sh
-CI_SHELL := scripts/freebsd-timeout-check.sh scripts/freebsd-timeout-check_test.sh
+CI_SHELL := scripts/freebsd-timeout-check.sh scripts/freebsd-timeout-check_test.sh scripts/shellcheck.sh scripts/shellcheck_test.sh
 
 # ---- Install paths ---------------------------------------------------------
 # `make install` writes to $(DESTDIR)$(BINDIR). Defaults are auto-detected
@@ -104,7 +117,7 @@ DESTDIR ?=
 
 all: build
 
-## depend: Install build dependencies (Go toolchain, golangci-lint)
+## depend: Install build dependencies (Go toolchain)
 depend:
 	@echo "--- Installing build dependencies ---"
 	@# Go toolchain
@@ -126,14 +139,6 @@ depend:
 		export GOROOT=/usr/local/go; \
 		export GOPATH=$$HOME/go; \
 		export PATH=/usr/local/go/bin:$$GOPATH/bin:$$PATH; \
-	fi
-	@# golangci-lint
-	@if command -v golangci-lint >/dev/null 2>&1; then \
-		echo "  golangci-lint: $$(golangci-lint --version 2>&1 | head -1)"; \
-	else \
-		echo "  golangci-lint: installing..."; \
-		curl -fsSL https://raw.githubusercontent.com/golangci/golangci-lint/HEAD/install.sh | sh -s -- -b $$(go env GOPATH)/bin; \
-		echo "  golangci-lint: installed"; \
 	fi
 	@echo "--- Dependencies ready ---"
 	@if ! command -v go >/dev/null 2>&1 || ! go version 2>/dev/null | grep -q "go$(GO_VERSION)"; then \
@@ -267,18 +272,16 @@ test-apt:
 # The self-test matters more than the lint. A bug that turned every verdict
 # into PASS would lint clean and report a perfect run against a broken server.
 harness:
-	@if ! command -v shellcheck >/dev/null 2>&1; then \
-		echo "harness: shellcheck not installed (brew install shellcheck)"; exit 1; \
-	fi
-	shellcheck -x $(E2E_SHELL)
-	shellcheck -s sh $(SETUP_SHELL)
+	$(SHELLCHECK) -x $(E2E_SHELL)
+	$(SHELLCHECK) -s sh $(SETUP_SHELL)
 	$(SHFMT) -d $(E2E_SHELL) $(SETUP_SHELL)
 	test/e2e/run.sh --self-test
-	shellcheck -x $(RELEASE_SHELL)
+	$(SHELLCHECK) -x $(RELEASE_SHELL)
 	$(SHFMT) -d $(RELEASE_SHELL)
 	scripts/verify-release_test.sh
-	shellcheck -x $(CI_SHELL)
+	$(SHELLCHECK) -x $(CI_SHELL)
 	$(SHFMT) -d $(CI_SHELL)
+	scripts/shellcheck_test.sh
 	scripts/freebsd-timeout-check_test.sh
 	scripts/freebsd-timeout-check.sh $(GO_TEST_TIMEOUT)
 
@@ -330,9 +333,9 @@ fmt-check:
 		exit 1; \
 	fi
 
-## lint: Run golangci-lint (requires golangci-lint in PATH)
+## lint: Run the pinned golangci-lint
 lint:
-	golangci-lint run ./...
+	$(GOLANGCI) run --timeout=5m ./...
 
 ## tidy: Tidy and verify the module graph
 tidy:
