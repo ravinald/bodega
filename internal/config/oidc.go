@@ -1,9 +1,11 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -20,12 +22,37 @@ const DefaultOIDCTokenTTL = 15 * time.Minute
 // person signs in through with `bodega login`. An ID token is accepted when
 // its aud names either. Rules map the token's claims onto bodega scopes, and
 // the first rule whose every claim matches decides.
+//
+// client_secret_file names the secret a confidential web client presents at
+// the token endpoint. InlineClientSecret exists only so Load can refuse a
+// secret written into the config file, which is copied into backups and
+// pasted into tickets far more freely than a secret file is.
 type OIDCProvider struct {
-	Name     string     `json:"name,omitempty"`
-	Issuer   string     `json:"issuer"`
-	ClientID string     `json:"client_id,omitempty"`
-	Audience string     `json:"audience,omitempty"`
-	Rules    []OIDCRule `json:"rules"`
+	Name               string     `json:"name,omitempty"`
+	Issuer             string     `json:"issuer"`
+	ClientID           string     `json:"client_id,omitempty"`
+	ClientSecretFile   string     `json:"client_secret_file,omitempty"`
+	InlineClientSecret string     `json:"client_secret,omitempty"`
+	Audience           string     `json:"audience,omitempty"`
+	Rules              []OIDCRule `json:"rules"`
+}
+
+// ClientSecret reads client_secret_file, trimmed of surrounding whitespace.
+// It returns "" for a provider with no file, a public client. It is read on
+// every use so a rotated secret lands without a restart.
+func (p OIDCProvider) ClientSecret() (string, error) {
+	if p.ClientSecretFile == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(p.ClientSecretFile)
+	if err != nil {
+		return "", fmt.Errorf("read client_secret_file for %s: %w", p.DisplayName(), err)
+	}
+	secret := strings.TrimSpace(string(b))
+	if secret == "" {
+		return "", errors.New("client_secret_file " + p.ClientSecretFile + " for " + p.DisplayName() + " is empty")
+	}
+	return secret, nil
 }
 
 // OIDCRule grants Scopes to an ID token whose claims match every entry of
@@ -125,6 +152,12 @@ func (c *Config) validateOIDC() error {
 		names[n] = true
 		if len(p.Audiences()) == 0 {
 			return fmt.Errorf("%s (%s): set audience (what CI jobs request their token for) or client_id (the OAuth client bodega login uses), or both", where, p.Issuer)
+		}
+		if p.InlineClientSecret != "" {
+			return fmt.Errorf("%s (%s): client_secret is refused in the config file; write the secret to a file readable only by bodega and name it in client_secret_file", where, p.Issuer)
+		}
+		if p.ClientSecretFile != "" && p.ClientID == "" {
+			return fmt.Errorf("%s (%s): client_secret_file is set without client_id; the secret authenticates the OAuth client client_id names", where, p.Issuer)
 		}
 		if len(p.Rules) == 0 {
 			return fmt.Errorf("%s (%s): no rules, so every token it issues would be refused; add a rule mapping claims to scopes", where, p.Issuer)

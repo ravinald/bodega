@@ -1458,3 +1458,199 @@ func TestUsageFilterPassageDescribesExpansionAndBadgeToggle(t *testing.T) {
 		}
 	}
 }
+
+// TestUsageWebDashboardNamesVersionAndRepoLink holds the Web Dashboard section
+// of docs/usage.md to the version line: it sits in the header, a reader outside
+// admin_permit_cidr does not see it, and every reader gets the repository link.
+func TestUsageWebDashboardNamesVersionAndRepoLink(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatalf("read usage.md: %v", err)
+	}
+	_, section, ok := strings.Cut(string(raw), "\n## Web Dashboard\n")
+	if !ok {
+		t.Fatal("usage.md has no \"## Web Dashboard\" section")
+	}
+	section, _, _ = strings.Cut(section, "\n## ")
+	_, after, ok := strings.Cut(section, "\nUnder the counts, the header names the running server's version")
+	if !ok {
+		t.Fatal("the Web Dashboard section has no paragraph saying the header names the running server's version")
+	}
+	paragraph, _, _ := strings.Cut(after, "\n")
+	for _, want := range []string{
+		"`bodega v1.4.0`",
+		"`version` field of `GET /api/v1/status`",
+		"again when the wordmark is clicked",
+		"links to its release notes on GitHub",
+		"such as `dev` or a `git describe` form, is plain text",
+		"The server leaves `version` out for a caller outside `admin_permit_cidr`, so that reader sees no version at all.",
+		"[the bodega repository](https://github.com/ravinald/bodega) is shown to every reader and opens in a new tab",
+	} {
+		if !strings.Contains(paragraph, want) {
+			t.Errorf("the Web Dashboard version paragraph of usage.md does not say %q", want)
+		}
+	}
+}
+
+// versionProbe loads the page with one status, then reloads it from the
+// wordmark with a second, and reports the version line and wordmark title after
+// each.
+const versionProbe = `
+(async () => {
+  await init();
+  const v = document.getElementById('server-version'), w = document.getElementById('wordmark');
+  const first = {html: v.innerHTML, title: w.title};
+  const next = JSON.parse(process.env.HARNESS_NEXT);
+  globalThis.fetch = async url => {
+    for (const path of Object.keys(next)) {
+      if (url.split('?')[0] === path) return { ok: true, json: async () => next[path] };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  await refresh();
+  console.log(JSON.stringify({first, second: {html: v.innerHTML, title: w.title}}));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+type versionLine struct{ HTML, Title string }
+
+func runVersionProbe(t *testing.T, first, second string) (a, b versionLine) {
+	t.Helper()
+	envelope := func(version string) string {
+		status := map[string]any{"entry_count": map[string]int{"apt": 0}}
+		if version != "" {
+			status["version"] = version
+		}
+		j, _ := json.Marshal(map[string]any{
+			"/api/v1/packages": map[string]any{"apt": []any{}},
+			"/api/v1/status":   status,
+		})
+		return string(j)
+	}
+	out := runScript(t, versionProbe, "HARNESS_HASH=", "HARNESS_CANNED="+envelope(first), "HARNESS_NEXT="+envelope(second))
+	var got struct{ First, Second versionLine }
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode %q: %v", out, err)
+	}
+	return got.First, got.Second
+}
+
+var reTag = regexp.MustCompile(`<[^>]*>`)
+
+// repoLink returns the static repository anchor, asserting it sits in the
+// fixed .tree-top beside the version line so every reader sees it whatever
+// the status response carries.
+func repoLink(t *testing.T) string {
+	t.Helper()
+	src := webIndex(t)
+	m := regexp.MustCompile(`<a [^>]*id="repo-link"[^>]*>[^<]*</a>`).FindString(src)
+	if m == "" {
+		t.Fatal(`web/index.html: no <a id="repo-link">, so nothing on the page links to the project`)
+	}
+	top, tree, at := strings.Index(src, `<div class="tree-top">`), strings.Index(src, `<div id="tree">`), strings.Index(src, m)
+	if at < top || at > tree {
+		t.Error("the repository link is not inside .tree-top, so it scrolls away with the tree")
+	}
+	if v := strings.Index(src, `id="server-version"`); v < top || v > at {
+		t.Error(`#server-version is not inside .tree-top ahead of the repository link`)
+	}
+	return m
+}
+
+func TestWebShowsServerVersionAndRepoLink(t *testing.T) {
+	link := repoLink(t)
+	if !strings.Contains(link, `href="https://github.com/ravinald/bodega"`) {
+		t.Errorf("repository link %s does not point at https://github.com/ravinald/bodega", link)
+	}
+	first, second := runVersionProbe(t, "v1.4.0", "v1.5.0")
+	if got := reTag.ReplaceAllString(first.HTML, ""); got != "bodega v1.4.0" {
+		t.Errorf("version line on first load = %q, want %q", got, "bodega v1.4.0")
+	}
+	if got := reTag.ReplaceAllString(second.HTML, ""); got != "bodega v1.5.0" {
+		t.Errorf("version line after the wordmark reload = %q, want %q", got, "bodega v1.5.0")
+	}
+	if first.Title != "bodega v1.4.0" || second.Title != "bodega v1.5.0" {
+		t.Errorf("wordmark title = %q then %q, want the version on hover as before", first.Title, second.Title)
+	}
+}
+
+func TestWebHidesVersionOutsideAdminCIDR(t *testing.T) {
+	link := repoLink(t)
+	if strings.Contains(link, "hidden") || strings.Contains(link, "display:none") {
+		t.Errorf("repository link %s is hidden; it is shown to every reader", link)
+	}
+	first, _ := runVersionProbe(t, "", "")
+	if first.HTML != "" {
+		t.Errorf("version line for a status without version = %q, want empty", first.HTML)
+	}
+	src := webIndex(t)
+	if !strings.Contains(src, `#server-version:not(:empty)::after`) {
+		t.Error("the separator before the repository link is not conditional on a version, so a reader without one sees a stray separator")
+	}
+}
+
+func TestWebVersionLinksOnlyReleaseTags(t *testing.T) {
+	for _, tc := range []struct {
+		version string
+		release bool
+	}{
+		{"v1.4.0", true},
+		{"v0.12.3", true},
+		{"dev", false},
+		{"v1.4.0-3-gabc1234", false},
+		{"v1.4.0-rc.1", false},
+		{"1.4.0", false},
+		{"v01.4.0", false},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			first, _ := runVersionProbe(t, tc.version, tc.version)
+			want := `href="https://github.com/ravinald/bodega/releases/tag/` + tc.version + `"`
+			if tc.release && !strings.Contains(first.HTML, want) {
+				t.Errorf("version line %q does not carry %s", first.HTML, want)
+			}
+			if !tc.release && strings.Contains(first.HTML, "<a") {
+				t.Errorf("version line %q links a version that is not a release tag", first.HTML)
+			}
+			if tc.release && (!strings.Contains(first.HTML, `target="_blank"`) || !strings.Contains(first.HTML, `rel="noopener noreferrer"`)) {
+				t.Errorf("release link %q does not open in a new tab with rel=\"noopener noreferrer\"", first.HTML)
+			}
+		})
+	}
+}
+
+func TestWebRepoLinkOpensSafelyInNewTab(t *testing.T) {
+	link := repoLink(t)
+	for _, want := range []string{`target="_blank"`, `rel="noopener noreferrer"`, `aria-label="bodega on GitHub"`} {
+		if !strings.Contains(link, want) {
+			t.Errorf("repository link %s does not carry %s", link, want)
+		}
+	}
+	if strings.Contains(link, `tabindex="-1"`) {
+		t.Errorf("repository link %s is removed from the tab order", link)
+	}
+	if strings.Contains(link, "<img") {
+		t.Errorf("repository link %s loads an image, which the page's Content-Security-Policy refuses from another origin", link)
+	}
+}
+
+// TestWebVersionLineFollowsTheTheme holds the version line to the palette
+// variables, which the light, dark and auto themes each define: a literal
+// color reads in one theme and vanishes against the background of another.
+func TestWebVersionLineFollowsTheTheme(t *testing.T) {
+	src := webIndex(t)
+	rules := regexp.MustCompile(`(?s)\.build-line[^{]*\{(.*?)\}`).FindAllStringSubmatch(src, -1)
+	if len(rules) == 0 {
+		t.Fatal("web/index.html: no .build-line rule")
+	}
+	for _, r := range rules {
+		if regexp.MustCompile(`#[0-9a-fA-F]{3,6}\b|rgb`).MatchString(r[1]) {
+			t.Errorf(".build-line rule %q names a literal color instead of a theme variable", strings.TrimSpace(r[1]))
+		}
+	}
+	if !regexp.MustCompile(`\.header span\s*\{[^}]*color: var\(--fg-dim\)`).MatchString(src) {
+		t.Error(".header span no longer draws in var(--fg-dim), so the version line loses the page's muted style")
+	}
+	if !strings.Contains(src, `<span class="build-line">`) {
+		t.Error("the version line is not a span inside .header, so it does not take the muted .header span style")
+	}
+}

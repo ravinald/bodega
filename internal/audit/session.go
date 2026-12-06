@@ -11,6 +11,11 @@ import (
 // token into the web page's sign-in field.
 const SessionMethodToken = "token"
 
+// SessionMethodOIDC is the method of a session started by signing in through
+// an OIDC provider from the web page. Its token was minted for the session
+// and is revoked when the session is signed out.
+const SessionMethodOIDC = "oidc"
+
 // WebSession is a browser session and the token it stands in for. ExpiresAt
 // is the session's own expiry; the token's is on Token.
 type WebSession struct {

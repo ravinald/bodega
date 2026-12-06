@@ -114,6 +114,12 @@ body.resizing { cursor: col-resize; user-select: none; }
 }
 .header span { color: var(--fg-dim); font-weight: normal; font-size: 12px; }
 #status-text { display: block; font-size: 11px; letter-spacing: 0; }
+.build-line { display: block; font-size: 11px; letter-spacing: 0; }
+.build-line a { color: inherit; text-decoration: none; }
+.build-line a:hover, .build-line a:focus-visible { color: var(--accent); text-decoration: underline; }
+/* A caller outside admin_permit_cidr gets no version, so the separator is
+   drawn only when there is a version for it to separate. */
+#server-version:not(:empty)::after { content: " \00b7 "; }
 
 /* Filter */
 .filter-bar {
@@ -303,6 +309,7 @@ details.notes { margin: 2px 0 6px; font-size: 12px; }
   line-height: 1;
 }
 .theme-btn:hover { color: var(--accent); border-color: var(--accent); }
+a.theme-btn { text-decoration: none; font-size: 12px; }
 .session-bar { display: flex; gap: 4px; align-items: center; margin-right: 8px; font-size: 12px; color: var(--fg-dim); }
 .session-bar input { width: 16em; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 4px; color: var(--fg); font-family: var(--font); font-size: 12px; padding: 3px 6px; }
 .session-bar .session-error { color: var(--red); }
@@ -400,7 +407,7 @@ details.notes { margin: 2px 0 6px; font-size: 12px; }
 
 <div class="tree-panel">
   <div class="tree-top">
-  <div class="header"><a href="#" id="wordmark" onclick="refresh(); return false;" title="Reload packages and show the dashboard" style="color:inherit;text-decoration:none">bodega</a> <span id="status-text"></span></div>
+  <div class="header"><a href="#" id="wordmark" onclick="refresh(); return false;" title="Reload packages and show the dashboard" style="color:inherit;text-decoration:none">bodega</a> <span id="status-text"></span><span class="build-line"><span id="server-version"></span><a href="https://github.com/ravinald/bodega" id="repo-link" target="_blank" rel="noopener noreferrer" aria-label="bodega on GitHub" title="bodega on GitHub">GitHub</a></span></div>
   <div class="filter-bar"><input type="text" id="filter" placeholder="/ filter..."></div>
   <div class="tree-actions">
     <button class="tree-action-btn" onclick="expandAll()" title="Expand all">&#9660; all</button>
@@ -508,6 +515,7 @@ async function load() {
     if (status.version) {
       document.getElementById('wordmark').title = 'bodega ' + status.version;
     }
+    document.getElementById('server-version').innerHTML = versionHtml(status.version);
     // The header reports what the server serves and never the filtered view.
     // It is written once, here, while the filter box re-runs render() on every
     // keystroke; counting matches instead would make it jump while an operator
@@ -1790,6 +1798,18 @@ document.getElementById('filter').addEventListener('input', render);
 // refresh re-reads the package list and the header counts before showing the
 // dashboard. The dashboard fetches its own metrics, so redrawing it alone left
 // the tree and its header on the numbers from page load.
+const RELEASE_TAG = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+
+// versionHtml is empty for a status that carries no version, so the header
+// shows nothing rather than a placeholder. Only a release tag has a release
+// page to link to; a dev build or a git describe string is plain text.
+function versionHtml(version) {
+  if (!version) return '';
+  var text = 'bodega ' + escapeHtml(version);
+  if (!RELEASE_TAG.test(version)) return text;
+  return '<a href="https://github.com/ravinald/bodega/releases/tag/' + encodeURIComponent(version) + '" target="_blank" rel="noopener noreferrer" title="Release notes for ' + escapeHtml(version) + '">' + text + '</a>';
+}
+
 async function refresh() {
   var gen = detailGen;
   if (await load() && gen === detailGen) showDashboard();
@@ -1799,6 +1819,10 @@ async function refresh() {
 // browser, null while signed out. Signed out, the page reads only the public
 // package and advisory routes and offers nothing that changes server state.
 var authState = null;
+
+// authProviders names the OIDC providers a signed-out browser can sign in
+// through, as GET /api/v1/auth/session lists them.
+var authProviders = [];
 
 // authLoaded settles once the first session read has, so a catalog that
 // arrives before it is filtered for the reader the session names.
@@ -1841,10 +1865,27 @@ async function loadAuthState() {
     var res = await fetch('/api/v1/auth/session', { credentials: 'same-origin' });
     var body = res.ok ? await res.json() : null;
     authState = body && body.authenticated ? body : null;
+    authProviders = (body && body.providers) || [];
   } catch (e) {
     authState = null;
+    authProviders = [];
   }
   renderAuthState('');
+}
+
+// refreshProviders re-reads the provider list after a sign-out. A page
+// loaded under a session was never sent it, because the session response
+// lists providers only to an anonymous caller.
+async function refreshProviders() {
+  try {
+    var res = await fetch('/api/v1/auth/session', { credentials: 'same-origin' });
+    var body = res.ok ? await res.json() : null;
+    if (!body || body.authenticated || authState) return;
+    var next = body.providers || [];
+    if (next.join('\n') === authProviders.join('\n')) return;
+    authProviders = next;
+    renderAuthState('');
+  } catch (e) { /* the bar keeps the list it had */ }
 }
 
 // renderAuthState draws the sign-in field, or the signed-in token and a
@@ -1857,7 +1898,9 @@ function renderAuthState(errorText) {
   bar.innerHTML = '';
   if (authState) {
     var who = document.createElement('span');
-    who.textContent = 'token ' + authState.token_id + ' (' + authState.scopes + ')';
+    who.textContent = authState.method === 'oidc'
+      ? authState.subject + ' via ' + authState.issuer + ' (' + authState.scopes + ')'
+      : 'token ' + authState.token_id + ' (' + authState.scopes + ')';
     who.title = 'Signed in until ' + authState.expires_at;
     bar.appendChild(who);
     var out = document.createElement('button');
@@ -1889,6 +1932,15 @@ function renderAuthState(errorText) {
   }
   form.onsubmit = authSignIn;
   bar.appendChild(form);
+  // A full-page navigation, not a fetch: the provider's sign-in page has to
+  // open in this tab and send the browser back to the callback.
+  for (const name of authProviders) {
+    var link = document.createElement('a');
+    link.className = 'theme-btn';
+    link.href = '/api/v1/auth/login/' + encodeURIComponent(name);
+    link.textContent = 'sign in with ' + name;
+    bar.appendChild(link);
+  }
 }
 
 async function authSignIn(ev) {
@@ -1944,6 +1996,7 @@ async function authSignOut() {
     render();
     showSignInNeeded('Signed out.');
   }
+  await refreshProviders();
 }
 
 // openHostLink opens the inventory view a #hosts or #host:{identity} link

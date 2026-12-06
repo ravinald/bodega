@@ -9,6 +9,7 @@ package idp
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+	"golang.org/x/oauth2"
 
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/config"
@@ -47,6 +49,7 @@ type provider struct {
 	mu       sync.Mutex
 	verifier *oidc.IDTokenVerifier
 	endpoint ProviderInfo
+	authURL  string
 	lastErr  error
 	lastTry  time.Time
 }
@@ -144,6 +147,7 @@ func (r *Registry) discoverLocked(ctx context.Context, p *provider) {
 		SkipClientIDCheck: true, // aud is checked against audience and client_id below
 		Now:               func() time.Time { return r.now() },
 	})
+	p.authURL = op.Endpoint().AuthURL
 	p.endpoint = ProviderInfo{
 		Name: p.cfg.DisplayName(), Issuer: p.cfg.Issuer, ClientID: p.cfg.ClientID,
 		DeviceAuthURL: extra.DeviceAuthURL, TokenURL: op.Endpoint().TokenURL,
@@ -197,6 +201,15 @@ func (r *Registry) Exchange(ctx context.Context, rawIDToken string) (Result, err
 	if r == nil || len(r.providers) == 0 {
 		return Result{}, &Refusal{Status: http.StatusNotFound, Reason: "no oidc_providers are configured on this server"}
 	}
+	return r.verify(ctx, rawIDToken, nil, "")
+}
+
+// verify is the exchange's verification and rule matching. With from set,
+// the token must come from that provider and carry nonce, which is how a
+// browser sign-in binds the ID token to the request that started it. A
+// refusal after the signature verified returns the subject and issuer
+// alongside it, for the audit row.
+func (r *Registry) verify(ctx context.Context, rawIDToken string, from *provider, nonce string) (Result, error) {
 	iss, err := unverifiedIssuer(rawIDToken)
 	if err != nil {
 		return Result{}, refuse("the ID token does not parse as a JWT: %v", err)
@@ -211,6 +224,9 @@ func (r *Registry) Exchange(ctx context.Context, rawIDToken string) (Result, err
 	if p == nil {
 		return Result{}, refuse("issuer %q is not one of this server's oidc_providers", iss)
 	}
+	if from != nil && p != from {
+		return Result{}, refuse("the ID token was issued by %s, not by %s, where this sign-in started", iss, from.cfg.Issuer)
+	}
 	v, err := r.ready(ctx, p)
 	if err != nil {
 		return Result{}, refuse("issuer %s could not be reached for its signing keys, so its tokens are refused: %v", iss, err)
@@ -223,13 +239,17 @@ func (r *Registry) Exchange(ctx context.Context, rawIDToken string) (Result, err
 		}
 		return Result{}, refuse("ID token from %s failed verification: %v", iss, err)
 	}
+	who := Result{Provider: p.cfg.DisplayName(), Issuer: iss, Subject: tok.Subject}
 	want := p.cfg.Audiences()
 	if !slices.ContainsFunc(tok.Audience, func(a string) bool { return slices.Contains(want, a) }) {
-		return Result{}, refuse("ID token from %s is for audience %q; this server accepts %q", iss, tok.Audience, want)
+		return who, refuse("ID token from %s is for audience %q; this server accepts %q", iss, tok.Audience, want)
+	}
+	if from != nil && subtle.ConstantTimeCompare([]byte(tok.Nonce), []byte(nonce)) != 1 {
+		return who, refuse("ID token from %s carries a nonce that does not match the sign-in this browser started", iss)
 	}
 	var claims map[string]any
 	if err := tok.Claims(&claims); err != nil {
-		return Result{}, refuse("ID token from %s carries claims that do not decode: %v", iss, err)
+		return who, refuse("ID token from %s carries claims that do not decode: %v", iss, err)
 	}
 	for i, rule := range p.cfg.Rules {
 		if len(unmatched(rule, claims)) > 0 {
@@ -237,11 +257,146 @@ func (r *Registry) Exchange(ctx context.Context, rawIDToken string) (Result, err
 		}
 		sc, err := audit.ParseScopes(rule.Scopes)
 		if err != nil {
-			return Result{}, &Refusal{Status: http.StatusInternalServerError, Reason: fmt.Sprintf("rule %d for %s has scopes that do not parse: %v", i, iss, err)}
+			return who, &Refusal{Status: http.StatusInternalServerError, Reason: fmt.Sprintf("rule %d for %s has scopes that do not parse: %v", i, iss, err)}
 		}
-		return Result{Provider: p.cfg.DisplayName(), Issuer: iss, Subject: tok.Subject, Scopes: sc, Rule: i}, nil
+		who.Scopes, who.Rule = sc, i
+		return who, nil
 	}
-	return Result{}, refuse("no rule for issuer %s matched: %s", iss, describeMisses(p.cfg.Rules, claims))
+	return who, refuse("no rule for issuer %s matched: %s", iss, describeMisses(p.cfg.Rules, claims))
+}
+
+// ErrNoBrowserSignIn is the answer for a provider name that is not
+// configured, has no client_id, or whose issuer names no authorization
+// endpoint.
+var ErrNoBrowserSignIn = errors.New("no provider by that name offers browser sign-in")
+
+// browserScopes are the scopes a browser sign-in requests: the ones bodega
+// login requests, so the same rules see the same claims.
+var browserScopes = []string{oidc.ScopeOpenID, "profile", "email"}
+
+// BrowserProviders names the providers a person can sign in through from the
+// web page: those with a client_id whose issuer names an authorization
+// endpoint.
+func (r *Registry) BrowserProviders(ctx context.Context) []string {
+	if r == nil {
+		return nil
+	}
+	var out []string
+	for _, p := range r.providers {
+		if p.cfg.ClientID == "" {
+			continue
+		}
+		if _, err := r.ready(ctx, p); err != nil {
+			continue
+		}
+		p.mu.Lock()
+		ok := p.authURL != ""
+		p.mu.Unlock()
+		if ok {
+			out = append(out, p.cfg.DisplayName())
+		}
+	}
+	return out
+}
+
+// OffersBrowserSignIn reports whether name is a configured provider with a
+// client_id, before any discovery: the question a 404 answers.
+func (r *Registry) OffersBrowserSignIn(name string) bool {
+	p := r.byName(name)
+	return p != nil && p.cfg.ClientID != ""
+}
+
+// Issuer is the configured issuer of the provider called name, "" for none.
+func (r *Registry) Issuer(name string) string {
+	if p := r.byName(name); p != nil {
+		return p.cfg.Issuer
+	}
+	return ""
+}
+
+func (r *Registry) byName(name string) *provider {
+	if r == nil {
+		return nil
+	}
+	for _, p := range r.providers {
+		if p.cfg.DisplayName() == name {
+			return p
+		}
+	}
+	return nil
+}
+
+// authCodeConfig is the OAuth client for the provider called name, sending
+// the user back to redirectURL. A public client authenticates with its
+// client_id in the form; one with a secret lets the library pick the style
+// the token endpoint accepts.
+func (r *Registry) authCodeConfig(ctx context.Context, name, redirectURL string) (*provider, *oauth2.Config, error) {
+	p := r.byName(name)
+	if p == nil || p.cfg.ClientID == "" {
+		return nil, nil, ErrNoBrowserSignIn
+	}
+	if _, err := r.ready(ctx, p); err != nil {
+		return p, nil, &Refusal{Status: http.StatusServiceUnavailable, Reason: fmt.Sprintf("issuer %s could not be reached for its discovery document: %v", p.cfg.Issuer, err)}
+	}
+	p.mu.Lock()
+	ep := oauth2.Endpoint{AuthURL: p.authURL, TokenURL: p.endpoint.TokenURL, AuthStyle: oauth2.AuthStyleInParams}
+	p.mu.Unlock()
+	if ep.AuthURL == "" {
+		return p, nil, ErrNoBrowserSignIn
+	}
+	secret, err := p.cfg.ClientSecret()
+	if err != nil {
+		r.logger.Error("OIDC client secret unreadable; browser sign-in through this provider is refused", "provider", name, "error", err)
+		return p, nil, &Refusal{Status: http.StatusServiceUnavailable, Reason: fmt.Sprintf("the client secret for %s could not be read; the server log says why", name)}
+	}
+	if secret != "" {
+		ep.AuthStyle = oauth2.AuthStyleAutoDetect
+	}
+	return p, &oauth2.Config{ClientID: p.cfg.ClientID, ClientSecret: secret, Endpoint: ep, RedirectURL: redirectURL, Scopes: browserScopes}, nil
+}
+
+// AuthCodeURL is where a browser starting sign-in through name is sent: an
+// authorization code request carrying state, nonce and the S256 challenge of
+// verifier.
+func (r *Registry) AuthCodeURL(ctx context.Context, name, redirectURL, state, nonce, verifier string) (string, error) {
+	_, cfg, err := r.authCodeConfig(ctx, name, redirectURL)
+	if err != nil {
+		return "", err
+	}
+	return cfg.AuthCodeURL(state, oidc.Nonce(nonce), oauth2.S256ChallengeOption(verifier)), nil
+}
+
+// Complete redeems an authorization code with verifier, then verifies the ID
+// token it returns exactly as Exchange does, also requiring that it came from
+// name and carries nonce. A refusal never carries the code, the token or the
+// verifier: a token endpoint's error is reduced to its error code and
+// description.
+func (r *Registry) Complete(ctx context.Context, name, redirectURL, code, verifier, nonce string) (Result, error) {
+	p, cfg, err := r.authCodeConfig(ctx, name, redirectURL)
+	if err != nil {
+		return Result{Provider: name, Issuer: r.Issuer(name)}, err
+	}
+	who := Result{Provider: name, Issuer: p.cfg.Issuer}
+	tok, err := cfg.Exchange(context.WithValue(ctx, oauth2.HTTPClient, r.client), code, oauth2.VerifierOption(verifier))
+	if err != nil {
+		var re *oauth2.RetrieveError
+		if !errors.As(err, &re) {
+			return who, refuse("the token endpoint of %s could not be reached: %v", p.cfg.Issuer, err)
+		}
+		reason := re.ErrorCode
+		if re.ErrorDescription != "" {
+			reason += ": " + re.ErrorDescription
+		}
+		if reason == "" && re.Response != nil {
+			reason = re.Response.Status
+		}
+		return who, refuse("%s refused the authorization code: %s", p.cfg.Issuer, reason)
+	}
+	raw, _ := tok.Extra("id_token").(string)
+	if raw == "" {
+		return who, refuse("%s answered the authorization code with no ID token; its OAuth client must allow the openid scope", p.cfg.Issuer)
+	}
+	return r.verify(ctx, raw, p, nonce)
 }
 
 // unverifiedIssuer reads iss from a JWT payload without checking anything.

@@ -201,6 +201,9 @@ type sessionResponse struct {
 	Scopes        string `json:"scopes,omitempty"`
 	ExpiresAt     string `json:"expires_at,omitempty"`
 	CSRF          string `json:"csrf,omitempty"`
+	// Providers names, for a signed-out caller, the OIDC providers the page
+	// can offer a sign-in button for.
+	Providers []string `json:"providers,omitempty"`
 }
 
 func newSessionResponse(sess audit.WebSession, csrf string) sessionResponse {
@@ -216,11 +219,17 @@ func newSessionResponse(sess audit.WebSession, csrf string) sessionResponse {
 	}
 }
 
-// handleSessionGet answers anyone: a signed-out caller learns only that.
+// handleSessionGet answers anyone: a signed-out caller learns that, and the
+// providers it could sign in through. Provider names are what the sign-in
+// buttons show anyone who opens the page.
 func (s *Server) handleSessionGet(w http.ResponseWriter, r *http.Request) {
 	as, ok := sessionOf(r)
 	if !ok {
-		writeJSON(w, http.StatusOK, sessionResponse{})
+		var out sessionResponse
+		if s.auditDB != nil && s.pepper != "" && s.oidcRedirectURL() != "" {
+			out.Providers = s.oidc.BrowserProviders(r.Context())
+		}
+		writeJSON(w, http.StatusOK, out)
 		return
 	}
 	writeJSON(w, http.StatusOK, newSessionResponse(as.WebSession, as.csrf))
@@ -317,8 +326,9 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleSessionDelete ends the caller's session and clears the cookie. The
-// token it stood in for stays valid: signing out of a browser is not
-// revoking a credential a script may also hold.
+// token a pasted-token session stood in for stays valid: signing out of a
+// browser is not revoking a credential a script may also hold. The token an
+// OIDC sign-in minted existed only for its session, so it is revoked with it.
 //
 // Every sign-out writes a row, including one whose session already ended or
 // whose cookie the browser already dropped. A cookie the middleware did not
@@ -349,7 +359,16 @@ func (s *Server) handleSessionDelete(w http.ResponseWriter, r *http.Request) {
 			method, tokenID = ended.Method, ended.TokenID
 		}
 	}
-	s.recordSession(r.Context(), r, audit.EventDelete, tokenID, map[string]string{"session_method": method})
+	extra := map[string]string{"session_method": method}
+	if method == audit.SessionMethodOIDC && tokenID != "" {
+		if _, err := s.auditDB.DeleteToken(r.Context(), tokenID); err != nil {
+			s.logger.Error("sign-out: revoke the session's token failed", "token_id", tokenID, "error", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
+		}
+		extra["token_revoked"] = "true"
+	}
+	s.recordSession(r.Context(), r, audit.EventDelete, tokenID, extra)
 	s.logger.Info("web session ended", "method", method, "token_id", tokenID, "client_ip", ClientIP(r))
 	http.SetCookie(w, &http.Cookie{
 		Name: sessionCookieName, Value: "", Path: "/", MaxAge: -1,

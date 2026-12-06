@@ -669,12 +669,14 @@ func TestEveryAPIRouteHasAChosenScope(t *testing.T) {
 		"POST " + authSessionPath:             "",
 		"GET " + authSessionPath:              "",
 		"DELETE " + authSessionPath:           "",
+		"GET " + authLoginPath + "{provider}": "",
+		"GET " + authCallbackPath:             "",
 	}
 	src, err := os.ReadFile("server.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	consts := map[string]string{"RevetWebhookPath": RevetWebhookPath, "authExchangePath": authExchangePath, "authPathPrefix": authPathPrefix, "authSessionPath": authSessionPath}
+	consts := map[string]string{"RevetWebhookPath": RevetWebhookPath, "authExchangePath": authExchangePath, "authPathPrefix": authPathPrefix, "authSessionPath": authSessionPath, "authLoginPath": authLoginPath, "authCallbackPath": authCallbackPath}
 	re := regexp.MustCompile(`m\.HandleFunc\("([A-Z]+ [^"]*)"((?:\s*\+\s*(?:\w+|"[^"]*"))*)`)
 	sample := regexp.MustCompile(`\{type\}|\{[^}]*\}`)
 	seen := map[string]bool{}
