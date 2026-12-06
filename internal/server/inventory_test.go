@@ -322,7 +322,7 @@ func registeredRoutes(t *testing.T) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	consts := map[string]string{"RevetWebhookPath": RevetWebhookPath, "authExchangePath": authExchangePath, "authPathPrefix": authPathPrefix, "authSessionPath": authSessionPath}
+	consts := map[string]string{"RevetWebhookPath": RevetWebhookPath, "authExchangePath": authExchangePath, "authPathPrefix": authPathPrefix, "authSessionPath": authSessionPath, "authLoginPath": authLoginPath, "authCallbackPath": authCallbackPath}
 	re := regexp.MustCompile(`m\.HandleFunc\("([A-Z]+ [^"]*)"((?:\s*\+\s*(?:\w+|"[^"]*"))*)`)
 	var out []string
 	for _, m := range re.FindAllStringSubmatch(string(src), -1) {

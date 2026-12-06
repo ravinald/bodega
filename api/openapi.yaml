@@ -1582,6 +1582,9 @@ paths:
         scopes, when the session ends and the CSRF value every
         cookie-authorized POST, PATCH and DELETE must send as X-Bodega-CSRF.
         The cookie is read only when the request has no Authorization header.
+        A signed-out caller also gets `providers`, the OIDC providers it can
+        sign in through with GET /api/v1/auth/login/{provider}, when
+        public_url is set.
       operationId: authSessionGet
       tags: [auth]
       security: []
@@ -1675,8 +1678,9 @@ paths:
     delete:
       summary: Sign out
       description: |
-        Ends the caller's session and clears the cookie. The token the session
-        stood in for stays valid. Like every cookie-authorized DELETE it needs
+        Ends the caller's session and clears the cookie. The token a
+        pasted-token session stood in for stays valid; the token an OIDC
+        sign-in minted for its session is revoked with it. Like every cookie-authorized DELETE it needs
         an Origin naming this server (or Sec-Fetch-Site same-origin) and the
         session's X-Bodega-CSRF value, and is refused with 403 without them.
       operationId: authSessionDelete
@@ -1693,6 +1697,84 @@ paths:
                 $ref: "#/components/schemas/WebSession"
         "403":
           description: The Origin or the X-Bodega-CSRF header did not match the session
+
+  /api/v1/auth/login/{provider}:
+    get:
+      summary: Start a browser sign-in through an OIDC provider
+      description: |
+        Redirects the browser to the provider's authorization endpoint with an
+        authorization code request carrying a state value, a nonce and a PKCE
+        S256 challenge, held server-side for 10 minutes against the cookie
+        `__Host-bodega_oidc`. The redirect URI is public_url followed by
+        /api/v1/auth/callback, never derived from the Host header. Public:
+        the provider authenticates the person.
+      operationId: authLogin
+      tags: [auth]
+      security: []
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+          description: A provider name from oidc_providers
+      responses:
+        "302":
+          description: Redirect to the provider's authorization endpoint
+        "403":
+          description: The request arrived over plain HTTP from a non-loopback address
+        "404":
+          description: No configured provider by that name has a client_id and an authorization endpoint
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: public_url is unset, the audit store or the pepper is not loaded, or the provider could not be reached
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/v1/auth/callback:
+    get:
+      summary: Complete a browser sign-in through an OIDC provider
+      description: |
+        Where the provider sends the browser back. The state must match the
+        sign-in the browser's `__Host-bodega_oidc` cookie names; the code is
+        redeemed with that sign-in's PKCE verifier, and the ID token is
+        verified and matched to scopes exactly as POST /api/v1/auth/exchange
+        does, also requiring the sign-in's nonce. Success mints a token for
+        the ID token's subject and issuer that expires with the session,
+        starts a session with the method `oidc` and redirects to public_url.
+        A refusal is an HTML page naming the reason.
+      operationId: authCallback
+      tags: [auth]
+      security: []
+      parameters:
+        - name: code
+          in: query
+          schema:
+            type: string
+        - name: state
+          in: query
+          schema:
+            type: string
+      responses:
+        "303":
+          description: Signed in; the session cookie is in Set-Cookie
+        "400":
+          description: No sign-in in progress in this browser, a state that does not match it, or no code
+          content:
+            text/html: {}
+        "401":
+          description: The provider refused the sign-in or the code, or the ID token failed verification, carried the wrong nonce or matched no rule
+          content:
+            text/html: {}
+        "503":
+          description: The audit store or the pepper is not loaded, or the provider could not be reached
+          content:
+            text/html: {}
 
   /api/v1/policies:
     get:
@@ -2612,7 +2694,7 @@ components:
           type: boolean
         method:
           type: string
-          description: How the session started; `token` for a pasted bodega token
+          description: How the session started; `token` for a pasted bodega token, `oidc` for a sign-in through an OIDC provider
         token_id:
           type: string
         subject:
@@ -2629,6 +2711,11 @@ components:
         csrf:
           type: string
           description: Send as X-Bodega-CSRF on every cookie-authorized POST, PATCH and DELETE
+        providers:
+          type: array
+          items:
+            type: string
+          description: Signed out only; the OIDC providers that offer browser sign-in
     Error:
       type: object
       properties:

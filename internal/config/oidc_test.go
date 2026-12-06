@@ -38,6 +38,42 @@ func TestLoadValidatesOIDCProviders(t *testing.T) {
 	}
 }
 
+// 7(f): a secret written into the config is refused at load, and
+// client_secret_file is read from its file, trimmed.
+func TestLoadRefusesInlineClientSecret(t *testing.T) {
+	const rule = `"rules":[{"claims":{"email":"*@acme.test"},"scopes":"read"}]`
+	writeConfig(t, `{"oidc_providers":[{"issuer":"https://idp.example","client_id":"web","client_secret":"hunter2",`+rule+`}]}`)
+	_, err := config.Load(t.TempDir(), "", "", "", false, false)
+	if err == nil || !strings.Contains(err.Error(), "client_secret_file") || strings.Contains(err.Error(), "hunter2") {
+		t.Errorf("inline client_secret: err = %v, want a refusal naming client_secret_file and not the secret", err)
+	}
+	writeConfig(t, `{"oidc_providers":[{"issuer":"https://idp.example","audience":"a","client_secret_file":"/x",`+rule+`}]}`)
+	if _, err := config.Load(t.TempDir(), "", "", "", false, false); err == nil || !strings.Contains(err.Error(), "without client_id") {
+		t.Errorf("client_secret_file without client_id: err = %v", err)
+	}
+
+	path := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(path, []byte("  s3cret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig(t, `{"oidc_providers":[{"issuer":"https://idp.example","client_id":"web","client_secret_file":"`+path+`",`+rule+`}]}`)
+	cfg, err := config.Load(t.TempDir(), "", "", "", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := cfg.OIDCProviders[0].ClientSecret(); err != nil || got != "s3cret" {
+		t.Errorf("ClientSecret() = %q, %v; want s3cret", got, err)
+	}
+	if got, err := (config.OIDCProvider{}).ClientSecret(); err != nil || got != "" {
+		t.Errorf("public client ClientSecret() = %q, %v; want empty", got, err)
+	}
+	empty := filepath.Join(t.TempDir(), "empty")
+	_ = os.WriteFile(empty, nil, 0o600)
+	if _, err := (config.OIDCProvider{ClientSecretFile: empty}).ClientSecret(); err == nil {
+		t.Error("an empty client_secret_file read as a secret")
+	}
+}
+
 func TestResolveOIDCTokenTTL(t *testing.T) {
 	if got := (&config.Config{}).ResolveOIDCTokenTTL(); got != 15*time.Minute {
 		t.Errorf("default = %s, want 15m", got)

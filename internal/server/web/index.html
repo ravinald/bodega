@@ -309,6 +309,7 @@ details.notes { margin: 2px 0 6px; font-size: 12px; }
   line-height: 1;
 }
 .theme-btn:hover { color: var(--accent); border-color: var(--accent); }
+a.theme-btn { text-decoration: none; font-size: 12px; }
 .session-bar { display: flex; gap: 4px; align-items: center; margin-right: 8px; font-size: 12px; color: var(--fg-dim); }
 .session-bar input { width: 16em; background: var(--bg-panel); border: 1px solid var(--border); border-radius: 4px; color: var(--fg); font-family: var(--font); font-size: 12px; padding: 3px 6px; }
 .session-bar .session-error { color: var(--red); }
@@ -1819,6 +1820,10 @@ async function refresh() {
 // package and advisory routes and offers nothing that changes server state.
 var authState = null;
 
+// authProviders names the OIDC providers a signed-out browser can sign in
+// through, as GET /api/v1/auth/session lists them.
+var authProviders = [];
+
 // authLoaded settles once the first session read has, so a catalog that
 // arrives before it is filtered for the reader the session names.
 var authLoaded = Promise.resolve();
@@ -1860,8 +1865,10 @@ async function loadAuthState() {
     var res = await fetch('/api/v1/auth/session', { credentials: 'same-origin' });
     var body = res.ok ? await res.json() : null;
     authState = body && body.authenticated ? body : null;
+    authProviders = (body && body.providers) || [];
   } catch (e) {
     authState = null;
+    authProviders = [];
   }
   renderAuthState('');
 }
@@ -1876,7 +1883,9 @@ function renderAuthState(errorText) {
   bar.innerHTML = '';
   if (authState) {
     var who = document.createElement('span');
-    who.textContent = 'token ' + authState.token_id + ' (' + authState.scopes + ')';
+    who.textContent = authState.method === 'oidc'
+      ? authState.subject + ' via ' + authState.issuer + ' (' + authState.scopes + ')'
+      : 'token ' + authState.token_id + ' (' + authState.scopes + ')';
     who.title = 'Signed in until ' + authState.expires_at;
     bar.appendChild(who);
     var out = document.createElement('button');
@@ -1908,6 +1917,15 @@ function renderAuthState(errorText) {
   }
   form.onsubmit = authSignIn;
   bar.appendChild(form);
+  // A full-page navigation, not a fetch: the provider's sign-in page has to
+  // open in this tab and send the browser back to the callback.
+  for (const name of authProviders) {
+    var link = document.createElement('a');
+    link.className = 'theme-btn';
+    link.href = '/api/v1/auth/login/' + encodeURIComponent(name);
+    link.textContent = 'sign in with ' + name;
+    bar.appendChild(link);
+  }
 }
 
 async function authSignIn(ev) {

@@ -208,6 +208,8 @@ type Server struct {
 	oidcClient *http.Client
 	// signins counts refused web sign-ins per client address.
 	signins signinLimiter
+	// oidcFlows holds the browser sign-ins started and not yet completed.
+	oidcFlows oidcFlowStore
 
 	// freeBSDCat holds each generated repository's three root files, keyed by
 	// ABI and repository. Building one reads every package object in the
@@ -1387,6 +1389,11 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("POST "+authSessionPath, s.handleSessionCreate)
 	m.HandleFunc("GET "+authSessionPath, s.handleSessionGet)
 	m.HandleFunc("DELETE "+authSessionPath, s.handleSessionDelete)
+
+	// Browser sign-in through an OIDC provider: an authorization code flow
+	// that ends in the same session, acting as a token minted for it.
+	m.HandleFunc("GET "+authLoginPath+"{provider}", s.handleAuthLogin)
+	m.HandleFunc("GET "+authCallbackPath, s.handleAuthCallback)
 }
 
 // requireAdmin gates the sensitive read endpoints, writing the refusal and

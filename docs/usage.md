@@ -1427,7 +1427,7 @@ curl -si https://bodega.example.com/api/v1/auth/session \
 {"authenticated": true, "method": "token", "token_id": "5b0c2e9f7a1d4c6830b5e2f1a9d7c483", "scopes": "read,admin", "expires_at": "2026-12-04T23:00:00Z", "csrf": "3f9a1c0e..."}
 ```
 
-`GET /api/v1/auth/session` answers anyone with the same object, or `{"authenticated": false}` for a browser with no live session. Signed out, the page is the read-only view it has always been: packages, their versions and the advisories against them, with no control that changes server state.
+`GET /api/v1/auth/session` answers anyone with the same object, or `{"authenticated": false}` for a browser with no live session, plus `providers` naming the OIDC providers the page offers a **sign in with** button for. Signing in through one of those buttons ends in the same session, with the method `oidc`; see [Browser sign-in](#browser-sign-in). Signed out, the page is the read-only view it has always been: packages, their versions and the advisories against them, with no control that changes server state.
 
 A session reaches exactly what its token reaches as `Authorization: Bearer`, and nothing more:
 
@@ -7960,20 +7960,47 @@ There is no command that edits a token's scopes in place; replacing it is the na
 "oidc_token_ttl": "15m"
 ```
 
-| Key              | Meaning                                                                                                                                                                    |
-| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`           | What `bodega login --provider` and the audit `details` call it. Defaults to the issuer's host                                                                              |
-| `issuer`         | The `iss` its tokens carry. Must be `https`; `http` is accepted for a loopback address only, for a test issuer                                                             |
-| `audience`       | The `aud` a CI job requests its token for                                                                                                                                  |
-| `client_id`      | The OAuth client `bodega login` signs in through; also accepted as `aud`, which is what a device-flow ID token carries. At least one of `audience` and `client_id` is set  |
-| `rules`          | Tried in order; the first whose every claim matches grants its `scopes`. A token matching none is refused                                                                  |
-| `rules[].claims` | Claim name to value. A value matches a string claim exactly, or as a glob where `*` spans any run of characters including `/`; against a list claim it matches any element |
-| `rules[].scopes` | The scopes the rule grants, in the [token scope](#token-scopes) syntax. `inventory` cannot be granted                                                                      |
-| `oidc_token_ttl` | Lifetime of every token an exchange mints. Default `15m`                                                                                                                   |
+| Key                  | Meaning                                                                                                                                                                                                                              |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `name`               | What `bodega login --provider` and the audit `details` call it. Defaults to the issuer's host                                                                                                                                        |
+| `issuer`             | The `iss` its tokens carry. Must be `https`; `http` is accepted for a loopback address only, for a test issuer                                                                                                                       |
+| `audience`           | The `aud` a CI job requests its token for                                                                                                                                                                                            |
+| `client_id`          | The OAuth client `bodega login` and the web page's [browser sign-in](#browser-sign-in) go through; also accepted as `aud`, which is what a person's ID token carries. At least one of `audience` and `client_id` is set              |
+| `client_secret_file` | A file holding the client secret, for a provider that requires one of a web client. Read on every sign-in, trimmed of surrounding whitespace. Needs `client_id`. A `client_secret` written into the config itself is refused at load |
+| `rules`              | Tried in order; the first whose every claim matches grants its `scopes`. A token matching none is refused                                                                                                                            |
+| `rules[].claims`     | Claim name to value. A value matches a string claim exactly, or as a glob where `*` spans any run of characters including `/`; against a list claim it matches any element                                                           |
+| `rules[].scopes`     | The scopes the rule grants, in the [token scope](#token-scopes) syntax. `inventory` cannot be granted                                                                                                                                |
+| `oidc_token_ttl`     | Lifetime of every token an exchange mints. Default `15m`                                                                                                                                                                             |
 
 `bodega serve` fetches each issuer's discovery document and signing keys at startup and caches the keys. A token naming a key the cache does not hold triggers a refetch, which is how a key rotation lands without a restart. An issuer that cannot be reached at startup is logged at `ERROR` and its tokens are refused; the server starts and serves everything else, and the next exchange naming that issuer tries discovery again, at most once a minute. Load refuses a provider list it could only misread: a rule with no claims, a claim value of `*`, an issuer listed twice, scopes that do not parse. Changing `oidc_providers` takes a restart.
 
 Write rules narrow. `repository_owner: acme` grants every repository in the organization, and a rule naming `repository` without `ref` grants every branch of it.
+
+#### Browser sign-in
+
+The web page offers a **sign in with** button for every provider with a `client_id` whose discovery document names an `authorization_endpoint`, beside the token field. It is the browser's counterpart to `bodega login`: the same rules match the same claims, so a person gets the same scopes either way.
+
+The button opens `GET /api/v1/auth/login/{provider}`, which sends the browser to the provider with an authorization code request carrying a state value, a nonce and a PKCE (`S256`) challenge, all held server-side against a short-lived cookie. The provider sends the browser back to `GET /api/v1/auth/callback`. bodega refuses a callback whose state does not match the sign-in this browser started, redeems the code with the matching verifier, and verifies the ID token as the exchange does, also requiring the nonce. On success it mints a token for the person's subject and issuer that expires with the session (`web_session_ttl`) and starts a session with the method `oidc`; the page then shows the subject and issuer. **sign out** ends the session and revokes that token. A refusal is a page naming the reason the exchange would give, and a `denied` row with status `session_refused`. The person has 10 minutes at the provider's page; the flow is held in memory, so a restart in between means pressing the button again.
+
+Register this redirect URI with the provider, built from `public_url` and never from the request's `Host` header:
+
+```text
+https://bodega.example.com/api/v1/auth/callback
+```
+
+Without `public_url`, no button is offered and the login route answers `503`. The OAuth client must allow the authorization code grant and the `openid`, `profile` and `email` scopes. A public client (no secret) works with providers that allow PKCE in place of one. A provider that requires a secret of a web client gets it from `client_secret_file`:
+
+```json
+{
+  "name": "dex",
+  "issuer": "https://dex.example.com/dex",
+  "client_id": "bodega-web",
+  "client_secret_file": "/etc/bodega/dex-client-secret",
+  "rules": [{"claims": {"email": "*@example.com"}, "scopes": "read"}]
+}
+```
+
+Keep the file readable by the bodega user alone. The secret, the authorization code, the ID token and the verifier appear in no log line, audit row or API response.
 
 ### CI token exchange
 
@@ -8888,7 +8915,7 @@ An object cached before bodega kept origins, filled by a path that fetches nothi
 | `token_expired`            | Bearer matched a token past its `expires_at`                                                                                                                                                                                                                                                                       |
 | `token_scope`              | A token presented on a route its scopes do not reach, read or mutation. `details` carries `token_id`, `scope` and `missing_scope`                                                                                                                                                                                  |
 | `oidc_refused`             | An ID token presented to `POST /api/v1/auth/exchange` failed verification or matched no rule. `details.reason` is the reason the caller was sent, never the token                                                                                                                                                  |
-| `session_refused`          | A web sign-in at `POST /api/v1/auth/session` was refused. `details.reason` says why and `details.token_id` names the token when one matched; the token itself is never recorded. See [Web sign-in](#web-sign-in)                                                                                                   |
+| `session_refused`          | A web sign-in at `POST /api/v1/auth/session`, or a browser sign-in through an OIDC provider, was refused. `details.reason` says why and `details.token_id` names the token when one matched; the token itself is never recorded. See [Web sign-in](#web-sign-in)                                                                                                   |
 | `session_csrf`             | A `POST`, `PATCH` or `DELETE` authorized by a session cookie arrived without this server's `Origin` or the session's `X-Bodega-CSRF` value. `details.reason` says which                                                                                                                                            |
 | `signature_invalid`        | A `POST /api/v1/policy/revet` body that is unsigned, mis-signed, stale or replayed. `details.reason` says which. See [Re-vet webhook](#re-vet-webhook)                                                                                                                                                             |
 | `admin_only`               | One of the ten admin reads (audit, config, policies, tokens, `inventory`, `inventory/{identity}`, `inventory/by-package/...`, `profiles/{name}/pins`, overrides, queue) from outside `admin_permit_cidr`                                                                                                           |
