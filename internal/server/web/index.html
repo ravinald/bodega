@@ -1873,6 +1873,21 @@ async function loadAuthState() {
   renderAuthState('');
 }
 
+// refreshProviders re-reads the provider list after a sign-out. A page
+// loaded under a session was never sent it, because the session response
+// lists providers only to an anonymous caller.
+async function refreshProviders() {
+  try {
+    var res = await fetch('/api/v1/auth/session', { credentials: 'same-origin' });
+    var body = res.ok ? await res.json() : null;
+    if (!body || body.authenticated || authState) return;
+    var next = body.providers || [];
+    if (next.join('\n') === authProviders.join('\n')) return;
+    authProviders = next;
+    renderAuthState('');
+  } catch (e) { /* the bar keeps the list it had */ }
+}
+
 // renderAuthState draws the sign-in field, or the signed-in token and a
 // sign-out control. Built with textContent: a token id and scopes come from
 // the server, and nothing here is parsed as markup.
@@ -1981,6 +1996,7 @@ async function authSignOut() {
     render();
     showSignInNeeded('Signed out.');
   }
+  await refreshProviders();
 }
 
 // openHostLink opens the inventory view a #hosts or #host:{identity} link

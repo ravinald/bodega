@@ -40,6 +40,9 @@ const (
 	signinReasonProviderError = "provider_error"
 	signinReasonStateMismatch = "state_mismatch"
 	signinReasonOIDCRefused   = "oidc_refused"
+	signinReasonUnavailable   = "provider_unavailable"
+	signinReasonNoPublicURL   = "no_public_url"
+	signinReasonInternal      = "internal_error"
 )
 
 // oidcFlow is one browser sign-in between its start and its callback. The
@@ -125,13 +128,21 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "no provider named " + name + " offers browser sign-in; it needs a client_id in oidc_providers"})
 		return
 	}
+	who := idp.Result{Provider: name, Issuer: s.oidc.Issuer(name)}
+	// refuseStart records a refused start for this configured provider and
+	// answers it in JSON, as every other refusal on this route does.
+	refuseStart := func(status int, reason, msg string) {
+		s.recordOIDCRefusal(r, reason, who, msg)
+		writeJSON(w, status, map[string]string{"error": msg})
+	}
 	redirect := s.oidcRedirectURL()
 	if redirect == "" {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "browser sign-in needs public_url: the provider sends the browser back to public_url" + authCallbackPath + ", and no other URL is trusted for that"})
+		refuseStart(http.StatusServiceUnavailable, signinReasonNoPublicURL,
+			"browser sign-in needs public_url: the provider sends the browser back to public_url"+authCallbackPath+", and no other URL is trusted for that")
 		return
 	}
 	if !s.signinTransportSecure(r) {
-		s.refuseOIDCSignin(w, r, http.StatusForbidden, signinReasonPlaintext, idp.Result{Provider: name, Issuer: s.oidc.Issuer(name)},
+		s.refuseOIDCSignin(w, r, http.StatusForbidden, signinReasonPlaintext, who,
 			"sign-in over plain HTTP is refused from a non-loopback address, because the session cookie is Secure; serve bodega over TLS, or behind a TLS proxy listed in trusted_proxies")
 		return
 	}
@@ -139,7 +150,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	state, err2 := randomToken()
 	nonce, err3 := randomToken()
 	if err := errors.Join(err1, err2, err3); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		refuseStart(http.StatusInternalServerError, signinReasonInternal, "internal error")
 		return
 	}
 	verifier := oauth2.GenerateVerifier()
@@ -149,11 +160,12 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		var ref *idp.Refusal
 		switch {
 		case errors.Is(err, idp.ErrNoBrowserSignIn):
-			status = http.StatusNotFound
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": reason})
+			return
 		case errors.As(err, &ref):
 			status = ref.Status
 		}
-		writeJSON(w, status, map[string]string{"error": reason})
+		refuseStart(status, signinReasonUnavailable, reason)
 		return
 	}
 	now := time.Now()
@@ -270,6 +282,14 @@ func (s *Server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 // reason, and writes the session_refused row naming the subject and issuer
 // as far as the refusal got.
 func (s *Server) refuseOIDCSignin(w http.ResponseWriter, r *http.Request, status int, reason string, who idp.Result, msg string) {
+	s.recordOIDCRefusal(r, reason, who, msg)
+	writeSigninPage(w, status, msg)
+}
+
+// recordOIDCRefusal logs a refused browser sign-in and writes its
+// session_refused row. msg must never carry the code, the ID token or the
+// verifier: it lands in both.
+func (s *Server) recordOIDCRefusal(r *http.Request, reason string, who idp.Result, msg string) {
 	extra := map[string]string{"session_method": audit.SessionMethodOIDC, "reason": reason, "error": msg}
 	for k, v := range map[string]string{"provider": who.Provider, "issuer": who.Issuer, "subject": who.Subject} {
 		if v != "" {
@@ -279,7 +299,6 @@ func (s *Server) refuseOIDCSignin(w http.ResponseWriter, r *http.Request, status
 	s.logger.Warn("web sign-in refused", "method", audit.SessionMethodOIDC, "reason", reason, "provider", who.Provider,
 		"issuer", who.Issuer, "subject", who.Subject, "error", msg, "client_ip", ClientIP(r))
 	recordDenial(s.auditDB, r, audit.DenialSessionRefused, extra)
-	writeSigninPage(w, status, msg)
 }
 
 var signinPage = template.Must(template.New("signin").Parse(`<!DOCTYPE html>

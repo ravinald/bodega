@@ -475,3 +475,85 @@ func TestUsageDocumentsBrowserSignIn(t *testing.T) {
 		}
 	}
 }
+
+func TestF127ReviewProviderButtonsReturnAfterSignOut(t *testing.T) {
+	const probe = `
+let signedIn = true;
+globalThis.fetch = async (url, opts = {}) => {
+  if (url !== '/api/v1/auth/session') return {ok: false, status: 404, json: async () => null};
+  if (opts.method === 'DELETE') signedIn = false;
+  const body = signedIn
+    ? {authenticated: true, method: 'oidc', token_id: 't1', subject: 'alice', issuer: 'https://dex.example/dex', scopes: 'read', csrf: 'c'}
+    : opts.method === 'DELETE' ? {authenticated: false} : {authenticated: false, providers: ['dex', 'okta corp']};
+  return {ok: true, status: 200, json: async () => body};
+};
+document.querySelector = () => null;
+(async () => {
+  await loadAuthState();
+  await authSignOut();
+  console.log(JSON.stringify(document.getElementById('session-bar').childNodes.map(el => ({tag: el.tagName, href: el.href || ''}))));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+	var controls []struct{ Tag, Href string }
+	if err := json.Unmarshal(runScript(t, probe), &controls); err != nil {
+		t.Fatal(err)
+	}
+	var hrefs []string
+	for _, control := range controls {
+		if control.Tag == "a" {
+			hrefs = append(hrefs, control.Href)
+		}
+	}
+	if len(hrefs) != 2 || hrefs[0] != authLoginPath+"dex" || hrefs[1] != authLoginPath+"okta%20corp" {
+		t.Errorf("after OIDC sign-out: provider links = %v; want dex and okta corp beside the token field", hrefs)
+	}
+}
+
+func TestF127ReviewStartFailureAuditsRefusal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "removed-client-secret")
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "provider temporarily unavailable", http.StatusServiceUnavailable)
+	}))
+	defer provider.Close()
+	cases := []struct {
+		name, reason string
+		configure    func(*config.Config)
+	}{
+		{"discovery unavailable", "discovery document", func(c *config.Config) { c.OIDCProviders[0].Issuer = provider.URL }},
+		{"secret unavailable", "client secret", func(c *config.Config) { c.OIDCProviders[0].ClientSecretFile = path }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := newBrowserOIDCServer(t, nil, tc.configure)
+			h := s.handler()
+			rec := serve(h, sessReq(http.MethodGet, authLoginPath+"ci", outsideAddr, "", ""))
+			if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), tc.reason) {
+				t.Fatalf("login = %d %s; want refusal naming %s", rec.Code, rec.Body, tc.reason)
+			}
+			rows, err := s.auditDB.Query(context.Background(), audit.Filter{Limit: 1000})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var refusals int
+			for _, row := range rows {
+				if row.Status != audit.DenialSessionRefused {
+					continue
+				}
+				refusals++
+				var details map[string]string
+				if err := json.Unmarshal([]byte(row.Details), &details); err != nil {
+					t.Fatal(err)
+				}
+				if details["session_method"] != audit.SessionMethodOIDC || details["provider"] != "ci" || details["issuer"] != s.cfg.OIDCProviders[0].Issuer || details["reason"] == "" {
+					t.Errorf("refusal details = %v; want method oidc, provider ci, configured issuer and reason", details)
+				}
+			}
+			if refusals != 1 {
+				t.Errorf("login HTTP %d: session_refused rows = %d; want 1", rec.Code, refusals)
+			}
+			if got := countRows(t, s, "web_sessions"); got != 0 {
+				t.Errorf("sessions = %d; want none", got)
+			}
+		})
+	}
+}
