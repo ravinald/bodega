@@ -62,6 +62,21 @@ func (h NpmHost) getenv(key string) string {
 	return h.Getenv(key)
 }
 
+// NpmAbsent says h runs no npm whose global npmrc a run could configure:
+// neither spelling of npm_config_globalconfig names the file and npm is not
+// on PATH. A run that names no systems skips npm there rather than refusing
+// every system over a client the host does not have. An npm on PATH whose
+// install cannot be followed is not absent: that host runs npm, and skipping
+// it would leave npm going around bodega with the run reporting success.
+// The setup script's npm_absent is the same test.
+func NpmAbsent(h NpmHost) bool {
+	if v, conflict := NpmEnv(h.Getenv, "globalconfig"); v != "" || conflict != "" {
+		return false
+	}
+	_, err := h.lookPath("npm")
+	return err != nil
+}
+
 // NpmGlobalConfig is the global npmrc npm 11.20.0 loads on h. It ports
 // @npmcli/config 10.13.0 as that npm bundles it (lib/index.js), reading
 // files and links only: npm and node are never run, because a binary found

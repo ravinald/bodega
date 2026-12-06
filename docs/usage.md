@@ -5559,7 +5559,7 @@ The host has to be identified first. Every `/client/` route answers 403 to a hos
    # FreeBSD base system:  fetch -o setup.sh https://bodega-host:8080/client/setup.sh
    ```
 
-2. Check its digest. This release serves SHA-256 `66ee8c1c4d0501c914bb506c5ec73ac2bb54532e7ff581b2459e160a35213edd`, and the running server reports the one it serves as `client_setup_sha256` in `GET /api/v1/status`:
+2. Check its digest. This release serves SHA-256 `10b66032ed5758b4c5486fe257ce12f69db937b0a60b135d1e64a45f0021f3b9`, and the running server reports the one it serves as `client_setup_sha256` in `GET /api/v1/status`:
 
    ```sh
    sha256sum setup.sh              # FreeBSD: sha256 setup.sh
@@ -5747,7 +5747,9 @@ Run as a user, `bodega doctor --configure npm` and the setup script write `~/.np
 2. Otherwise the `globalconfig` set by the builtin `npmrc` at the root of npm's install directory, found by following the `npm` on `PATH` through its symlinks. Debian's and Ubuntu's `npm` package sets it to `/etc/npmrc`.
 3. Otherwise `{prefix}/etc/npmrc`. The prefix is `npm_config_prefix`, then the builtin `npmrc`'s `prefix`, then `PREFIX`, then the directory above the one holding the `node` on `PATH` (after its symlinks), with `DESTDIR` in front when set. A nodejs.org tarball unpacked in `/usr/local` gives `/usr/local/etc/npmrc`; NodeSource's packages give `/usr/etc/npmrc`; FreeBSD's package gives `/usr/local/etc/npmrc`.
 
-Unless step 1 names the file, the run needs both an `npm` and a `node` on `PATH`, since an npm that cannot start reads no npmrc: with either missing, the run refuses npm and writes nothing for it, saying which was missing; set `npm_config_globalconfig` to the file npm should read and re-run. The `PATH` that counts is the one the run has, so under `sudo` it is `secure_path`. A `globalconfig` or `prefix` set in `~/.npmrc` or a project's `.npmrc` also moves the file for npm, and doctor does not read those for it.
+Unless step 1 names the file, the run needs both an `npm` and a `node` on `PATH`, since an npm that cannot start reads no npmrc.
+A host with no `npm` on `PATH` and neither spelling of `npm_config_globalconfig` set has no npm to configure, so a run that names no systems skips npm with a `skip` line and configures every other system; `--systems npm` (the script) or `--configure npm` (doctor) configures it once npm is installed.
+A run that names npm on that host refuses, and so does any run on a host whose `npm` is on `PATH` but whose global npmrc cannot be found (`node` missing, `npm` not resolving to npm's `bin/npm-cli.js`): each writes nothing for any system and says which was missing; set `npm_config_globalconfig` to the file npm should read and re-run. The `PATH` that counts is the one the run has, so under `sudo` it is `secure_path`. A `globalconfig` or `prefix` set in `~/.npmrc` or a project's `.npmrc` also moves the file for npm, and doctor does not read those for it.
 
 The trailing slash matters: it is what matches the `//bodega-host:8080/npm/:_authToken=` line `bodega doctor --write-credentials` writes into the same file. For one command, `npm install --registry https://bodega-host:8080/npm/ <package>`.
 

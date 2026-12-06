@@ -719,6 +719,14 @@ npm_globalconfig() {
 	NGC_RAW=1 NGC_V=$ngc_p/etc/npmrc npm_value
 }
 
+# Only a missing npm counts, never one whose install cannot be followed:
+# skipping that host would leave npm bypassing bodega behind exit 0. Keep in
+# step with internal/clientconf NpmAbsent, which doctor decides by.
+npm_absent() {
+	[ -z "${npm_config_globalconfig:-}" ] && [ -z "${NPM_CONFIG_GLOBALCONFIG:-}" ] &&
+		! command -v npm >/dev/null 2>&1
+}
+
 # redact <file> prints it with every secret replaced by <redacted>: the
 # whole userinfo of an http or https URL, user and password, empty or not, up
 # to the last @ before the path, since a token can sit in either half and a
@@ -828,12 +836,20 @@ if [ -n "$systems" ]; then
 		esac
 	done
 fi
+npm_skip=
+if [ -z "$want" ] && npm_absent; then
+	while IFS=$tab read -r identity profile match system action path url sha reason <&3; do
+		if [ "$system" = npm ] && [ "$action" = install ] && [ "$(dec "$path")" = npm:globalconfig ]; then
+			npm_skip=1
+		fi
+	done 3<"$work/plan.txt"
+fi
 # osquery writes an enroll secret and restarts a daemon, so a run that names
 # no systems leaves it out rather than doing either unasked. oci is doctor's
 # alone (see usage).
 selected() {
 	if [ -z "$want" ]; then
-		[ "$1" != osquery ] && [ "$1" != oci ]
+		[ "$1" != osquery ] && [ "$1" != oci ] && { [ "$1" != npm ] || [ -z "$npm_skip" ]; }
 		return
 	fi
 	case "$want " in
@@ -872,6 +888,7 @@ if [ -z "$want" ]; then
 	case " $all " in
 	*" oci "*) printf '%-8s %-10s %s\n' skip oci "merges into daemon.json and config.toml for the runtimes this host runs: bodega doctor --configure oci --apply --url $base" ;;
 	esac
+	[ -z "$npm_skip" ] || printf '%-8s %-10s %s\n' skip npm "npm is not installed on this host; once it is, --systems npm configures it"
 fi
 
 # Every file is fetched and checked before any is compared or written, so a

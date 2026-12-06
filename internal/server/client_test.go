@@ -1379,17 +1379,7 @@ func TestSetupScriptWritesNpmGlobalConfigAsRoot(t *testing.T) {
 	}
 	// This host's tools without its own node and npm, so a fixture lacking
 	// node finds none.
-	hostTools := t.TempDir()
-	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		entries, _ := os.ReadDir(dir)
-		for _, e := range entries {
-			switch e.Name() {
-			case "node", "nodejs", "npm", "npx", "corepack":
-				continue
-			}
-			_ = os.Symlink(filepath.Join(dir, e.Name()), filepath.Join(hostTools, e.Name()))
-		}
-	}
+	hostTools := toolsWithoutNode(t)
 	for _, mode := range []string{"ok", "broken", "no node"} {
 		broken := mode != "ok"
 		t.Run(mode, func(t *testing.T) {
@@ -1439,6 +1429,138 @@ func TestSetupScriptWritesNpmGlobalConfigAsRoot(t *testing.T) {
 			}
 			if err != nil || !strings.Contains(string(got), "registry=") || !strings.Contains(string(got), "/npm/") {
 				t.Fatalf("script as root: err %v, %s holds %q (%v); want the registry line:\n%s", err, global, got, readErr, out)
+			}
+		})
+	}
+}
+
+// toolsWithoutNode is a directory linking every command on this host's PATH
+// but node's and npm's.
+func toolsWithoutNode(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for _, src := range filepath.SplitList(os.Getenv("PATH")) {
+		entries, _ := os.ReadDir(src)
+		for _, e := range entries {
+			switch e.Name() {
+			case "node", "nodejs", "npm", "npx", "corepack":
+				continue
+			}
+			_ = os.Symlink(filepath.Join(src, e.Name()), filepath.Join(dir, e.Name()))
+		}
+	}
+	return dir
+}
+
+// B217 R3: the script's npm_absent and clientconf.NpmAbsent give one answer
+// for each way a host can hold or lack npm.
+func TestNpmAbsentMatchesTheScript(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh is not on PATH")
+	}
+	fn, tools := scriptFunctions(t), toolsWithoutNode(t)
+	for _, c := range []struct {
+		name string
+		npm  bool
+		env  map[string]string
+		want bool
+	}{
+		{name: "nothing", want: true},
+		{name: "empty variables", env: map[string]string{"npm_config_globalconfig": "", "NPM_CONFIG_GLOBALCONFIG": ""}, want: true},
+		{name: "lowercase override", env: map[string]string{"npm_config_globalconfig": "/etc/npmrc"}},
+		{name: "uppercase override", env: map[string]string{"NPM_CONFIG_GLOBALCONFIG": "/etc/npmrc"}},
+		{name: "npm on PATH", npm: true},
+		{name: "npm on PATH, node missing", npm: true, env: map[string]string{"B217_NO_NODE": "1"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			d := t.TempDir()
+			path := tools
+			if c.npm {
+				bin := npmLayout(t, d, "nodejs")
+				if c.env["B217_NO_NODE"] != "" {
+					if err := os.Remove(filepath.Join(bin, "node")); err != nil {
+						t.Fatal(err)
+					}
+				}
+				path = bin + ":" + tools
+			}
+			env := map[string]string{"PATH": path, "HOME": d}
+			for k, v := range c.env {
+				env[k] = v
+			}
+			got := clientconf.NpmAbsent(clientconf.NpmHost{GOOS: clientconf.OSLinux, Getenv: func(k string) string { return env[k] }})
+			cmd := exec.Command("sh", "-c", `. "$1"; npm_absent`, "sh", fn)
+			for k, v := range env {
+				cmd.Env = append(cmd.Env, k+"="+v)
+			}
+			shell := cmd.Run() == nil
+			if got != c.want || shell != c.want {
+				t.Fatalf("NpmAbsent = %v, npm_absent = %v, want %v", got, shell, c.want)
+			}
+		})
+	}
+}
+
+// B217 R1-R3: run as root on a host with no npm, a run naming no systems
+// skips npm with one line and configures the rest; naming npm still refuses
+// the whole run.
+func TestSetupScriptSkipsAbsentNpmAsRoot(t *testing.T) {
+	for _, tool := range []string{"sh", "awk", "diff", "cmp", "readlink"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not on PATH", tool)
+		}
+	}
+	hostTools := toolsWithoutNode(t)
+	for _, c := range []struct {
+		name   string
+		args   []string
+		noNode bool
+		why    string
+	}{
+		{name: "unnamed", args: nil},
+		{name: "named", args: []string{"--systems", "pypi,npm"}, why: "npm is not on PATH"},
+		// npm present but node missing: the host runs npm, so it refuses.
+		{name: "unnamed, npm without node", noNode: true, why: "node is not on PATH"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := hostedServer(t)
+			f := bindProfile(t, s, "open", "open-host", nil, nil)
+			stub, home := t.TempDir(), t.TempDir()
+			for name, body := range map[string]string{"uname": "echo Linux", "id": "echo 0"} {
+				if err := os.WriteFile(filepath.Join(stub, name), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			path := stub + ":" + hostTools
+			if c.noNode {
+				bin := npmLayout(t, t.TempDir(), "nodejs")
+				if err := os.Remove(filepath.Join(bin, "node")); err != nil {
+					t.Fatal(err)
+				}
+				path = stub + ":" + bin + ":" + hostTools
+			}
+			env := []string{"PATH=" + path, "HOME=" + home, "npm_config_globalconfig=", "NPM_CONFIG_GLOBALCONFIG="}
+			// A dry run: as root pip's file is /etc/pip.conf, which a test
+			// cannot write, so the diff naming it is the evidence.
+			out, _, err := setupScriptAgainst(t, s, f.token, env, c.args...)
+			if _, statErr := os.Stat(filepath.Join(home, ".npmrc")); statErr == nil {
+				t.Errorf("wrote ~/.npmrc:\n%s", out)
+			}
+			if c.why != "" {
+				if err == nil || !strings.Contains(out, c.why) || !strings.Contains(out, "npm_config_globalconfig") || !strings.Contains(out, "Nothing was written") || strings.Contains(out, "+++ /etc/pip.conf") {
+					t.Fatalf("%s: err %v; want B207's refusal naming %q and no diff:\n%s", c.name, err, c.why, out)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("no --systems with no npm: %v; want exit 0:\n%s", err, out)
+			}
+			skip := "skip     npm        npm is not installed on this host; once it is, --systems npm configures it"
+			if strings.Count(out, skip) != 1 || !strings.Contains(out, "+++ /etc/pip.conf (bodega)") {
+				t.Fatalf("want one skip line for npm and the diff for /etc/pip.conf:\n%s", out)
+			}
+			if strings.Contains(out, "npmrc") || strings.Contains(out, clientconf.NodeMirrorSystemPath) {
+				t.Errorf("the run planned an npm file:\n%s", out)
 			}
 		})
 	}

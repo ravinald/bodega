@@ -5141,3 +5141,99 @@ func TestUsageDocNamesNpmGlobalConfig(t *testing.T) {
 		}
 	}
 }
+
+// B217 R1-R3: on a root host with no npm, doctor with no systems named skips
+// npm with one line and writes the rest, dry run and --apply alike; naming
+// npm refuses the whole run with B207's message and writes nothing.
+func TestDoctorConfigureSkipsAbsentNpm(t *testing.T) {
+	var srv *httptest.Server
+	files := map[string]struct{ system, path, content string }{
+		"npmrc": {manifest.TypeNpm, clientconf.NpmGlobalConfigPath, "registry=http://bodega.invalid/npm/\n"},
+		"node":  {manifest.TypeNpm, "~/etc/profile.d/bodega-node.sh", "export NODEJS_ORG_MIRROR=http://bodega.invalid/node/\n"},
+		"pip":   {manifest.TypePypi, "~/etc/pip.conf", "[global]\nindex-url = http://bodega.invalid/pypi/simple/\n"},
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /client/plan", func(w http.ResponseWriter, _ *http.Request) {
+		var plan clientconf.Plan
+		for _, key := range []string{"npmrc", "node", "pip"} {
+			f := files[key]
+			sum := sha256.Sum256([]byte(f.content))
+			plan.Records = append(plan.Records, clientconf.PlanRecord{
+				Identity: "root-host", Match: "cidr:192.0.2.1/32", System: f.system, Action: clientconf.PlanInstall,
+				Path: f.path, URL: srv.URL + "/client/" + f.system + "?file=" + key, SHA256: hex.EncodeToString(sum[:]),
+			})
+		}
+		_ = json.NewEncoder(w).Encode(plan)
+	})
+	mux.HandleFunc("GET /client/{system}", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, files[r.URL.Query().Get("file")].content)
+	})
+	srv = httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	for _, c := range []struct {
+		name, configure string
+		apply, npm      bool
+		why             string
+	}{
+		{name: "unnamed dry run"},
+		{name: "unnamed apply", apply: true},
+		{name: "named", configure: "pypi,npm", apply: true, why: "npm is not on PATH"},
+		// npm present but node missing: the host runs npm, so it refuses.
+		{name: "unnamed, npm without node", apply: true, npm: true, why: "node is not on PATH"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			clearClientEnv(t)
+			// diff alone, which doctor prints the plan with: no npm, no node.
+			tools := t.TempDir()
+			diff, err := exec.LookPath("diff")
+			if err != nil {
+				t.Skip("diff is not on PATH")
+			}
+			if err := os.Symlink(diff, filepath.Join(tools, "diff")); err != nil {
+				t.Fatal(err)
+			}
+			if c.npm {
+				npmRoot := filepath.Join(tools, "../npm")
+				if err := os.MkdirAll(filepath.Join(npmRoot, "bin"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(npmRoot, "bin/npm-cli.js"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(npmRoot, "bin/npm-cli.js"), filepath.Join(tools, "npm")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", tools)
+			args := []string{"--configure=" + c.configure, "--url", srv.URL, "--allow-plaintext"}
+			if c.apply {
+				args = append(args, "--apply")
+			}
+			out, err := runDoctor(t, args...)
+			pip := filepath.Join(home, "etc/pip.conf")
+			_, pipErr := os.Stat(pip)
+			if _, err := os.Stat(filepath.Join(home, "etc/profile.d/bodega-node.sh")); err == nil {
+				t.Errorf("wrote npm's node-gyp file:\n%s", out)
+			}
+			if c.why != "" {
+				if err == nil || !strings.Contains(err.Error(), c.why) || !strings.Contains(err.Error(), "npm_config_globalconfig") || pipErr == nil {
+					t.Fatalf("%s: err %v, pip.conf written %v; want B207's refusal naming %q and nothing written:\n%s", c.name, err, pipErr == nil, c.why, out)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("no systems named with no npm: %v; want success:\n%s", err, out)
+			}
+			skip := "skip       npm        npm is not installed on this host; once it is, --configure npm configures it"
+			if strings.Count(out, skip) != 1 || !strings.Contains(out, pip) || strings.Contains(out, "npmrc") {
+				t.Fatalf("want one npm skip line, pip.conf in the plan and no npm file:\n%s", out)
+			}
+			if (pipErr == nil) != c.apply {
+				t.Errorf("pip.conf written = %v, want %v", pipErr == nil, c.apply)
+			}
+		})
+	}
+}

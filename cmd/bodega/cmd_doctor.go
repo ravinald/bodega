@@ -731,6 +731,7 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 	if records, err = keepDnfHost(records, slices.Contains(req.systems, manifest.TypeRpm)); err != nil {
 		return err
 	}
+	records = keepNpmHost(records, len(req.systems) == 0)
 	if len(plan.Records) > 0 {
 		r := plan.Records[0]
 		profile := "no profile"
@@ -1223,6 +1224,20 @@ func keepDnfHost(records []clientconf.PlanRecord, named bool) ([]clientconf.Plan
 		fmt.Printf("skip       %-10s no dnf on PATH\n", manifest.TypeRpm)
 	}
 	return out, nil
+}
+
+// keepNpmHost drops npm's records from a run naming no systems on a host
+// with no npm, when npm's file is the global npmrc only that npm could name.
+// A run naming npm keeps them, and TargetPath refuses it.
+func keepNpmHost(records []clientconf.PlanRecord, unnamed bool) []clientconf.PlanRecord {
+	global := slices.ContainsFunc(records, func(r clientconf.PlanRecord) bool {
+		return r.System == manifest.TypeNpm && r.Path == clientconf.NpmGlobalConfigPath
+	})
+	if !unnamed || !global || !clientconf.NpmAbsent(clientconf.HostNpm()) {
+		return records
+	}
+	fmt.Printf("skip       %-10s npm is not installed on this host; once it is, --configure npm configures it\n", manifest.TypeNpm)
+	return slices.DeleteFunc(records, func(r clientconf.PlanRecord) bool { return r.System == manifest.TypeNpm })
 }
 
 // rpmDisableStep is the dnf config-manager command that turns off the vendor

@@ -8,12 +8,15 @@
 # so it goes through fetch(1) and FreeBSD's sh.
 #
 # /client/ answers only a host it can name, so each client guest is bound by
-# address before its first case and unbound after its last. The script writes
-# /etc/pip.conf and root's ~/.npmrc (the two systems every plan installs on
-# both operating systems). A helper on the guest saves both before the first
-# case, seeds a known pip.conf so every case has something to replace, and
-# restores them after each case, backups included, so the guests end as they
-# began.
+# address before its first case and unbound after its last. Run as root, the
+# script writes /etc/pip.conf and, where npm is installed, npm's global npmrc
+# (the file `npm config get globalconfig` names, /etc/npmrc on Ubuntu); root's
+# ~/.npmrc holds a credential it must leave alone. The Linux client names
+# pypi,npm. The FreeBSD client's base-system PATH holds no npm, so it names
+# pypi alone, and one case runs with no --systems to see npm skipped. A helper
+# on the guest saves all three files before the first case, seeds a known
+# pip.conf so every case has something to replace, and restores them after
+# each case, backups included, so the guests end as they began.
 #
 # This suite ships the commit under test to the server itself when shipping is
 # on, because `run.sh --suite 46-` skips 10-ship-install.
@@ -67,8 +70,9 @@ check_eq SETUP-04 "/api/v1/status publishes the digest of the script in this tre
 
 # ---- guest helper ----------------------------------------------------------
 #
-# save | seed | seed-token | restore | state | drop, run as root with
-# HOME=/root. seed-token also leaves ~/.npmrc holding the _authToken line
+# save | seed | seed-token | restore | state | npm-global | drop, run as root
+# with HOME=/root. npm-global prints npm's global npmrc, empty where npm is
+# not installed. seed-token also leaves ~/.npmrc holding the _authToken line
 # `bodega doctor --write-credentials` writes, which the plan must keep and no
 # output may print. state
 # prints one line per path, its digest or "absent", and then how many
@@ -81,7 +85,12 @@ cat >"$setup_helper_local" <<'E2ESETUPSTATE'
 #!/bin/sh
 set -eu
 dir=/var/tmp/bodega-e2e-setup
-paths="/etc/pip.conf $HOME/.npmrc"
+npmg=$(npm config get globalconfig 2>/dev/null || true)
+case $npmg in
+/*) ;;
+*) npmg= ;;
+esac
+paths="/etc/pip.conf $HOME/.npmrc${npmg:+ $npmg}"
 backups() { for p in $paths; do ls -d "$p".bodega-* 2>/dev/null || true; done; }
 case "$1" in
 save)
@@ -98,9 +107,11 @@ save)
 seed)
 	printf '[global]\nindex-url = https://pypi.org/simple/\n' >/etc/pip.conf
 	rm -f "$HOME/.npmrc"
+	[ -z "$npmg" ] || rm -f "$npmg"
 	;;
 seed-token)
 	printf '[global]\nindex-url = https://pypi.org/simple/\n' >/etc/pip.conf
+	[ -z "$npmg" ] || rm -f "$npmg"
 	printf 'color=false\n//bodega-e2e/npm/:_authToken=bodega_ak_e2e_seeded\n' >"$HOME/.npmrc"
 	chmod 0600 "$HOME/.npmrc"
 	;;
@@ -124,6 +135,7 @@ state)
 	for b in $(backups); do grep -qxF "$b" "$dir/backups" || n=$((n + 1)); done
 	printf 'new-backups %s\n' "$n"
 	;;
+npm-global) printf '%s\n' "$npmg" ;;
 drop) rm -rf "$dir" ;;
 esac
 E2ESETUPSTATE
@@ -138,11 +150,12 @@ SETUP_TAMPER=/tmp/bodega-e2e-setup-tamper.sh
 setup_tamper_local="$(mktemp "${TMPDIR:-/tmp}/e2e-setup-tamper.XXXXXX")"
 cat >"$setup_tamper_local" <<'E2ESETUPTAMPER'
 #!/bin/sh
-# tamper <base> <script> <path-for-the-script>
+# tamper <base> <script> <path-for-the-script> <systems>
 set -eu
 base=$1
 script=$2
 runpath=$3
+systems=$4
 work=$(mktemp -d /tmp/bodega-e2e-tamper.XXXXXX)
 trap 'rm -rf "$work"' EXIT
 case $(uname -s) in
@@ -165,7 +178,7 @@ serve "$work/fake.txt" 18461
 serve "$work/pip.conf" 18462
 sleep 1
 rc=0
-sudo -H env PATH="$runpath" sh "$script" --url http://127.0.0.1:18461 --allow-plaintext --systems pypi,npm --apply || rc=$?
+sudo -H env PATH="$runpath" sh "$script" --url http://127.0.0.1:18461 --allow-plaintext --systems "$systems" --apply || rc=$?
 kill $(jobs -p) 2>/dev/null || true
 exit "$rc"
 E2ESETUPTAMPER
@@ -173,13 +186,14 @@ E2ESETUPTAMPER
 # ---- per guest -------------------------------------------------------------
 
 # setup_guest <alias> <address> <PATH the script runs with> <fetch command>
+# <systems>. systems holds npm where the script's PATH finds npm.
 setup_guest() {
-	local g="$1" addr="$2" runpath="$3" getter="$4"
-	local tag cidr ident script=/tmp/bodega-e2e-setup.sh run found seeded
+	local g="$1" addr="$2" runpath="$3" getter="$4" systems="$5"
+	local tag cidr ident script=/tmp/bodega-e2e-setup.sh run found seeded npm_global=
 	tag="$(printf '%s' "$g" | tr '[:lower:]' '[:upper:]')"
 	cidr="$addr/32"
 	ident="e2e-setup-$g"
-	run="sudo -H env PATH='$runpath' sh $script --url '$E2E_BASE_URL' --allow-plaintext --systems pypi,npm"
+	run="sudo -H env PATH='$runpath' sh $script --url '$E2E_BASE_URL' --allow-plaintext --systems $systems"
 
 	E2E_HOST="$g"
 	if ! e2e_on "$g" true 2>/dev/null; then
@@ -213,13 +227,21 @@ setup_guest() {
 	found="$E2E_OUT"
 	check_contains "SETUP-$tag-04" "$g's pip and npm files are saved before the first case" \
 		"new-backups 0" "$found" "test/e2e/suites/46-setup-script.sh" "sh $SETUP_HELPER save; state"
+	case ",$systems," in
+	*,npm,*)
+		e2e_on "$g" "sudo -H sh $SETUP_HELPER npm-global" || true
+		npm_global="$E2E_OUT"
+		check_matches "SETUP-$tag-05" "npm config get globalconfig names npm's global npmrc on $g, which the helper saves" \
+			'^/[^ ]+$' "$npm_global" "test/e2e/suites/46-setup-script.sh" "sudo -H npm config get globalconfig"
+		;;
+	esac
 	e2e_on "$g" "sudo -H sh $SETUP_HELPER seed && sudo -H sh $SETUP_HELPER state" || true
 	seeded="$E2E_OUT"
 
 	# dry run: a diff, and nothing written
 	e2e_on "$g" "sudo -H sh $SETUP_HELPER seed && $run" || true
 	check_eq "SETUP-$tag-10" "a dry run on $g exits 0" 0 "$E2E_RC" \
-		"internal/server/client_setup.sh" "sh setup.sh --systems pypi,npm" "$E2E_RC"
+		"internal/server/client_setup.sh" "sh setup.sh --systems $systems" "$E2E_RC"
 	check_contains "SETUP-$tag-11" "the dry run names the identity, profile and binding the server resolved" \
 		"Plan for $ident (no profile, matched by cidr:$cidr)" "$E2E_OUT" "internal/server/client_setup.sh" "sh setup.sh"
 	check_contains "SETUP-$tag-12" "the dry run prints a unified diff of pip.conf" \
@@ -234,16 +256,21 @@ setup_guest() {
 	# --apply: a backup of what it replaced, and the plan's files
 	e2e_on "$g" "sudo -H sh $SETUP_HELPER seed && $run --apply" || true
 	check_eq "SETUP-$tag-20" "--apply on $g exits 0" 0 "$E2E_RC" \
-		"internal/server/client_setup.sh" "sh setup.sh --systems pypi,npm --apply" "$E2E_RC"
+		"internal/server/client_setup.sh" "sh setup.sh --systems $systems --apply" "$E2E_RC"
 	check_contains "SETUP-$tag-21" "--apply backs up the pip.conf it replaces" \
 		"backed up  /etc/pip.conf -> /etc/pip.conf.bodega-" "$E2E_OUT" "internal/server/client_setup.sh" "sh setup.sh --apply"
-	e2e_on "$g" "sudo cat /etc/pip.conf; sudo -H sh -c 'cat \$HOME/.npmrc'; sudo sh -c 'cat /etc/pip.conf.bodega-*'" || true
+	e2e_on "$g" "sudo cat /etc/pip.conf; sudo sh -c 'cat /etc/pip.conf.bodega-*'" || true
 	check_contains "SETUP-$tag-22" "pip.conf now names bodega's index" \
 		"/pypi/simple/" "$E2E_OUT" "internal/clientconf/clientconf.go" "cat /etc/pip.conf"
-	check_contains "SETUP-$tag-23" "root's ~/.npmrc is created with bodega's registry" \
-		"/npm/" "$E2E_OUT" "internal/clientconf/clientconf.go" "cat ~root/.npmrc"
 	check_contains "SETUP-$tag-24" "the backup holds what pip.conf held before" \
 		"https://pypi.org/simple/" "$E2E_OUT" "internal/server/client_setup.sh" "cat /etc/pip.conf.bodega-*"
+	if [ -n "$npm_global" ]; then
+		e2e_on "$g" "sudo cat '$npm_global'; sudo -H sh -c 'test ! -e \$HOME/.npmrc && echo no-user-npmrc'" || true
+		check_matches "SETUP-$tag-25" "npm's global npmrc ($npm_global) is created with bodega's registry" \
+			'^registry=https?://.+/npm/$' "$E2E_OUT" "internal/clientconf/clientconf.go" "cat $npm_global"
+		check_contains "SETUP-$tag-26" "a run as root leaves root's ~/.npmrc unwritten" \
+			"no-user-npmrc" "$E2E_OUT" "internal/server/client_setup.sh" "test ! -e ~root/.npmrc"
+	fi
 	e2e_on "$g" "sudo -H sh $SETUP_HELPER restore" || true
 
 	# a second --apply changes nothing
@@ -262,30 +289,37 @@ setup_guest() {
 	# a credential --write-credentials placed survives, and nothing prints it
 	e2e_on "$g" "sudo -H sh $SETUP_HELPER seed-token && $run" || true
 	check_eq "SETUP-$tag-50" "a dry run over an .npmrc holding a token exits 0 on $g" 0 "$E2E_RC" \
-		"internal/server/client_setup.sh" "sh setup.sh --systems pypi,npm" "$E2E_RC"
+		"internal/server/client_setup.sh" "sh setup.sh --systems $systems" "$E2E_RC"
 	check_lacks "SETUP-$tag-51" "the dry run prints no token" "bodega_ak_" "$E2E_OUT$E2E_ERR" \
 		"internal/server/client_setup.sh" "sh setup.sh"
-	check_contains "SETUP-$tag-52" "the dry run shows the kept credential line redacted" \
-		"/npm/:_authToken=<redacted>" "$E2E_OUT" "internal/server/client_setup.sh" "sh setup.sh"
+	if [ -n "$npm_global" ]; then
+		check_contains "SETUP-$tag-59" "the dry run diffs npm's global npmrc ($npm_global), not root's ~/.npmrc" \
+			"+++ $npm_global (bodega)" "$E2E_OUT" "internal/server/client_setup.sh" "sh setup.sh"
+	fi
 	e2e_on "$g" "$run --apply" || true
 	check_eq "SETUP-$tag-53" "--apply over an .npmrc holding a token exits 0 on $g" 0 "$E2E_RC" \
-		"internal/server/client_setup.sh" "sh setup.sh --systems pypi,npm --apply" "$E2E_RC"
+		"internal/server/client_setup.sh" "sh setup.sh --systems $systems --apply" "$E2E_RC"
 	check_lacks "SETUP-$tag-54" "--apply prints no token" "bodega_ak_" "$E2E_OUT$E2E_ERR" \
 		"internal/server/client_setup.sh" "sh setup.sh --apply"
 	e2e_on "$g" "sudo -H sh -c 'cat \$HOME/.npmrc; ls -l \$HOME/.npmrc'" || true
 	check_contains "SETUP-$tag-55" "root's ~/.npmrc still holds the token after --apply" \
 		"//bodega-e2e/npm/:_authToken=bodega_ak_e2e_seeded" "$E2E_OUT" "internal/clientconf/credential.go" "cat ~root/.npmrc"
-	check_matches "SETUP-$tag-56" "root's ~/.npmrc now names bodega's registry" \
-		'^registry=https?://.+/npm/$' "$E2E_OUT" "internal/clientconf/clientconf.go" "cat ~root/.npmrc"
+	check_lacks "SETUP-$tag-60" "root's ~/.npmrc gains no registry line" \
+		"registry=" "$E2E_OUT" "internal/server/client_setup.sh" "cat ~root/.npmrc"
 	check_matches "SETUP-$tag-57" "root's ~/.npmrc keeps the 0600 the token was written with" \
 		'^-rw-------' "$E2E_OUT" "internal/server/client_setup.sh" "ls -l ~root/.npmrc"
+	if [ -n "$npm_global" ]; then
+		e2e_on "$g" "sudo cat '$npm_global'" || true
+		check_matches "SETUP-$tag-61" "the registry line lands in npm's global npmrc ($npm_global)" \
+			'^registry=https?://.+/npm/$' "$E2E_OUT" "internal/clientconf/clientconf.go" "cat $npm_global"
+	fi
 	e2e_on "$g" "$run --apply" || true
 	check_contains "SETUP-$tag-58" "a second --apply over the kept token changes nothing" \
 		"Nothing to change" "$E2E_OUT" "internal/server/client_setup.sh" "sh setup.sh --apply (twice)"
 	e2e_on "$g" "sudo -H sh $SETUP_HELPER restore" || true
 
 	# a tampered file aborts with nothing written
-	e2e_on "$g" "sudo -H sh $SETUP_HELPER seed && sh $SETUP_TAMPER '$E2E_BASE_URL' $script '$runpath'" || true
+	e2e_on "$g" "sudo -H sh $SETUP_HELPER seed && sh $SETUP_TAMPER '$E2E_BASE_URL' $script '$runpath' $systems" || true
 	check_ne "SETUP-$tag-40" "a tampered file stops the run on $g" 0 "$E2E_RC" \
 		"internal/server/client_setup.sh" "sh $SETUP_TAMPER" "$E2E_RC"
 	local tamper_err="$E2E_ERR"
@@ -302,6 +336,21 @@ setup_guest() {
 		"$seeded" "$E2E_OUT" "internal/server/client_setup.sh" "sh $SETUP_HELPER state"
 	e2e_on "$g" "sudo -H sh $SETUP_HELPER restore" || true
 
+	# no --systems, where the script's PATH holds no npm: npm is skipped and
+	# the rest of the plan runs. A dry run, so nothing else is written.
+	case ",$systems," in
+	*,npm,*) ;;
+	*)
+		e2e_on "$g" "sudo -H sh $SETUP_HELPER seed && sudo -H env PATH='$runpath' sh $script --url '$E2E_BASE_URL' --allow-plaintext" || true
+		check_eq "SETUP-$tag-15" "a dry run naming no systems on $g, which has no npm on the script's PATH, exits 0" 0 "$E2E_RC" \
+			"internal/server/client_setup.sh" "sh setup.sh" "$E2E_RC"
+		check_matches "SETUP-$tag-16" "that run skips npm as not installed and names --systems npm" \
+			'^skip +npm +npm is not installed on this host; once it is, --systems npm configures it$' "$E2E_OUT" \
+			"internal/server/client_setup.sh" "sh setup.sh"
+		e2e_on "$g" "sudo -H sh $SETUP_HELPER restore" || true
+		;;
+	esac
+
 	# the guest as found
 	e2e_on "$g" "sudo -H sh $SETUP_HELPER state" || true
 	check_eq "SETUP-$tag-90" "$g ends with the files it began with" \
@@ -316,8 +365,8 @@ setup_guest() {
 }
 
 SETUP_BASE_PATH=/bin:/sbin:/usr/bin:/usr/sbin
-setup_guest client "${E2E_CLIENT_ADDR:-127.0.0.1}" /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "curl -fsS -o"
-setup_guest freebsd "${E2E_FREEBSD_ADDR:-127.0.0.1}" "$SETUP_BASE_PATH" "fetch -q -o"
+setup_guest client "${E2E_CLIENT_ADDR:-127.0.0.1}" /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "curl -fsS -o" pypi,npm
+setup_guest freebsd "${E2E_FREEBSD_ADDR:-127.0.0.1}" "$SETUP_BASE_PATH" "fetch -q -o" pypi
 
 rm -f "$setup_helper_local" "$setup_tamper_local"
 unset SETUP_SRC setup_digest SETUP_BIN SETUP_HELPER setup_helper_local SETUP_TAMPER setup_tamper_local SETUP_BASE_PATH srv_arch
