@@ -359,26 +359,53 @@ func concreteRoute(pattern, identity string) (method, path string) {
 }
 
 // sweepBodies calls every registered route as one caller and returns each
-// response body by "METHOD path". Reads share s; every other method runs
-// against a fresh fixture from cidr, so a DELETE earlier in the sweep cannot
-// leave a later hide or freeze answering 404 about a package it erased.
+// response body by "METHOD path". Reads share s. Every other method runs
+// against a fixture from cidr that is replaced once a request through it
+// succeeds, so a DELETE earlier in the sweep cannot leave a later hide or
+// freeze answering 404 about a package it erased, while a run of refusals,
+// which change nothing a later response names, shares one fixture.
 func sweepBodies(t *testing.T, s *Server, cidr []string, remote, token string) map[string]string {
 	t.Helper()
 	out := map[string]string{}
+	var mutable *Server
 	for _, pattern := range registeredRoutes(t) {
 		for _, id := range []string{hostAlpha, hostBravo} {
 			method, path := concreteRoute(pattern, id)
 			for _, q := range []string{"", "?summary=true&version=" + sweepVersion} {
 				target := s
 				if method != http.MethodGet {
-					target = newHostFixture(t, cidr)
+					if mutable == nil {
+						mutable = newHostFixture(t, cidr)
+					}
+					target = mutable
 				}
 				rec := send(target, method, path+q, remote, token, "")
+				if target == mutable && rec.Code >= 200 && rec.Code < 300 {
+					mutable = nil
+				}
 				// A refusal may quote the path it refused, which is the
 				// caller's own text and not something the server knew.
 				out[method+" "+path+q] = strings.ReplaceAll(rec.Body.String(), path, "{path}")
 			}
 		}
+	}
+	registered := registeredRoutes(t)
+	swept := 0
+	for _, pattern := range registered {
+		answered := true
+		for _, id := range []string{hostAlpha, hostBravo} {
+			method, path := concreteRoute(pattern, id)
+			for _, q := range []string{"", "?summary=true&version=" + sweepVersion} {
+				_, ok := out[method+" "+path+q]
+				answered = answered && ok
+			}
+		}
+		if answered {
+			swept++
+		}
+	}
+	if swept != len(registered) {
+		t.Fatalf("swept %d routes, server.go registers %d", swept, len(registered))
 	}
 	return out
 }

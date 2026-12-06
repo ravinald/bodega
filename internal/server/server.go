@@ -365,6 +365,11 @@ func New(cfg *config.Config, store *manifest.Store, stores storage.Resolver, add
 	return newServer(cfg, store, stores, addr, logger)
 }
 
+// openAuditStore is audit.OpenWithSink. This package's tests replace it so
+// each test server starts from a copy of one migrated database instead of
+// committing every migration to disk again.
+var openAuditStore = audit.OpenWithSink
+
 func newServer(cfg *config.Config, store *manifest.Store, stores storage.Resolver, addr string, logger *slog.Logger) *Server {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -499,7 +504,7 @@ func newServer(cfg *config.Config, store *manifest.Store, stores storage.Resolve
 	// enforcement off, as it did before.
 	if dbPath := resolveAuditDBPath(cfg); dbPath != "" {
 		sc := audit.SinkConfig{Kind: cfg.AuditSink, DSN: cfg.AuditSinkDSN}
-		if db, err := audit.OpenWithSink(dbPath, sc); err != nil {
+		if db, err := openAuditStore(dbPath, sc); err != nil {
 			s.auditErr = fmt.Errorf("audit store unavailable: %w\n"+
 				"  audit_db:   %s\n"+
 				"  audit_sink: %s\n"+
