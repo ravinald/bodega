@@ -114,6 +114,12 @@ body.resizing { cursor: col-resize; user-select: none; }
 }
 .header span { color: var(--fg-dim); font-weight: normal; font-size: 12px; }
 #status-text { display: block; font-size: 11px; letter-spacing: 0; }
+.build-line { display: block; font-size: 11px; letter-spacing: 0; }
+.build-line a { color: inherit; text-decoration: none; }
+.build-line a:hover, .build-line a:focus-visible { color: var(--accent); text-decoration: underline; }
+/* A caller outside admin_permit_cidr gets no version, so the separator is
+   drawn only when there is a version for it to separate. */
+#server-version:not(:empty)::after { content: " \00b7 "; }
 
 /* Filter */
 .filter-bar {
@@ -400,7 +406,7 @@ details.notes { margin: 2px 0 6px; font-size: 12px; }
 
 <div class="tree-panel">
   <div class="tree-top">
-  <div class="header"><a href="#" id="wordmark" onclick="refresh(); return false;" title="Reload packages and show the dashboard" style="color:inherit;text-decoration:none">bodega</a> <span id="status-text"></span></div>
+  <div class="header"><a href="#" id="wordmark" onclick="refresh(); return false;" title="Reload packages and show the dashboard" style="color:inherit;text-decoration:none">bodega</a> <span id="status-text"></span><span class="build-line"><span id="server-version"></span><a href="https://github.com/ravinald/bodega" id="repo-link" target="_blank" rel="noopener noreferrer" aria-label="bodega on GitHub" title="bodega on GitHub">GitHub</a></span></div>
   <div class="filter-bar"><input type="text" id="filter" placeholder="/ filter..."></div>
   <div class="tree-actions">
     <button class="tree-action-btn" onclick="expandAll()" title="Expand all">&#9660; all</button>
@@ -508,6 +514,7 @@ async function load() {
     if (status.version) {
       document.getElementById('wordmark').title = 'bodega ' + status.version;
     }
+    document.getElementById('server-version').innerHTML = versionHtml(status.version);
     // The header reports what the server serves and never the filtered view.
     // It is written once, here, while the filter box re-runs render() on every
     // keystroke; counting matches instead would make it jump while an operator
@@ -1790,6 +1797,18 @@ document.getElementById('filter').addEventListener('input', render);
 // refresh re-reads the package list and the header counts before showing the
 // dashboard. The dashboard fetches its own metrics, so redrawing it alone left
 // the tree and its header on the numbers from page load.
+const RELEASE_TAG = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+
+// versionHtml is empty for a status that carries no version, so the header
+// shows nothing rather than a placeholder. Only a release tag has a release
+// page to link to; a dev build or a git describe string is plain text.
+function versionHtml(version) {
+  if (!version) return '';
+  var text = 'bodega ' + escapeHtml(version);
+  if (!RELEASE_TAG.test(version)) return text;
+  return '<a href="https://github.com/ravinald/bodega/releases/tag/' + encodeURIComponent(version) + '" target="_blank" rel="noopener noreferrer" title="Release notes for ' + escapeHtml(version) + '">' + text + '</a>';
+}
+
 async function refresh() {
   var gen = detailGen;
   if (await load() && gen === detailGen) showDashboard();
