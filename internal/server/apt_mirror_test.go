@@ -4114,6 +4114,11 @@ func TestPoolAnswersFromTheOldIndexWhileItRebuilds(t *testing.T) {
 	if elapsed > time.Second {
 		t.Errorf("GET %s during the rebuild took %s, want it answered from the old index within 1s", fixtureDeb, elapsed)
 	}
+	// The rebuild runs behind the request, so the answer can arrive before
+	// its Packages GET does.
+	for deadline := time.Now().Add(2 * time.Second); held.Load() < 2 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
 	if held.Load() < 2 {
 		t.Fatal("the rebuild never reached the held Packages GET, so nothing here shows the request did not wait for it")
 	}
