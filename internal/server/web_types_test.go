@@ -1459,6 +1459,39 @@ func TestUsageFilterPassageDescribesExpansionAndBadgeToggle(t *testing.T) {
 	}
 }
 
+// TestUsageWebDashboardNamesVersionAndRepoLink holds the Web Dashboard section
+// of docs/usage.md to the version line: it sits in the header, a reader outside
+// admin_permit_cidr does not see it, and every reader gets the repository link.
+func TestUsageWebDashboardNamesVersionAndRepoLink(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatalf("read usage.md: %v", err)
+	}
+	_, section, ok := strings.Cut(string(raw), "\n## Web Dashboard\n")
+	if !ok {
+		t.Fatal("usage.md has no \"## Web Dashboard\" section")
+	}
+	section, _, _ = strings.Cut(section, "\n## ")
+	_, after, ok := strings.Cut(section, "\nUnder the counts, the header names the running server's version")
+	if !ok {
+		t.Fatal("the Web Dashboard section has no paragraph saying the header names the running server's version")
+	}
+	paragraph, _, _ := strings.Cut(after, "\n")
+	for _, want := range []string{
+		"`bodega v1.4.0`",
+		"`version` field of `GET /api/v1/status`",
+		"again when the wordmark is clicked",
+		"links to its release notes on GitHub",
+		"such as `dev` or a `git describe` form, is plain text",
+		"The server leaves `version` out for a caller outside `admin_permit_cidr`, so that reader sees no version at all.",
+		"[the bodega repository](https://github.com/ravinald/bodega) is shown to every reader and opens in a new tab",
+	} {
+		if !strings.Contains(paragraph, want) {
+			t.Errorf("the Web Dashboard version paragraph of usage.md does not say %q", want)
+		}
+	}
+}
+
 // versionProbe loads the page with one status, then reloads it from the
 // wordmark with a second, and reports the version line and wordmark title after
 // each.
