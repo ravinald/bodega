@@ -2482,3 +2482,102 @@ func TestB207AuditShellGlobalConfigWithoutHOMEUsesNpmHome(t *testing.T) {
 		t.Fatalf("HOME unset: setup script selects %q; npm %s reads %q", got, oracletest.NpmVersion, want)
 	}
 }
+
+func TestNpmGlobalConfigRefusesUnreadableBuiltin(t *testing.T) {
+	for _, tool := range []string{"sh", "awk", "readlink"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not on PATH", tool)
+		}
+	}
+	d := t.TempDir()
+	bin := npmLayout(t, d, "nodejs")
+	builtin := filepath.Join(d, "lib/node_modules/npm/npmrc")
+	if err := os.WriteFile(builtin, []byte("globalconfig="+filepath.Join(d, "custom/npmrc")+"\n"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(builtin); err == nil {
+		t.Skip("this account can read mode 000 files")
+	} else if !os.IsPermission(err) {
+		t.Fatal(err)
+	}
+	env := map[string]string{"PATH": bin + ":" + os.Getenv("PATH"), "HOME": d}
+	h := clientconf.NpmHost{GOOS: clientconf.OSLinux, Getenv: func(k string) string { return env[k] }}
+	if clientconf.NpmAbsent(h) {
+		t.Fatal("installed npm was classified as absent")
+	}
+	t.Run("doctor resolver", func(t *testing.T) {
+		got, err := clientconf.NpmGlobalConfig(h)
+		if err == nil || !strings.Contains(err.Error(), "npm_config_globalconfig") {
+			t.Fatalf("NpmGlobalConfig = %q, %v; want refusal with npm_config_globalconfig guidance for unreadable %s", got, err, builtin)
+		}
+	})
+	t.Run("script resolver", func(t *testing.T) {
+		cmd := exec.Command("sh", "-c", `. "$1"; npm_globalconfig`, "sh", scriptFunctions(t))
+		cmd.Env = []string{"PATH=" + env["PATH"], "HOME=" + d}
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "npm_config_globalconfig") {
+			t.Fatalf("npm_globalconfig = %q, %v; want refusal with npm_config_globalconfig guidance for unreadable %s", out, err, builtin)
+		}
+	})
+}
+
+func TestNpmAbsentMatchesRelativePath(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh is not on PATH")
+	}
+	d := t.TempDir()
+	_ = npmLayout(t, d, "nodejs")
+	path := "bin:" + toolsWithoutNode(t)
+	fn := scriptFunctions(t)
+	t.Chdir(d)
+	h := clientconf.NpmHost{GOOS: clientconf.OSLinux, Getenv: func(k string) string {
+		if k == "PATH" {
+			return path
+		}
+		return ""
+	}}
+	got := clientconf.NpmAbsent(h)
+	cmd := exec.Command("sh", "-c", `. "$1"; npm_absent`, "sh", fn)
+	cmd.Env = []string{"PATH=" + path, "HOME=" + d}
+	shell := cmd.Run() == nil
+	if got || shell {
+		t.Fatalf("npm is on PATH=bin:...: NpmAbsent = %v, npm_absent = %v; both must be false", got, shell)
+	}
+}
+
+// B217: both resolvers agree with a shell PATH search through a relative and
+// an empty entry, and an absent builtin npmrc still falls back to the prefix.
+func TestNpmGlobalConfigRelativePathAndMissingBuiltin(t *testing.T) {
+	for _, tool := range []string{"sh", "awk", "readlink"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not on PATH", tool)
+		}
+	}
+	d := t.TempDir()
+	_ = npmLayout(t, d, "nodejs")
+	fn := scriptFunctions(t)
+	t.Chdir(filepath.Join(d, "bin"))
+	want, err := filepath.EvalSymlinks(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = filepath.Join(want, "etc/npmrc")
+	for _, path := range []string{"../bin:" + toolsWithoutNode(t), toolsWithoutNode(t) + "::/nonexistent"} {
+		h := clientconf.NpmHost{GOOS: clientconf.OSLinux, Getenv: func(k string) string {
+			return map[string]string{"PATH": path, "HOME": d}[k]
+		}}
+		if clientconf.NpmAbsent(h) {
+			t.Fatalf("PATH=%s: NpmAbsent = true; the shell finds npm", path)
+		}
+		got, err := clientconf.NpmGlobalConfig(h)
+		if err != nil || got != want {
+			t.Fatalf("PATH=%s: NpmGlobalConfig = %q, %v; want %q", path, got, err, want)
+		}
+		cmd := exec.Command("sh", "-c", `. "$1"; npm_globalconfig`, "sh", fn)
+		cmd.Env = []string{"PATH=" + path, "HOME=" + d}
+		out, err := cmd.CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != want {
+			t.Fatalf("PATH=%s: npm_globalconfig = %q, %v; want %q", path, out, err, want)
+		}
+	}
+}

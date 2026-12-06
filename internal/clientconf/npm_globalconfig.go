@@ -123,7 +123,11 @@ func NpmGlobalConfig(h NpmHost) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("npm's global config file cannot be found: %w; %s", err, override)
 	}
-	builtin := npmBuiltin(filepath.Join(h.Root, filepath.Dir(filepath.Dir(cli)), "npmrc"))
+	builtinPath := filepath.Join(filepath.Dir(filepath.Dir(cli)), "npmrc")
+	builtin, err := npmBuiltin(filepath.Join(h.Root, builtinPath))
+	if err != nil {
+		return "", fmt.Errorf("npm's global config file cannot be found: npm's builtin config %s exists and cannot be read (%v); %s", builtinPath, err, override)
+	}
 	if v := builtin["globalconfig"]; v != "" {
 		return h.npmPath(v)
 	}
@@ -177,19 +181,23 @@ func (h NpmHost) npmDefaultPrefix(nodeExec string) string {
 
 // npmBuiltin reads the top-level globalconfig and prefix of the builtin
 // npmrc at path, the last assignment winning as npm/ini's does. A missing
-// file is npm's ENOENT, which it ignores.
-func npmBuiltin(path string) map[string]string {
+// file is npm's ENOENT, which it ignores. Any other read error is returned:
+// the file may set globalconfig, so the prefix's npmrc would be a guess.
+func npmBuiltin(path string) (map[string]string, error) {
 	out := map[string]string{}
 	data, err := plannedfs.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return out, nil
+	}
 	if err != nil {
-		return out
+		return nil, err
 	}
 	for _, o := range NpmOptions(data) {
 		if (o.Key == "globalconfig" || o.Key == "prefix") && o.Unsure == "" && !o.Array {
 			out[o.Key] = o.Value
 		}
 	}
-	return out
+	return out, nil
 }
 
 // npmPath ports parse-field.js for a path option: trimmed, ${NAME} replaced
@@ -269,13 +277,24 @@ func npmEnvReplace(f string, lookup func(string) (string, bool)) string {
 	})
 }
 
+// lookPath searches PATH as a POSIX shell's command -v does: a relative
+// entry, the empty one included, is taken against the working directory.
+// Under Root there is no host working directory, so relative entries are
+// skipped there.
 func (h NpmHost) lookPath(name string) (string, error) {
 	if h.LookPath != nil {
 		return h.LookPath(name)
 	}
 	for _, dir := range filepath.SplitList(h.getenv("PATH")) {
 		if !filepath.IsAbs(dir) {
-			continue
+			if h.Root != "" {
+				continue
+			}
+			wd, err := os.Getwd()
+			if err != nil {
+				continue
+			}
+			dir = filepath.Join(wd, dir)
 		}
 		p := filepath.Join(dir, name)
 		real, err := h.realpath(p)

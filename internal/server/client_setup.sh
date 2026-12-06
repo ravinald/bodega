@@ -614,8 +614,10 @@ npm_ws='([ \t\n\v\f\r]|\302\240|\357\273\277|\341\232\200|\342\200[\200-\212\250
 # key setting it empty. Nothing when the file is missing or never sets key.
 # A line whose quoted name or value needs a JSON escape decoded exits 3:
 # this reader carries no JSON decoder, and a guess picks a file npm may not.
+# A file that exists and cannot be read exits 4, since it may set the key.
 npm_builtin() {
-	[ -r "$1" ] || return 0
+	[ -e "$1" ] || return 0
+	{ [ -f "$1" ] && [ -r "$1" ]; } || return 4
 	LC_ALL=C awk -v want="$2" -v ws="$npm_ws" '
 	function trim(s) { sub("^" ws "+", "", s); sub(ws "+$", "", s); return s }
 	# unsafe ports npm/ini unsafe(). bad: a JSON escape this port cannot
@@ -677,6 +679,15 @@ npm_env() {
 	printf '%s' "${ngc_l:-$ngc_u}"
 }
 
+# npm_builtin_die <status> dies with what npm_builtin's exit status says
+# about npm's builtin npmrc.
+npm_builtin_die() {
+	case $1 in
+	4) die "npm: npm's global config file cannot be found: npm's builtin config $ngc_root/npmrc exists and cannot be read; $ngc_fix" ;;
+	*) die "npm: $ngc_root/npmrc quotes a name or value with a JSON escape, which this script does not decode; $ngc_fix" ;;
+	esac
+}
+
 # npm_globalconfig prints the global npmrc npm 11.20.0 loads on this host, by
 # the steps internal/clientconf NpmGlobalConfig ports from @npmcli/config:
 # npm_config_globalconfig; else the globalconfig of the builtin npmrc at the
@@ -700,14 +711,14 @@ npm_globalconfig() {
 	esac
 	ngc_node=$(command -v node 2>/dev/null) || die "npm: npm's global config file cannot be found: node is not on PATH; $ngc_fix"
 	ngc_exec=$(readlink -f "$ngc_node") || die "npm: npm's global config file cannot be found: $ngc_node on PATH does not resolve; $ngc_fix"
-	ngc_v=$(npm_builtin "$ngc_root/npmrc" globalconfig) || die "npm: $ngc_root/npmrc quotes a name or value with a JSON escape, which this script does not decode; $ngc_fix"
+	ngc_v=$(npm_builtin "$ngc_root/npmrc" globalconfig) || npm_builtin_die $?
 	if [ -n "$ngc_v" ]; then
 		NGC_V=$ngc_v npm_path "globalconfig in $ngc_root/npmrc" || exit 1
 		return
 	fi
 	ngc_p=$(npm_env prefix PREFIX) || exit 1
 	if [ -z "$ngc_p" ]; then
-		ngc_p=$(npm_builtin "$ngc_root/npmrc" prefix) || die "npm: $ngc_root/npmrc quotes a name or value with a JSON escape, which this script does not decode; $ngc_fix"
+		ngc_p=$(npm_builtin "$ngc_root/npmrc" prefix) || npm_builtin_die $?
 	fi
 	[ -n "$ngc_p" ] || ngc_p=${PREFIX:-}
 	if [ -z "$ngc_p" ]; then
