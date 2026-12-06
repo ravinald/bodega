@@ -74,8 +74,13 @@ func NpmAbsent(h NpmHost) bool {
 		return false
 	}
 	_, err := h.lookPath("npm")
-	return err != nil
+	return err != nil && !errors.Is(err, errNpmCwd)
 }
+
+// errNpmCwd marks a command the shell would run through a relative PATH
+// entry while this process cannot name the physical working directory that
+// entry hangs from: the command is installed, and where it lives is unknown.
+var errNpmCwd = errors.New("the working directory cannot be resolved")
 
 // NpmGlobalConfig is the global npmrc npm 11.20.0 loads on h. It ports
 // @npmcli/config 10.13.0 as that npm bundles it (lib/index.js), reading
@@ -279,8 +284,11 @@ func npmEnvReplace(f string, lookup func(string) (string, bool)) string {
 
 // lookPath searches PATH as a POSIX shell's command -v does: a relative
 // entry, the empty one included, is taken against the working directory.
-// Under Root there is no host working directory, so relative entries are
-// skipped there.
+// The kernel resolves that entry from the physical directory, so the cwd is
+// made physical before joining: os.Getwd returns PWD when it names the cwd
+// through a symlink, and cleaning link/.. lexically lands in the link's
+// parent rather than the target's. Under Root there is no host working
+// directory, so relative entries are skipped there.
 func (h NpmHost) lookPath(name string) (string, error) {
 	if h.LookPath != nil {
 		return h.LookPath(name)
@@ -291,7 +299,13 @@ func (h NpmHost) lookPath(name string) (string, error) {
 				continue
 			}
 			wd, err := os.Getwd()
+			if err == nil {
+				wd, err = filepath.EvalSymlinks(wd)
+			}
 			if err != nil {
+				if info, serr := os.Stat(dir + string(filepath.Separator) + name); serr == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+					return "", fmt.Errorf("%s in PATH entry %q: %w (%v)", name, dir, errNpmCwd, err)
+				}
 				continue
 			}
 			dir = filepath.Join(wd, dir)

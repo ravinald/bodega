@@ -2581,3 +2581,40 @@ func TestNpmGlobalConfigRelativePathAndMissingBuiltin(t *testing.T) {
 		}
 	}
 }
+
+func TestNpmRelativePathFromSymlinkedWorkingDirectory(t *testing.T) {
+	for _, tool := range []string{"sh", "awk", "readlink"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not on PATH", tool)
+		}
+	}
+	d := t.TempDir()
+	prefix := filepath.Join(d, "node")
+	_ = npmLayout(t, prefix, "nodejs")
+	alias := filepath.Join(d, "work")
+	if err := os.Symlink(filepath.Join(prefix, "lib"), alias); err != nil {
+		t.Fatal(err)
+	}
+	path := "../bin:" + toolsWithoutNode(t)
+	fn := scriptFunctions(t)
+	t.Chdir(alias)
+	t.Setenv("PWD", alias)
+	h := clientconf.NpmHost{GOOS: clientconf.OSLinux, Getenv: func(k string) string {
+		return map[string]string{"PATH": path, "HOME": d}[k]
+	}}
+	cmd := exec.Command("sh", "-c", `. "$1"; npm_globalconfig`, "sh", fn)
+	cmd.Env = []string{"PATH=" + path, "HOME=" + d, "PWD=" + alias}
+	out, shellErr := cmd.CombinedOutput()
+	want, err := filepath.EvalSymlinks(prefix)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = filepath.Join(want, "etc", "npmrc")
+	if shellErr != nil || strings.TrimSpace(string(out)) != want {
+		t.Fatalf("npm_globalconfig = %q, %v; want %q", out, shellErr, want)
+	}
+	got, err := clientconf.NpmGlobalConfig(h)
+	if clientconf.NpmAbsent(h) || err != nil || got != want {
+		t.Fatalf("PATH=%s PWD=%s: NpmAbsent=%v, NpmGlobalConfig=%q, %v; shell resolves %q", path, alias, clientconf.NpmAbsent(h), got, err, want)
+	}
+}
