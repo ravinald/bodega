@@ -4,7 +4,7 @@ This guide walks you through setting up bodega, adding your first packages, and 
 
 ## Prerequisites
 
-- Go at the version `go.mod` names (1.26 today), on Linux, FreeBSD, or macOS
+- Go at the version `go.mod` names (1.27 today), on Linux, FreeBSD, or macOS
 
 ## 1. Build and install
 
@@ -18,8 +18,8 @@ sudo make install             # installs to /usr/local/bin/bodega
 The server runs on FreeBSD as well as Linux. The Makefile uses GNU make syntax, and FreeBSD's default `go` package trails the version `go.mod` requires, so install both by name:
 
 ```bash
-sudo pkg install gmake go126
-export PATH=/usr/local/go126/bin:$PATH
+sudo pkg install gmake go127
+export PATH=/usr/local/go127/bin:$PATH
 gmake build                   # builds to ./dist/bodega
 ```
 
@@ -216,17 +216,23 @@ sudo sh setup.sh --url https://bodega-host:8080 --apply
 
 `--apply` backs up each file it replaces beside the original. `--systems apt,pypi` narrows the run. [Setup script](usage.md#setup-script) covers what it checks and why, and `bodega doctor --configure` does the same on a host with the binary.
 
-## 6. Launch the TUI
+## 6. Browse the catalog
+
+Open `https://bodega-host:8080/` in a browser. The web UI lists every package by type, and a version's page carries its checksum and the line a client uses to fetch it:
+
+![The bodega web UI: the type tree with npm/@example-corp/widget-cli expanded and version 1.5.0 selected, and the detail pane showing its verified sha256 checksum and .npmrc registry line](images/web-entry-detail-light.png)
+
+Signed out, the page shows packages, status and advisories. To see hosts and captures, sign in at the top right with a token minted `--scope read --scope admin`; `admin` alone does not read packages. Over `--allow-plaintext`, sign-in works only from `localhost`, because the session cookie is `Secure`. [Web Dashboard](usage.md#web-dashboard) covers each view.
+
+The terminal UI shows the same tree and details, and is where packages are created, edited, frozen, hidden and built:
 
 ```bash
 bodega shell
 ```
 
-![The bodega shell TUI: the Sources tree with npm/@example-corp/widget-cli expanded and its latest version selected, the Details pane showing its checksum and .npmrc registry line, and the empty Log pane below](images/tui-main-view.png)
-
 Three-pane interface:
 
-- **Sources** (left): tree of every package, grouped by type, then name, then version
+- **Sources** (left): tree of every package, grouped by type, then name, then version; apt adds a release level between type and name
 - **Details** (right): the selected entry's metadata, checksum, storage state, and the line a client uses to fetch it
 - **Log** (bottom): what each action did, searchable with `/`
 

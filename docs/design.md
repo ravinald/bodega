@@ -473,7 +473,7 @@ The mutation half carries a second layer:
 
 1. **IP allow-list** (`admin_permit_cidr`): Only requests from permitted CIDRs reach the admin surface. Defaults to `["127.0.0.0/8", "::1/128"]`, so out of the box only localhost can create or delete entries, or read the audit trail. Change it with `bodega acl admin add|remove`.
 
-2. **Bearer token**: When `admin_permit_cidr` extends beyond localhost, a valid `Authorization: Bearer <token>` header is required on mutation requests. Generate tokens with `bodega token generate`; they live in the audit database, not the config file. The admin reads take the IP layer alone, except the token list, which needs a `superadmin` token as well.
+2. **Bearer token**: When `admin_permit_cidr` extends beyond localhost, a valid `Authorization: Bearer <token>` header is required on mutation requests. Generate tokens with `bodega token generate`; they live in the audit database, not the config file. The admin reads need both layers from every address, loopback included: the address in `admin_permit_cidr` and a token or session holding `admin`. `approve` suffices for the override and queue lists, and the token list needs `superadmin`.
 
 Both layers read the client IP that `trusted_proxies` resolved, so a permissive trusted set widens the first layer no matter how narrow `admin_permit_cidr` looks.
 
@@ -500,7 +500,7 @@ Both are re-read per request rather than captured when the handler chain is buil
 
 Every add and remove is recorded in the audit database as a `create` or `delete` event with `pkg_type=acl`, the list in `pkg_name`, the CIDR in `pkg_version` and the OS user in `actor`. Who changed the rule sits beside the record of who the rule turned away.
 
-Package-serving read endpoints remain unauthenticated. That is a policy, not a limitation: this document used to justify it by saying package-manager clients cannot send auth headers, and that was wrong for all eight of them. What they can send is described under **Read-path identity** below, and bodega now reads it to attribute a request. What may be fetched is a separate question, and **Host profiles** below is the model that answers it: the read path consults it on every package route for the non-apt types. The eight admin reads above are the exception, and a refusal on one is itself recorded in the audit database.
+Package-serving read endpoints remain unauthenticated. That is a policy, not a limitation: this document used to justify it by saying package-manager clients cannot send auth headers, and that was wrong for all eight of them. What they can send is described under **Read-path identity** below, and bodega now reads it to attribute a request. What may be fetched is a separate question, and **Host profiles** below is the model that answers it: the read path consults it on every package route for the non-apt types. The ten admin reads above are the exception, and a refusal on one is itself recorded in the audit database.
 
 ### Token scopes and OIDC exchange
 
@@ -876,20 +876,23 @@ Authenticated upstreams are out of scope here as they are for git. A namespace p
 
 ## TUI
 
-`bodega shell` launches a full-screen terminal interface with three panes. **Sources**, top left, is a tree of every entry grouped by type, then package, then version; `/` filters it. **Details**, top right, shows the selected entry: name, ref, checksum, whether it is stored and on which backend, its dependencies and dependents, a copyable client line for its type, and the raw JSON. **Log**, along the bottom, streams what every action does and names the session log file in its title. Tab moves focus between the three.
+`bodega shell` launches a full-screen terminal interface with three panes. **Sources**, top left, is a tree of every entry grouped by type, then package, then version, with a release level between type and package for apt; `/` filters it. **Details**, top right, shows the selected entry: name, ref, checksum, whether it is stored and on which backend, its dependencies and dependents, a copyable client line for its type, and the raw JSON. **Log**, along the bottom, streams what every action does and names the session log file in its title. Tab moves focus between the three.
 
-Actions open as full-screen popups: `c` creates an entry through a form with inline dropdowns, `E` edits the raw JSON of a package or one version, `b` runs build stages over the marked entries, `C` edits the configuration file, `T` manages API tokens, `L` queries the audit log, and `?` lists every key. Forms accept bracketed paste.
+Actions open as full-screen popups: `c` creates an entry through a form with inline dropdowns, `E` edits the raw JSON of a package or one version, `b` runs build stages over the marked entries, `C` edits the configuration file, `T` manages API tokens, `L` queries the audit log, `Q` opens the refusal queue, `i` the host inventory, `G` the integrations, and `?` lists every key. Forms accept bracketed paste.
 
 ## Web UI and dashboard
 
-`bodega serve` serves a single-page web UI at `/`, the same listener and port as the package routes. It reads only the public `GET` endpoints (`/api/v1/packages`, `/api/v1/status`, `/api/v1/metrics`), so it needs no token and can change nothing.
+`bodega serve` serves a single-page web UI at `/`, the same listener and port as the package routes. A visitor who has not signed in sees packages, status, metrics and advisories. Signing in, with a pasted token or through an OIDC provider, starts a cookie session that reaches what its token would: an `admin` token adds the Hosts view, the hosts each version was captured on and runs on, and the refusal queue. The page changes no package state; creating, editing, hiding, freezing and queue decisions stay in the CLI, the TUI and the REST API.
 
-![The web dashboard: the type tree on the left, and package, version, frozen, hidden, dependency and orphan counts above a packages-by-type bar chart](images/web-dashboard-light.png)
+![The web dashboard signed in with an admin token: the type tree on the left; package, version, frozen and hidden counts above a packages-by-type bar chart; then the Vulnerabilities and Captures tables](images/web-dashboard-light.png)
 
 - **Dashboard:** package, version, storage, frozen, hidden, dependency and orphan counts, and packages by type.
-- **Browser:** the type tree with a filter, per-type metrics, and a detail view per entry with permalinks of the form `#type/name/version`.
+- **Browser:** the type tree with a filter, apt grouped by release, per-type metrics, and a detail view per entry with permalinks of the form `#type/name/version`.
+- **Advisories and captures:** the fleet's worst OSV advisories, each flagged version's advisory table, and a page per host whose import put versions in the catalog.
+- **Hosts:** for an `admin` session, every mapped host's latest inventory report and the hosts running each version.
 - **Copy buttons:** the client line for each entry's type and its package JSON.
 - **Theme:** light, dark, or following the system.
+- **Version:** the running server's version, linked to its release notes when it is a release tag.
 
 ## REST API
 

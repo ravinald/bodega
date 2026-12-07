@@ -8,7 +8,7 @@ The API is the surface to target when bodega is one node in a bigger graph: a ti
 
 ## Endpoints
 
-Reads are open (no auth). Mutations go through an IP allow-list and Bearer token gate; see [Auth](#auth).
+Package reads are open: a request with no token gets an answer, and one carrying a token is held to that token's scopes. `GET /api/v1/audit` is an admin read: the caller's address must be in `admin_permit_cidr` and it must send a token holding `admin`, from every address, loopback included. Mutations go through an IP allow-list and Bearer token gate; see [Auth](#auth).
 
 | Method   | Path                                                | Purpose                                     |
 | -------- | --------------------------------------------------- | ------------------------------------------- |
@@ -34,10 +34,10 @@ Under the default configuration, mutations from `127.0.0.0/8` are unauthenticate
 2. A valid Bearer token, created via:
 
 ```bash
-bodega token generate my-automation expiry 2026-07-01 "ticketing integration"
+bodega token generate my-automation expiry 2027-07-01 "ticketing integration" --scope read,write:npm,admin
 ```
 
-That command prints the token once. Keep it; you can't retrieve it again. Then pass it on every mutating call:
+`--scope` names what the token may do, and no scope includes another: `read` reaches the package routes, `write:npm` the npm mutations, and `admin` the audit log. That command prints the token once. Keep it; you can't retrieve it again. Then pass it on every mutating call and every audit query:
 
 ```text
 Authorization: Bearer <token>
@@ -225,14 +225,18 @@ The 403 vs 404 distinction is deliberate. 404 says "this version doesn't exist h
 ## Auditing
 
 ```bash
-# Everything the API did today.
-curl -s "https://bodega.internal:8080/api/v1/audit?since=$(date +%F)&limit=200" | jq .
+# Everything recorded today.
+curl -s -H "Authorization: Bearer $BODEGA_TOKEN" \
+  "https://bodega.internal:8080/api/v1/audit?since=$(date +%F)&limit=200" | jq .
 
 # Events tied to @example-corp/widget-cli only.
-curl -s "https://bodega.internal:8080/api/v1/audit?name=%40example-corp%2Fwidget-cli" | jq .
+curl -s -H "Authorization: Bearer $BODEGA_TOKEN" \
+  "https://bodega.internal:8080/api/v1/audit?name=%40example-corp%2Fwidget-cli" | jq .
 ```
 
-Mutations through the API are attributed by `client_ip` rather than `actor`, which is reserved for OS-user attribution on CLI and TUI operations. If you need human-level attribution for API calls, put it in the request path: issue a dedicated token per automation identity (`bodega token generate ticketing`, `bodega token generate gitops-reconciler`) and query the audit log by the client IP those tokens are used from.
+A row the server writes carries the caller's `client_ip`. A token exchanged through an OIDC provider also stamps its identity on every row it writes, the ID token's subject as `actor` and the issuer as `identity`, and a token bound to a host with `bodega identity bind token {id} {identity}` stamps that identity. So issue one token per automation (`bodega token generate ticketing --scope write:npm`, `bodega token generate gitops-reconciler --scope write:npm`), bind each, and filter by it: `bodega audit events --identity ticketing`, `bodega audit events --actor {subject}` for an exchanged token, or `?identity=ticketing` on `/api/v1/audit`.
+
+The package mutation routes (`POST`, `DELETE`, the `hide` and `freeze` `PATCH`es) write no row when they succeed; the log holds the requests the server refused, as `denied` rows naming the gate. Take the `GET` snapshot before a change if you need a record of the state it replaced.
 
 ## Rollback
 

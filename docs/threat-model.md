@@ -890,6 +890,53 @@ queue lists (`GET /api/v1/overrides`, `GET /api/v1/queue`) take either
   the path to the issuer cannot substitute keys, but the issuer's own
   compromise is outside this model.
 
+### Web sessions
+
+The web UI signs in two ways: a pasted bodega token at
+`POST /api/v1/auth/session`, or an OIDC authorization code flow starting
+at `/api/v1/auth/login/{provider}`. Both end in the same cookie session.
+
+- _The cookie._ `__Host-bodega_session`, `HttpOnly`, `Secure`,
+  `SameSite=Lax`, `Path=/`, no `Domain`. The `__Host-` prefix makes a
+  browser refuse the cookie unless those hold, so a sibling host cannot
+  set or shadow it. The server stores a peppered HMAC of the session id,
+  never the id itself.
+- _Its lifetime._ `web_session_ttl`, 8 hours by default, or sooner when
+  the token behind the session expires. Every request joins the session
+  to its token's row, so `bodega token revoke` ends the session on the
+  next request.
+- _What it reaches._ Exactly what its token would: the same scope check,
+  the same `admin_permit_cidr` on mutations and admin reads. An
+  `Authorization` header wins over the cookie when both arrive.
+- _Cross-site requests._ A cookie-authorized `POST`, `DELETE` or `PATCH`
+  must carry an `X-Bodega-CSRF` header matching the value issued with
+  the session, and an `Origin` naming this server (`public_url`, or with
+  none set the scheme and host the request arrived on), or, with no
+  `Origin`, `Sec-Fetch-Site: same-origin`. Anything else is a `403` and a
+  `denied` row. Sign-in itself refuses a foreign `Origin`, so another
+  site's page cannot sign a browser into a token its author holds,
+  refuses plain HTTP from a non-loopback address, and refuses an address
+  for a while after 10 failed sign-ins in 10 minutes.
+- _The OIDC flow._ The login route stores a fresh state, nonce and PKCE
+  `S256` verifier against a flow cookie that lasts 10 minutes. The
+  callback requires the state to match, redeems the code with the
+  verifier, and requires the nonce in the ID token. The redirect URI
+  comes from `public_url` alone, never the `Host` header. Success mints a
+  token with the scopes the matching provider rule grants, expiring with
+  the session; signing out revokes it. Signing out of a pasted-token
+  session leaves that token valid, because a script may hold it too.
+
+What a session does not limit:
+
+- _The provider after sign-in._ A request checks the session and its
+  token, never `oidc_providers`. Removing a provider, or removing the
+  person from the group a rule matched, leaves a live session until
+  `web_session_ttl` runs out or an operator revokes its token, labeled
+  `oidc-web:{provider}:{subject}` in `bodega token list`.
+- _A browser someone else controls._ The cookie is a bearer credential
+  for its lifetime. `HttpOnly` keeps it from page scripts, not from
+  anyone holding the browser profile.
+
 ### A profile's apt codename being an authorization boundary
 
 It is a

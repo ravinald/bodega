@@ -26,13 +26,14 @@ Those three flags, applied to the right entries in the right order, walk the who
 
 ## Three ways to do it
 
-You can operate a bodega mirror through any of three administrative surfaces. They are not equivalents; they are different tools for different moments.
+You can operate a bodega mirror through any of three administrative surfaces. They are not equivalents; they are different tools for different moments. A fourth, the web UI, reads and cannot edit.
 
-| Surface | When it fits                                                                                                          | Walkthrough                           |
-| ------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------- |
-| **CLI** | Runbooks, automation, the fastest path when you're on the box                                                         | [Quarantining from the shell](cli.md) |
-| **TUI** | Interactive triage, when you want the tree and the details panel side by side                                         | [Quarantining from the TUI](tui.md)   |
-| **API** | When bodega is one link in a bigger pipeline: a ticketing system kicking an action, a GitOps agent reconciling config | [Quarantining over HTTP](api.md)      |
+| Surface    | When it fits                                                                                                                                                                                                | Walkthrough                                               |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| **CLI**    | Runbooks, automation, the fastest path when you're on the box                                                                                                                                               | [Quarantining from the shell](cli.md)                     |
+| **TUI**    | Interactive triage, when you want the tree and the details panel side by side                                                                                                                               | [Quarantining from the TUI](tui.md)                       |
+| **API**    | When bodega is one link in a bigger pipeline: a ticketing system kicking an action, a GitOps agent reconciling config                                                                                       | [Quarantining over HTTP](api.md)                          |
+| **Web UI** | Checking the result: the frozen and hidden state, the version-scoped JSON at the `#npm/@example-corp/widget-cli/1.5.0` permalink and, signed in with `admin`, the hosts running `1.5.0`. It changes nothing | [Web UI and dashboard](../design.md#web-ui-and-dashboard) |
 
 ## What bodega does not do
 

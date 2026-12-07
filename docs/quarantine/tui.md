@@ -18,19 +18,21 @@ Three panes come up: **Sources** (tree, top-left), **Details** (right), **Log** 
 
 Useful keys you'll need throughout:
 
-| Key                | Action                                          |
-| ------------------ | ----------------------------------------------- |
-| `↑`/`↓` or `j`/`k` | Move cursor                                     |
-| `→`/`l` or `Enter` | Expand node                                     |
-| `←`/`h`            | Collapse node                                   |
-| `/`                | Filter the tree                                 |
-| `E`                | Edit the selected entry (opens raw-JSON editor) |
-| `H`                | Toggle hidden on selected version               |
-| `F`                | Toggle frozen on selected entry                 |
-| `Ctrl+S`           | Save (inside the JSON editor)                   |
-| `Esc`              | Discard / dismiss                               |
-| `?`                | Help overlay                                    |
-| `q`                | Quit                                            |
+| Key                | Action                                                                  |
+| ------------------ | ----------------------------------------------------------------------- |
+| `↑`/`↓` or `j`/`k` | Move cursor                                                             |
+| `→`/`l` or `Enter` | Expand node                                                             |
+| `←`/`h`            | Collapse node                                                           |
+| `/`                | Filter the tree                                                         |
+| `E`                | Edit the selected entry (opens raw-JSON editor)                         |
+| `H`                | Toggle hidden on every version of the selected package                  |
+| `F`                | Toggle frozen on every version of the selected package                  |
+| `i`                | Host inventory: the hosts bodega knows; `Enter` opens one host's report |
+| `Q`                | Refusal queue: approve or dismiss refused client requests               |
+| `Ctrl+S`           | Save (inside the JSON editor)                                           |
+| `Esc`              | Discard / dismiss                                                       |
+| `?`                | Help overlay                                                            |
+| `q`                | Quit                                                                    |
 
 ## Starting state
 
@@ -171,10 +173,12 @@ After this save, the server enforces the constraint on the wire. You can watch t
 
 ## Quick toggles (when you don't need the full editor)
 
-For the routine "hide this version / freeze this entry" operations, you don't have to open the JSON editor at all:
+For the routine "hide this package / freeze this package" operations, you don't have to open the JSON editor at all:
 
-- Cursor on a version leaf, press `H` to toggle Hidden on that specific version.
+- Cursor anywhere on a package, press `H` to toggle Hidden on every version of that package.
 - Cursor anywhere on a package, press `F` to toggle Frozen on every version of that package.
+
+Both keys act on every marked package when you have marked several. Neither reaches a single version: to hide one version, open it with `E` on the version leaf and set `"hidden": true`, or run `bodega pkg hide npm @example-corp/widget-cli 1.5.0` from a shell.
 
 Both operations record audit events with actor attribution the same way the JSON editor does. Reach for the JSON editor for anything more surgical than a flag flip: adding a constraint, changing version order, editing description text.
 

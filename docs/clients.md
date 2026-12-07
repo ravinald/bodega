@@ -4,7 +4,7 @@ This page tells you, for each client a host runs, what to change so the client f
 Every example uses `https://bodega.example` for your `public_url`.
 
 `bodega doctor --configure` writes everything on this page for you, from the plan [`GET /client/plan`](usage.md#client-plan-and-per-system-files) returns for the host.
-Its flags, the checks it runs and how it merges into files you already have are in the [`bodega doctor` reference](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---quiet-ubuntu-pro---quiet-os-callers---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext).
+Its flags, the checks it runs and how it merges into files you already have are in the [`bodega doctor` reference](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext).
 A host with no `bodega` binary runs the [setup script](usage.md#setup-script) instead, which applies the same plan.
 Run either without `--apply` first: it prints a diff of each file and writes nothing.
 
@@ -372,8 +372,9 @@ To send node-gyp through bodega for every account on the host, run doctor a seco
 sudo bodega doctor --configure npm --apply --url https://bodega.example
 ```
 
-The root run writes `/etc/profile.d/bodega-node.sh`, and `/root/.npmrc` for root's own npm.
-It leaves every other user's `.npmrc` as it is, so it never replaces the first step.
+The root run writes `/etc/profile.d/bodega-node.sh` and npm's global npmrc, which every account's npm reads: `/etc/npmrc` on Debian and Ubuntu, `{prefix}/etc/npmrc` elsewhere, found the way npm finds it (see [Setup script](usage.md#setup-script)).
+It leaves every user's `~/.npmrc` as it is, and a registry line there wins over the global file, so it never replaces the first step.
+On a host with no `npm` on `PATH`, a root run that names no systems skips npm and configures the rest; one that names npm, as `--configure npm` does, refuses and writes nothing until npm is installed.
 
 ### Files
 
@@ -1219,4 +1220,4 @@ sudo bodega doctor --restore-os-callers
 sudo bodega doctor --restore-ubuntu-pro
 ```
 
-`--quiet-os-callers` also quiets `motd-news`, and the `chrony-nts` row covers the time service; see the [`bodega doctor` reference](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---quiet-ubuntu-pro---quiet-os-callers---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext).
+`--quiet-os-callers` also quiets `motd-news`, and the `chrony-nts` row covers the time service; see the [`bodega doctor` reference](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext).

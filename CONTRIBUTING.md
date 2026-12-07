@@ -25,20 +25,22 @@ make check
 
 It runs a leg per CI job, cheapest first, so a gofmt slip costs two seconds rather than a full race test:
 
-| Leg          | What it runs                                                                |
-| ------------ | --------------------------------------------------------------------------- |
-| `ci-drift`   | asserts the CI job list, the leg each job maps to, and `ci.yml` still agree |
-| `fmt-check`  | fails on gofmt or goimports drift                                           |
-| `tidy-check` | fails on `go.mod` or `go.sum` drift, restoring both either way              |
-| `harness`    | shellcheck and shfmt over the e2e suites, then their own tests              |
-| `vet`        | `go vet`                                                                    |
-| `build`      | compiles every package                                                      |
-| `lint`       | golangci-lint                                                               |
-| `test`       | `go test -race -count=1`                                                    |
+| Leg           | What it runs                                                                              |
+| ------------- | ----------------------------------------------------------------------------------------- |
+| `ci-drift`    | asserts the CI job list, the leg each job maps to, and `ci.yml` still agree               |
+| `pin-check`   | fails on a workflow `uses:` not pinned to a full commit SHA with a `# vX.Y.Z` comment     |
+| `fmt-check`   | fails on gofmt or goimports drift                                                         |
+| `tidy-check`  | fails on `go.mod` or `go.sum` drift, restoring both either way                            |
+| `harness`     | shellcheck and shfmt over the e2e suites, then their own tests                            |
+| `vet`         | `go vet`                                                                                  |
+| `build`       | compiles every package                                                                    |
+| `lint`        | golangci-lint                                                                             |
+| `test`        | `go test -race -count=1` over every package but `internal/server`, then the `site` module |
+| `test-server` | `go test -race -count=1` over `internal/server`                                           |
 
-Run a leg on its own with `make test`, `make lint`, `make vet`, `make fmt`, or `make tidy`.
+Run a leg on its own with `make test`, `make test-server`, `make lint`, `make vet`, `make fmt`, or `make tidy`.
 
-**One gate job has no leg: `test-freebsd`.** It runs `go test ./...` on a FreeBSD 15.1 kernel in a VM, which no workstation or Linux runner can boot, so `make check` passing says nothing about it. The Makefile lists it in `CI_ONLY_GATE_JOBS`, and `make ci-drift` accepts it in the gate without a leg on that basis alone. A FreeBSD failure fails `gate`, the one check branch protection requires, so it holds the merge; `gate` runs under `if: always()` and passes only when every job it names succeeded, because GitHub counts a skipped required check as passing. Reproduce a failure on a FreeBSD host as an unprivileged user with `TMPDIR` set to a directory that user's own group owns, the way the job runs it.
+**Two gate jobs have no leg: `test-freebsd` and `reproducible`.** `test-freebsd` runs `go test ./...` on a FreeBSD 15.1 kernel in a VM, which no workstation or Linux runner can boot. `reproducible` runs the full GoReleaser pipeline twice, which needs the pinned `goreleaser` and `syft` that `make depend` does not install, and takes minutes `make check` should not spend on every edit. So `make check` passing says nothing about either. The Makefile lists both in `CI_ONLY_GATE_JOBS`, and `make ci-drift` accepts them in the gate without a leg on that basis alone. A failure in either fails `gate`, the one check branch protection requires, so it holds the merge; `gate` runs under `if: always()` and passes only when every job it names succeeded, because GitHub counts a skipped required check as passing. Reproduce a `test-freebsd` failure on a FreeBSD host as an unprivileged user with `TMPDIR` set to a directory that user's own group owns, the way the job runs it.
 
 **The gate's tools are pinned, so a package manager upgrade does not change its result.** The Makefile runs `shfmt`, `goimports` and `golangci-lint` with `go run` at the versions in `SHFMT_VERSION`, `GOIMPORTS_VERSION` and `GOLANGCI_VERSION`, on your workstation and in CI alike, so none of them needs installing. `shellcheck` is not a Go program: `scripts/shellcheck.sh` downloads the release it names into `.tools/` on first use, refuses an archive whose SHA-256 differs from the one it records, and runs that copy from then on. The first `make lint` builds `golangci-lint` and takes about a minute; later runs use Go's build cache. Upstream publishes `shellcheck` for macOS and Linux on `x86_64` and `aarch64`, and `make harness` fails with a message naming the platform anywhere else.
 

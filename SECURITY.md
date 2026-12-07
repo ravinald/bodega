@@ -90,6 +90,8 @@ In scope:
 - Handling of upstream artifacts (proxy/cache, manifest integrity, GPG flow,
   TLS, allow-list enforcement, discovery log)
 - Audit / token / policy storage layer
+- The web UI, its cookie sessions, and browser and OIDC sign-in
+  (`/api/v1/auth/`)
 - Release artifacts published from this repository
 
 Out of scope:

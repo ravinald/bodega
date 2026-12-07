@@ -63,7 +63,7 @@ info:
     | `superadmin` | `/api/v1/tokens`: minting, listing and revoking tokens |
     | `inventory` | Reads, plus the inventory push routes. Combines with no other scope |
 
-    Each scope is granted only by naming it. `admin` implies neither `approve` nor `superadmin`, so the operator who sets policy does not also approve exceptions to it, and nobody approving exceptions can mint a second voter.
+    No scope includes another, and each is granted only by naming it. `admin` alone cannot read packages, which needs `read`. `admin` implies neither `approve` nor `superadmin`, so the operator who sets policy does not also approve exceptions to it, and nobody approving exceptions can mint a second voter.
 
     The override and queue routes record who acted, so they need a token that names a person: one bound on the host with `bodega identity bind token {id} {identity}`, or one minted by the exchange below.
 
@@ -473,6 +473,12 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "404":
+          description: Unknown type
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "409":
           description: Package already exists
           content:
