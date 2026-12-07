@@ -63,8 +63,8 @@ once and cannot be retrieved later. A SHA-256 hash (with pepper) is stored.
   superadmin  minting, listing and revoking tokens
 
 read and write may be narrowed to package types with a colon: write:npm,pypi.
-admin implies neither approve nor superadmin; a token holds each only by
-naming it. An override counts only identities holding approve, and the
+No scope includes another, so admin alone does not read packages or load the
+web page; a token holds each scope only by naming it, as in --scope read,admin. An override counts only identities holding approve, and the
 requester only when its own token held approve when it asked. A request outside the token's scopes is refused with 403 naming
 the scope it lacks. Repeat the flag or separate scopes with commas.
 
@@ -163,6 +163,9 @@ Examples:
 			fmt.Printf("  ID:      %s\n", id)
 			fmt.Printf("  Label:   %s\n", label)
 			fmt.Printf("  Scope:   %s\n", scope)
+			if note := scopeReadNote(scope); note != "" {
+				fmt.Printf("  %s\n", note)
+			}
 			if expiresAt != nil {
 				fmt.Printf("  Expires: %s\n", expiresAt.Format("2006-01-02"))
 			} else {
@@ -372,4 +375,18 @@ func parseExpiryValue(s string) (time.Time, error) {
 	}
 
 	return time.Time{}, fmt.Errorf("expected duration (30d, 1y), date (2027-01-01), or 'never'")
+}
+
+// scopeReadNote warns when a token holds an operator scope but not read. An
+// operator minting admin tends to assume it covers read; it does not, and
+// without this line the first sign is the web page refusing to load.
+func scopeReadNote(scope string) string {
+	sc, err := audit.ParseScopes(scope)
+	if err != nil || sc.Has(audit.ScopeRead) {
+		return ""
+	}
+	if !sc.Has(audit.ScopeAdmin) && !sc.Has(audit.ScopeApprove) && !sc.Has(audit.ScopeSuperadmin) {
+		return ""
+	}
+	return "Note:    no scope includes read, so this token cannot read packages or load the web page; mint --scope read," + scope + " for one that can."
 }

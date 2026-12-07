@@ -737,6 +737,53 @@ func TestWebLoadFailureLeavesNoLoadingPane(t *testing.T) {
 	}
 }
 
+// refusedLoadProbe answers /api/v1/packages with HARNESS_STATUS and the body
+// HARNESS_BODY, and reports what the detail pane says once the load fails.
+const refusedLoadProbe = `
+globalThis.fetch = async url => {
+  if (url.startsWith('/api/v1/packages')) {
+    return {ok: false, status: Number(process.env.HARNESS_STATUS), json: async () => null, text: async () => process.env.HARNESS_BODY};
+  }
+  if (url.startsWith('/api/v1/auth/session')) return {ok: true, status: 200, json: async () => ({authenticated: true, token_id: 't1', scopes: 'admin', csrf: 'c'})};
+  return {ok: true, status: 200, json: async () => ({})};
+};
+(async () => {
+  await init();
+  await new Promise(setImmediate);
+  const d = document.getElementById('detail');
+  console.log(JSON.stringify({detail: d.textContent, html: d._html || ''}));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+// A load refused with 403 shows the server's body, which names the scope the
+// token lacks, as text and never as markup; an empty body keeps the bare
+// status message.
+func TestWebLoadRefusalShowsTheServerReason(t *testing.T) {
+	refusal := `Forbidden: token t1 lacks scope "read", which GET /api/v1/packages needs; it holds "admin" <b>x</b>`
+	cases := []struct {
+		name, status, body, want string
+	}{
+		{"scope refusal", "403", refusal + "\n", "Loading failed: /api/v1/packages answered HTTP 403: " + refusal + "."},
+		{"empty body", "403", "", "Loading failed: /api/v1/packages answered HTTP 403."},
+		{"other status", "500", "boom", "Loading failed: /api/v1/packages answered HTTP 500."},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			out := runScript(t, refusedLoadProbe, "HARNESS_HASH=", "HARNESS_STATUS="+c.status, "HARNESS_BODY="+c.body)
+			var got struct{ Detail, HTML string }
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatalf("decode %q: %v", out, err)
+			}
+			if !strings.HasPrefix(got.Detail, c.want) {
+				t.Errorf("detail = %q, want it to open %q", got.Detail, c.want)
+			}
+			if strings.Contains(got.HTML, "<b>") {
+				t.Errorf("the refusal reached the pane as markup: %q", got.HTML)
+			}
+		})
+	}
+}
+
 // refreshProbe loads the page, swaps the canned envelopes for larger ones, and
 // clicks the wordmark: the header must report the new totals, not the ones
 // from page load.

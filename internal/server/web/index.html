@@ -472,7 +472,12 @@ async function loadJSON(url, signal, pending) {
   pending.add(path);
   try {
     const res = await fetch(url, { signal: signal });
-    if (!res.ok) throw new Error(path + ' answered HTTP ' + res.status);
+    if (!res.ok) {
+      // A 403 body names the scope the token lacks and the scopes it holds,
+      // which is the one thing that tells an operator what to mint instead.
+      const body = res.status === 403 && res.text ? (await res.text().catch(() => '')).trim() : '';
+      throw new Error(path + ' answered HTTP ' + res.status + (body ? ': ' + body : ''));
+    }
     return await res.json();
   } finally {
     pending.delete(path);
@@ -1144,7 +1149,7 @@ async function inventoryFetch(path) {
 // inventoryRefusal is the message for a refused inventory read.
 function inventoryRefusal(r) {
   if (!r) return 'Sign in with a token holding admin to see host inventory.';
-  if (r.cidr) return 'This address is outside admin_permit_cidr, so the server refuses every admin read from it whatever the token. Sign-in itself worked.';
+  if (r.cidr) return 'This address is outside admin_permit_cidr, so the server refuses every admin read from it whatever the token. Sign-in itself worked; on the bodega host, bodega acl admin add {cidr} admits this address.';
   if (r.status === 401 || r.status === 403) return 'The server refused the signed-in token for this read (HTTP ' + r.status + ').';
   return 'Could not read the inventory' + (r.status ? ' (HTTP ' + r.status + ')' : '') + (r.error ? ': ' + r.error : '') + '.';
 }

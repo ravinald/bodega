@@ -491,8 +491,8 @@ func TestInventoryReadsRefuseWithoutAdmin(t *testing.T) {
 			t.Errorf("%s tokenless from loopback, localhost-only: %d, want 403", path, rec.Code)
 		}
 		rec := send(s, http.MethodGet, path, outsideAddr, fullToken, "")
-		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "outside admin_permit_cidr") {
-			t.Errorf("%s with admin from outside admin_permit_cidr: %d %s, want 403 naming admin_permit_cidr", path, rec.Code, rec.Body)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "outside admin_permit_cidr") || !strings.Contains(rec.Body.String(), "bodega acl admin add {cidr}") {
+			t.Errorf("%s with admin from outside admin_permit_cidr: %d %s, want 403 naming admin_permit_cidr and bodega acl admin add", path, rec.Code, rec.Body)
 		}
 		if rec := send(s, http.MethodGet, path, adminAddr, fullToken, ""); rec.Code != http.StatusOK {
 			t.Errorf("%s with admin: %d %s", path, rec.Code, rec.Body)

@@ -659,7 +659,7 @@ globalThis.fetch = async (url) => {
   if (url.startsWith('/api/v1/inventory')) {
     if (process.env.HARNESS_CIDR === '1') {
       return {ok: false, status: 403, json: async () => null,
-        text: async () => 'Forbidden: 198.51.100.7 is outside admin_permit_cidr, which every admin read requires whatever the credential'};
+        text: async () => 'Forbidden: 198.51.100.7 is outside admin_permit_cidr, which every admin read requires whatever the credential; on the bodega host, bodega acl admin add {cidr} admits it'};
     }
     if (url === '/api/v1/inventory') return __ok([
       {identity: 'web-01', alert: true, counts: {unknown: 2, served: 3}, sources: [{instance: 'cdx', last_report: '2026-12-04T10:00:00Z', stale: true}]},
@@ -769,6 +769,9 @@ func TestWebPageHostViewsOnlyForAdmin(t *testing.T) {
 		for what, text := range map[string]string{"deep link": got.Deep, "hosts view": got.Hosts, "version detail": got.Running} {
 			if !strings.Contains(text, "outside admin_permit_cidr") || strings.Contains(strings.ToLower(text), "sign-in failed") {
 				t.Errorf("%s = %.300s, want the admin_permit_cidr refusal", what, text)
+			}
+			if !strings.Contains(text, "bodega acl admin add {cidr}") {
+				t.Errorf("%s = %.300s, want the refusal to name bodega acl admin add", what, text)
 			}
 		}
 	})

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/ravinald/bodega/internal/audit"
@@ -40,5 +41,74 @@ func TestTokenGenerateRecordsCreator(t *testing.T) {
 	}
 	if got := tokens[0]; got.ID != id[1] || got.CreatedBy != "alice" || got.Scope != "read,approve,superadmin" {
 		t.Errorf("stored token = %+v, want id %s created by alice with scope read,approve,superadmin", got, id[1])
+	}
+}
+
+// A token holding admin, approve or superadmin but not read cannot load the
+// web page, and the mint says so; a token holding read, or an inventory token,
+// gets no such line.
+func TestTokenGenerateWarnsWithoutRead(t *testing.T) {
+	cases := []struct {
+		scope string
+		warn  bool
+	}{
+		{"admin", true},
+		{"approve,superadmin", true},
+		{"read,admin", false},
+		{"read:npm,admin", false},
+		{"write", false},
+		{"inventory", false},
+	}
+	for _, c := range cases {
+		t.Run(c.scope, func(t *testing.T) {
+			osquerySecretEnv(t)
+			gen := newTokenGenerateCmd(&globalFlags{})
+			if err := gen.Flags().Set("scope", c.scope); err != nil {
+				t.Fatal(err)
+			}
+			var runErr error
+			out := captureStdout(t, func() { runErr = gen.RunE(gen, []string{"ops"}) })
+			if runErr != nil {
+				t.Fatalf("generate: %v\n%s", runErr, out)
+			}
+			warned := strings.Contains(out, "cannot read packages or load the web page")
+			if warned != c.warn {
+				t.Fatalf("scope %s: warned = %v, want %v:\n%s", c.scope, warned, c.warn, out)
+			}
+			if !c.warn {
+				return
+			}
+			scopeLine := strings.Index(out, "Scope:")
+			note := strings.Index(out, "cannot read packages")
+			if scopeLine < 0 || note < scopeLine || strings.Count(out[scopeLine:note], "\n") != 1 {
+				t.Errorf("the note is not the line after Scope:\n%s", out)
+			}
+			if c.scope == "admin" && !strings.Contains(out, "--scope read,admin") {
+				t.Errorf("admin-only mint does not name --scope read,admin:\n%s", out)
+			}
+		})
+	}
+}
+
+// The --scope help says no scope includes another, and that admin alone does
+// not read packages.
+func TestTokenGenerateHelpSaysScopesDoNotNest(t *testing.T) {
+	osquerySecretEnv(t)
+	long := strings.Join(strings.Fields(newTokenGenerateCmd(&globalFlags{}).Long), " ")
+	if !strings.Contains(long, "No scope includes another, so admin alone does not read packages") {
+		t.Errorf("--scope help does not say admin alone does not read packages:\n%s", long)
+	}
+}
+
+// docs/usage.md's token section says admin does not include read.
+func TestUsageDocSaysAdminDoesNotIncludeRead(t *testing.T) {
+	usage := readDoc(t, "usage.md")
+	start := strings.Index(usage, "### `bodega token generate")
+	end := strings.Index(usage, "### `bodega token list`")
+	if start < 0 || end < start {
+		t.Fatal("docs/usage.md has no bodega token generate section")
+	}
+	if !strings.Contains(usage[start:end], "`admin` does not include `read`") {
+		t.Error("docs/usage.md's token generate section does not say admin does not include read")
 	}
 }
