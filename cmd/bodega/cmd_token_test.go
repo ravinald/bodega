@@ -112,3 +112,28 @@ func TestUsageDocSaysAdminDoesNotIncludeRead(t *testing.T) {
 		t.Error("docs/usage.md's token generate section does not say admin does not include read")
 	}
 }
+
+func TestTokenMintWarningNamesReadAdmin(t *testing.T) {
+	for _, verb := range []string{"generate", "create"} {
+		for _, scope := range []string{"admin", "approve", "superadmin", "approve,superadmin", "write:npm,admin"} {
+			t.Run(verb+"/"+scope, func(t *testing.T) {
+				osquerySecretEnv(t)
+				cmd := newTokenCmd(&globalFlags{})
+				cmd.SetArgs([]string{verb, "ops", "--scope", scope})
+				var runErr error
+				output := captureStdout(t, func() { runErr = cmd.Execute() })
+				if runErr != nil {
+					t.Fatalf("mint: %v", runErr)
+				}
+				_, tail, found := strings.Cut(output, "Scope:")
+				lines := strings.SplitN(tail, "\n", 3)
+				if !found || len(lines) < 2 {
+					t.Fatal("mint output has no line after Scope")
+				}
+				if !strings.Contains(lines[1], "--scope read,admin") {
+					t.Errorf("line after Scope = %q; want --scope read,admin", lines[1])
+				}
+			})
+		}
+	}
+}

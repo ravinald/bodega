@@ -388,5 +388,9 @@ func scopeReadNote(scope string) string {
 	if !sc.Has(audit.ScopeAdmin) && !sc.Has(audit.ScopeApprove) && !sc.Has(audit.ScopeSuperadmin) {
 		return ""
 	}
-	return "Note:    no scope includes read, so this token cannot read packages or load the web page; mint --scope read," + scope + " for one that can."
+	note := "Note:    no scope includes read, so this token cannot read packages or load the web page; mint --scope read,admin for an operator who browses"
+	if scope != "admin" {
+		note += ", or --scope read," + scope + " to keep these scopes"
+	}
+	return note + "."
 }
