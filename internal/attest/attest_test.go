@@ -956,7 +956,7 @@ func tableRows(body string) []string {
 func TestE27SlsaPageNamesTheRevision(t *testing.T) {
 	raw, _ := readDoc(t, "slsa.md")
 	_, opening, _ := strings.Cut(raw, "The Dependency track is a working draft")
-	opening, _, _ = strings.Cut(opening, "\n")
+	opening, _, _ = strings.Cut(opening, "\n\n")
 	requireAll(t, "slsa.md opening paragraph", opening, DraftRevision, "November 2, 2026")
 	if strings.Contains(opening, "October 5, 2026") {
 		t.Error("slsa.md opening paragraph still names the October 5, 2026 reading")

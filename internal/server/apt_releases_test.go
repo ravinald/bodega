@@ -325,13 +325,16 @@ func TestUsageDocumentsAptReleases(t *testing.T) {
 	if n := strings.Count(doc, "with a pocket suffix (`-updates`, `-security`, `-backports`, `-proposed`) removed"); n != 1 {
 		t.Errorf("usage.md states the pocket rule %d times, want once", n)
 	}
-	sources := tui[strings.Index(tui, "- **Sources**"):]
-	sources, _, _ = strings.Cut(sources, "\n")
+	_, sources, ok := strings.Cut(tui, "- **Sources**")
+	if !ok {
+		t.Fatal("the TUI section has no Sources bullet")
+	}
+	sources, _, _ = strings.Cut(sources, "\n- **")
 	if !strings.Contains(sources, "(#apt-releases)") || !strings.Contains(sources, "`release:{name}`") {
 		t.Errorf("the TUI Sources bullet does not name the release level and term: %s", sources)
 	}
 	_, web, _ := strings.Cut(doc, "\nThe filter box takes space-separated terms")
-	web, _, _ = strings.Cut(web, "\n")
+	web, _, _ = strings.Cut(web, "\n\n")
 	if !strings.Contains(web, "`release:{name}`") || !strings.Contains(web, "(#apt-releases)") {
 		t.Errorf("the web filter paragraph does not document release:{name}: %s", web)
 	}

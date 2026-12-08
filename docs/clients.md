@@ -850,7 +850,8 @@ Docker Engine sends no credential to a mirror, so `--identity` finds no row; use
   For `registry-mirrors` alone, `systemctl reload docker` is enough.
 - **The store switch.** You see `docker ps -a` empty and every compose service gone after the restart.
   Recreate each project, or switch back.
-- **A `{host}_{port}_` directory beside a `{host}:{port}` one.** `dockerd` reads the first. doctor refuses the plan, naming that directory, and writes nothing.
+- **A `{host}_{port}_` directory beside a `{host}:{port}` one.** `dockerd` reads the first.
+  doctor refuses the plan, naming that directory, and writes nothing.
 - **Docker Engine before 29.1.3.** It resolves `docker.io` once per pull even through the mirror and connects nowhere afterwards.
   You see that lookup in the resolver's log on a locked host while pulls succeed.
 
@@ -899,7 +900,8 @@ bodega audit events --type serve_fetch --pkg-type oci --client 192.0.2.10
 ### Traps
 
 - **`ctr` without `--hosts-dir`.** `ctr` does not read `config_path`.
-  You see the pull reach the registry directly, with no row. nerdctl reads the same `certs.d` on its own.
+  You see the pull reach the registry directly, with no row.
+  nerdctl reads the same `certs.d` on its own.
 - **A `config_path` already set elsewhere.** doctor keeps the operator's `config_path` but still writes its hosts files under `/etc/containerd/certs.d`, which containerd then never reads.
   You see CRI pulls reach each registry directly with no audit row, or fail on a locked host, while the `ctr --hosts-dir /etc/containerd/certs.d` check above passes.
   Copy each `/etc/containerd/certs.d/{registry}/hosts.toml` into the configured directory, or point `config_path` at `/etc/containerd/certs.d`, then restart containerd.

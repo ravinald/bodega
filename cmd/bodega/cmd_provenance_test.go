@@ -216,9 +216,8 @@ func TestReviewHelmProxyAdmissionChecksProvenance(t *testing.T) {
 	t.Fatal("proxy admission recorded no upstream_provenance check")
 }
 
-// docParagraph is the line of a docs page that starts with prefix, the unit a
-// requirement on that page's prose is checked against: these pages hold one
-// paragraph, table row or list item per line.
+// Prose assertions use docSpan so paragraph breaks do not alter the contract.
+// docParagraph is reserved for a single table row or label.
 func docParagraph(t *testing.T, page, prefix string) string {
 	t.Helper()
 	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", page))
@@ -267,17 +266,17 @@ func requireAll(t *testing.T, where, text string, want ...string) {
 func TestUsageDocDescribesHelmProvenance(t *testing.T) {
 	requireAll(t, "the per-type table's helm row", docParagraph(t, "usage.md", "| `helm` from a classic chart repository"),
 		".prov", "helm_keyrings", "sha256")
-	uncovered := docParagraph(t, "usage.md", "**Ecosystems not covered.**")
+	uncovered := docSpan(t, "usage.md", "**Ecosystems not covered.**", "\n**The trust-on-first-use pin.**")
 	if strings.Contains(uncovered, "`helm`,") {
 		t.Errorf("the uncovered ecosystems still list helm: %s", uncovered)
 	}
 	requireAll(t, "the uncovered ecosystems", uncovered, "over OCI", "`unavailable`")
-	requireAll(t, "the unavailable/unknown paragraph", docParagraph(t, "usage.md", "`unavailable` is the registry's answer"),
+	requireAll(t, "the unavailable/unknown paragraph", docSpan(t, "usage.md", "`unavailable` is the registry's answer", "\n**Actions.**"),
 		"For helm, a `.prov` that answers 404 is `unavailable`", "`unknown`", "no_keyring", "a keyring that cannot be loaded")
-	keyrings := docParagraph(t, "usage.md", "The longest prefix that a chart URL starts with wins")
+	keyrings := docSpan(t, "usage.md", "The longest prefix that a chart URL starts with wins", "\n`discover_mode`")
 	requireAll(t, "the helm_keyrings paragraph", keyrings,
 		"ends in `/`", "evil.net", "chmod go-w", "private key material", "gpg --export", "`bodega serve` loads every keyring before it binds and refuses to start")
-	requireAll(t, "the helm_keyrings key", docParagraph(t, "usage.md", "`helm_keyrings` maps"),
+	requireAll(t, "the helm_keyrings key", docSpan(t, "usage.md", "`helm_keyrings` maps", "\n```"),
 		"config-file key only", "no CLI flag")
 	requireAll(t, "the full config listing", docSpan(t, "usage.md", `  "sigstore_trusted_root": "",`, "\n}"), `"helm_keyrings"`)
 	requireAll(t, "Helm-specific fields", docSpan(t, "usage.md", "### Helm-specific fields", "\n### "),
@@ -295,7 +294,7 @@ func TestThreatModelDocDescribesHelmProvenance(t *testing.T) {
 	requireAll(t, "the threat model's helm item", docSpan(t, "threat-model.md", "### Helm charts, past the keyring", "\n### "),
 		"did not configure records `invalid`", "drops its `.prov` records `unavailable`", "only `block`",
 		"only as good as how the operator", "served over OCI is not checked")
-	requireAll(t, "docs/design.md's admission checks", docParagraph(t, "design.md", "Every path runs the same admission checks"),
+	requireAll(t, "docs/design.md's admission checks", docSpan(t, "design.md", "Every path runs the same admission checks", "\n### "),
 		"Helm chart's `.prov`", "helm_keyrings")
 }
 
@@ -304,7 +303,7 @@ func TestThreatModelDocDescribesHelmProvenance(t *testing.T) {
 func TestSLSADocDescribesHelmProvenance(t *testing.T) {
 	requireAll(t, "the L2 publisher signature row", docParagraph(t, "slsa.md", "| L2: a publisher signature"),
 		"Helm `.prov` files", "operator-configured keyring")
-	gap := docParagraph(t, "slsa.md", "- **Publisher signatures are verified for")
+	gap := docSpan(t, "slsa.md", "- **Publisher signatures are verified for", "\n- **")
 	requireAll(t, "the publisher signatures gap", gap,
 		"**Publisher signatures are verified for npm, PyPI, GitHub releases and classic Helm charts only.**", "served over OCI")
 	for _, stale := range []string{"#275", "Helm `.prov` files are", "and Helm `.prov` files"} {

@@ -2449,24 +2449,23 @@ func TestReviewB209ShutdownWaitsForQueuedBuild(t *testing.T) {
 
 // docs/usage.md tells an operator loading a profile one `bodega profile add`
 // at a time what that costs in builds and what a host sees meanwhile. Each
-// promise is pinned to the paragraph that makes it, so a rewrite that drops
+// promise is pinned to the passage that makes it, so a rewrite that drops
 // one fails here rather than in a review.
 func TestRpmProfileUsageDocDescribesCoalescedBuilds(t *testing.T) {
 	raw, err := os.ReadFile("../../docs/usage.md")
 	if err != nil {
 		t.Fatal(err)
 	}
-	paragraph := func(opening string) string {
-		for _, p := range strings.Split(string(raw), "\n\n") {
-			if strings.HasPrefix(p, opening) {
-				return p
-			}
+	passage := func(opening, end string) string {
+		_, text, ok := strings.Cut(string(raw), opening)
+		if !ok {
+			t.Fatalf("docs/usage.md has no passage opening %q", opening)
 		}
-		t.Fatalf("docs/usage.md has no paragraph opening %q; the rpm profile build passage moved", opening)
-		return ""
+		text, _, _ = strings.Cut(text, end)
+		return opening + text
 	}
-	wait := paragraph("A build runs apart from the request that started it")
-	change := paragraph("When a reload or the profile cache's refresh changes a profile's rpm rules")
+	wait := passage("A build runs apart from the request that started it", "\nWhen a reload or the profile cache's refresh changes a profile's rpm rules")
+	change := passage("When a reload or the profile cache's refresh changes a profile's rpm rules", "\n#### ")
 
 	for _, c := range []struct{ where, text, promise string }{
 		{change, "Profile changes coalesce per profile and repository tree", "profile changes coalesce per profile and repository"},

@@ -1689,8 +1689,8 @@ func TestF107DocsCoverPypi(t *testing.T) {
 			"for `pypi`, the page lists files of the version and none of them has a `provenance` URL",
 			"an attestation subject naming another file or digest",
 			"a certificate binding another repository or workflow than the Trusted Publisher PyPI names",
-			"a file's provenance object that could not be fetched (a 404 included, since the index named it), is larger than 8 MiB, does not parse, is not version 1 or holds no attestation bundle",
-			"a Trusted Publisher kind other than GitHub and GitLab",
+			"A PyPI provenance object cannot be fetched, including a 404 for an object the index named; exceeds 8 MiB; does not parse; is not version 1; or holds no attestation bundle",
+			"the Trusted Publisher kind is neither GitHub nor GitLab",
 			"a `pypi` version some of whose files publish provenance and others do not, or whose files were built by different identities",
 			"a PyPI page listing the version's files with no `provenance` on any of them",
 		}, []string{"PyPI's PEP 740 attestations and helm"})

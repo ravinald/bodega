@@ -2,24 +2,30 @@
 
 <img src="assets/emblem/emblem-256.png" alt="A pixel-art depot with a blue lowercase b above one open bay and a parcel on its threshold" width="120" align="right">
 
-[![CI](https://github.com/ravinald/bodega/actions/workflows/ci.yml/badge.svg)](https://github.com/ravinald/bodega/actions/workflows/ci.yml)
-[![Go Reference](https://pkg.go.dev/badge/github.com/ravinald/bodega.svg)](https://pkg.go.dev/github.com/ravinald/bodega)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+[![CI](https://github.com/ravinald/bodega/actions/workflows/ci.yml/badge.svg)](https://github.com/ravinald/bodega/actions/workflows/ci.yml) [![Go Reference](https://pkg.go.dev/badge/github.com/ravinald/bodega.svg)](https://pkg.go.dev/github.com/ravinald/bodega) [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-bodega is a self-hosted package repository for the hosts you run. It mirrors, builds, and serves fifteen package types to their native clients, so `apt-get`, `dnf`, `pip`, `npm`, `go`, `cargo`, `gem`, `composer`, `helm`, Maven, Gradle, Docker, containerd, podman, and FreeBSD's `pkg` all fetch from one server on your network instead of from the internet. Your hosts keep working when an upstream registry is down, compromised, or somewhere they aren't allowed to reach.
+bodega is a self-hosted package repository for the hosts you run.
+It mirrors, builds, and serves fifteen package types to their native clients, so `apt-get`, `dnf`, `pip`, `npm`, `go`, `cargo`, `gem`, `composer`, `helm`, Maven, Gradle, Docker, containerd, podman, and FreeBSD's `pkg` all fetch from one server on your network instead of from the internet.
+Stored artifacts remain available during an upstream outage, and policy controls which versions clients can fetch.
+Hosts need network controls as well if they must not bypass the repository.
 
 ![The bodega web UI: the type tree with npm/@example-corp/widget-cli expanded and version 1.5.0 selected, and the detail pane showing its verified sha256 checksum and the .npmrc registry line a client uses](docs/images/web-entry-detail-light.png)
 
-The web UI at `/` and the terminal UI (`bodega shell`) browse the same catalog. The TUI also creates, edits, freezes and builds; the web UI changes no package state.
+The web UI at `/` and the terminal UI (`bodega shell`) browse the same catalog.
+The TUI also creates, edits, freezes and builds; the web UI changes no package state.
 
-Every package is a manifest: a name, a type, and the versions you allow. bodega pins each version's checksum on first fetch, decides at request time whether a version may be served, and records every fetch, change, and refusal in an audit trail. Artifacts live on local disk, in S3, or across several named backends.
+Catalog entries are manifests: a name, a type, and the versions you allow.
+bodega pins each version's checksum on first fetch, decides at request time whether a version may be served, and records fetches, refusals, admissions, and CLI/TUI catalog changes in an audit trail.
+REST catalog mutation auditing has a [known gap](https://github.com/ravinald/bodega/issues/408).
+Artifacts live on local disk, in S3, or across several named backends.
 
 ## Features
 
-Every package your hosts install passes through bodega, which gives it a few jobs:
+For clients configured to use it, bodega has a few jobs:
 
 - **Serves native protocols.** Clients point at bodega and change nothing else about how they install.
-- **Admits versions by policy.** A version can be held back by its publish age, an OSV advisory or malware record, failed upstream provenance, a source allow-list, a name close to a popular package, or an external feed such as a malware list. An operator can lift a block, but only with a second approver and only for a limited time.
+- **Admits versions by policy.** A version can be held back by its publish age, an OSV advisory or malware record, failed upstream provenance, a source allow-list, a name close to a popular package, or an external feed such as a malware list.
+  An operator can lift a block, but only with a second approver and only for a limited time.
 - **Signs what it generates.** The apt and FreeBSD repositories bodega builds are signed with its own keys, and it can attest the artifacts it stores.
 - **Knows who fetched what.** Tokens, OIDC sign-in, and network bindings tie each request to a host or a person, and scopes separate reading, writing, administration, approvals, and token management.
 - **Checks the hosts too.** `bodega doctor` and a served `setup.sh` configure clients, and osquery inventory compares what each host installed with what bodega served it.
@@ -54,38 +60,48 @@ make build          # ./dist/bodega
 sudo make install   # /usr/local/bin, or /opt/homebrew/bin on Apple Silicon
 ```
 
-The server runs on Linux and FreeBSD. Tagged releases publish signed and attested archives for Linux, macOS, and FreeBSD on amd64 and arm64, with the systemd unit and the rc.d script included; [Security](SECURITY.md#verifying-a-release) shows how to verify one. Until the first tagged release, build from source: `go install ...@latest` resolves to a stale `v0.1.0`.
+The server runs on Linux and FreeBSD.
+Tagged releases publish signed and attested archives for Linux, macOS, and FreeBSD on amd64 and arm64, with the systemd unit and the rc.d script included; [Security](SECURITY.md#verifying-a-release) shows how to verify one.
+Until the first tagged release, build from source: `go install ...@latest` resolves to a stale `v0.1.0`.
 
 ## Quick start
 
-Add a package, build it, and serve it:
+Follow the [quick start](docs/quickstart.md) to build from source, fetch a real npm package, install it through a loopback server, inspect the audit trail, deliberately refuse the version, and undo the refusal.
+It uses disposable state and needs no root access.
 
-```bash
-bodega pkg create git widget     # prompts for the URL and ref
-bodega build upload              # fetch, build, and store it
-bodega serve --allow-plaintext   # HTTP on :8080, for a local trial
-```
+| Your next task                                    | Start here                                                         |
+| ------------------------------------------------- | ------------------------------------------------------------------ |
+| Evaluate bodega with one package                  | [Quick start](docs/quickstart.md)                                  |
+| Run a persistent package service                  | [Operations runbook](docs/runbook.md) and [sizing](docs/sizing.md) |
+| Connect a workstation or CI runner                | [Client guide](docs/clients.md)                                    |
+| Introduce policy without breaking existing builds | [Rolling out enforcement](docs/usage.md#rolling-out-enforcement)   |
+| Respond to a compromised dependency               | [Quarantine workflow](docs/quarantine/README.md)                   |
+| Publish your team's build output                  | [Release scope](#release-scope)                                    |
 
-Clients point at bodega instead of upstream. With a pypi and a gomod package added the same way:
+The served setup script requires a client identity binding before download.
+The [complete setup sequence](docs/quickstart.md#configure-a-client-with-the-setup-script) includes that prerequisite, digest verification, preview, and apply.
 
-```bash
-pip install --index-url http://localhost:8080/pypi/simple/ examplesdk
-GOPROXY=http://localhost:8080/go go get example.com/example-corp/widget-sdk@v1.30.0
-```
+## Release scope
 
-A real install serves TLS (`--tls-cert` and `--tls-key`). On each client host, the script bodega serves writes every package manager's config in one step, and shows you the diff first:
+The intended v0.2.0 release covers the full dependency-to-deployment workflow: fetch dependencies through bodega, build software, publish the output, and install or deploy that output through bodega.
 
-```bash
-curl -fsS -o setup.sh https://bodega.example.com/client/setup.sh
-sh setup.sh --url https://bodega.example.com             # prints the diff, writes nothing
-sudo sh setup.sh --url https://bodega.example.com --apply
-```
+Native publishing is required for that release: npm, PyPI and Maven packages, plus OCI images, Helm charts and other OCI artifacts with garbage collection.
+These publishing paths are still being completed and validated.
+The protocol table above describes the current source revision; fifteen download protocols do not imply fifteen native publishing protocols.
 
-[Quick start](docs/quickstart.md) walks through the whole thing, including S3 storage, apt signing, and the client's trust store.
+`bodega build upload` already fetches or builds catalog entries and places their artifacts in storage.
+Native `npm publish`, `twine upload`, Maven deployment and OCI push are separate client workflows.
+Their final commands, authentication, limits and recovery behavior must accompany the implementations before release.
+Until then, use the documented mirror and catalog workflows for evaluation.
+
+The website renders this README and the public Markdown under `docs/`.
+It follows development on `main`; for a published binary, read the same files at its release tag.
+The [release notes](https://github.com/ravinald/bodega/releases) will identify the shipped scope and known limits.
 
 ## Commands
 
-Every command takes `--help`, with examples. [Usage](docs/usage.md#commands) covers each one in full.
+Every command takes `--help`, with examples.
+[Usage](docs/usage.md#commands) covers each one in full.
 
 | Command       | Purpose                                                                                       |
 | ------------- | --------------------------------------------------------------------------------------------- |
@@ -121,6 +137,8 @@ Every command takes `--help`, with examples. [Usage](docs/usage.md#commands) cov
 
 - [Quick start](docs/quickstart.md): one package from nothing to a client install.
 - [Connecting clients](docs/clients.md): for each package manager and service, the configuration that puts bodega in its place, how to confirm it took, and what goes wrong.
+- [Operations runbook](docs/runbook.md): service setup, policy rollout, troubleshooting, backup, restore, upgrade, and rollback.
+- [Sizing](docs/sizing.md): storage, memory, concurrency and capacity planning.
 - [Usage](docs/usage.md): the operational reference, covering every command, the config file, policy, the REST API, the audit trail, and running under systemd or rc.d.
 - [Design](docs/design.md): the architecture, and why the proxy and cache sit where they do.
 - [Threat model](docs/threat-model.md): what bodega protects against, what it doesn't, and what each scope can reach.
@@ -131,8 +149,16 @@ Every command takes `--help`, with examples. [Usage](docs/usage.md#commands) cov
 
 ## Status
 
-Pre-1.0: the CLI, the manifest schema, and the config format still change between versions. All fifteen package types serve their native clients today. The end-to-end suite in `test/e2e` drives twelve of them against a running server on Linux and FreeBSD hosts. Composer, OCI and rpm are tested by real-application suites that are not in this repository yet. Both sets run nightly on the maintainer's hosts, and the Package support page on the project website reports each type's latest results. Neither runs in CI, so the automated gate on a pull request is unit tests and linters. Clone-mode git carries no upstream digest, because bodega builds the bundle locally; [Threat model](docs/threat-model.md) explains the boundary.
+Pre-1.0: the CLI, the manifest schema, and the config format still change between versions.
+All fifteen package types serve their native clients today.
+The end-to-end suite in `test/e2e` drives twelve of them against a running server on Linux and FreeBSD hosts.
+Composer, OCI and rpm are tested by real-application suites that are not in this repository yet.
+Both sets run nightly on the maintainer's hosts, and the Package support page on the project website reports each type's latest results.
+Neither runs in CI, so the automated gate on a pull request is unit tests and linters.
+
+Clone-mode git carries no upstream digest, because bodega builds the bundle locally; [Threat model](docs/threat-model.md) explains the boundary.
 
 ## License
 
-Apache 2.0. See [LICENSE](LICENSE).
+Apache 2.0.
+See [LICENSE](LICENSE).

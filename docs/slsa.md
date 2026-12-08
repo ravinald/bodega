@@ -7,11 +7,14 @@ bodega is built against two tracks of [SLSA](https://slsa.dev), and sits at a di
 | [Dependency track](https://slsa.dev/spec/draft/dependency-track) | the third-party packages bodega admits and serves | Level 2 is the target, met with the gaps listed below. Level 3 is out of scope by design. |
 | [Build track](https://slsa.dev/spec/v1.2/build-track-basics)     | the release binaries of bodega itself             | Level 2 by construction. Level 3 is the aim and is not yet proven.                        |
 
-The Dependency track is a working draft: the page says "This document may be modified, replaced, or discarded at any time", and it is not part of SLSA 1.2. bodega tracks it at [`4d3f9d44`](https://github.com/slsa-framework/slsa/blob/4d3f9d44a803aaa52eef08fdafd04a7409c263e7/spec/dependency-provenance.md) of slsa-framework/slsa, read on November 2, 2026 (`DraftRevision` in `internal/attest/attest.go`); [Spec drift](#spec-drift) says how bodega follows the draft as it changes.
+The Dependency track is a working draft: the page says "This document may be modified, replaced, or discarded at any time", and it is not part of SLSA 1.2.
+bodega tracks it at [`4d3f9d44`](https://github.com/slsa-framework/slsa/blob/4d3f9d44a803aaa52eef08fdafd04a7409c263e7/spec/dependency-provenance.md) of slsa-framework/slsa, read on November 2, 2026 (`DraftRevision` in `internal/attest/attest.go`); [Spec drift](#spec-drift) says how bodega follows the draft as it changes.
 
 ## Dependency track Level 2
 
-Level 2 asks for a controlled ingestion path: every dependency enters through one platform, which checks it and signs a record of the decision. bodega is that platform. The following table maps each Level 1 and Level 2 requirement to what meets it.
+Level 2 asks for a controlled ingestion path: every dependency enters through one platform, which checks it and signs a record of the decision.
+bodega is that platform.
+The following table maps each Level 1 and Level 2 requirement to what meets it.
 
 | Requirement                                                                                      | How bodega meets it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | ------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -25,24 +28,42 @@ Level 2 asks for a controlled ingestion path: every dependency enters through on
 
 ### Gaps
 
-These are where bodega falls short of Level 2 as the draft reads today. Each one is either tracked by an open issue or a boundary bodega keeps by design:
+These are where bodega falls short of Level 2 as the draft reads today.
+Each one is either tracked by an open issue or a boundary bodega keeps by design:
 
-- **Unsigned when the key or the table is missing.** With no attestation key installed, or with `audit_sink` set to `syslog` or `jsonl`, nothing is signed. The server says so once at startup, and the artifact is still served. By design: installing the key and choosing the audit store are the operator's decisions.
-- **Clone-mode git carries no upstream digest.** bodega builds the bundle locally at package time, so there are no upstream bytes to pin, and `git bundle create` is not byte-for-byte reproducible. A git entry fetched as a release archive is pinned normally. By design; [Threat model](threat-model.md) explains the boundary.
+- **Unsigned when the key or the table is missing.** With no attestation key installed, or with `audit_sink` set to `syslog` or `jsonl`, nothing is signed.
+  The server says so once at startup, and the artifact is still served.
+  By design: installing the key and choosing the audit store are the operator's decisions.
+- **Clone-mode git carries no upstream digest.** bodega builds the bundle locally at package time, so there are no upstream bytes to pin, and `git bundle create` is not byte-for-byte reproducible.
+  A git entry fetched as a release archive is pinned normally.
+  By design; [Threat model](threat-model.md) explains the boundary.
 - **Publisher signatures are verified for npm, PyPI, GitHub releases and classic Helm charts only.** A Helm chart served over OCI always records `unavailable`, because its provenance travels as a manifest layer bodega does not read.
-- **`resolvedFrom` is absent where bodega cannot establish the parent's digest.** The draft requires it for a transitive dependency at L2. bodega leaves it out of a proxy fill of a version with no manifest entry, whose parent the server never sees; of a child signed before its parent had a SHA-256 pinned, because the envelope is not re-signed and `bodega attest backfill` skips an object that already has one; of a reference whose type and name hold more than one distinct pinned SHA-256; of a pypi closure member whose only parents are source distributions or marker-conditioned requirements; and of every statement signed before parent digests were recorded. `requiredBy` names each such parent with the reason. [Attestations](usage.md#attestations) lists the cases.
-- **The build side is the operator's.** Level 2 also requires the consuming build to resolve only through the platform, with versions pinned. `bodega doctor --configure` and the [setup script](usage.md#setup-script) write that configuration, and `bodega pin` pins a host, but bodega cannot see a build it is not asked to serve. By design: the requirement falls on the ingestor, not the platform.
+- **`resolvedFrom` is absent where bodega cannot establish the parent's digest.** The draft requires it for a transitive dependency at L2.
+
+  bodega leaves it out of a proxy fill of a version with no manifest entry, whose parent the server never sees; of a child signed before its parent had a SHA-256 pinned, because the envelope is not re-signed and `bodega attest backfill` skips an object that already has one; of a reference whose type and name hold more than one distinct pinned SHA-256; of a pypi closure member whose only parents are source distributions or marker-conditioned requirements; and of every statement signed before parent digests were recorded.
+  `requiredBy` names each such parent with the reason.
+  [Attestations](usage.md#attestations) lists the cases.
+
+- **The build side is the operator's.** Level 2 also requires the consuming build to resolve only through the platform, with versions pinned.
+  `bodega doctor --configure` and the [setup script](usage.md#setup-script) write that configuration, and `bodega pin` pins a host, but bodega cannot see a build it is not asked to serve.
+  By design: the requirement falls on the ingestor, not the platform.
 
 ## Beyond Level 2: bypass detection
 
-Level 2 concedes that "a determined developer or build can still bypass the configured path". bodega goes past it with [host inventory reconciliation](usage.md#inventory): osquery reports what each host installed, and bodega compares that with its own record of what it served the host and what it refused. A component bodega refused, never served, or served to a different identity is a finding, and a host that stops reporting is a finding too.
+Level 2 concedes that "a determined developer or build can still bypass the configured path".
+bodega goes past it with [host inventory reconciliation](usage.md#inventory): osquery reports what each host installed, and bodega compares that with its own record of what it served the host and what it refused.
+A component bodega refused, never served, or served to a different identity is a finding, and a host that stops reporting is a finding too.
 
-This is the control [S2C2F](https://github.com/ossf/s2c2f/blob/main/specification/framework.md) names as AUD-2, "Audit that developers are consuming OSS through the approved ingestion method". The path to Level 3 is egress control, and reconciliation supports it in two ways:
+This is the control [S2C2F](https://github.com/ossf/s2c2f/blob/main/specification/framework.md) names as AUD-2, "Audit that developers are consuming OSS through the approved ingestion method".
+The path to Level 3 is egress control, and reconciliation supports it in two ways:
 
 - It shows where bypass happens, so an operator knows which hosts and package managers an egress rule has to cover.
 - Once egress is restricted, it is the evidence that the restriction holds: a host that installed something bodega never served got it some other way.
 
-It is not Level 3 and does not stand in for it. Level 3 requires that bypass be prevented, "not just detect[ed] after the fact", and the draft says the detect-only signal is "subsumed at L3 by structural enforcement". osquery runs as root on the host it reports on, so it catches drift and process bypass, not an attacker with root. [Host inventory reconciliation](threat-model.md#host-inventory-reconciliation) states the full limits.
+It is not Level 3 and does not stand in for it.
+Level 3 requires that bypass be prevented, "not just detect[ed] after the fact", and the draft says the detect-only signal is "subsumed at L3 by structural enforcement".
+osquery runs as root on the host it reports on, so it catches drift and process bypass, not an attacker with root.
+[Host inventory reconciliation](threat-model.md#host-inventory-reconciliation) states the full limits.
 
 ## What Level 3 requires that bodega does not provide
 
@@ -56,13 +77,17 @@ Level 3 is out of scope because each remaining requirement needs something outsi
 | Signatures recorded in a transparency log                          | Not implemented.                                                                                                                                                              |
 | At least one upstream-attestation verdict per provenance           | Met in form: `upstreamProvenance` is always recorded, with `availability: unavailable` when nothing was published.                                                            |
 
-A compromised bodega host is out of scope in the [threat model](threat-model.md), and Level 3's isolation requirements are the ones that would matter there. [What an attestation proves](threat-model.md#what-an-attestation-proves) states what a verified statement says and what it cannot.
+A compromised bodega host is out of scope in the [threat model](threat-model.md), and Level 3's isolation requirements are the ones that would matter there.
+[What an attestation proves](threat-model.md#what-an-attestation-proves) states what a verified statement says and what it cannot.
 
 ## bodega's own releases
 
-Releases build on GitHub-hosted runners in a reusable workflow, `.github/workflows/release-build.yml`, which `release.yml` calls only after `ci.yml`'s gate has passed on the tagged commit. The workflow signs `checksums-sha256.txt` with cosign keyless and attests every file it lists with `actions/attest`, so each archive, package and SBOM carries build provenance signed by the platform rather than by a key a maintainer holds. GitHub describes that as Build Level 2; the reusable workflow, which isolates signing from the caller, is the step toward Level 3.
+Releases build on GitHub-hosted runners in a reusable workflow, `.github/workflows/release-build.yml`, which `release.yml` calls only after `ci.yml`'s gate has passed on the tagged commit.
+The workflow signs `checksums-sha256.txt` with cosign keyless and attests every file it lists with `actions/attest`, so each archive, package and SBOM carries build provenance signed by the platform rather than by a key a maintainer holds.
+GitHub describes that as Build Level 2; the reusable workflow, which isolates signing from the caller, is the step toward Level 3.
 
-GoReleaser creates each release as a draft, and `release.yml` publishes it only after `scripts/verify-release.sh` has passed against that draft: both signature formats on the checksum file, every listed file's SHA-256, and every file's attestation. `release-verify.yml` re-checks the newest published release daily, so an asset replaced or an attestation lost after publishing fails a run.
+GoReleaser creates each release as a draft, and `release.yml` publishes it only after `scripts/verify-release.sh` has passed against that draft: both signature formats on the checksum file, every listed file's SHA-256, and every file's attestation.
+`release-verify.yml` re-checks the newest published release daily, so an asset replaced or an attestation lost after publishing fails a run.
 
 What is not yet proven, tracked in [#278](https://github.com/ravinald/bodega/issues/278):
 
@@ -73,6 +98,9 @@ What is not yet proven, tracked in [#278](https://github.com/ravinald/bodega/iss
 
 ## Spec drift
 
-The draft changed after bodega's predicate was written. Each change is tracked in [#277](https://github.com/ravinald/bodega/issues/277), and at the revision `DraftRevision` names, every field bodega emits under the draft's name follows the draft. `requiredBy` is bodega's own addition beside them.
+The draft changed after bodega's predicate was written.
+Each change is tracked in [#277](https://github.com/ravinald/bodega/issues/277), and at the revision `DraftRevision` names, every field bodega emits under the draft's name follows the draft.
+`requiredBy` is bodega's own addition beside them.
 
-The predicate type, `https://slsa.dev/dependency/v1`, is one constant in `internal/attest/attest.go`, so a rename costs one line. Field changes need a re-emit, which the [decision to track the draft](design.md#attestations) accepted as the price of using it before approval.
+The predicate type, `https://slsa.dev/dependency/v1`, is one constant in `internal/attest/attest.go`, so a rename costs one line.
+Field changes need a re-emit, which the [decision to track the draft](design.md#attestations) accepted as the price of using it before approval.

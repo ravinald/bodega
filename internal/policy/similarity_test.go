@@ -683,11 +683,11 @@ func TestReviewSimilarityUsageDocumentation(t *testing.T) {
 	section, _, _ = strings.Cut(section, "\n### ")
 	for _, prefix := range []string{"| `similarity`", "Catches a typosquat", "The check runs at the same points"} {
 		var found bool
-		content := section
+		content, separator := section, "\n\n"
 		if prefix == "| `similarity`" {
-			content = doc
+			content, separator = doc, "\n"
 		}
-		for _, line := range strings.Split(content, "\n") {
+		for _, line := range strings.Split(content, separator) {
 			if strings.HasPrefix(line, prefix) {
 				found = true
 				for _, eco := range []string{"helm", "git"} {
@@ -734,11 +734,14 @@ func TestReviewSimilarityAdmissionDocs(t *testing.T) {
 	if !ok {
 		t.Fatal("missing admission documentation")
 	}
-	paragraph, _, _ := strings.Cut(section, "\n\n")
-	if !strings.Contains(paragraph, "helm") || !strings.Contains(paragraph, "git") {
+	passage, _, ok := strings.Cut(section, "**The builder runs them too.**")
+	if !ok {
+		t.Fatal("missing builder admission documentation")
+	}
+	if !strings.Contains(passage, "helm") || !strings.Contains(passage, "git") {
 		t.Error("admission documentation omits Helm similarity fills and Git first-mirror similarity admission")
 	}
-	if strings.Contains(paragraph, "A fill of any other type records the allow-list's verdict and `not_evaluated` for the version checks") {
+	if strings.Contains(passage, "A fill of any other type records the allow-list's verdict and `not_evaluated` for the version checks") {
 		t.Error("admission documentation still says all types other than npm, pypi, gomod and cargo skip version checks")
 	}
 }

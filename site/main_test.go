@@ -19,6 +19,11 @@ import (
 
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/chromedp"
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/extension"
+	east "github.com/yuin/goldmark/extension/ast"
+	"github.com/yuin/goldmark/text"
 	"gopkg.in/yaml.v3"
 )
 
@@ -587,4 +592,99 @@ func TestSitePublishesSizingReference(t *testing.T) {
 		"the memory_limit key":         "<code>memory_limit</code> is the Go memory limit",
 		"the environment variable row": "<code>BODEGA_MEMORY_LIMIT</code>",
 	})
+}
+
+// Source wrapping does not split a rendered paragraph. Inspect Markdown nodes
+// so prose and table cells have the same bound, while code examples keep theirs.
+func TestDocumentationProseBlocksStayReadable(t *testing.T) {
+	const maxWords = 180
+	files := []string{
+		"../README.md", "../CONTRIBUTING.md", "../SECURITY.md", "README.md",
+		"../test/e2e/README.md", "../internal/hostpkg/testdata/README.md",
+	}
+	if err := filepath.WalkDir("../docs", func(name string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() && filepath.Ext(name) == ".md" {
+			files = append(files, name)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	markdown := goldmark.New(goldmark.WithExtensions(extension.GFM))
+	checkMarkdown := func(name string, source []byte) {
+		t.Run(name, func(t *testing.T) {
+			doc := markdown.Parser().Parse(text.NewReader(source))
+			if err := ast.Walk(doc, func(node ast.Node, entering bool) (ast.WalkStatus, error) {
+				if !entering || (node.Kind() != ast.KindParagraph && node.Kind() != ast.KindTextBlock && node.Kind() != east.KindTableCell) {
+					return ast.WalkContinue, nil
+				}
+				if words := len(strings.Fields(string(node.Text(source)))); words > maxWords {
+					line := 1
+					if node.Lines().Len() > 0 {
+						line += bytes.Count(source[:node.Lines().At(0).Start], []byte("\n"))
+					}
+					t.Errorf("%s:%d: %s has %d words (limit %d); split it by topic or move table details into a named section", name, line, node.Kind(), words, maxWords)
+				}
+				return ast.WalkContinue, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	for _, name := range files {
+		source, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkMarkdown(name, source)
+	}
+
+	source, err := os.ReadFile("../api/openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spec yaml.Node
+	if err := yaml.Unmarshal(source, &spec); err != nil {
+		t.Fatal(err)
+	}
+	var descriptions func(*yaml.Node)
+	descriptions = func(node *yaml.Node) {
+		if node.Kind == yaml.MappingNode {
+			for i := 0; i+1 < len(node.Content); i += 2 {
+				key, value := node.Content[i], node.Content[i+1]
+				if key.Value == "description" && value.Kind == yaml.ScalarNode {
+					checkMarkdown(fmt.Sprintf("../api/openapi.yaml:%d", value.Line), []byte(value.Value))
+				}
+			}
+		}
+		for _, child := range node.Content {
+			descriptions(child)
+		}
+	}
+	descriptions(&spec)
+
+	pages, err := filepath.Glob("pages/*.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := regexp.MustCompile(`(?s)<(?:p|li)(?:\s[^>]*)?>(.*?)</(?:p|li)>`)
+	tags := regexp.MustCompile(`<[^>]*>`)
+	for _, name := range pages {
+		t.Run(name, func(t *testing.T) {
+			source, err := os.ReadFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, block := range blocks.FindAllSubmatchIndex(source, -1) {
+				prose := stdhtml.UnescapeString(tags.ReplaceAllString(string(source[block[2]:block[3]]), ""))
+				if words := len(strings.Fields(prose)); words > maxWords {
+					line := 1 + bytes.Count(source[:block[0]], []byte("\n"))
+					t.Errorf("%s:%d: prose has %d words (limit %d); split it by topic", name, line, words, maxWords)
+				}
+			}
+		})
+	}
 }

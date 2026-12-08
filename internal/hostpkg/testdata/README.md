@@ -1,8 +1,7 @@
 # Fixtures
 
-Captured from real package managers, not written by hand. A parser tested only
-against input its author invented is tested in a world where the parse bug
-cannot occur.
+Captured from real package managers, not written by hand.
+A parser tested only against input its author invented is tested in a world where the parse bug cannot occur.
 
 | File | Source | Captured from |
 | --- | --- | --- |
@@ -26,35 +25,25 @@ cannot occur.
 
 ## The two apt hosts earn their places separately
 
-The 26.04 capture is the scale and the correctness case in one. `dpkg-query -W`
-returns 731 rows there; only 728 are `install ok installed`. The other 3 are
-`deinstall ok config-files` superseded kernel images, and a parser that skips
-the status filter mirrors packages the host does not have. The matching
-`apt list --installed` capture lists exactly those 728, so the two formats
-cross-check each other and neither is graded against its own parser.
+The 26.04 capture is the scale and the correctness case in one.
+`dpkg-query -W` returns 731 rows there; only 728 are `install ok installed`.
+The other 3 are `deinstall ok config-files` superseded kernel images, and a parser that skips the status filter mirrors packages the host does not have.
+The matching `apt list --installed` capture lists exactly those 728, so the two formats cross-check each other and neither is graded against its own parser.
 
-That gap is 3 rows because the capture came from a guest rebuilt often enough
-that little accumulates. A long-lived server carries far more, so the status
-filter is asserted here rather than stressed. A capture with a wider gap would
-be a better fixture; this one still fails if the filter is dropped.
+That gap is 3 rows because the capture came from a guest rebuilt often enough that little accumulates.
+A long-lived server carries far more, so the status filter is asserted here rather than stressed.
+A capture with a wider gap would be a better fixture; this one still fails if the filter is dropped.
 
-The jammy capture is the source-package case. 73 of its 101 rows carry a source
-name their binary name does not equal (`libssl3` from `openssl`, `bsdutils` from
-`util-linux`, `libapt-pkg6.0` from `apt`), which is the ratio that decides how
-much of a host the OSV gate can answer for: Ubuntu and Debian advisories are
-keyed on the source alone. A hand-written fixture would have made that ratio a
-guess.
+The jammy capture is the source-package case.
+73 of its 101 rows carry a source name their binary name does not equal (`libssl3` from `openssl`, `bsdutils` from `util-linux`, `libapt-pkg6.0` from `apt`), which is the ratio that decides how much of a host the OSV gate can answer for: Ubuntu and Debian advisories are keyed on the source alone.
+A hand-written fixture would have made that ratio a guess.
 
-The ubuntu2404 capture covers what a long-lived server does not show: a package
-installed from a repo carries a real suite (`noble-updates,noble-security,now`)
-rather than `now`, and the `[installed,automatic]` and `[installed,auto-removable]`
-markers appear. A base image alone shows `[installed,local]` for everything,
-which would let a marker-parsing bug pass.
+The ubuntu2404 capture covers what a long-lived server does not show: a package installed from a repo carries a real suite (`noble-updates,noble-security,now`) rather than `now`, and the `[installed,automatic]` and `[installed,auto-removable]` markers appear.
+A base image alone shows `[installed,local]` for everything, which would let a marker-parsing bug pass.
 
 ## The synthesized one
 
-`helm-list.json` is written from helm's documented `-o json` schema, because
-`helm list` reaches a Kubernetes cluster and there is none in this repo's test
-environment. Its shape is asserted, its content is invented. Replace it with a
-real capture when a cluster is available. `helm-repo-list.json` beside it is a
-real capture and needs no such caveat.
+`helm-list.json` is written from helm's documented `-o json` schema, because `helm list` reaches a Kubernetes cluster and there is none in this repo's test environment.
+Its shape is asserted, its content is invented.
+Replace it with a real capture when a cluster is available.
+`helm-repo-list.json` beside it is a real capture and needs no such caveat.

@@ -52,8 +52,10 @@ A rebuild holds the index it replaces until the new one is complete, so those fi
 
 Two patterns in those rows change how a host is sized:
 
-- **Vendor repos are cheap.** The last row adds 16 suites over the one before it, and only 21,963 paragraphs. An Ubuntu or Debian suite carries about 40,000 paragraphs at two architectures; a vendor repo carries hundreds to a few thousand.
-- **A limit near the live set trades CPU for memory.** The last row's cold peak fell 29% under a 1333 MiB limit, with a build time inside the run-to-run variation. A limit well below the live set does not save memory: the collector runs nearly back to back and the server spends its CPU there.
+- **Vendor repos are cheap.** The last row adds 16 suites over the one before it, and only 21,963 paragraphs.
+  An Ubuntu or Debian suite carries about 40,000 paragraphs at two architectures; a vendor repo carries hundreds to a few thousand.
+- **A limit near the live set trades CPU for memory.** The last row's cold peak fell 29% under a 1333 MiB limit, with a build time inside the run-to-run variation.
+  A limit well below the live set does not save memory: the collector runs nearly back to back and the server spends its CPU there.
 
 ## Sizing formula
 
@@ -91,7 +93,8 @@ Adding an architecture to `apt_architectures` adds its paragraphs to every suite
 bodega sets a Go memory limit for itself at startup, from the `memory_limit` key:
 
 - **Unset** is `85%`.
-- **A percentage** from `1%` to `100%` is of the `memory.max` of bodega's own cgroup v2 group when that holds a number, as it does under a systemd `MemoryMax=` or a container memory limit, and of `MemTotal` in `/proc/meminfo` otherwise. Where neither is readable, a percentage sets no limit.
+- **A percentage** from `1%` to `100%` is of the `memory.max` of bodega's own cgroup v2 group when that holds a number, as it does under a systemd `MemoryMax=` or a container memory limit, and of `MemTotal` in `/proc/meminfo` otherwise.
+  Where neither is readable, a percentage sets no limit.
 - **A size** in IEC units, such as `"1536MiB"` or `"3GiB"`, is used as written.
 - **`"off"`** sets no limit.
 
@@ -138,6 +141,8 @@ Past 90% it logs a `WARN` naming `memory_limit`, the limit, the live heap and th
 
 ## Not yet measured
 
-- A rebuild with this release's streaming parse and Packages reuse. The rebuild figures in this page are from the earlier commit and bound it from above.
-- A rebuild under a memory limit. The capped runs measured the cold build only.
+- A rebuild with this release's streaming parse and Packages reuse.
+  The rebuild figures in this page are from the earlier commit and bound it from above.
+- A rebuild under a memory limit.
+  The capped runs measured the cold build only.
 - Servers whose `apt_architectures` names more than two architectures.

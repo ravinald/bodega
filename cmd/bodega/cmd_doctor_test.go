@@ -21,7 +21,6 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -5113,23 +5112,18 @@ func TestDoctorAptRowAcceptsOneCodenameInTwoArchives(t *testing.T) {
 	}
 }
 
-// B207 R7: docs/usage.md names the global npmrc npm resolves where it said
-// /etc/npmrc, in the npm-config CA row and doctor's npm row, and says a run
-// as root writes npm's global npmrc and a run as a user ~/.npmrc.
+// npm resolves its global npmrc from configuration and installation paths.
+// The trust and configuration references must not substitute one host path.
 func TestUsageDocNamesNpmGlobalConfig(t *testing.T) {
 	usage := readDoc(t, "usage.md")
-	ca := tableRow(usage, "`npm-config`")
+	ca := docSpan(t, "usage.md", "#### Client trust: `npm-config`", "\n#### ")
 	if !strings.Contains(ca, "the file npm resolves as its `globalconfig`") || strings.Contains(ca, "global npmrc (`/etc/npmrc`") {
-		t.Errorf("the npm-config row does not name the global npmrc npm resolves:\n%s", ca)
+		t.Errorf("the npm-config section does not name the global npmrc npm resolves:\n%s", ca)
 	}
-	var npm string
-	for _, row := range regexp.MustCompile("(?m)^\\|\\s*`npm`\\s*\\|.*$").FindAllString(usage, -1) {
-		if strings.Contains(row, "scoped `<scope>:registry`, `cafile`, `ca`, `ca[]`;") {
-			npm = row
-		}
-	}
-	if !strings.Contains(npm, "| the global npmrc npm resolves (") || strings.Contains(npm, "`/usr/local/etc/npmrc` on FreeBSD") {
-		t.Errorf("doctor's npm row does not name the global npmrc npm resolves:\n%.300s", npm)
+	npm := docSpan(t, "usage.md", "#### Client inputs: `npm`", "\n#### ")
+	requireAll(t, "npm client inputs", npm, "scoped `<scope>:registry`, `cafile`, `ca`, `ca[]`;")
+	if !strings.Contains(npm, "the global npmrc npm resolves (") || strings.Contains(npm, "`/usr/local/etc/npmrc` on FreeBSD") {
+		t.Errorf("doctor's npm section does not name the global npmrc npm resolves:\n%.300s", npm)
 	}
 	for _, want := range []string{
 		"Run as a user, `bodega doctor --configure npm` and the setup script write `~/.npmrc`",

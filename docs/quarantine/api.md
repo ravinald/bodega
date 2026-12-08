@@ -1,14 +1,19 @@
 # Quarantining over HTTP
 
-The same three scenarios as [Quarantining from the shell](cli.md) and [Quarantining from the TUI](tui.md), driven over HTTP. [Quarantining a compromised release](README.md) sets up the situation and the flags they use.
+The same three scenarios as [Quarantining from the shell](cli.md) and [Quarantining from the TUI](tui.md), driven over HTTP.
+[Quarantining a compromised release](README.md) sets up the situation and the flags they use.
 
 ## When to use the API
 
-The API is the surface to target when bodega is one node in a bigger graph: a ticketing system that needs to quarantine a version as part of closing an incident ticket, a GitOps reconciler keeping manifest state in line with a git repo, a scanner that opens a PR to add a tombstone when it finds a new advisory. If you're operating bodega interactively, the TUI or CLI are faster. If you're operating it from code, this is the surface to target.
+The API is the surface to target when bodega is one node in a bigger graph: a ticketing system that needs to quarantine a version as part of closing an incident ticket, a GitOps reconciler keeping manifest state in line with a git repo, a scanner that opens a PR to add a tombstone when it finds a new advisory.
+If you're operating bodega interactively, the TUI or CLI are faster.
+If you're operating it from code, this is the surface to target.
 
 ## Endpoints
 
-Package reads are open: a request with no token gets an answer, and one carrying a token is held to that token's scopes. `GET /api/v1/audit` is an admin read: the caller's address must be in `admin_permit_cidr` and it must send a token holding `admin`, from every address, loopback included. Mutations go through an IP allow-list and Bearer token gate; see [Auth](#auth).
+Package reads are open: a request with no token gets an answer, and one carrying a token is held to that token's scopes.
+`GET /api/v1/audit` is an admin read: the caller's address must be in `admin_permit_cidr` and it must send a token holding `admin`, from every address, loopback included.
+Mutations go through an IP allow-list and Bearer token gate; see [Auth](#auth).
 
 | Method   | Path                                                | Purpose                                     |
 | -------- | --------------------------------------------------- | ------------------------------------------- |
@@ -22,28 +27,39 @@ Package reads are open: a request with no token gets an answer, and one carrying
 | `PATCH`  | `/api/v1/packages/{type}/{name}/freeze[/{version}]` | Toggle frozen on the package or one version |
 | `GET`    | `/api/v1/audit`                                     | Query the audit log                         |
 
-No PUT to replace a full manifest. For a complex edit (adding a `version_constraint`, restructuring the versions array, changing description text) the idiom is `DELETE` then `POST` with the new body. The gap here is honest: a crash or network blip between the two calls leaves the entry gone. For critical state, take a `GET` snapshot first and keep it on disk until the `POST` succeeds.
+No PUT to replace a full manifest.
+For a complex edit (adding a `version_constraint`, restructuring the versions array, changing description text) the idiom is `DELETE` then `POST` with the new body.
+The gap here is honest: a crash or network blip between the two calls leaves the entry gone.
+For critical state, take a `GET` snapshot first and keep it on disk until the `POST` succeeds.
 
 For a flag-only change, toggling hide or freeze, the `PATCH` endpoints are safe, atomic, and don't need the DELETE+POST dance.
 
 ## Auth
 
-Under the default configuration, mutations from `127.0.0.0/8` are unauthenticated, which is convenient for operator shells on the bodega host itself. Any client outside the localhost range needs:
+Under the default configuration, mutations from `127.0.0.0/8` are unauthenticated, which is convenient for operator shells on the bodega host itself.
+Any client outside the localhost range needs:
 
-1. Its source IP in the admin access list. `admin_permit_cidr` in `config.json` seeds that list the first time bodega sees an audit database without it; after that `bodega acl admin add <cidr>` owns it and the config key is inert.
+1. Its source IP in the admin access list.
+   `admin_permit_cidr` in `config.json` seeds that list the first time bodega sees an audit database without it; after that `bodega acl admin add <cidr>` owns it and the config key is inert.
 2. A valid Bearer token, created via:
 
 ```bash
 bodega token generate my-automation expiry 2027-07-01 "ticketing integration" --scope read,write:npm,admin
 ```
 
-`--scope` names what the token may do, and no scope includes another: `read` reaches the package routes, `write:npm` the npm mutations, and `admin` the audit log. That command prints the token once. Keep it; you can't retrieve it again. Then pass it on every mutating call and every audit query:
+`--scope` names what the token may do, and no scope includes another: `read` reaches the package routes, `write:npm` the npm mutations, and `admin` the audit log.
+That command prints the token once.
+Keep it; you can't retrieve it again.
+Then pass it on every mutating call and every audit query:
 
 ```text
 Authorization: Bearer <token>
 ```
 
-A missing or invalid token on a non-localhost client produces HTTP 401. An allowed IP without a token (when `admin_permit_cidr` is wider than localhost) also produces 401. A denied IP produces 403 regardless of token. Tune the two controls to your trust model.
+A missing or invalid token on a non-localhost client produces HTTP 401.
+An allowed IP without a token (when `admin_permit_cidr` is wider than localhost) also produces 401.
+A denied IP produces 403 regardless of token.
+Tune the two controls to your trust model.
 
 Every example here assumes the mutating caller is either on localhost or has `$BODEGA_TOKEN` set and `-H "Authorization: Bearer $BODEGA_TOKEN"` added to every mutating `curl`.
 
@@ -64,11 +80,13 @@ curl -s https://bodega.internal:8080/api/v1/packages/npm/%40example-corp%2Fwidge
 }
 ```
 
-Note the URL-encoded scope: `@example-corp/widget-cli` becomes `%40example-corp%2Fwidget-cli`. Go's `ServeMux` treats each path segment as a single var; a literal `/` would split the name across two segments and miss the route.
+Note the URL-encoded scope: `@example-corp/widget-cli` becomes `%40example-corp%2Fwidget-cli`.
+Go's `ServeMux` treats each path segment as a single var; a literal `/` would split the name across two segments and miss the route.
 
 ## Scenario 1: quarantine 1.5.0, pin to 1.4.2
 
-Full-manifest edit. DELETE + POST.
+Full-manifest edit.
+DELETE + POST.
 
 ```bash
 # 1. Snapshot the current state (rollback insurance).
@@ -123,7 +141,8 @@ curl -I https://bodega.internal:8080/npm/@example-corp/widget-cli/-/widget-cli-1
 curl -s https://bodega.internal:8080/npm/@example-corp/widget-cli | jq '.versions | keys'
 ```
 
-Fetch the known-good tarball into storage if you haven't already. That's a builder operation, not API:
+Fetch the known-good tarball into storage if you haven't already.
+That's a builder operation, not API:
 
 ```bash
 # On the bodega host.
@@ -143,7 +162,9 @@ curl -X PATCH https://bodega.internal:8080/api/v1/packages/npm/%40example-corp%2
 curl -X PATCH https://bodega.internal:8080/api/v1/packages/npm/%40example-corp%2Fwidget-cli/freeze
 ```
 
-These are toggles, not sets: the endpoint flips whatever state the flag was in. The response body contains the updated manifest. For idempotent set-or-leave semantics, fetch the current state first and only PATCH if the flag doesn't match what you want.
+These are toggles, not sets: the endpoint flips whatever state the flag was in.
+The response body contains the updated manifest.
+For idempotent set-or-leave semantics, fetch the current state first and only PATCH if the flag doesn't match what you want.
 
 ## Scenario 2: relax to latest tracking, keep the tombstone
 
@@ -172,7 +193,8 @@ curl -X POST https://bodega.internal:8080/api/v1/packages/npm \
   }'
 ```
 
-The `latest` dist-tag resolves on the next `bodega build fetch`. The tombstone carries over identically.
+The `latest` dist-tag resolves on the next `bodega build fetch`.
+The tombstone carries over identically.
 
 ## Scenario 3: constrain to `>= 1.5.1`
 
@@ -220,7 +242,9 @@ curl -s https://bodega.internal:8080/npm/@example-corp/widget-cli \
   | jq '{dist_tags: ."dist-tags", versions: (.versions | keys)}'
 ```
 
-The 403 vs 404 distinction is deliberate. 404 says "this version doesn't exist here", which is right for a tombstone you have decided is gone. 403 says "this version exists upstream but we won't serve it by policy", which is right for a below-constraint request.
+The 403 vs 404 distinction is deliberate.
+404 says "this version doesn't exist here", which is right for a tombstone you have decided is gone.
+403 says "this version exists upstream but we won't serve it by policy", which is right for a below-constraint request.
 
 ## Auditing
 
@@ -234,9 +258,12 @@ curl -s -H "Authorization: Bearer $BODEGA_TOKEN" \
   "https://bodega.internal:8080/api/v1/audit?name=%40example-corp%2Fwidget-cli" | jq .
 ```
 
-A row the server writes carries the caller's `client_ip`. A token exchanged through an OIDC provider also stamps its identity on every row it writes, the ID token's subject as `actor` and the issuer as `identity`, and a token bound to a host with `bodega identity bind token {id} {identity}` stamps that identity. So issue one token per automation (`bodega token generate ticketing --scope write:npm`, `bodega token generate gitops-reconciler --scope write:npm`), bind each, and filter by it: `bodega audit events --identity ticketing`, `bodega audit events --actor {subject}` for an exchanged token, or `?identity=ticketing` on `/api/v1/audit`.
+A row the server writes carries the caller's `client_ip`.
+A token exchanged through an OIDC provider also stamps its identity on every row it writes, the ID token's subject as `actor` and the issuer as `identity`, and a token bound to a host with `bodega identity bind token {id} {identity}` stamps that identity.
+So issue one token per automation (`bodega token generate ticketing --scope write:npm`, `bodega token generate gitops-reconciler --scope write:npm`), bind each, and filter by it: `bodega audit events --identity ticketing`, `bodega audit events --actor {subject}` for an exchanged token, or `?identity=ticketing` on `/api/v1/audit`.
 
-The package mutation routes (`POST`, `DELETE`, the `hide` and `freeze` `PATCH`es) write no row when they succeed; the log holds the requests the server refused, as `denied` rows naming the gate. Take the `GET` snapshot before a change if you need a record of the state it replaced.
+The package mutation routes (`POST`, `DELETE`, the `hide` and `freeze` `PATCH`es) write no row when they succeed; the log holds the requests the server refused, as `denied` rows naming the gate.
+Take the `GET` snapshot before a change if you need a record of the state it replaced.
 
 ## Rollback
 
@@ -253,7 +280,12 @@ The API accepts the exact structure that `GET /api/v1/packages/{type}/{name}` em
 
 ## Integration notes
 
-- **Idempotency.** `POST /api/v1/packages/{type}` rejects with 409 if the entry already exists. Automation pipelines should either DELETE first (full replace) or detect the 409 and fall back to PATCH + targeted manipulation.
-- **Policy enforcement.** `POST` and `PATCH` both run the upstream allow-list check (`policy add` rules). A POST that references a URL outside the allow-list returns HTTP 403 with the offending candidate in the error body. Pre-seed policy rules before any bulk import.
-- **Concurrent writes.** Mutations acquire a package-level mutex, so two overlapping DELETE+POSTs on the same entry are serialized. Cross-package writes are parallel.
-- **Rate limits.** Not implemented. If your automation can fan out 10k mutation calls in a minute, so can anything else; put a proxy in front if that's a concern.
+- **Idempotency.** `POST /api/v1/packages/{type}` rejects with 409 if the entry already exists.
+  Automation pipelines should either DELETE first (full replace) or detect the 409 and fall back to PATCH + targeted manipulation.
+- **Policy enforcement.** `POST` and `PATCH` both run the upstream allow-list check (`policy add` rules).
+  A POST that references a URL outside the allow-list returns HTTP 403 with the offending candidate in the error body.
+  Pre-seed policy rules before any bulk import.
+- **Concurrent writes.** Mutations acquire a package-level mutex, so two overlapping DELETE+POSTs on the same entry are serialized.
+  Cross-package writes are parallel.
+- **Rate limits.** Not implemented.
+  If your automation can fan out 10k mutation calls in a minute, so can anything else; put a proxy in front if that's a concern.

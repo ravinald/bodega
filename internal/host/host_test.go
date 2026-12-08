@@ -1142,18 +1142,22 @@ func TestDockerLookupDocumentation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, start := range []string{"- **`oci-docker`**", "Docker Engine mirrors Docker Hub"} {
-		t.Run(start, func(t *testing.T) {
-			var paragraph string
-			for _, p := range strings.Split(string(data), "\n\n") {
-				if strings.HasPrefix(p, start) {
-					paragraph = p
-					break
-				}
+	for _, span := range []struct{ start, end string }{
+		{"- **`oci-docker`**", "\n- **`oci-containerd`**"},
+		{"Docker Engine mirrors Docker Hub", "\ncontainerd mirrors any registry"},
+	} {
+		t.Run(span.start, func(t *testing.T) {
+			_, passage, ok := strings.Cut(string(data), span.start)
+			if !ok {
+				t.Fatalf("missing documentation passage %q", span.start)
+			}
+			passage, _, ok = strings.Cut(passage, span.end)
+			if !ok {
+				t.Fatalf("missing end of documentation passage %q", span.end)
 			}
 			for _, fact := range []string{"dockerd", "docker.io", "26.1.5", "29.1.3", "lookup", "unresolvable", "pulls", "succeed"} {
-				if !strings.Contains(paragraph, fact) {
-					t.Errorf("paragraph %q lacks %q", start, fact)
+				if !strings.Contains(passage, fact) {
+					t.Errorf("passage %q lacks %q", span.start, fact)
 				}
 			}
 		})

@@ -1492,7 +1492,7 @@ func TestUsageFilterPassageDescribesExpansionAndBadgeToggle(t *testing.T) {
 	if !ok {
 		t.Fatal("usage.md has no paragraph opening \"The filter box takes space-separated terms\"")
 	}
-	paragraph, _, _ := strings.Cut(after, "\n")
+	paragraph, _, _ := strings.Cut(after, "\nA version's `_origin`")
 	for _, want := range []string{
 		"Setting or changing the filter, by typing or through a link such as an advisory's version count, expands every type and package that matches it once",
 		"the tree can be collapsed while a filter is in place",
@@ -1523,7 +1523,7 @@ func TestUsageWebDashboardNamesVersionAndRepoLink(t *testing.T) {
 	if !ok {
 		t.Fatal("the Web Dashboard section has no paragraph saying the header names the running server's version")
 	}
-	paragraph, _, _ := strings.Cut(after, "\n")
+	paragraph, _, _ := strings.Cut(after, "\nThe separator between the tree")
 	for _, want := range []string{
 		"`bodega v1.4.0`",
 		"`version` field of `GET /api/v1/status`",

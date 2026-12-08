@@ -523,7 +523,7 @@ func TestE27UsageNamesTheDraftVocabulary(t *testing.T) {
 	if !ok {
 		t.Fatal("attestation output documentation missing")
 	}
-	section, _, _ = strings.Cut(section, "\n")
+	section, _, _ = strings.Cut(section, "\n### ")
 	for _, want := range []string{
 		"`verified`, `failed`, `not-attempted` (`unverified` on the `publisher-signature` line), or `unavailable` when the publisher published nothing",
 		"An envelope signed before E27",

@@ -80,6 +80,9 @@ try {
   {{- end }}
   </details>
 {{- end }}
+{{- if or (eq .Kind "home") (eq .Kind "doc") }}
+  <p><strong>Development documentation.</strong> The site follows main. For a published binary, read the docs at its <a href="https://github.com/ravinald/bodega/releases">release tag</a>. The source commit is linked below.</p>
+{{- end }}
 {{ .Body }}
   </main>
 </div>
