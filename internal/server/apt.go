@@ -1603,8 +1603,11 @@ func (s *Server) loadAptSigner() {
 			"searched", strings.Join(paths, ", "))
 		return
 	case err != nil:
-		s.logger.Error("apt signing key present but unusable; the apt repository is signed with the previously loaded key, or not at all",
-			"error", err, "previously_loaded", loaded)
+		attrs := []any{"error", err, "previously_loaded", loaded}
+		if hint := aptsign.CredentialHint(err); hint != "" {
+			attrs = append(attrs, "hint", hint)
+		}
+		s.logger.Error("apt signing key present but unusable; the apt repository is signed with the previously loaded key, or not at all", attrs...)
 		return
 	}
 	pub, err := kr.PublicKey()

@@ -535,3 +535,45 @@ func TestVendorKeyKeepsOnlyTheNamedKey(t *testing.T) {
 		t.Errorf("unmatched fingerprint = %v, found %v; want an error naming both", err, found)
 	}
 }
+
+// The Incus reproduction: under systemd, with $CREDENTIALS_DIRECTORY emptied by
+// the container's drop-in, the search reached a key the service cannot open.
+// The ERROR line said "permission denied" and nothing about why systemd was not
+// the one reading it. Every other failure keeps its own message and no hint.
+func TestCredentialHintNamesAnEmptiedLoadCredential(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens a mode 0000 file")
+	}
+	path := filepath.Join(t.TempDir(), KeyFileName)
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	_, denied := LoadPath(path)
+
+	t.Setenv("INVOCATION_ID", "0123456789abcdef")
+	t.Setenv(CredentialsEnv, "")
+	if h := CredentialHint(denied); !strings.Contains(h, "LoadCredential=") || !strings.Contains(h, "zzz-lxc-service.conf") {
+		t.Errorf("a denied key under systemd with no credential directory gave hint %q", h)
+	}
+
+	t.Setenv(CredentialsEnv, "/run/credentials/bodega.service")
+	if h := CredentialHint(denied); h != "" {
+		t.Errorf("with a credential directory the hint should be empty, got %q", h)
+	}
+	t.Setenv(CredentialsEnv, "")
+	t.Setenv("INVOCATION_ID", "")
+	if h := CredentialHint(denied); h != "" {
+		t.Errorf("outside systemd the hint should be empty, got %q", h)
+	}
+	t.Setenv("INVOCATION_ID", "0123456789abcdef")
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, wide := LoadPath(path)
+	if h := CredentialHint(wide); h != "" {
+		t.Errorf("a world-readable key names its own chmod; hint should be empty, got %q", h)
+	}
+}

@@ -133,6 +133,23 @@ func inCredentialsDir(path string) bool {
 	return strings.HasPrefix(filepath.Clean(path), filepath.Clean(dir)+string(filepath.Separator))
 }
 
+// CredentialHint explains a key the service could not open when systemd was
+// meant to deliver it and did not: the service runs under systemd
+// ($INVOCATION_ID set), yet $CREDENTIALS_DIRECTORY is unset, so the search
+// skipped the credential and reached a file systemd reads as root and the
+// service cannot. LXC and Incus cause it in every container they run: their
+// service.d drop-in, zzz-lxc-service.conf, empties LoadCredential=, and its
+// name sorts after any drop-in a unit carries. Empty for every other error,
+// which already names its own fix.
+func CredentialHint(err error) string {
+	if !errors.Is(err, fs.ErrPermission) || os.Getenv(CredentialsEnv) != "" || os.Getenv("INVOCATION_ID") == "" {
+		return ""
+	}
+	return "systemd delivered no credential ($" + CredentialsEnv + " is unset), so LoadCredential= was emptied: " +
+		"an LXC or Incus container does that to every service through service.d/zzz-lxc-service.conf. " +
+		"Own the key by this service's account, mode 0600, as on FreeBSD"
+}
+
 // WritablePaths is DefaultKeyPaths without the systemd credential directory,
 // which is a read-only tmpfs. Key generation writes to the first of these it
 // can create.

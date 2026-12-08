@@ -164,6 +164,12 @@ Environment=BODEGA_CONFIG_FILE=/etc/bodega/config.json
 #
 #   sudo mv /etc/bodega/apt-signing.key /etc/bodega/apt-signing.key.disabled
 #
+# In an LXC or Incus container this line delivers nothing: the container manager's
+# /run/systemd/system/service.d/zzz-lxc-service.conf sets an empty LoadCredential=,
+# which resets the list and sorts after any drop-in here. Own the key by the service
+# account instead (sudo chown bodega:bodega /etc/bodega/apt-signing.key, mode 0600);
+# docs/usage.md "Signing the apt repository".
+#
 LoadCredential=apt-signing.key:/etc/bodega/apt-signing.key
 
 Restart=on-failure

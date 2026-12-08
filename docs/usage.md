@@ -10069,6 +10069,22 @@ That row asks systemd whether `LoadCredential=` still delivers the key once ever
 The search stops at the first path that **exists**, not the first it can open, so a root-owned `/etc/bodega/apt-signing.key` left in place while the service runs as `bodega` produces that `ERROR` on every start.
 To serve unsigned deliberately, move the key aside rather than only removing whatever pointed at it.
 
+**In an LXC or Incus container, `LoadCredential=` delivers nothing.**
+The container manager writes `/run/systemd/system/service.d/zzz-lxc-service.conf` into every container, and its empty `LoadCredential=` (and `ImportCredential=`) resets the list for every service.
+Its name sorts after any drop-in a unit carries, so `systemctl edit bodega` cannot put the credential back.
+`$CREDENTIALS_DIRECTORY` is then unset, the search reaches `/etc/bodega/apt-signing.key`, and a `root:root 0600` key there is the unusable key above.
+The `ERROR` line carries a `hint` naming this case.
+Own the key the way the FreeBSD install does:
+
+```bash
+sudo chown bodega:bodega /etc/bodega/apt-signing.key
+sudo chmod 0600 /etc/bodega/apt-signing.key
+sudo systemctl reload bodega
+```
+
+`systemctl show bodega -p LoadCredential` prints an empty value in this case.
+Proxmox LXC containers carry the same drop-in.
+
 The key carries **no passphrase**, deliberately.
 On an unattended service the passphrase has to be readable from somewhere with the same permissions as the key, so it adds a failure mode and protects nothing.
 File permissions are the boundary.
