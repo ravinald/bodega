@@ -8384,7 +8384,7 @@ Every `/client/` route answers 403 to a host no binding names, the script includ
    ```
 
 2. Check its digest.
-   This release serves SHA-256 `00db82b513da8bd5693bd441ea866a753ad9a754b5d2e2a80cd440ff2b312a13`, and the running server reports the one it serves as `client_setup_sha256` in `GET /api/v1/status`:
+   This release serves SHA-256 `7169d3bca30027b6f14c986e096689de7c4f705a5bfe99143ca7616ac4f32fd8`, and the running server reports the one it serves as `client_setup_sha256` in `GET /api/v1/status`:
 
    ```sh
    sha256sum setup.sh              # FreeBSD: sha256 setup.sh
@@ -8412,6 +8412,9 @@ Every `/client/` route answers 403 to a host no binding names, the script includ
    A file that already matches is left alone, so a second run writes nothing and makes no backup.
    Every target is checked writable before the first write, so a run lacking root stops before it has changed anything.
    apt reads every file in `sources.list.d/` and prints a notice for the backup's unknown extension on each `apt update` until you delete it.
+
+   The script adds `bodega.sources` beside the host's own sources and changes none of them.
+   apt fetches from every enabled source, so the dry run prints a `note apt` line for each enabled source that does not read bodega, and the command that disables them: `sudo bodega doctor --configure apt --apply`, which records each edit so `--restore-apt-sources` can undo it.
 
 `--systems pypi,npm` narrows the run.
 A name the plan does not list is an error that prints the plan's list, and so is a named system the plan refuses or skips, with the server's reason.

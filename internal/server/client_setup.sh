@@ -1005,6 +1005,63 @@ while IFS=$tab read -r n system target <&3; do
 	printf '%s\t%s\t%s\n' "$n" "$system" "$target" >>"$work/writes"
 done 3<"$work/changes"
 
+# ---- apt sources around bodega ---------------------------------------------
+#
+# bodega.sources is added beside the host's own sources, and apt fetches from
+# every enabled one, so a distro source left on lets apt fetch around bodega.
+# The script makes no per-host decision, so it names those sources and leaves
+# disabling them to doctor, which records each edit and can undo it. The
+# sources directory is the one the plan writes bodega.sources into.
+
+apt_parts=$(awk -F "$tab" '$2 == "apt" && $3 ~ /\/sources\.list\.d\/bodega\.sources$/ {sub(/\/[^\/]*$/, "", $3); print $3; exit}' "$work/changes")
+if [ -n "$apt_parts" ]; then
+	around=
+	for f in "${apt_parts%/*}/sources.list" "$apt_parts"/*.list "$apt_parts"/*.sources; do
+		[ -f "$f" ] || continue
+		awk -F "$tab" -v f="$f" '$3 == f {found = 1} END {exit !found}' "$work/changes" && continue
+		fmt=list
+		case $f in *.sources) fmt=deb822 ;; esac
+		found=$(awk -v fmt="$fmt" -v base="$base" '
+			function out(uris, n, u, i) {
+				n = split(uris, u, " ")
+				for (i = 1; i <= n; i++)
+					if (u[i] != base && index(u[i], base "/") != 1 && !seen[u[i]]++) print u[i]
+			}
+			function flush() {
+				if (uris != "" && en != "no") out(uris)
+				uris = ""; en = ""; key = ""
+			}
+			fmt == "list" {
+				sub(/^[ \t]+/, "")
+				if ($0 !~ /^deb(-src)?[ \t]/) next
+				sub(/^deb(-src)?[ \t]+/, "")
+				if (substr($0, 1, 1) == "[" && !sub(/^\[[^]]*\][ \t]*/, "")) next
+				split($0, w, /[ \t]+/)
+				out(w[1])
+				next
+			}
+			/^#/ { next }
+			/^[ \t]*$/ { flush(); next }
+			/^[ \t]/ { if (key == "uris") uris = uris " " $0; next }
+			{
+				i = index($0, ":")
+				if (i == 0) next
+				key = tolower(substr($0, 1, i - 1))
+				v = substr($0, i + 1)
+				gsub(/^[ \t]+|[ \t]+$/, "", v)
+				if (key == "uris") uris = v
+				else if (key == "enabled") en = tolower(v)
+			}
+			END { if (fmt == "deb822") flush() }
+		' "$f")
+		for u in $found; do
+			printf '%-8s %-10s %s stays enabled and reads %s, so apt can fetch around bodega\n' note apt "$f" "$u"
+			around=yes
+		done
+	done
+	[ -z "$around" ] || printf '%-8s %-10s to disable them (and undo with --restore-apt-sources): sudo bodega doctor --configure apt --apply --url %s\n' note apt "$base"
+fi
+
 # ---- osquery ---------------------------------------------------------------
 #
 # The flags file went through the compare above like any other. What is left

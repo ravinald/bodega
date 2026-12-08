@@ -1007,6 +1007,73 @@ func TestSetupScriptKeepsCredentialsAndMatchesClientconf(t *testing.T) {
 	}
 }
 
+// TestSetupScriptNamesAptSourcesAroundBodega: bodega.sources is added beside
+// the host's own sources, so a distro source left enabled lets apt fetch
+// around bodega. The script names each one and points at doctor, and stays
+// quiet about a disabled stanza and a source that already reads bodega.
+func TestSetupScriptNamesAptSourcesAroundBodega(t *testing.T) {
+	for _, tool := range []string{"sh", "awk", "diff", "cmp"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not on PATH", tool)
+		}
+	}
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	root := t.TempDir()
+	parts := root + "/etc/apt/sources.list.d"
+	if err := os.MkdirAll(parts, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	seed := map[string]string{
+		root + "/etc/apt/sources.list": "# deb http://old.example/ubuntu noble main\n" +
+			"deb [arch=amd64] http://list.example/ubuntu noble main\n",
+		parts + "/ubuntu.sources": "Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble\nComponents: main\n\n" +
+			"Types: deb\nURIs: http://off.example/ubuntu/\nSuites: noble\nComponents: main\nEnabled: no\n",
+		parts + "/self.sources": "Types: deb\nURIs: " + srv.URL + "/apt/\nSuites: noble\nComponents: main\n",
+	}
+	for p, c := range seed {
+		if err := os.WriteFile(p, []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := "Types: deb\nURIs: " + srv.URL + "/apt/\nSuites: bodega-local\nComponents: main\n"
+	sum := sha256.Sum256([]byte(body))
+	rec := planRecord{Identity: "t", Match: "cidr:127.0.0.1/32", System: "apt", Action: clientconf.PlanInstall,
+		Path: parts + "/bodega.sources", URL: srv.URL + "/client/apt", SHA256: hex.EncodeToString(sum[:])}
+	mux.HandleFunc("/client/apt", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(body)) })
+	mux.HandleFunc("/client/plan.txt", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(planTSV([]planRecord{rec}))) })
+
+	stub := t.TempDir()
+	if err := os.WriteFile(stub+"/uname", []byte("#!/bin/sh\necho Linux\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := t.TempDir() + "/setup.sh"
+	if err := os.WriteFile(script, clientSetupScript, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", script, "--url", srv.URL, "--allow-plaintext")
+	cmd.Env = []string{"HOME=" + t.TempDir(), "PATH=" + stub + ":" + os.Getenv("PATH"), "TMPDIR=" + os.TempDir()}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sh setup.sh: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		root + "/etc/apt/sources.list stays enabled and reads http://list.example/ubuntu",
+		parts + "/ubuntu.sources stays enabled and reads http://archive.ubuntu.com/ubuntu/",
+		"bodega doctor --configure apt --apply --url " + srv.URL,
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("dry run does not say %q:\n%s", want, out)
+		}
+	}
+	for _, not := range []string{"old.example", "off.example", "self.sources"} {
+		if strings.Contains(string(out), not) {
+			t.Errorf("dry run names %s, which apt does not fetch around bodega:\n%s", not, out)
+		}
+	}
+}
+
 // pocketServer mirrors two Ubuntu bases with their pockets beside one suite
 // bodega generates and signs, the layout F68's live run found the plan
 // configuring one pocket of.
