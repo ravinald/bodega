@@ -239,6 +239,17 @@ func (s *Server) handlePypiPackage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(wheels) == 0 {
+		if pkg == nil {
+			// pip reads this page before it composes a wheel URL, so this is
+			// where an uncataloged distribution is first refused; the wheel
+			// route's hint never reached a pip client. pip prints the body
+			// with -v. Published like the wheel route's: no upstream userinfo.
+			http.Error(w, "no manifest entry names pypi distribution "+normalized+", and bodega serves only cataloged "+
+				"distributions (proxy_cache_enabled does not apply to pypi); catalog it first: bodega pkg create pypi "+
+				normalized+", or read it back from discovery with bodega discover generate-manifests pypi",
+				http.StatusNotFound)
+			return
+		}
 		http.NotFound(w, r)
 		return
 	}

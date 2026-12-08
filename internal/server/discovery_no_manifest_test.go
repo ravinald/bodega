@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -260,5 +261,44 @@ func TestUncatalogedPypiIndexReadWithCachedWheelsStillRecords(t *testing.T) {
 	}
 	if want := "https://pypi.org/simple/six/"; rows[0].UpstreamURL != want {
 		t.Errorf("upstream_url = %q, want %q", rows[0].UpstreamURL, want)
+	}
+}
+
+// pip reads the simple index before it composes a wheel URL, so the index is
+// where an uncataloged distribution is refused, and the refusal has to carry
+// the line to run: the wheel route's hint never reached a pip client, which got
+// a bare "404 page not found". The name in the hint is the normalized one
+// `pkg create` stores. A cataloged distribution with nothing stored yet is not
+// told to catalog itself.
+func TestUncatalogedPypiIndexNamesTheCatalogCommand(t *testing.T) {
+	s := newDiscoveryServer(t)
+	if err := s.store.AddVersion(t.Context(), manifest.TypePypi, "six", manifest.VersionEntry{Version: "1.16.0"}); err != nil {
+		t.Fatalf("seed manifest: %v", err)
+	}
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(ts.Close)
+
+	get := func(path string) (int, string) {
+		t.Helper()
+		resp, err := http.Get(ts.URL + path) //nolint:gosec,noctx // test-owned loopback URL
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	code, body := get("/pypi/simple/Example_Dist.Name/")
+	if code != http.StatusNotFound || !strings.Contains(body, "bodega pkg create pypi example-dist-name") {
+		t.Errorf("uncataloged: %d %q, want 404 naming `bodega pkg create pypi example-dist-name`", code, body)
+	}
+	if strings.Contains(body, "pypi.org") {
+		t.Errorf("uncataloged body %q names the upstream index; the wheel route's published form is enough", body)
+	}
+
+	code, body = get("/pypi/simple/six/")
+	if code != http.StatusNotFound || strings.Contains(body, "pkg create") {
+		t.Errorf("cataloged, nothing stored: %d %q, want a bare 404 with no create hint", code, body)
 	}
 }
