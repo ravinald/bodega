@@ -2292,9 +2292,9 @@ func TestRpmProfileChangeBurstQueuesOneBuild(t *testing.T) {
 // everything that build lists, the edited profile still grants.
 func TestRpmProfileWideningEditServesThePreviousBuildDuringTheRebuild(t *testing.T) {
 	f := newRpmBuildFixture(t)
+	first := f.warm(t)
 	f.s.rpmProfileBuilds.wait = 200 * time.Millisecond
 	f.s.rpmProfileBuilds.coldWait = time.Second
-	first := f.warm(t)
 	f.changeBurst(t)
 
 	resp, doc, took, err := f.get(context.Background(), f.web01, rpmRepoPath+"repodata/repomd.xml")
@@ -2319,9 +2319,9 @@ func TestRpmProfileWideningEditServesThePreviousBuildDuringTheRebuild(t *testing
 // grants something new.
 func TestRpmProfileNarrowingEditIsNotServedThePreviousBuild(t *testing.T) {
 	f := newRpmBuildFixture(t)
+	first := f.warm(t)
 	f.s.rpmProfileBuilds.wait = 200 * time.Millisecond
 	f.s.rpmProfileBuilds.coldWait = time.Second
-	first := f.warm(t)
 	newHref := f.moveFilelists(t)
 	f.m.stall(t, newHref)
 	if _, err := f.s.auditDB.RemoveProfileEntry(context.Background(), "web", manifest.TypeRpm, "nginx"); err != nil {
