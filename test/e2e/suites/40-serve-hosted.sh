@@ -101,10 +101,10 @@ e2e_index_check SRV-ART-cargo "cargo serves the crate" \
 E2E_HOST=client
 AGE_ROOT=/tmp/e2e-release-age
 e2e_on client "rm -rf $AGE_ROOT && mkdir -p $AGE_ROOT && \
-	npm install --silent --no-audit --no-fund --prefix $AGE_ROOT/npm11 --cache $AGE_ROOT/npm11-cache npm@11.21.0 >/dev/null 2>&1 && \
+	{ npm install --loglevel error --no-audit --no-fund --registry https://registry.npmjs.org/ --prefix $AGE_ROOT/npm11 --cache $AGE_ROOT/npm11-cache npm@11.21.0 >$AGE_ROOT/npm11.log 2>&1 || { tail -n 5 $AGE_ROOT/npm11.log; false; }; } && \
 	$AGE_ROOT/npm11/node_modules/.bin/npm --version" || true
 check_eq SRV-AGE-02 "npm 11.21.0 is available on the client" "11.21.0" "$E2E_OUT" \
-	"" "npm install --prefix $AGE_ROOT/npm11 npm@11.21.0" "$E2E_RC"
+	"" "npm install --registry https://registry.npmjs.org/ --prefix $AGE_ROOT/npm11 npm@11.21.0" "$E2E_RC"
 
 e2e_on client "curl -s --max-time 30 '$E2E_BASE_URL/npm/color-convert' | python3 -c '
 import datetime, json, sys
