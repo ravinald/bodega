@@ -391,6 +391,12 @@ func (s *Server) proxyOrResolveIndexed(w http.ResponseWriter, r *http.Request, s
 			http.NotFound(w, r)
 			return
 		}
+		var local *spoolLocalError
+		if errors.As(err, &local) {
+			s.logFor(r.Context()).Error("could not write the spool on this server; the upstream answered", "url", upstreamURL, "error", err)
+			writeSpoolLocalFailure(w, local)
+			return
+		}
 		if !sinkUpstreamErr(r.Context(), err) {
 			s.logFor(r.Context()).Error("upstream fetch failed", "url", upstreamURL, "error", err)
 		}
@@ -694,7 +700,8 @@ func (s *Server) fetchUpstreamInOrder(ctx context.Context, first string, order *
 			}
 			return result(fetched)
 		}
-		if spoolDenialReason(fetched.err) != "" || ctx.Err() != nil {
+		var local *spoolLocalError
+		if spoolDenialReason(fetched.err) != "" || errors.As(fetched.err, &local) || ctx.Err() != nil {
 			return result(fetched)
 		}
 		if failed == nil && !errors.Is(fetched.err, errUpstreamNotFound) {
@@ -1450,6 +1457,48 @@ func writeUpstreamUnreachable(w http.ResponseWriter, what string, err error, fal
 		http.StatusBadGateway)
 }
 
+// spoolLocalError is a fill that failed on this server's own disk: the spool
+// file could not be created or written. It is not an upstream failure, and
+// answering it as one (502 "pypi.org:443: unreachable") sent operators to
+// check DNS and firewalls while the fault was a storage directory's owner.
+type spoolLocalError struct{ err error }
+
+func (e *spoolLocalError) Error() string { return e.err.Error() }
+func (e *spoolLocalError) Unwrap() error { return e.err }
+
+// recordingWriter keeps the first error its writer returned, so a copy that
+// failed can be told apart from one whose reader failed.
+type recordingWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (rw *recordingWriter) Write(p []byte) (int, error) {
+	n, err := rw.w.Write(p)
+	if err != nil && rw.err == nil {
+		rw.err = err
+	}
+	return n, err
+}
+
+// writeSpoolLocalFailure answers a fill this server could not write with a
+// 500 that says so. The body names the class of fault and not the path: it
+// goes to any client of the route, and the log line carries the path.
+func writeSpoolLocalFailure(w http.ResponseWriter, e *spoolLocalError) {
+	cause := "a local write error"
+	switch {
+	case errors.Is(e, fs.ErrPermission):
+		cause = "permission denied"
+	case errors.Is(e, syscall.ENOSPC), errors.Is(e, syscall.EDQUOT):
+		cause = "no space left"
+	case errors.Is(e, fs.ErrNotExist):
+		cause = "the directory does not exist"
+	}
+	http.Error(w, fmt.Sprintf("cache write failed on this server: %s writing its spool directory (spool_dir, by default "+
+		"<storage_path>/tmp). The upstream was not the fault and nothing is cached for this request; check that the serving "+
+		"account owns storage_path and spool_dir, and that the filesystem has room.", cause), http.StatusInternalServerError)
+}
+
 // capturedDiagnosis is err, as a handler's caller reports a response it
 // captured, carrying the upstream failure that response's 502 was built from.
 // Only the public body reads it: err's text and identity are what the caller
@@ -1689,14 +1738,21 @@ func (s *Server) spoolUpstream(up *upstreamStream) (*spooledUpstream, error) {
 	f, err := os.CreateTemp(s.spool.dir, "bodega-upstream-*")
 	if err != nil {
 		res.release()
-		return nil, fmt.Errorf("create spool file in %s: %w", s.spool.dir, err)
+		return nil, &spoolLocalError{err: fmt.Errorf("create spool file in %s: %w", s.spool.dir, err)}
 	}
 	sp := &spooledUpstream{file: f, res: res}
 
 	h := sha256.New()
-	sw := &spoolWriter{w: io.MultiWriter(f, h), res: res, max: s.spool.maxArtifact}
+	fw := &recordingWriter{w: f}
+	sw := &spoolWriter{w: io.MultiWriter(fw, h), res: res, max: s.spool.maxArtifact}
 	n, err := io.Copy(sw, up.body)
 	sp.size = n
+	if err != nil && fw.err != nil {
+		// The disk refused the bytes, not the upstream: reported as a read
+		// of the upstream body, it sent the operator to the network.
+		sp.close()
+		return nil, &spoolLocalError{err: fmt.Errorf("write spool file in %s after %d bytes: %w", s.spool.dir, n, fw.err)}
+	}
 	if err != nil {
 		// A spool refusal is not a cut transfer and must not be reported as
 		// one: the message below tells an operator to go and check the
