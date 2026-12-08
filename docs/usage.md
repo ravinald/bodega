@@ -10062,7 +10062,8 @@ The search order, first hit wins:
 | 3     | `<storage_path>/apt-signing.key`         | beside the artifacts                                      |
 
 A key file readable beyond its owner is **refused**, not warned about, and the error names the `chmod`.
-A key that is present and unusable is logged at `ERROR` and the repository stays unsigned: apt reports nothing in that case, since a missing `InRelease` is indistinguishable from an archive that never had one, so the journal is the only place it can surface.
+A key that is present and unusable is logged at `ERROR` and the repository stays unsigned: apt reports nothing in that case, since a missing `InRelease` is indistinguishable from an archive that never had one, so it surfaces only in the journal and in `bodega doctor`'s `apt-signing-key` row.
+That row asks systemd whether `LoadCredential=` still delivers the key once every drop-in is applied, and otherwise whether the account the unit runs as can load the file the search reaches: owned by it, readable by it, and with no group or other bit.
 
 "Unusable" includes a key the service cannot read.
 The search stops at the first path that **exists**, not the first it can open, so a root-owned `/etc/bodega/apt-signing.key` left in place while the service runs as `bodega` produces that `ERROR` on every start.

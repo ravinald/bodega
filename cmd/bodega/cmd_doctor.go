@@ -24,6 +24,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/ravinald/bodega/internal/aptsign"
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/clientconf"
 	"github.com/ravinald/bodega/internal/config"
@@ -346,7 +347,7 @@ See docs/threat-model.md for the rationale behind each check.`,
 			for i := range findings {
 				findings[i] = aptSources.rootFinding(findings[i], base, aptServedRootsAt(base, token, allowPlaintext))
 			}
-			findings = append(findings, retiredConfigKeys(gf), pepperPosture())
+			findings = append(findings, retiredConfigKeys(gf), pepperPosture(), aptKeyPosture(gf))
 			for i := range findings {
 				findings[i].Detail = clientconf.RedactLocations(findings[i].Detail)
 				findings[i].Remediation = clientconf.RedactLocations(findings[i].Remediation)
@@ -1680,6 +1681,162 @@ func pepperFinding(st audit.PepperState, resErr error, id audit.ServiceIdentity,
 		"is answered with \"invalid token\", which names the credential rather than this file",
 		blocker, id.Name, id.Source)
 	f.Remediation = audit.PepperRemedy("sudo ", blocker, id.Group)
+	return f
+}
+
+// aptKeyDelivery is what systemd hands the server for the APT signing key:
+// whether LoadCredential= still names it once every drop-in is applied, and
+// which drop-in emptied the list when one did.
+type aptKeyDelivery struct {
+	delivered bool
+	clearedBy string
+}
+
+// systemctlShow answers `systemctl show bodega.service` for the properties
+// named, one per key. A variable so a test can stand in for systemd.
+var systemctlShow = func(props ...string) (map[string]string, error) {
+	args := []string{"show", "bodega.service"}
+	for _, p := range props {
+		args = append(args, "-p", p)
+	}
+	out, err := exec.Command("systemctl", args...).Output()
+	if err != nil {
+		return nil, err
+	}
+	vals := map[string]string{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			vals[k] = v
+		}
+	}
+	return vals, nil
+}
+
+// readAptKeyDelivery asks systemd rather than parsing the unit: an empty
+// LoadCredential= in any drop-in resets the list, and the drop-in that does it
+// can be a type-wide one no bodega file names. LXC and Incus write
+// /run/systemd/system/service.d/zzz-lxc-service.conf into every container, and
+// its empty LoadCredential= sorts after anything a unit carries. No systemd
+// (FreeBSD, a container without it) delivers nothing.
+func readAptKeyDelivery() aptKeyDelivery {
+	vals, err := systemctlShow("LoadCredential", "DropInPaths")
+	if err != nil {
+		return aptKeyDelivery{}
+	}
+	var d aptKeyDelivery
+	for _, cred := range strings.Fields(vals["LoadCredential"]) {
+		if id, _, _ := strings.Cut(cred, ":"); id == aptsign.KeyFileName {
+			d.delivered = true
+		}
+	}
+	if !d.delivered {
+		d.clearedBy = lastCredentialReset(strings.Fields(vals["DropInPaths"]))
+	}
+	return d
+}
+
+// lastCredentialReset names the last drop-in, in the order systemd applies
+// them, whose [Service] section carries an empty LoadCredential=.
+func lastCredentialReset(dropIns []string) string {
+	found := ""
+	for _, path := range dropIns {
+		data, err := os.ReadFile(path) //nolint:gosec // a path systemd itself reported
+		if err != nil {
+			continue
+		}
+		section := ""
+		for _, line := range strings.Split(string(data), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "[") {
+				section = line
+				continue
+			}
+			if section == "[Service]" && strings.ReplaceAll(line, " ", "") == "LoadCredential=" {
+				found = path
+			}
+		}
+	}
+	return found
+}
+
+// aptKeyPosture reports an APT signing key the server cannot load. bodega
+// does not refuse to start without one: it serves every generated suite with
+// no InRelease or Release.gpg and logs an ERROR, and apt clients then refuse
+// the suite. This row is the one place that says so before a client does.
+func aptKeyPosture(gf *globalFlags) host.Finding {
+	storage := ""
+	if cfg, err := loadConfig(gf); err == nil {
+		storage = cfg.StoragePath
+	}
+	path := ""
+	for _, p := range aptsign.WritablePaths(storage) {
+		if _, err := os.Lstat(p); err == nil {
+			path = p
+			break
+		}
+	}
+	id, err := audit.ResolveServiceIdentity()
+	return aptKeyFinding(path, aptsign.WritablePaths(storage), readAptKeyDelivery(), id, err)
+}
+
+func aptKeyFinding(path string, searched []string, d aptKeyDelivery, id audit.ServiceIdentity, idErr error) host.Finding {
+	f := host.Finding{Check: "apt-signing-key", Status: host.StatusOK}
+	switch {
+	case errors.Is(idErr, audit.ErrNoServiceAccount):
+		f.Status = host.StatusNA
+		f.Detail = "this host names no bodega service account (no systemd unit with User=, no " + audit.ServiceUserEnv + ")"
+		return f
+	case idErr != nil:
+		f.Status = host.StatusFail
+		f.Detail = "cannot tell which account serves the APT signing key: " + idErr.Error()
+		f.Remediation = "create the account the unit names, or set " + audit.ServiceUserEnv
+		return f
+	case d.delivered:
+		f.Detail = "systemd delivers " + aptsign.KeyFileName + " to the server through LoadCredential="
+		return f
+	}
+
+	cleared := ""
+	if d.clearedBy != "" {
+		cleared = ", because " + d.clearedBy + " empties LoadCredential= (an LXC or Incus container writes it)"
+	}
+	if path == "" {
+		f.Status = host.StatusWarn
+		f.Detail = "no APT signing key in " + strings.Join(searched, " or ") + cleared +
+			": generated suites are served with no InRelease or Release.gpg, and apt refuses them"
+		f.Remediation = "sudo bodega apt key generate, then sudo systemctl reload bodega"
+		return f
+	}
+
+	unusable := func(why string) host.Finding {
+		f.Status = host.StatusFail
+		f.Detail = fmt.Sprintf("%s, and no LoadCredential= delivers the key%s: the server serves its generated "+
+			"suites unsigned and logs \"apt signing key present but unusable\"", why, cleared)
+		f.Remediation = fmt.Sprintf("sudo chown %s:%s %s && sudo chmod 0600 %s, then sudo systemctl reload bodega "+
+			"(outside the credential directory bodega loads a key only its owner can read)", id.Name, id.Group, path, path)
+		return f
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		f.Status = host.StatusWarn
+		f.Detail = "could not inspect " + path + ": " + err.Error()
+		f.Remediation = "check the key exists and this account can stat it"
+		return f
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		return unusable(fmt.Sprintf("%s is mode %#o and the server refuses a key readable beyond its owner", path, fi.Mode().Perm()))
+	}
+	ok, blocker, err := id.CanRead(path)
+	switch {
+	case err != nil:
+		f.Status = host.StatusWarn
+		f.Detail = "could not inspect " + blocker + ": " + err.Error()
+		f.Remediation = "check the key exists and this account can stat it"
+		return f
+	case !ok:
+		return unusable(fmt.Sprintf("%s refuses %q, the account %s runs the server as", blocker, id.Name, id.Source))
+	}
+	f.Detail = fmt.Sprintf("%s is read directly by %q, the account %s runs the server as%s", path, id.Name, id.Source, cleared)
 	return f
 }
 
