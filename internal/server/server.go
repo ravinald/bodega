@@ -1441,7 +1441,7 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
 	if !s.isAdminRequest(r) {
 		s.logger.Warn("admin endpoint blocked: IP not in admin_permit_cidr",
 			"client_ip", ClientIP(r), "method", r.Method, "path", r.URL.Path)
-		recordDenial(s.auditDB, r, audit.DenialAdminOnly, nil)
+		recordDenial(s.auditDB, r, audit.DenialAdminOnly, adminCIDRDenial)
 		http.Error(w, "Forbidden: "+ClientIP(r)+" is outside admin_permit_cidr, which every admin read requires whatever the credential; on the bodega host, bodega acl admin add {cidr} admits it", http.StatusForbidden)
 		return false
 	}

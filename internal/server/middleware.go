@@ -286,6 +286,11 @@ func deniedClientText(ip string, cidr *net.IPNet) string {
 //
 // A nil db is a no-op: the server keeps serving when the audit DB could not be
 // opened, and a denial must not become the thing that panics it.
+// adminCIDRDenial is the detail an admin_only row carries: the address rule
+// refused the caller, not its scopes, so an operator reading the trail widens
+// the range rather than re-checking the user's groups.
+var adminCIDRDenial = map[string]string{"rule": "admin_permit_cidr"}
+
 func recordDenial(db *audit.DB, r *http.Request, reason string, extra map[string]string) {
 	pkgType, pkgName := parseAPIPackagePath(r.URL.Path)
 	recordDenialFor(db, r, pkgType, pkgName, "", reason, extra)
@@ -1008,8 +1013,8 @@ func mutationAuth(admin NetsFunc, tokens *tokenCache, auditDB *audit.DB, pepper 
 					if !AdminPermits(admin.nets(), net.ParseIP(ClientIP(r))) {
 						logger.Warn("admin endpoint blocked: IP not in admin_permit_cidr",
 							"client_ip", ClientIP(r), "method", r.Method, "path", r.URL.Path)
-						recordDenial(auditDB, r, audit.DenialAdminOnly, nil)
-						http.Error(w, "Forbidden", http.StatusForbidden)
+						recordDenial(auditDB, r, audit.DenialAdminOnly, adminCIDRDenial)
+						http.Error(w, "Forbidden: "+ClientIP(r)+" is outside admin_permit_cidr, which the token routes require whatever the credential; on the bodega host, bodega acl admin add {cidr} admits it", http.StatusForbidden)
 						return
 					}
 					if r, ok := requireSuperadmin(w, r, tokens, auditDB, pepper, logger); ok {

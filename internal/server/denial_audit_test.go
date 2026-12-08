@@ -223,8 +223,27 @@ func TestAdminReadDenialRecorded(t *testing.T) {
 	}
 
 	details := wantOneDenial(t, s, audit.DenialAdminOnly, "203.0.113.9")
-	if details["path"] != "/api/v1/audit" {
-		t.Errorf("details = %v, want path /api/v1/audit", details)
+	if details["path"] != "/api/v1/audit" || details["rule"] != "admin_permit_cidr" {
+		t.Errorf("details = %v, want path /api/v1/audit and rule admin_permit_cidr", details)
+	}
+}
+
+// TestTokenRouteDenialNamesTheAddressRule: a caller outside admin_permit_cidr
+// is refused the token routes for its address, whatever it holds. The 403 and
+// the audit row both name that rule, or the operator re-checks the user's
+// scopes instead of widening the range.
+func TestTokenRouteDenialNamesTheAddressRule(t *testing.T) {
+	s := newDenialServer(t, []string{"127.0.0.0/8"}, nil)
+
+	rec := doRequest(s, "GET", "/api/v1/tokens", map[string]string{"X-Real-IP": "203.0.113.9"})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "203.0.113.9 is outside admin_permit_cidr") {
+		t.Errorf("body %q does not name the address and admin_permit_cidr", body)
+	}
+	if details := wantOneDenial(t, s, audit.DenialAdminOnly, "203.0.113.9"); details["rule"] != "admin_permit_cidr" {
+		t.Errorf("details = %v, want rule admin_permit_cidr", details)
 	}
 }
 
