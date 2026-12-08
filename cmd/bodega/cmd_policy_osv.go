@@ -842,9 +842,11 @@ than gaining an invented date.
 			// when the mirror is missing, when the store failed, and when
 			// every entry carries a range no point lookup settles; the
 			// reasons printed above tell those apart, and asserting one of
-			// them here sends the operator to the wrong subsystem.
-			if sum.Answered == 0 && sum.Walked > 0 && failures == 0 {
-				return fmt.Errorf("nothing was re-checked: none of %d version(s) could be answered for; the reasons are above", sum.Walked)
+			// them here sends the operator to the wrong subsystem. A
+			// version-less entry has nothing to look up, so a store of only
+			// those is a clean run with nothing checked, not a blind one.
+			if sum.Answered == 0 && sum.Walked > sum.NoVersion && failures == 0 {
+				return fmt.Errorf("nothing was re-checked: none of %d version(s) could be answered for; the reasons are above", sum.Walked-sum.NoVersion)
 			}
 			if len(frozenMalware) > 0 {
 				if saved > 0 {

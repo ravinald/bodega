@@ -112,6 +112,9 @@ type OSVRescanChange struct {
 	// Reason names why nothing was learned, or what limits what was. Empty on
 	// an unqualified answer.
 	Reason string
+	// NoVersion is a version-less entry: there was nothing to look up, so
+	// nothing was missed either.
+	NoVersion bool
 }
 
 // Rescan re-runs the OSV lookup for one stored version and re-stamps it.
@@ -122,7 +125,7 @@ type OSVRescanChange struct {
 // still gets the report.
 func (c *OSVChecker) Rescan(ctx context.Context, pm *manifest.PackageManifest, ve *manifest.VersionEntry) OSVRescanChange {
 	if pm == nil || ve == nil || ve.Version == "" {
-		return OSVRescanChange{Reason: "no version to look up"}
+		return OSVRescanChange{Reason: "no version to look up", NoVersion: true}
 	}
 	lk := osvLookupFor(pm, ve, c.DefaultAptSuite, c.ServedAptSuites)
 	if lk.reason != "" {
@@ -198,6 +201,8 @@ type OSVRescanSummary struct {
 	Answered int
 	Flagged  int
 	Cleared  int
+	// NoVersion counts the walked entries with no version to look up.
+	NoVersion int
 
 	reasons     map[string]int
 	reasonOrder []string
@@ -208,6 +213,9 @@ type OSVRescanSummary struct {
 // than the run that just finished.
 func (s *OSVRescanSummary) Add(ch OSVRescanChange) {
 	s.Walked++
+	if ch.NoVersion {
+		s.NoVersion++
+	}
 	if ch.Answered {
 		s.Answered++
 		if ch.Flagged {

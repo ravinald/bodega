@@ -213,6 +213,23 @@ func TestRescanCommand_BlindRunFailsLoudly(t *testing.T) {
 	}
 }
 
+// TestRescanCommand_VersionlessStoreIsNotBlind: a catalog of version-less
+// proxy entries, as discover generate-manifests writes, has nothing to look
+// up. That is a clean run with nothing checked, not the blind run above, and
+// exiting 1 on it fails the deploy that imported the catalog.
+func TestRescanCommand_VersionlessStoreIsNotBlind(t *testing.T) {
+	root := rescanInstall(t, manifest.VersionEntry{Version: ""})
+	syncInto(t, root, advisory("GHSA-doomed", "minimist", "1.2.4", "1.2.6"))
+
+	_, stderr, err := runRescan(t)
+	if err != nil {
+		t.Fatalf("a store with no version to look up must exit 0: %v\n%s", err, stderr)
+	}
+	if !strings.Contains(stderr, "0 answered") || !strings.Contains(stderr, "no version to look up") {
+		t.Errorf("summary must still say nothing was checked, and why: %q", stderr)
+	}
+}
+
 // TestRescanCommand_ClearsAndFiltersByName covers the withdrawal transition
 // through the command, and pins --name to the package it names.
 func TestRescanCommand_ClearsAndFiltersByName(t *testing.T) {
