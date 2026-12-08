@@ -290,3 +290,44 @@ func TestACLRemoveRawFlagOnEveryList(t *testing.T) {
 		}
 	}
 }
+
+// TestCheckAdminWideningHintParses runs the refusal's suggested command, with a
+// label filled in, through token generate's own argument and flag parsing, so a
+// flag that becomes required cannot leave the hint pointing at a second error.
+func TestCheckAdminWideningHintParses(t *testing.T) {
+	t.Setenv(config.EnvConfigFile, filepath.Join(t.TempDir(), "config.json"))
+	err := checkAdminWidening(context.Background(), aclTestDB(t), []string{"127.0.0.0/8"}, "10.0.0.0/8")
+	if err == nil {
+		t.Fatal("widening past localhost with no tokens was accepted")
+	}
+	var hint []string
+	for _, line := range strings.Split(err.Error(), "\n") {
+		if _, after, ok := strings.Cut(line, "bodega token generate "); ok {
+			hint = strings.Fields(strings.ReplaceAll(after, "{label}", "ops"))
+		}
+	}
+	if hint == nil {
+		t.Fatalf("refusal names no token generate command:\n%s", err)
+	}
+
+	cmd := newTokenGenerateCmd(&globalFlags{})
+	if err := cmd.ParseFlags(hint); err != nil {
+		t.Fatalf("token generate rejects the hint's flags %q: %v", hint, err)
+	}
+	if err := cmd.ValidateArgs(cmd.Flags().Args()); err != nil {
+		t.Fatalf("token generate rejects the hint's arguments %q: %v", hint, err)
+	}
+	scopes, err := cmd.Flags().GetStringArray("scope")
+	if err != nil || len(scopes) == 0 {
+		t.Fatalf("hint %q names no --scope, which token generate requires", hint)
+	}
+	canon, err := audit.CanonicalScopes(strings.Join(scopes, ","))
+	if err != nil {
+		t.Fatalf("hint %q names scopes token generate refuses: %v", hint, err)
+	}
+	for _, want := range []string{"read", "admin"} {
+		if !strings.Contains(","+canon+",", ","+want+",") {
+			t.Errorf("hint scopes %q lack %s, which calling the admin API and reading packages need", canon, want)
+		}
+	}
+}

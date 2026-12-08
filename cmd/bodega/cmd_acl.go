@@ -446,7 +446,7 @@ func checkAdminWidening(ctx context.Context, adb *audit.DB, current []string, ad
 		"refusing to add %s to the admin list: it takes admin_permit_cidr past localhost, which\n"+
 			"turns on the Bearer token requirement, and no API tokens exist. Every mutation would\n"+
 			"answer 401, including the ones from localhost that work today.\n"+
-			"  Issue a token first:  bodega token generate <label>\n"+
+			"  Issue a token first:  bodega token generate {label} --scope read --scope admin\n"+
 			"  Or add it anyway:     bodega acl admin add %s --force",
 		adding, adding)
 }
