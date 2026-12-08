@@ -1701,3 +1701,162 @@ func TestWebVersionLineFollowsTheTheme(t *testing.T) {
 		t.Error("the version line is not a span inside .header, so it does not take the muted .header span style")
 	}
 }
+
+var (
+	reStyleBlock  = regexp.MustCompile(`(?s)<style>(.*?)</style>`)
+	reScriptBlock = regexp.MustCompile(`(?s)<script>(.*)</script>`)
+	reCSSRule     = regexp.MustCompile(`(?s)([^{}]+)\{([^{}]*)\}`)
+	reCSSColor    = regexp.MustCompile(`(?:^|[;{\s])color\s*:\s*([^;]+)`)
+	reThemeVar    = regexp.MustCompile(`^var\(--([a-z-]+)\)$`)
+	reColorLit    = regexp.MustCompile(`#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(`)
+	reScriptAnch  = regexp.MustCompile(`'<a [^>]*>`)
+	reAttrClass   = regexp.MustCompile(`class="([^"]*)"`)
+	reAttrStyle   = regexp.MustCompile(`style="([^"]*)"`)
+	reAttrHref    = regexp.MustCompile(`href="([^"']*)`)
+	reClassToken  = regexp.MustCompile(`[A-Za-z][\w-]*`)
+	reCreateAnch  = regexp.MustCompile(`(\w+) = document\.createElement\('a'\);`)
+	reJSClassName = regexp.MustCompile(`\.className = '([^']+)'`)
+)
+
+// themeBlocks returns the declarations of every block that defines the page's
+// theme variables: the dark default, the explicit light theme, and auto under
+// a light system preference.
+func themeBlocks(t *testing.T, css string) map[string]string {
+	t.Helper()
+	blocks := map[string]string{}
+	for _, sel := range []string{`:root, [data-theme="dark"]`, `[data-theme="light"]`, `[data-theme="auto"]`} {
+		m := regexp.MustCompile(`(?s)` + regexp.QuoteMeta(sel) + `\s*\{([^}]*)\}`).FindStringSubmatch(css)
+		if m == nil {
+			t.Fatalf("web/index.html: no %s theme block; the test's regexp and the page have drifted", sel)
+		}
+		blocks[sel] = m[1]
+	}
+	return blocks
+}
+
+// coloredClasses is every class a style rule gives a color to directly, on
+// the rule's own element rather than a descendant or a pseudo-class state.
+func coloredClasses(css string) map[string]bool {
+	set := map[string]bool{}
+	for _, r := range reCSSRule.FindAllStringSubmatch(css, -1) {
+		if !reCSSColor.MatchString(r[2]) {
+			continue
+		}
+		for _, sel := range strings.Split(r[1], ",") {
+			f := strings.Fields(sel)
+			if len(f) == 0 || strings.Contains(f[len(f)-1], ":") {
+				continue
+			}
+			last := f[len(f)-1]
+			if !strings.HasPrefix(last, ".") && !strings.HasPrefix(last, "a.") {
+				continue
+			}
+			for _, c := range strings.Split(strings.TrimPrefix(last, "a"), ".")[1:] {
+				set[c] = true
+			}
+		}
+	}
+	return set
+}
+
+// TestWebUIOpenLinksTakeThemeColor pins the color of the a.open links that
+// hostLink, filterLink and every other openLink caller render. With no rule
+// they fell back to the browser's default link blue, which is unreadable on
+// the dark theme's near-black panel (#405). The color has to be a theme
+// variable every theme defines, or one theme gets the default back.
+func TestWebUIOpenLinksTakeThemeColor(t *testing.T) {
+	src := webIndex(t)
+	css := reStyleBlock.FindStringSubmatch(src)[1]
+	if !strings.Contains(src, `'<a href="#" class="open"'`) {
+		t.Fatal("web/index.html: openLink no longer builds a.open; the test and the page have drifted")
+	}
+	var color string
+	for _, r := range reCSSRule.FindAllStringSubmatch(css, -1) {
+		if strings.TrimSpace(r[1]) != "a.open" {
+			continue
+		}
+		if m := reCSSColor.FindStringSubmatch(r[2]); m != nil {
+			color = strings.TrimSpace(m[1])
+		}
+	}
+	if color == "" {
+		t.Fatal("no a.open rule sets a color: host and filter links render in the browser's default link blue")
+	}
+	if reColorLit.MatchString(color) {
+		t.Fatalf("a.open color is the literal %q; use a theme variable so each theme picks its own", color)
+	}
+	v := reThemeVar.FindStringSubmatch(color)
+	if v == nil {
+		t.Fatalf("a.open color is %q, want var(--{name}) naming a theme variable", color)
+	}
+	for sel, body := range themeBlocks(t, css) {
+		if !regexp.MustCompile(`--` + regexp.QuoteMeta(v[1]) + `\s*:`).MatchString(body) {
+			t.Errorf("a.open takes var(--%s), which the %s theme block does not define", v[1], sel)
+		}
+	}
+}
+
+// TestWebUIScriptLinksHaveThemeColor checks every link the page's script
+// builds for a color of its own: an inline var(--...) style, or a class a
+// style rule colors. A link with neither renders in the browser default,
+// the #405 defect. The release link is the one exception, colored by the
+// .build-line a rule because versionHtml only ever fills the header's
+// build line.
+func TestWebUIScriptLinksHaveThemeColor(t *testing.T) {
+	src := webIndex(t)
+	css := reStyleBlock.FindStringSubmatch(src)[1]
+	script := reScriptBlock.FindStringSubmatch(src)[1]
+	colored := coloredClasses(css)
+	inherits := map[string]string{
+		"https://github.com/ravinald/bodega/releases/tag/": ".build-line a",
+	}
+	hasColor := func(class string) bool {
+		for _, tok := range reClassToken.FindAllString(class, -1) {
+			if colored[tok] {
+				return true
+			}
+		}
+		return false
+	}
+
+	anchors := reScriptAnch.FindAllString(script, -1)
+	if len(anchors) < 5 {
+		t.Fatalf("found %d script-built links, want at least 5; the test's regexp and the page have drifted", len(anchors))
+	}
+	for _, a := range anchors {
+		if s := reAttrStyle.FindStringSubmatch(a); s != nil && reCSSColor.MatchString(s[1]) {
+			if c := reCSSColor.FindStringSubmatch(s[1]); !strings.HasPrefix(strings.TrimSpace(c[1]), "var(--") {
+				t.Errorf("%s: inline color %q is not a theme variable", a, c[1])
+			}
+			continue
+		}
+		if c := reAttrClass.FindStringSubmatch(a); c != nil && hasColor(c[1]) {
+			continue
+		}
+		if h := reAttrHref.FindStringSubmatch(a); h != nil {
+			if rule, ok := inherits[h[1]]; ok {
+				if !strings.Contains(css, rule+" { color: inherit;") {
+					t.Errorf("%s relies on %q for its color, and the page no longer has that rule", a, rule)
+				}
+				continue
+			}
+		}
+		t.Errorf("script-built link has no theme color and renders in the browser default: %s", a)
+	}
+
+	created := reCreateAnch.FindAllStringSubmatchIndex(script, -1)
+	if len(created) == 0 {
+		t.Fatal("found no document.createElement('a') link; the test's regexp and the page have drifted")
+	}
+	for _, m := range created {
+		name := script[m[2]:m[3]]
+		rest := script[m[1]:]
+		if end := strings.Index(rest, ".appendChild("+name+")"); end >= 0 {
+			rest = rest[:end]
+		}
+		cn := reJSClassName.FindStringSubmatch(rest)
+		if cn == nil || !strings.HasPrefix(strings.TrimSpace(rest), name+".") || !hasColor(cn[1]) {
+			t.Errorf("link built as %s = document.createElement('a') has no class a rule colors", name)
+		}
+	}
+}
