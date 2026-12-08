@@ -209,7 +209,7 @@ if e2e_pub_have npm; then
 		test -f node_modules/e2e-bodega-published/index.js" || true
 	check_eq SRV-PUB-NPM-02 "npm installs the version it published" 0 "$E2E_RC" \
 		"internal/server/npm.go" "npm install e2e-bodega-published@$PUB_VER" "$E2E_RC"
-	e2e_on client "cd $PUB_ROOT/npm && npm publish --registry '$E2E_BASE_URL/npm/' --userconfig .npmrc >$PUB_ROOT/out 2>&1; rc=\$?; tail -5 $PUB_ROOT/out; [ \$rc -eq 0 ]" || true
+	e2e_on client "cd $PUB_ROOT/npm && npm publish --registry '$E2E_BASE_URL/npm/' --userconfig .npmrc >$PUB_ROOT/out 2>&1; rc=\$?; cat $PUB_ROOT/out; [ \$rc -eq 0 ]" || true
 	check_ne SRV-PUB-NPM-03 "a second npm publish of the version is refused" 0 "$E2E_RC" \
 		"internal/server/publish_npm.go" "npm publish (again)" "$E2E_RC"
 	# After the 409, npm reads the packument before it reports: npm 11 prints
@@ -239,7 +239,7 @@ if e2e_pub_have python3 && e2e_on client "python3 -m venv $PUB_ROOT/venv && $PUB
 	check_eq SRV-PUB-PYPI-02 "pip installs the version it published" 0 "$E2E_RC" \
 		"internal/server/pypi.go" "pip install e2e-bodega-published==$PUB_VER" "$E2E_RC"
 	e2e_on client "cd $PUB_ROOT/py && TWINE_USERNAME=__token__ TWINE_PASSWORD='$PUB_TOKEN' $PUB_ROOT/venv/bin/twine upload \
-		--non-interactive --repository-url '$E2E_BASE_URL/pypi/legacy/' dist/* >$PUB_ROOT/out 2>&1; rc=\$?; tail -5 $PUB_ROOT/out; [ \$rc -eq 0 ]" || true
+		--non-interactive --repository-url '$E2E_BASE_URL/pypi/legacy/' dist/* >$PUB_ROOT/out 2>&1; rc=\$?; cat $PUB_ROOT/out; [ \$rc -eq 0 ]" || true
 	check_ne SRV-PUB-PYPI-03 "a second twine upload of the file is refused" 0 "$E2E_RC" \
 		"internal/server/publish_pypi.go" "twine upload (again)" "$E2E_RC"
 	check_contains SRV-PUB-PYPI-04 "the refusal is the 409" "409" "$E2E_OUT$E2E_ERR" \
@@ -267,7 +267,7 @@ if e2e_pub_have mvn; then
 		test -f $PUB_ROOT/m2-use/org/example/e2e/bodega-published/$PUB_VER/bodega-published-$PUB_VER.jar" || true
 	check_eq SRV-PUB-MVN-02 "mvn dependency:get fetches the version it deployed" 0 "$E2E_RC" \
 		"internal/server/publish_maven.go" "mvn dependency:get -Dartifact=org.example.e2e:bodega-published:$PUB_VER" "$E2E_RC"
-	e2e_on client "cd $PUB_ROOT/mvn && mvn -q -B -s settings.xml -Dmaven.repo.local=$PUB_ROOT/m2 deploy >$PUB_ROOT/out 2>&1; rc=\$?; tail -30 $PUB_ROOT/out; [ \$rc -eq 0 ]" || true
+	e2e_on client "cd $PUB_ROOT/mvn && mvn -q -B -s settings.xml -Dmaven.repo.local=$PUB_ROOT/m2 deploy >$PUB_ROOT/out 2>&1; rc=\$?; cat $PUB_ROOT/out; [ \$rc -eq 0 ]" || true
 	check_ne SRV-PUB-MVN-03 "a second mvn deploy of the version is refused" 0 "$E2E_RC" \
 		"internal/server/publish_maven.go" "mvn deploy (again)" "$E2E_RC"
 	check_contains SRV-PUB-MVN-04 "the refusal is the 409" "409" "$E2E_OUT$E2E_ERR" \
