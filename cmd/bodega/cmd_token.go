@@ -37,8 +37,41 @@ both can mint a second voter. bodega doctor names every token holding both.`,
 		newTokenGenerateCmd(gf),
 		newTokenListCmd(gf),
 		newTokenRevokeCmd(gf),
+		newTokenPepperCmd(),
 	)
 	return parent
+}
+
+// bodega token pepper
+func newTokenPepperCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "pepper",
+		Short: "Create the token pepper without minting a token",
+		Long: `Create the pepper every token and session hash is keyed on, exactly as the
+first 'token generate' would, and mint nothing. A pepper already in force is
+left alone, so the command is safe to run on every install. An install that
+backs the pepper up, or checks it with 'bodega doctor', can then do so before
+any credential exists.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			pst, err := audit.LoadOrCreatePepper(audit.DefaultPepperPaths)
+			if err != nil {
+				return fmt.Errorf("pepper: %w", err)
+			}
+			if err := audit.VerifyPepperHandoff(pst.Path); err != nil {
+				return err
+			}
+			for _, c := range pst.Shadowed {
+				fmt.Fprintf(os.Stderr, "warning: a second pepper at %s is ignored; %s is in force\n", c.Path, pst.Path)
+			}
+			if pst.Created {
+				fmt.Printf("created %s\n", pst.Path)
+			} else {
+				fmt.Printf("%s is already in force; unchanged\n", pst.Path)
+			}
+			return nil
+		},
+	}
 }
 
 // bodega token generate <label> [expiry <days|date|never>] [comment]

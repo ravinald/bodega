@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -135,5 +136,43 @@ func TestTokenMintWarningNamesReadAdmin(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// token pepper creates the pepper a first mint would, mints nothing, and
+// leaves it alone on a second run, so an install can back it up before any
+// credential exists.
+func TestTokenPepperCreatesWithoutMinting(t *testing.T) {
+	dbPath, _ := osquerySecretEnv(t)
+	path := audit.DefaultPepperPaths[0]
+	run := func() string {
+		c := newTokenPepperCmd()
+		var runErr error
+		out := captureStdout(t, func() { runErr = c.RunE(c, nil) })
+		if runErr != nil {
+			t.Fatalf("token pepper: %v\n%s", runErr, out)
+		}
+		return out
+	}
+	if out := run(); !strings.Contains(out, "created "+path) {
+		t.Fatalf("first run did not create %s:\n%s", path, out)
+	}
+	first, err := os.ReadFile(path)
+	if err != nil || len(strings.TrimSpace(string(first))) != 64 {
+		t.Fatalf("pepper %s = %q, %v; want 64 hex characters", path, first, err)
+	}
+	if out := run(); !strings.Contains(out, "unchanged") {
+		t.Errorf("second run should leave the pepper alone:\n%s", out)
+	}
+	if again, _ := os.ReadFile(path); string(again) != string(first) {
+		t.Errorf("second run rewrote the pepper")
+	}
+	adb, err := audit.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer adb.Close()
+	if tokens, err := adb.ListTokens(context.Background()); err != nil || len(tokens) != 0 {
+		t.Errorf("tokens = %+v, %v; want none minted", tokens, err)
 	}
 }

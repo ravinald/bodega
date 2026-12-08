@@ -1896,6 +1896,7 @@ See [Token scopes](#token-scopes) for what each one reaches.
 
 On first run, a pepper file is auto-generated at `/etc/bodega/pepper` (or `~/.config/bodega/pepper`), mode `0640` owned by root in the group the service runs in, or `0600` where the host names no service account.
 This pepper is combined with the token before hashing, so the stored hash alone cannot be used to forge tokens.
+`bodega token pepper` creates it the same way without minting a token, and leaves a pepper already in force unchanged, so an install can create and back it up before any credential exists.
 
 ### `bodega token list`
 
