@@ -4,9 +4,11 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/manifest"
 )
 
@@ -211,5 +213,57 @@ func TestNpmPublishKeepsVersionManifest(t *testing.T) {
 		if dist["integrity"] == nil {
 			t.Errorf("%s dist has no integrity: %v", p, dist)
 		}
+	}
+}
+
+// npm reads the packument after a 409 on its PUT and reports that read's
+// status, so a write-only token that could not read it would turn "version
+// is immutable" into "forbidden by your security policy". The packument is
+// all it reaches: the tarball stays behind read.
+func TestNpmPublishConflictReadWithWriteOnlyToken(t *testing.T) {
+	for _, scope := range []string{"write", "write:npm"} {
+		t.Run(scope, func(t *testing.T) {
+			s, _ := publishServer(t)
+			const token = "npm-write-only" //nolint:gosec // G101: fixture credential for the isolated test database.
+			if err := s.auditDB.InsertScopedToken(t.Context(), "pure-write", "publisher", audit.HashToken(token, s.pepper), "", scope, "test", nil); err != nil {
+				t.Fatal(err)
+			}
+			get := func(path string) *httptest.ResponseRecorder {
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				req.RemoteAddr = "127.0.0.1:40000"
+				req.Header.Set("Authorization", "Bearer "+token)
+				return servePublish(s, req)
+			}
+			for i, name := range []string{"@bodega-test/widget", "bodega-widget"} {
+				c := loadCaptured(t, "npm11")[i]
+				if rec := servePublish(s, c.request(token)); rec.Code != http.StatusCreated {
+					t.Fatalf("publish %s = %d %s", name, rec.Code, rec.Body)
+				}
+				if rec := servePublish(s, c.request(token)); rec.Code != http.StatusConflict {
+					t.Fatalf("republish %s = %d %s, want 409", name, rec.Code, rec.Body)
+				}
+				if rec := get("/npm/" + name); rec.Code != http.StatusOK {
+					t.Errorf("packument read after the 409 for %s = %d %s, want 200", name, rec.Code, rec.Body)
+				}
+				if rec := get("/npm/" + name + "/-/" + npmTarballFilename(name, "1.0.0")); rec.Code != http.StatusForbidden {
+					t.Errorf("tarball for %s with a write-only token = %d, want 403", name, rec.Code)
+				}
+			}
+		})
+	}
+}
+
+func TestNpmPackumentNotReadByOtherTypeWrite(t *testing.T) {
+	s, _ := publishServer(t)
+	replayAll(t, s, "npm11")
+	const token = "pypi-write-only" //nolint:gosec // G101: fixture credential for the isolated test database.
+	if err := s.auditDB.InsertScopedToken(t.Context(), "pypi-write", "publisher", audit.HashToken(token, s.pepper), "", "write:pypi", "test", nil); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/npm/bodega-widget", nil)
+	req.RemoteAddr = "127.0.0.1:40000"
+	req.Header.Set("Authorization", "Bearer "+token)
+	if rec := servePublish(s, req); rec.Code != http.StatusForbidden {
+		t.Errorf("packument with write:pypi = %d, want 403", rec.Code)
 	}
 }

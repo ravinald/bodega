@@ -8170,7 +8170,9 @@ A publish needs a token holding `write`, or `write` narrowed to the type (`write
 
 No credential, or one that matches no token, is `401` with `WWW-Authenticate: Basic`. A token without that type's write scope is `403` naming the scope it lacks, and an address outside `admin_permit_cidr` is `403` naming the address.
 
-`mvn deploy` and Gradle's `maven-publish` read the artifact's `maven-metadata.xml` before they upload their own, so `write` and `write:maven` also reach a `GET` or `HEAD` of `maven-metadata.xml` and its checksums under `/maven/`, as `read:maven` does. That is the whole of what a write scope adds on the read routes: downloading an artifact still needs `read`, and `write:npm` or `write:pypi` reaches no Maven metadata. Every refusal writes a `denied` audit row. The token appears in no log line, audit row or response: a row identifies a token by its id or by a prefix of its peppered hash, as the mutation gate does.
+`mvn deploy` and Gradle's `maven-publish` read the artifact's `maven-metadata.xml` before they upload their own, so `write` and `write:maven` also reach a `GET` or `HEAD` of `maven-metadata.xml` and its checksums under `/maven/`, as `read:maven` does.
+When bodega refuses a publish with 409, npm reads the name's packument before it reports the error, so `write` and `write:npm` also reach a `GET` or `HEAD` of `/npm/{package}`; without that read, npm reports a republish as a token forbidden by your security policy.
+That is the whole of what a write scope adds on the read routes: downloading an artifact or a tarball still needs `read`, `write:npm` or `write:pypi` reaches no Maven metadata, and `write:maven` or `write:pypi` reaches no packument. Every refusal writes a `denied` audit row. The token appears in no log line, audit row or response: a row identifies a token by its id or by a prefix of its peppered hash, as the mutation gate does.
 
 Mint one for a person or a runner with a fixed address:
 

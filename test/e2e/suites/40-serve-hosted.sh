@@ -212,8 +212,13 @@ if e2e_pub_have npm; then
 	e2e_on client "cd $PUB_ROOT/npm && npm publish --registry '$E2E_BASE_URL/npm/' --userconfig .npmrc >$PUB_ROOT/out 2>&1; rc=\$?; tail -5 $PUB_ROOT/out; [ \$rc -eq 0 ]" || true
 	check_ne SRV-PUB-NPM-03 "a second npm publish of the version is refused" 0 "$E2E_RC" \
 		"internal/server/publish_npm.go" "npm publish (again)" "$E2E_RC"
-	check_contains SRV-PUB-NPM-04 "the refusal is the 409 naming the version immutable" \
-		"409" "$E2E_OUT$E2E_ERR" "internal/server/publish_npm.go" "npm publish (again)" "$E2E_RC"
+	# After the 409, npm reads the packument before it reports: npm 11 prints
+	# the 409, npm 9 its own EPUBLISHCONFLICT. A write token that could not make
+	# that read would surface as npm's 403 "forbidden by your security policy".
+	check_matches SRV-PUB-NPM-04 "the refusal is the version conflict" \
+		'409|EPUBLISHCONFLICT|previously published' "$E2E_OUT$E2E_ERR" "internal/server/publish_npm.go" "npm publish (again)" "$E2E_RC"
+	check_lacks SRV-PUB-NPM-05 "the refusal does not call the token forbidden" \
+		"403" "$E2E_OUT$E2E_ERR" "internal/server/middleware.go" "npm publish (again)" "$E2E_RC"
 else
 	e2e_skip SRV-PUB-NPM "npm publish and install" "npm is not installed on the client"
 fi
@@ -227,8 +232,9 @@ if e2e_pub_have python3 && e2e_on client "python3 -m venv $PUB_ROOT/venv && $PUB
 			--repository-url '$E2E_BASE_URL/pypi/legacy/' dist/* >$PUB_ROOT/out 2>&1; rc=\$?; tail -5 $PUB_ROOT/out; [ \$rc -eq 0 ]" || true
 	check_eq SRV-PUB-PYPI-01 "twine upload is accepted" 0 "$E2E_RC" \
 		"internal/server/publish_pypi.go" "twine upload --repository-url $E2E_BASE_URL/pypi/legacy/" "$E2E_RC"
+	# --trusted-host for the reason CLI-PYPI-01 gives: pip ignores an http index.
 	e2e_on client "python3 -m venv $PUB_ROOT/use && $PUB_ROOT/use/bin/pip install --no-cache-dir \
-		--index-url '$E2E_BASE_URL/pypi/simple/' 'e2e-bodega-published==$PUB_VER' >$PUB_ROOT/out 2>&1; rc=\$?; tail -3 $PUB_ROOT/out; [ \$rc -eq 0 ] && \
+		--trusted-host '$E2E_SERVER_HOST' --index-url '$E2E_BASE_URL/pypi/simple/' 'e2e-bodega-published==$PUB_VER' >$PUB_ROOT/out 2>&1; rc=\$?; tail -3 $PUB_ROOT/out; [ \$rc -eq 0 ] && \
 		$PUB_ROOT/use/bin/python -c 'import e2e_bodega_published'" || true
 	check_eq SRV-PUB-PYPI-02 "pip installs the version it published" 0 "$E2E_RC" \
 		"internal/server/pypi.go" "pip install e2e-bodega-published==$PUB_VER" "$E2E_RC"
@@ -250,7 +256,13 @@ if e2e_pub_have mvn; then
 		mvn -q -B -s settings.xml -Dmaven.repo.local=$PUB_ROOT/m2 deploy >$PUB_ROOT/out 2>&1; rc=\$?; tail -30 $PUB_ROOT/out; [ \$rc -eq 0 ]" || true
 	check_eq SRV-PUB-MVN-01 "mvn deploy is accepted" 0 "$E2E_RC" \
 		"internal/server/publish_maven.go" "mvn deploy (distributionManagement $E2E_BASE_URL/maven/)" "$E2E_RC"
-	e2e_on client "cd $PUB_ROOT/mvn && mvn -q -B -Dmaven.repo.local=$PUB_ROOT/m2-use dependency:get \
+	# Maven 3.8+ ships the maven-default-http-blocker mirror, which resolves
+	# nothing from an http repository. Redefining that id with a mirrorOf no
+	# repository matches turns it off for this fetch alone; deploy is not
+	# subject to it, which is why the settings above need no such entry.
+	e2e_on client "cd $PUB_ROOT/mvn && \
+		printf '<settings><mirrors><mirror><id>maven-default-http-blocker</id><mirrorOf>e2e-none</mirrorOf><url>http://0.0.0.0/</url><blocked>false</blocked></mirror></mirrors></settings>\n' >fetch-settings.xml && \
+		mvn -q -B -s fetch-settings.xml -Dmaven.repo.local=$PUB_ROOT/m2-use dependency:get \
 		-DremoteRepositories='bodega::default::$E2E_BASE_URL/maven/' -Dartifact='org.example.e2e:bodega-published:$PUB_VER' >$PUB_ROOT/out 2>&1; rc=\$?; tail -5 $PUB_ROOT/out; [ \$rc -eq 0 ] && \
 		test -f $PUB_ROOT/m2-use/org/example/e2e/bodega-published/$PUB_VER/bodega-published-$PUB_VER.jar" || true
 	check_eq SRV-PUB-MVN-02 "mvn dependency:get fetches the version it deployed" 0 "$E2E_RC" \
