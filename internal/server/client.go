@@ -703,7 +703,7 @@ func (s *Server) planApt(r *http.Request, h *clientHost, one func(clientconf.Fil
 			}
 			key := s.aptSourceKey(served)
 			reason := ""
-			if served.Mirrored || s.aptMirrorBodegaSigned(key) {
+			if bodega, _ := s.aptMirrorTrust(key); served.Mirrored || bodega {
 				if _, ok := s.aptPocketBase(key); ok {
 					continue
 				}
@@ -719,6 +719,12 @@ func (s *Server) planApt(r *http.Request, h *clientHost, one func(clientconf.Fil
 			unplaced = append(unplaced, reason)
 			keys = append(keys, key)
 			names = append(names, s.aptSuiteParam(key))
+		}
+		if withheld := s.aptMirrorWithheld(); len(withheld) > 0 && (h.q.Codename == "" || slices.ContainsFunc(withheld, func(key string) bool {
+			base, ok := s.aptPocketBase(h.q.Codename)
+			return key == h.q.Codename || ok && key == base
+		})) {
+			return refuse(fmt.Sprintf("which key signs the mirrored apt codenames %s is decided by an upstream read bodega has not finished, so no stanza for them can be written yet; retry shortly", strings.Join(withheld, ", ")))
 		}
 		switch {
 		case len(choices) == 0:
@@ -932,7 +938,8 @@ func (s *Server) aptUnresolvedPocketsReason(base string, unresolved []string) st
 // hidden version is rewritten whole (apt_hide.go), so its stanzas are
 // bodega-signed and each suite names what its generated Release declares.
 func (s *Server) aptPocketStanza(r *http.Request, base string, pockets []string) aptsources.Sources {
-	return s.aptStanzas(r, append([]string{base}, pockets...), !s.aptMirrorBodegaSigned(base))
+	bodega, _ := s.aptMirrorTrust(base)
+	return s.aptStanzas(r, append([]string{base}, pockets...), !bodega)
 }
 
 // aptStanzas renders suites as one sources block: a stanza per archive root

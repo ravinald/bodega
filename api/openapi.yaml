@@ -3606,7 +3606,11 @@ components:
             X-Forwarded-Proto honored from a trusted peer.
         sources:
           type: array
-          description: One rendered client configuration per served suite.
+          description: >-
+            One rendered client configuration per served suite. A mirrored
+            codename whose signing key an upstream read bodega has not
+            finished decides is left out until that read publishes, so a
+            client never copies a stanza naming the wrong key.
           items:
             $ref: "#/components/schemas/AptSources"
         filtered:

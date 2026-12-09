@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path"
 	"slices"
 	"sort"
@@ -557,6 +558,12 @@ type aptSnapshot struct {
 	// index, until the first rebuild Start launches publishes a snapshot that
 	// read them.
 	local bool
+	// mirrorPending names, on a local snapshot, the mirrored codenames whose
+	// signing key the first upstream read decides: a rewrite may drop a hidden
+	// version and sign with bodega's key, or the upstream may have moved past
+	// the rewrite hosts hold and the group go back to proxy. No stanza is
+	// printed for them until that read publishes; see aptMirrorTrust.
+	mirrorPending map[string]bool
 }
 
 // aptPendingRetryAfter is the Retry-After a request answered 503 while the
@@ -600,6 +607,9 @@ func (s *Server) publishAptSnapshot(ctx context.Context, build func(context.Cont
 	s.aptMirrorHolds.Store(nil)
 	s.logger.Debug("apt index rebuilt",
 		"suites", len(snap.suites), "valid_until", snap.validUntil.Format(time.RFC1123Z))
+	if !snap.local {
+		s.reprintAptSourcesBanner()
+	}
 }
 
 // aptRefreshLoop rebuilds on a ticker until ctx is canceled. Valid-Until is
@@ -1410,10 +1420,14 @@ func (s *Server) aptStatusFor(r *http.Request) aptStatus {
 	// bodega's document now, signed with bodega's key, and renders as a
 	// generated suite does.
 	for _, codename := range mirrored {
+		bodega, settled := s.aptMirrorTrust(codename)
+		if !settled {
+			continue
+		}
 		one := st
 		one.Suites = []string{config.AptCodenameOf(codename)}
 		one.Archive = s.cfg.AptArchiveOf(codename)
-		if s.aptMirrorBodegaSigned(codename) {
+		if bodega {
 			one.Components = s.aptMirrorSignedComponents(codename)
 		} else {
 			one.Mirrored = true
@@ -1555,7 +1569,9 @@ func (s *Server) aptHostSources(r *http.Request, out aptStatus) (string, *aptsou
 			return p.Name(), &rendered
 		}
 	}
-	if len(out.Sources) == 1 {
+	// A withheld codename is missing from out.Sources, so one stanza there
+	// does not mean this server serves one suite.
+	if len(out.Sources) == 1 && len(s.aptMirrorWithheld()) == 0 {
 		one := out.Sources[0]
 		return "", &one
 	}
@@ -2186,16 +2202,21 @@ func (s *Server) requireStorage(w http.ResponseWriter, store storage.ObjectStore
 // in different order render the same line too. Grouping on the spelling split
 // all three into stanzas apt cannot tell apart. The line itself keeps the first
 // codename's configured order, so the output is stable across runs.
-func (s *Server) mirroredStanzas() []aptsources.Sources {
+//
+// A codename aptMirrorTrust has not settled is left out and returned in
+// withheld.
+func (s *Server) mirroredStanzas() (out []aptsources.Sources, withheld []string) {
 	var proxied, rewritten []string
 	for _, codename := range s.cfg.MirroredAptCodenames() {
-		if s.aptMirrorBodegaSigned(codename) {
+		switch bodega, settled := s.aptMirrorTrust(codename); {
+		case !settled:
+			withheld = append(withheld, codename)
+		case bodega:
 			rewritten = append(rewritten, codename)
-		} else {
+		default:
 			proxied = append(proxied, codename)
 		}
 	}
-	var out []aptsources.Sources
 	if len(proxied) > 0 {
 		out = append(out, s.aptStanzas(nil, proxied, true))
 	}
@@ -2204,7 +2225,7 @@ func (s *Server) mirroredStanzas() []aptsources.Sources {
 	if len(rewritten) > 0 {
 		out = append(out, s.aptStanzas(nil, rewritten, false))
 	}
-	return out
+	return out, withheld
 }
 
 // componentsKey identifies a component set independently of the order and the
@@ -2225,6 +2246,13 @@ func componentsKey(components []string) string {
 // No request is in hand here, so a server with no public_url set prints a
 // placeholder host and the note that says so.
 func (s *Server) aptSourcesBanner() string {
+	banner, _ := s.aptSourcesBannerWithheld()
+	return banner
+}
+
+// aptSourcesBannerWithheld is aptSourcesBanner and the mirrored codenames it
+// leaves out because aptMirrorTrust has not settled them.
+func (s *Server) aptSourcesBannerWithheld() (string, []string) {
 	st := s.aptSourcesState(nil)
 	blocks := []aptsources.Sources{aptsources.Render(st)}
 	// The mirrored codenames follow, grouped rather than one each: this is a
@@ -2233,7 +2261,8 @@ func (s *Server) aptSourcesBanner() string {
 	// which differs in the only line that matters here — what authenticates the
 	// suite — so folding them together would apply the wrong trust to half of
 	// it.
-	blocks = append(blocks, s.mirroredStanzas()...)
+	mirroredBlocks, withheld := s.mirroredStanzas()
+	blocks = append(blocks, mirroredBlocks...)
 	// And one per filtered codename. A profile's suite is not in apt_suites
 	// and not in apt_upstreams, so an operator reading the config file finds
 	// no trace of it; leaving it off the banner as well would mean the only
@@ -2258,6 +2287,35 @@ func (s *Server) aptSourcesBanner() string {
 			b.WriteString("  # " + note + "\n")
 		}
 	}
+	if len(withheld) > 0 {
+		names := make([]string, len(withheld))
+		for i, key := range withheld {
+			names[i] = s.aptSuiteParam(key)
+		}
+		b.WriteString("\n  # Not listed yet: mirrored " + strings.Join(names, ", ") + ". Which key signs them is decided by the upstream read bodega makes after it starts, and a stanza printed now could name the wrong one. bodega prints this file again once that read publishes.\n")
+	}
 	b.WriteString("\n")
-	return b.String()
+	return b.String(), withheld
+}
+
+// reprintAptSourcesBanner prints the startup banner again when the mirrored
+// codenames it withheld have changed since it was last printed, so the stanza
+// an operator copies for them is one aptMirrorTrust has settled. Start arms it
+// only when its own banner withheld something.
+func (s *Server) reprintAptSourcesBanner() {
+	last := s.aptBannerWithheld.Load()
+	if last == nil {
+		return
+	}
+	banner, withheld := s.aptSourcesBannerWithheld()
+	now := strings.Join(withheld, " ")
+	if now == *last {
+		return
+	}
+	if len(withheld) == 0 {
+		s.aptBannerWithheld.Store(nil)
+	} else {
+		s.aptBannerWithheld.Store(&now)
+	}
+	_, _ = fmt.Fprint(os.Stderr, "bodega apt sources, now that the first read of the mirrored upstreams since start has published:\n"+banner)
 }

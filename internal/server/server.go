@@ -235,6 +235,13 @@ type Server struct {
 	// snapshot published, which carries every hold its group rewrites did not
 	// resolve into its own mirrorUnavailable.
 	aptMirrorHolds atomic.Pointer[map[string]string]
+	// aptMirrorPromised is the mirrored codenames the startup snapshot
+	// promised bodega's key; see aptMirrorPromisedGroup.
+	aptMirrorPromised atomic.Pointer[map[string]bool]
+	// aptBannerWithheld is the mirrored codenames the last printed banner left
+	// out, space-joined, or nil when it left none out; see
+	// reprintAptSourcesBanner.
+	aptBannerWithheld atomic.Pointer[string]
 	// aptPoolHides is the mirrored apt hides the pool refuses, installed by
 	// refreshAptPoolHides rather than with the snapshot: a hide is the control
 	// an operator reaches for on a known-bad build, and the rebuild that drops
@@ -923,7 +930,12 @@ func (s *Server) Start(ctx context.Context) error {
 		_, _ = fmt.Fprintf(os.Stderr, "bodega listening on %s://%s\n", scheme, boundAddr)
 		_, _ = fmt.Fprint(os.Stderr, s.memoryBanner())
 		_, _ = fmt.Fprint(os.Stderr, s.agePolicyBanner())
-		_, _ = fmt.Fprint(os.Stderr, s.aptSourcesBanner())
+		banner, withheld := s.aptSourcesBannerWithheld()
+		_, _ = fmt.Fprint(os.Stderr, banner)
+		if len(withheld) > 0 {
+			printed := strings.Join(withheld, " ")
+			s.aptBannerWithheld.Store(&printed)
+		}
 	}
 	if tlsMode {
 		s.logger.Info("bodega server listening (TLS)", "addr", boundAddr)

@@ -121,23 +121,38 @@ e2e_wait_for_health() {
 	local alias="$1" budget="${2:-30}" healthy=no deadline left
 	# One deadline on the shell's clock, so the time each ssh and curl takes is
 	# spent from the budget, not only the sleeps between them, and a ready
-	# answer that lands after it is a timeout.
+	# answer that lands after it is a timeout. Each ssh runs under the time
+	# left as its E2E_SSH_TIMEOUT, because a session that is slow to start
+	# would otherwise spend up to the default 300 seconds past the deadline.
 	deadline=$((SECONDS + budget))
 	while left=$((deadline - SECONDS)) && [ "$left" -gt 0 ]; do
 		if [ "$healthy" = no ]; then
-			if e2e_on "$alias" "curl -sf -o /dev/null --max-time $left http://127.0.0.1:8080/healthz" >/dev/null 2>&1; then
+			if E2E_SSH_TIMEOUT=$(e2e_budget_cap "$left") e2e_on "$alias" "curl -sf -o /dev/null --max-time $left http://127.0.0.1:8080/healthz" >/dev/null 2>&1; then
 				healthy=yes
 				continue
 			fi
-		elif e2e_on "$alias" "curl -s --max-time $left http://127.0.0.1:8080/api/v1/status | grep -Eq '\"mirror_rewrites_ready\": *true'" >/dev/null 2>&1; then
+		elif E2E_SSH_TIMEOUT=$(e2e_budget_cap "$left") e2e_on "$alias" "curl -s --max-time $left http://127.0.0.1:8080/api/v1/status | grep -Eq '\"mirror_rewrites_ready\": *true'" >/dev/null 2>&1; then
 			if [ "$SECONDS" -le "$deadline" ]; then
 				return 0
 			fi
 			return 1
 		fi
+		left=$((deadline - SECONDS))
+		[ "$left" -gt 0 ] || break
 		sleep 1
 	done
 	return 1
+}
+
+# e2e_budget_cap <seconds> — the smaller of <seconds> and E2E_SSH_TIMEOUT, so a
+# wait's remaining budget never raises the per-command ssh limit.
+e2e_budget_cap() {
+	local cap="${E2E_SSH_TIMEOUT:-300}"
+	if [ "$1" -lt "$cap" ]; then
+		printf '%s' "$1"
+	else
+		printf '%s' "$cap"
+	fi
 }
 
 # e2e_apt_mirror_groups <apt_upstreams JSON> — one line per stanza the banner

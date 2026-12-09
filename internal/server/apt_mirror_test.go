@@ -4813,3 +4813,50 @@ func TestReviewB224RestartBannerKeepsMirrorTrust(t *testing.T) {
 	}
 	t.Fatalf("startup carries no stanza for %s:\n%s", hideGroupBase, banner)
 }
+
+func TestReviewB224BannerBeforeFirstHiddenRewrite(t *testing.T) {
+	s, _, _ := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	restarted := restartMirrorServer(t, s)
+	banner := restarted.aptSourcesBanner()
+	restarted.rebuildAptSnapshot(t.Context())
+	verifyBodegaInRelease(t, restarted, hideGroupBase)
+	for _, stanza := range strings.Split(banner, "\n\n") {
+		if !strings.Contains(stanza, "Suites: "+hideGroupBase+"\n") {
+			continue
+		}
+		if !strings.Contains(stanza, "Signed-By: "+aptsources.ClientKeyringPath) {
+			t.Fatalf("startup prints distro trust for the first bodega-signed rewrite of an offline hide:\n%s", stanza)
+		}
+	}
+}
+
+func TestReviewB224BannerWhenUnhiddenUpstreamHasAdvanced(t *testing.T) {
+	s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-2*time.Hour))
+	ctx := t.Context()
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(ctx)
+	servedRewriteDate(t, s, "before unhide")
+	if _, err := s.auditDB.DeleteAptMirrorHide(ctx, "htop", "1.0-1"); err != nil {
+		t.Fatal(err)
+	}
+	s.rebuildAptSnapshot(ctx)
+	servedRewriteDate(t, s, "after unhide")
+	previous, _ := archive.object(rel)
+	_, rest, _ := strings.Cut(previous, "\n")
+	archive.setObject(rel, "Date: "+time.Now().UTC().Add(-time.Hour).Format(time.RFC1123Z)+"\n"+rest)
+	restarted := restartMirrorServer(t, s)
+	banner := restarted.aptSourcesBanner()
+	restarted.rebuildAptSnapshot(ctx)
+	if restarted.aptMirrorRewritten(hideGroupBase) || restarted.aptMirrorUnavailable(hideGroupBase) != "" {
+		t.Fatal("the advanced upstream did not return the unhidden group to proxy")
+	}
+	for _, stanza := range strings.Split(banner, "\n\n") {
+		if !strings.Contains(stanza, "Suites: "+hideGroupBase+"\n") {
+			continue
+		}
+		if strings.Contains(stanza, "Signed-By: "+aptsources.ClientKeyringPath) {
+			t.Fatalf("startup prints bodega-only trust for a group the first rebuild returns to distro signatures:\n%s", stanza)
+		}
+	}
+}

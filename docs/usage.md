@@ -12857,6 +12857,10 @@ It is the answer to what an emitter would otherwise guess at, and the reason the
   The server signals systemd that it is ready before that rebuild, because an upstream read has no bound and a slow archive would otherwise outlast `TimeoutStartSec`.
   Until it publishes, a mirrored group hosts may hold a bodega-signed rewrite of answers `503` with `Retry-After` for its `InRelease`, `Release` and `Release.gpg`, a profile's filtered codename answers `503` with `Retry-After`, and every other mirrored codename is proxied.
   A script that restarts the server and then fetches a mirrored index waits for this field rather than for `/healthz`.
+- `sources`, `host` and the client plan leave out a mirrored codename whose signing key that read decides, until it publishes: a group hosts may hold a rewrite of with no hide on it (the upstream may have moved past the rewrite and returned it to proxy), and a group a hide applies to that has no rewrite yet.
+  A group hosts may hold a rewrite of with a hide still on it is listed with bodega's key, and bodega keeps it bodega-signed, or answers `503`, until its rewrite publishes.
+  The startup banner lists the withheld codenames under `Not listed yet` and prints the whole file again once the read publishes; copy that second one.
+  A group still held at `503` after the read stays withheld until a rewrite of it publishes.
 - `notes` are the consequences of the form above them: the permanence of `[trusted=yes]`, or the fact that the first keyring fetch is authenticated by TLS alone.
 
 ### Mutation endpoints

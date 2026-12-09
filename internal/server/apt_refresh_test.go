@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1056,4 +1057,45 @@ func TestHeldMirrorStatusKeepsBodegaTrust(t *testing.T) {
 		return
 	}
 	t.Fatalf("status carries no source for %s", hideGroupBase)
+}
+
+// A group whose upstream read decides its key (here an unhidden group the
+// upstream has moved past) is left out of status and the client plan until
+// that read publishes, then listed with the key it settled on.
+func TestUnsettledMirrorTrustWithheldUntilFirstRead(t *testing.T) {
+	s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-2*time.Hour))
+	ctx := t.Context()
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(ctx)
+	if _, err := s.auditDB.DeleteAptMirrorHide(ctx, "htop", "1.0-1"); err != nil {
+		t.Fatal(err)
+	}
+	s.rebuildAptSnapshot(ctx)
+	previous, _ := archive.object(rel)
+	_, rest, _ := strings.Cut(previous, "\n")
+	archive.setObject(rel, "Date: "+time.Now().UTC().Add(-time.Hour).Format(time.RFC1123Z)+"\n"+rest)
+	restarted := restartMirrorServer(t, s)
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	listed := func() *aptsources.Sources {
+		for _, src := range restarted.aptStatusFor(req).Sources {
+			if src.Suite == hideGroupBase {
+				return &src
+			}
+		}
+		return nil
+	}
+	if !slices.Contains(restarted.aptMirrorWithheld(), hideGroupBase) {
+		t.Fatal("the group whose key the first read decides is not withheld")
+	}
+	if src := listed(); src != nil {
+		t.Fatalf("status lists a stanza whose key the first read has not settled:\n%s", src.Deb822)
+	}
+	if banner := restarted.aptSourcesBanner(); !strings.Contains(banner, "Not listed yet") {
+		t.Fatalf("the startup banner does not say a mirrored codename is withheld:\n%s", banner)
+	}
+	restarted.rebuildAptSnapshot(ctx)
+	src := listed()
+	if src == nil || !src.Mirrored || strings.Contains(src.Deb822, "Signed-By:") {
+		t.Fatalf("after the first read status does not list the group with distro trust: %+v", src)
+	}
 }

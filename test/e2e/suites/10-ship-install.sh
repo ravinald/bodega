@@ -231,7 +231,12 @@ check_eq SHIP-11 "the client reaches the server over the network" "200" "$E2E_OU
 # Read once and grouped locally by e2e_apt_mirror_groups, which follows
 # mirroredStanzas: one stanza per distinct component set, so Ubuntu and Debian
 # codenames mirrored together are two stanzas rather than one.
+#
+# A mirrored codename whose signing key the first upstream read decides is
+# withheld from the startup banner, which bodega prints whole again once that
+# read publishes. Wait for it, so the last banner is the complete one.
 E2E_HOST=server
+e2e_wait_for_health server 300 || true
 e2e_on server "sudo jq -c '.apt_upstreams // {}' /etc/bodega/config.json" || true
 mirrored_upstreams="${E2E_OUT:-}"
 mirrored_n="$(printf '%s' "$mirrored_upstreams" | jq -r 'length' 2>/dev/null || true)"
