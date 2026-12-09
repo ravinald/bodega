@@ -1,0 +1,15 @@
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.example.bodega</groupId>
+  <artifactId>widget</artifactId>
+  <version>1.0.0</version>
+  <packaging>jar</packaging>
+  <properties><maven.compiler.release>17</maven.compiler.release></properties>
+  <distributionManagement>
+    <repository><id>bodega</id><url>http://127.0.0.1:18731/maven/</url></repository>
+  </distributionManagement>
+  <build><plugins><plugin>
+    <groupId>org.apache.maven.plugins</groupId><artifactId>maven-source-plugin</artifactId><version>3.3.1</version>
+    <executions><execution><id>attach-sources</id><goals><goal>jar-no-fork</goal></goals></execution></executions>
+  </plugin></plugins></build>
+</project>

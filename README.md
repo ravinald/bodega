@@ -15,8 +15,7 @@ The web UI at `/` and the terminal UI (`bodega shell`) browse the same catalog.
 The TUI also creates, edits, freezes and builds; the web UI changes no package state.
 
 Catalog entries are manifests: a name, a type, and the versions you allow.
-bodega pins each version's checksum on first fetch, decides at request time whether a version may be served, and records fetches, refusals, admissions, and CLI/TUI catalog changes in an audit trail.
-REST catalog mutation auditing has a [known gap](https://github.com/ravinald/bodega/issues/408).
+bodega pins each version's checksum on first fetch, decides at request time whether a version may be served, and records fetches, refusals, admissions, CLI/TUI catalog changes, and REST create, delete, hide, and freeze operations in the [audit trail](docs/usage.md#audit-trail).
 Artifacts live on local disk, in S3, or across several named backends.
 
 ## Features
@@ -24,6 +23,9 @@ Artifacts live on local disk, in S3, or across several named backends.
 For clients configured to use it, bodega has a few jobs:
 
 - **Serves native protocols.** Clients point at bodega and change nothing else about how they install.
+- **Takes your own packages.** `npm publish`, `twine upload` and `mvn deploy` publish to bodega.
+  Push images, Helm charts, and other artifacts into the configured OCI namespace.
+  A published package name is served from bodega alone, never merged with a public package of the same name.
 - **Admits versions by policy.** A version can be held back by its publish age, an OSV advisory or malware record, failed upstream provenance, a source allow-list, a name close to a popular package, or an external feed such as a malware list.
   An operator can lift a block, but only with a second approver and only for a limited time.
 - **Signs what it generates.** The apt and FreeBSD repositories bodega builds are signed with its own keys, and it can attest the artifacts it stores.
@@ -45,7 +47,7 @@ For clients configured to use it, bodega has a few jobs:
 | maven     | `mvn`, Gradle              | Maven repository                            |
 | rubygems  | `gem`, Bundler             | RubyGems registry                           |
 | composer  | `composer`                 | Composer v2 repository                      |
-| oci       | Docker, containerd, podman | OCI distribution, pull only                 |
+| oci       | Docker, containerd, podman | OCI distribution, pull and local push       |
 | freebsd   | `pkg`                      | pkg repository, mirrored or generated       |
 | distfiles | `make fetch`               | Ports distfiles, checked against `distinfo` |
 
@@ -76,7 +78,7 @@ It uses disposable state and needs no root access.
 | Connect a workstation or CI runner                | [Client guide](docs/clients.md)                                    |
 | Introduce policy without breaking existing builds | [Rolling out enforcement](docs/usage.md#rolling-out-enforcement)   |
 | Respond to a compromised dependency               | [Quarantine workflow](docs/quarantine/README.md)                   |
-| Publish your team's build output                  | [Release scope](#release-scope)                                    |
+| Publish your team's build output                  | [Publishing](docs/usage.md#publishing)                             |
 
 The served setup script requires a client identity binding before download.
 The [complete setup sequence](docs/quickstart.md#configure-a-client-with-the-setup-script) includes that prerequisite, digest verification, preview, and apply.
@@ -85,14 +87,13 @@ The [complete setup sequence](docs/quickstart.md#configure-a-client-with-the-set
 
 The intended v0.2.0 release covers the full dependency-to-deployment workflow: fetch dependencies through bodega, build software, publish the output, and install or deploy that output through bodega.
 
-Native publishing is required for that release: npm, PyPI and Maven packages, plus OCI images, Helm charts and other OCI artifacts with garbage collection.
-These publishing paths are still being completed and validated.
-The protocol table above describes the current source revision; fifteen download protocols do not imply fifteen native publishing protocols.
+Native publishing is part of that scope and is implemented in the current source: npm, PyPI, and Maven packages, plus OCI images, Helm charts, and other OCI artifacts with garbage collection.
+The protocol table describes download support; fifteen download protocols do not imply fifteen native publishing protocols.
 
-`bodega build upload` already fetches or builds catalog entries and places their artifacts in storage.
-Native `npm publish`, `twine upload`, Maven deployment and OCI push are separate client workflows.
-Their final commands, authentication, limits and recovery behavior must accompany the implementations before release.
-Until then, use the documented mirror and catalog workflows for evaluation.
+Follow [Publishing](docs/usage.md#publishing) for native package uploads and [OCI push](docs/usage.md#oci-push) for the local registry namespace, authentication, and limits.
+[`bodega gc oci`](docs/usage.md#bodega-gc-oci---apply---grace-duration---json) reclaims unreferenced OCI content.
+`bodega build upload` fetches or builds catalog entries and places their artifacts in storage; native publishing sends build output from a package client.
+Validate publish, consume, refusal, and recovery workflows on the selected release candidate before deploying it.
 
 The website renders this README and the public Markdown under `docs/`.
 It follows development on `main`; for a published binary, read the same files at its release tag.
@@ -113,6 +114,7 @@ Every command takes `--help`, with examples.
 | `discover`    | Inspect upstream-fetch observations and promote them to allow-list rules                      |
 | `doctor`      | Inspect the host and this install's policy posture for gaps in bodega's controls              |
 | `freebsd`     | Manage the signing key for a generated pkg repository                                         |
+| `gc`          | Report or remove unreferenced OCI manifests, blobs, and expired uploads                       |
 | `identity`    | Bind tokens and networks to the host names the audit trail records                            |
 | `init`        | Create an S3 backend's bucket, print its IAM policies, and check them                         |
 | `integration` | External admission checks: list, configure and test them                                      |

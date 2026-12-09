@@ -987,6 +987,22 @@ func MutationAuthMiddleware(admin NetsFunc, auditDB *audit.DB, pepper string, lo
 func mutationAuth(admin NetsFunc, tokens *tokenCache, auditDB *audit.DB, pepper string, logger *slog.Logger, pushRoute func(*http.Request) bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if typ := publishTypeOf(r); typ != "" {
+				if r, ok := requirePublish(w, r, admin, tokens, auditDB, pepper, logger, typ); ok {
+					next.ServeHTTP(w, r)
+				}
+				return
+			}
+			if isOCIPush(r) {
+				if r, ok := requirePublish(w, r, admin, tokens, auditDB, pepper, logger, manifest.TypeOCI); ok {
+					next.ServeHTTP(w, r)
+				}
+				return
+			}
+			if isPackageWrite(r) {
+				next.ServeHTTP(w, r)
+				return
+			}
 			if r.Method != http.MethodPost && r.Method != http.MethodDelete && r.Method != http.MethodPatch || isGitUploadPack(r) || isOCIRoute(r.URL.Path) {
 				if isSuperadminRoute(r.URL.Path) {
 					if !AdminPermits(admin.nets(), net.ParseIP(ClientIP(r))) {
@@ -1299,6 +1315,9 @@ func routeScope(r *http.Request) (scopes []string, pkgType string) {
 	if p == "/healthz" || strings.HasPrefix(p, authPathPrefix) || isWebShell(r) {
 		return nil, ""
 	}
+	if typ := publishTypeOf(r); typ != "" {
+		return []string{audit.ScopeWrite}, typ
+	}
 	isRead := r.Method != http.MethodPost && r.Method != http.MethodDelete && r.Method != http.MethodPatch || isGitUploadPack(r) || isOCIRoute(p)
 	if isSuperadminRoute(p) {
 		return []string{audit.ScopeSuperadmin}, ""
@@ -1313,6 +1332,24 @@ func routeScope(r *http.Request) (scopes []string, pkgType string) {
 		if strings.HasPrefix(p, pre) {
 			return []string{audit.ScopeAdmin}, ""
 		}
+	}
+	if isRead && isMavenDeployRead(r) {
+		return []string{audit.ScopeRead, audit.ScopeWrite}, manifest.TypeMaven
+	}
+	if isRead && isNpmPublishRead(r) {
+		return []string{audit.ScopeRead, audit.ScopeWrite}, manifest.TypeNpm
+	}
+	if isOCIPush(r) {
+		return []string{audit.ScopeWrite}, manifest.TypeOCI
+	}
+	if isOCIRoute(p) && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		// Every other write under /v2/ is answered 405 whatever the token,
+		// and a 403 first would send the client for a token that changes
+		// nothing.
+		return nil, ""
+	}
+	if ociLocalRead(r) {
+		return []string{audit.ScopeRead, audit.ScopeWrite}, manifest.TypeOCI
 	}
 	if isRead {
 		return []string{audit.ScopeRead}, scopeTypeOf(p)
@@ -1346,6 +1383,37 @@ func isApproveVote(p string) bool {
 	return false
 }
 
+// isMavenDeployRead reports a GET or HEAD of a maven-metadata.xml or one of
+// its checksums. `mvn deploy` and Gradle's maven-publish read the artifact's
+// current metadata before writing their merged copy, so a token that can
+// deploy has to be able to read it, and write:maven reaches it as read:maven
+// does. Only the metadata: a write token still cannot download an artifact.
+func isMavenDeployRead(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	p, ok := strings.CutPrefix(r.URL.Path, "/maven/")
+	if !ok {
+		return false
+	}
+	mp, ok := manifest.ParseMavenPath(p)
+	return ok && mp.Metadata && mp.Companion != "asc"
+}
+
+// isNpmPublishRead reports a GET or HEAD of an npm packument. When the
+// registry refuses a publish with 409, npm reads the name's packument before
+// it reports, and a 403 on that read is what the user sees: "forbidden by
+// your security policy" in place of the conflict. So write:npm reaches the
+// packument as read:npm does. Only the packument: a write token still cannot
+// download a tarball, and npm's own "-/" endpoints stay read-only.
+func isNpmPublishRead(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	name, ok := strings.CutPrefix(r.URL.Path, "/npm/")
+	return ok && name != "" && !strings.HasPrefix(name, "-/") && !strings.Contains(name, "/-/")
+}
+
 // scopeTypeOf is the package type a read path serves, or "".
 func scopeTypeOf(p string) string {
 	if t, _ := parseAPIPackagePath(p); t != "" {
@@ -1368,6 +1436,12 @@ func authorizeScope(w http.ResponseWriter, r *http.Request, auditDB *audit.DB, l
 	scopes, err := audit.ParseScopes(tok.Scope)
 	if err == nil && slices.ContainsFunc(need, func(n string) bool { return scopes.Allows(n, typ) }) {
 		return true
+	}
+	// Write reaches a few package reads only so a publishing client can finish
+	// its own exchange; the scope a reader is missing there is still read, and
+	// naming write as well would send them for the wrong token.
+	if slices.Contains(need, audit.ScopeRead) {
+		need = []string{audit.ScopeRead}
 	}
 	missing := make([]string, len(need))
 	for i, n := range need {

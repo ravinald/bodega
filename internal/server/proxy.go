@@ -2669,6 +2669,9 @@ func (s *Server) pendingOrigin(ctx context.Context, s3Key string, obj cachedObje
 func (s *Server) fillCache(ctx context.Context, store storage.ObjectStore, s3Key, localPath, upstreamURL, digest string, size int64) {
 	release := s.fills.hold(s3Key, upstreamURL, digest)
 	defer release()
+	if ociCollectable(s3Key) {
+		defer s.ociWriteGuard()()
+	}
 
 	if err := store.PutFile(ctx, localPath, s3Key); err != nil {
 		s.logFor(ctx).Warn("failed to cache object", "key", s3Key, "error", err)

@@ -3247,6 +3247,13 @@ components:
             packument's bin.
           additionalProperties:
             type: string
+        npm_version_manifest:
+          type: object
+          description: >-
+            npm only, published versions only. The version object npm publish
+            sent, less dist and the readme. The packument builds the version
+            on it, then writes name, version and dist over it.
+          additionalProperties: true
         classifiers:
           type: array
           description: >-

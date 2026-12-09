@@ -112,6 +112,9 @@ const (
 // EventOverride is an override requested, approved or rejected.
 const EventOverride EventType = "override"
 
+// EventGC is one `bodega gc` run: what it removed, or would have.
+const EventGC EventType = "gc"
+
 // EventTypes returns every EventType the package declares, so a caller
 // offering a choice of them (the TUI audit query form) lists a new type
 // without an edit of its own. TestEventTypesListsEveryConstant fails when a
@@ -124,7 +127,7 @@ func EventTypes() []EventType {
 		EventShow, EventPolicy, EventRevet, EventChecksumDatabase,
 		EventServeStart, EventServeStop,
 		EventServeFetch, EventCache,
-		EventDenied, EventOverride, EventInventory, EventQueue,
+		EventDenied, EventOverride, EventInventory, EventQueue, EventGC,
 	}
 }
 
@@ -1152,6 +1155,7 @@ type TokenInfo struct {
 // TokenHash holds the hash and expiry for auth verification.
 type TokenHash struct {
 	ID        string
+	Label     string
 	Hash      string
 	ExpiresAt *time.Time
 	Scope     string
@@ -1281,7 +1285,7 @@ func (a *DB) ListTokens(ctx context.Context) ([]TokenInfo, error) {
 // GetTokenHashes returns all token hashes for auth verification.
 func (a *DB) GetTokenHashes(ctx context.Context) ([]TokenHash, error) {
 	rows, err := a.db.QueryContext(ctx,
-		"SELECT id, hash, expires_at, scope, subject, issuer, created_by FROM api_tokens",
+		"SELECT id, label, hash, expires_at, scope, subject, issuer, created_by FROM api_tokens",
 	)
 	if err != nil {
 		return nil, err
@@ -1292,7 +1296,7 @@ func (a *DB) GetTokenHashes(ctx context.Context) ([]TokenHash, error) {
 	for rows.Next() {
 		var h TokenHash
 		var expires sql.NullString
-		if err := rows.Scan(&h.ID, &h.Hash, &expires, &h.Scope, &h.Subject, &h.Issuer, &h.CreatedBy); err != nil {
+		if err := rows.Scan(&h.ID, &h.Label, &h.Hash, &expires, &h.Scope, &h.Subject, &h.Issuer, &h.CreatedBy); err != nil {
 			return nil, err
 		}
 		if expires.Valid {

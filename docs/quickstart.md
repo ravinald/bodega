@@ -10,9 +10,26 @@ These instructions describe the source revision you are reading; use the documen
 ## 1. Build from source
 
 You need Git, GNU make, the Go version named in `go.mod`, Node.js with npm, and curl.
-Run the commands in one shell on Linux, FreeBSD, or macOS.
+Run the commands on Linux, FreeBSD, or macOS.
 Port 18080 must be free.
 Use a host without an existing bodega service or system keys: a separate config file does not isolate the keys and token pepper discovered under `/etc/bodega`.
+
+Start a temporary shell for the trial:
+
+```bash
+sh
+```
+
+Run the remaining commands in that shell.
+Clear inherited bodega settings so they cannot redirect a command to another server or state directory:
+
+```bash
+unset BODEGA_SERVER BODEGA_TOKEN BODEGA_CONFIG_FILE BODEGA_MANIFEST_DIR
+unset BODEGA_PUBLIC_URL BODEGA_LISTEN_ADDR BODEGA_LOG_LEVEL BODEGA_MEMORY_LIMIT
+unset BOOTSTRAP_BUILD_ROOT REPO_BUCKET AWS_REGION
+```
+
+Build the binary:
 
 ```bash
 git clone https://github.com/ravinald/bodega.git
@@ -124,7 +141,12 @@ When finished:
 
 ```bash
 rm -rf -- "$BODEGA_TRIAL"
-unset BODEGA_CONFIG_FILE BODEGA_TRIAL BODEGA_TRIAL_PID BODEGA_BIN
+```
+
+Leave the temporary shell to return to your original environment:
+
+```bash
+exit
 ```
 
 ## What a fresh install enforces
@@ -157,8 +179,9 @@ See [age policy](usage.md#bodega-policy-age-setlistremove) for support and cache
    For apt, install the client's CA bundle before replacing its upstream sources, configure repository signing, and verify the signing-key fingerprint independently.
 3. Roll out [policy enforcement](usage.md#rolling-out-enforcement) with a baseline and observed requests.
    Run `bodega doctor` to find client routes that still bypass the repository.
-4. For build-output publishing, follow the [release scope](../README.md#release-scope).
-   Native npm, PyPI, Maven and OCI publishing belong in the intended release; the current pull-only OCI interface is not a push endpoint.
+4. Configure [Publishing](usage.md#publishing) for npm, PyPI, and Maven build output, or [OCI push](usage.md#oci-push) for images, Helm charts, and other artifacts.
+   Set the publisher's write scope and permitted source address.
+   OCI pushes need `oci_local_registry`; mirrored registries remain pull only.
 
 ### Configure a client with the setup script
 

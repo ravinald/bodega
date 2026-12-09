@@ -71,3 +71,30 @@ func TestParseMavenPathAnyExtension(t *testing.T) {
 		}
 	}
 }
+
+// A classifiers entry names any extension the repository layout holds, as
+// ParseMavenPath reads one, and never a checksum or a signature.
+func TestParseMavenClassifierAnyLayoutExtension(t *testing.T) {
+	t.Parallel()
+	for spec, want := range map[string][2]string{
+		"sources":          {"sources", "jar"},
+		"bin@zip":          {"bin", "zip"},
+		"bin@tar.gz":       {"bin", "tar.gz"},
+		"cyclonedx@json":   {"cyclonedx", "json"},
+		"linux-x86_64@exe": {"linux-x86_64", "exe"},
+		"arm64@aar":        {"arm64", "aar"},
+	} {
+		cls, ext, err := ParseMavenClassifier(spec)
+		if err != nil || cls != want[0] || ext != want[1] {
+			t.Errorf("ParseMavenClassifier(%q) = %q, %q, %v; want %q, %q", spec, cls, ext, err, want[0], want[1])
+		}
+		if _, ok := MavenFilePath("org.example:widget", "1.0.0", cls, ext); !ok {
+			t.Errorf("%s names no repository path", spec)
+		}
+	}
+	for _, spec := range []string{"bin@", "bin@.zip", "bin@zip.", "bin@zip.sha1", "bin@asc", "bin@md5", "bin@a/b", "@zip"} {
+		if _, _, err := ParseMavenClassifier(spec); err == nil {
+			t.Errorf("ParseMavenClassifier(%q) accepted", spec)
+		}
+	}
+}

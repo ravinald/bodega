@@ -70,10 +70,12 @@ var contentTypes = map[string]string{
 
 // Server is the bodega HTTP package server.
 type Server struct {
-	cfg    *config.Config
-	store  *manifest.Store
-	stores storage.Resolver
-	mux    *http.ServeMux
+	// ociBearers are the bearers the OCI token endpoint minted.
+	ociBearers ociBearerStore
+	cfg        *config.Config
+	store      *manifest.Store
+	stores     storage.Resolver
+	mux        *http.ServeMux
 	// routePatterns is every pattern registerRoutes put on the mux, in
 	// registration order. Read by the OpenAPI conformance test.
 	routePatterns []string
@@ -664,6 +666,7 @@ func (s *Server) handler() http.Handler {
 	h = AuditMiddleware(s.auditQueue)(h)
 	tokens := &tokenCache{db: s.auditDB, logger: s.logger}
 	h = mutationAuth(s.adminNetsFunc(), tokens, s.auditDB, s.pepper, s.logger, s.selfAuthenticated)(h)
+	h = s.ociLocalMiddleware(h)
 	h = s.clientMiddleware(h)
 	h = s.sessionCSRFMiddleware(h)
 	h = principalMiddleware(tokens, s.pepper)(h)
@@ -676,6 +679,9 @@ func (s *Server) handler() http.Handler {
 	// Outside everything that reads a credential, so each of them finds the
 	// session's token where it would otherwise hash a bearer one.
 	h = s.sessionMiddleware(h)
+	// Outside the session and every credential reader, so each reads the
+	// token a minted OCI bearer stands for rather than the bearer.
+	h = s.ociAuthMiddleware(tokens)(h)
 	h = DenyListMiddleware(s.denyNetsFunc(), s.auditDB)(h)
 	h = ociErrorMiddleware(h)
 	h = RequestLogger(s.logger)(h)
@@ -1268,16 +1274,32 @@ func (s *Server) registerRoutes() {
 	// Maven repository layout (Maven, Gradle, sbt: <base>/maven/)
 	m.HandleFunc("GET /maven/{path...}", s.handleMaven)
 
+	// Publishing: the write half of npm, PyPI and Maven, in each native
+	// client's protocol. Every other write method under the three prefixes is
+	// routed to a handler that names what bodega accepts, rather than the
+	// mux's bare 405, which npm and twine print with no reason.
+	m.HandleFunc("PUT /npm/{path...}", s.handleNpmPublish)
+	m.HandleFunc("POST /pypi/legacy/{$}", s.handlePypiUpload)
+	m.HandleFunc("PUT /maven/{path...}", s.handleMavenPublish)
+	for _, method := range []string{"POST", "PATCH", "DELETE"} {
+		m.HandleFunc(method+" /npm/{path...}", s.handlePublishNotAllowed)
+		m.HandleFunc(method+" /maven/{path...}", s.handlePublishNotAllowed)
+	}
+	for _, method := range []string{"POST", "PUT", "PATCH", "DELETE"} {
+		m.HandleFunc(method+" /pypi/{path...}", s.handlePublishNotAllowed)
+	}
+
 	// RubyGems registry (gem sources / Bundler source https://bodega/rubygems/)
 	m.HandleFunc("GET /rubygems/{path...}", s.handleRubygems)
 
 	// Composer repository (composer config repositories.bodega composer https://bodega/composer)
 	m.HandleFunc("GET /composer/{path...}", s.handleComposer)
 
-	// OCI registry, pull only. The push methods reach the handler too, which
-	// answers them with the spec's 405 rather than the mux's bare one, since
-	// docker and containerd print only the JSON body. A method-less pattern
-	// would conflict with the web UI's GET /.
+	// OCI registry: the pull-only mirror, and push under oci_local_registry.
+	// Every push method reaches the handler, which answers one outside the
+	// local namespace with the spec's 405 rather than the mux's bare one,
+	// since docker and containerd print only the JSON body. A method-less
+	// pattern would conflict with the web UI's GET /.
 	for _, method := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
 		m.HandleFunc(method+" /v2/{path...}", s.handleOCI)
 	}
@@ -1962,6 +1984,7 @@ func (s *Server) handleCreateEntry(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
+	s.recordPackageChange(r, audit.EventCreate, t, pm.Name, "", nil, manifestJSON(&pm))
 	s.rebuildAptIndexAfterWrite(ctx, t)
 	writeJSON(w, http.StatusCreated, &pm)
 }
@@ -1974,7 +1997,7 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 
 	// Check frozen status.
-	frozen, findErr := s.isFrozen(ctx, t, name)
+	before, frozen, findErr := s.isFrozen(ctx, t, name)
 	if findErr != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": findErr.Error()})
 		return
@@ -2002,6 +2025,7 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
+	s.recordPackageChange(r, audit.EventDelete, t, name, "", manifestJSON(before), nil)
 	s.rebuildAptIndexAfterWrite(ctx, t)
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "type": t, "name": name})
@@ -2027,25 +2051,58 @@ func (s *Server) rebuildAptIndexAfterWrite(_ context.Context, t string) {
 	s.rebuildAptSnapshot(ctx)
 }
 
-// isFrozen returns whether all versions of a named package are frozen, or an error if not found.
-func (s *Server) isFrozen(ctx context.Context, t, name string) (bool, error) {
+// isFrozen loads a named package and reports whether all its versions are
+// frozen, or an error if it is not found.
+func (s *Server) isFrozen(ctx context.Context, t, name string) (*manifest.PackageManifest, bool, error) {
 	pm, err := s.store.GetPackage(ctx, t, name)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if pm == nil {
-		return false, fmt.Errorf("%s package %q not found", t, name)
+		return nil, false, fmt.Errorf("%s package %q not found", t, name)
 	}
 	// Consider the package frozen when all versions are frozen.
 	if len(pm.Versions) == 0 {
-		return false, nil
+		return pm, false, nil
 	}
 	for _, ve := range pm.Versions {
 		if !ve.Frozen {
-			return false, nil
+			return pm, false, nil
 		}
 	}
-	return true, nil
+	return pm, true, nil
+}
+
+// manifestJSON is the form the CLI hands audit.FormatDiff, so a row written
+// through the API diffs the same way as one written by bodega pkg.
+func manifestJSON(pm *manifest.PackageManifest) []byte {
+	b, _ := json.MarshalIndent(pm, "", "  ")
+	return b
+}
+
+// recordPackageChange writes the lifecycle row for a package change made
+// through the REST API, once the change is saved. Actor stays empty: an HTTP
+// caller is not the process owner, so the row names the client address and
+// the identity the request resolved to. The bounded context keeps a held
+// audit writer from stalling the response past auditWriteTimeout.
+func (s *Server) recordPackageChange(r *http.Request, ev audit.EventType, t, name, version string, before, after []byte) {
+	if s.auditDB == nil {
+		return
+	}
+	ctx, cancel := auditContext(r)
+	defer cancel()
+	if err := s.auditDB.Record(ctx, audit.Event{
+		EventType:  ev,
+		PkgType:    t,
+		PkgName:    name,
+		PkgVersion: version,
+		ClientIP:   ClientIP(r),
+		Identity:   Identity(r),
+		Status:     "success",
+		Details:    audit.FormatDiff(before, after),
+	}); err != nil {
+		s.logger.Error("audit write failed, package change not recorded", "event", ev, "type", t, "name", name, "error", err)
+	}
 }
 
 // ---- Hide / Freeze API -----------------------------------------------------
@@ -2063,6 +2120,7 @@ func (s *Server) handleToggleHidden(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
 	}
+	before := manifestJSON(pm)
 	for i := range pm.Versions {
 		if version != "" && pm.Versions[i].Version != version {
 			continue
@@ -2074,6 +2132,7 @@ func (s *Server) handleToggleHidden(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
+	s.recordPackageChange(r, audit.EventHide, t, name, version, before, manifestJSON(pm))
 	_ = s.store.SaveIndex(ctx)
 	s.rebuildAptIndexAfterWrite(ctx, t)
 	writeJSON(w, http.StatusOK, s.withoutOrigin(r, pm.Public([]byte(s.pepper))))
@@ -2092,6 +2151,7 @@ func (s *Server) handleToggleFreeze(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
 	}
+	before := manifestJSON(pm)
 	for i := range pm.Versions {
 		if version != "" && pm.Versions[i].Version != version {
 			continue
@@ -2103,6 +2163,7 @@ func (s *Server) handleToggleFreeze(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
+	s.recordPackageChange(r, audit.EventFreeze, t, name, version, before, manifestJSON(pm))
 	_ = s.store.SaveIndex(ctx)
 	s.rebuildAptIndexAfterWrite(ctx, t)
 	writeJSON(w, http.StatusOK, s.withoutOrigin(r, pm.Public([]byte(s.pepper))))

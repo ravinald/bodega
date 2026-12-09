@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -407,5 +408,27 @@ func TestUsageDocumentsHostInventoryViews(t *testing.T) {
 		if !strings.Contains(readers, want) {
 			t.Errorf("What each reader sees lacks %q", want)
 		}
+	}
+}
+
+// TestInventoryUseListsEverySubcommand holds the usage line to the registered
+// children, so a subcommand added without its usage entry fails here.
+func TestInventoryUseListsEverySubcommand(t *testing.T) {
+	t.Setenv(config.EnvConfigFile, filepath.Join(t.TempDir(), "config.json"))
+	cmd := newInventoryCmd(&globalFlags{})
+	_, list, ok := strings.Cut(cmd.Use, "<")
+	list, _, closed := strings.Cut(list, ">")
+	if !ok || !closed {
+		t.Fatalf("Use %q carries no <a|b|...> subcommand list", cmd.Use)
+	}
+	inUse := strings.Split(list, "|")
+	var registered []string
+	for _, c := range cmd.Commands() {
+		registered = append(registered, c.Name())
+	}
+	slices.Sort(inUse)
+	slices.Sort(registered)
+	if !slices.Equal(inUse, registered) {
+		t.Errorf("Use lists %v, inventory registers %v", inUse, registered)
 	}
 }

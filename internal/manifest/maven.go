@@ -235,7 +235,10 @@ func MavenPackagingExtension(packaging string) string {
 
 // ParseMavenClassifier reads one entry of a version's classifiers list:
 // "sources", or "<classifier>@<extension>" for a classified file that is not
-// a jar, the notation Gradle writes.
+// a jar, the notation Gradle writes. The extension is any the repository
+// layout can hold, as ParseMavenPath reads one: an assembly attaches
+// "bin@tar.gz" and "bin@zip", a CycloneDX build "cyclonedx@json". A checksum
+// or signature is a companion of a file, never a classified file itself.
 func ParseMavenClassifier(s string) (classifier, extension string, err error) {
 	classifier, extension, found := strings.Cut(s, "@")
 	if !found {
@@ -244,10 +247,10 @@ func ParseMavenClassifier(s string) (classifier, extension string, err error) {
 	if !mavenSegmentPattern.MatchString(classifier) {
 		return "", "", fmt.Errorf("maven classifier %q is not letters, digits, '.', '_', '-' or '+'", s)
 	}
-	switch extension {
-	case "jar", "aar", "war":
-	default:
-		return "", "", fmt.Errorf("maven classifier %q: extension %q is not one a classifiers entry may name (jar, aar, war)", s, extension)
+	for _, part := range strings.Split(extension, ".") {
+		if !mavenSegmentPattern.MatchString(part) || slices.Contains(mavenCompanions, part) {
+			return "", "", fmt.Errorf("maven classifier %q: extension %q is not a file extension the repository layout holds", s, extension)
+		}
 	}
 	return classifier, extension, nil
 }

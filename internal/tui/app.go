@@ -418,7 +418,11 @@ func (m appModel) handlePopupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 		// Ctrl+T: load defaults into form fields.
 		if key == "ctrl+t" && !m.popup.selectOpen && !m.popup.integrationForm {
-			m.popup.formFields = configDefaultFields()
+			var storagePath string
+			if m.cfg != nil {
+				storagePath = m.cfg.StoragePath
+			}
+			m.popup.formFields = configDefaultFields(storagePath)
 			if m.popup.onChange != nil {
 				m.popup.onChange(&m.popup)
 			}
@@ -681,37 +685,6 @@ func (m appModel) handleSourcesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			formTitle:  "Configure bodega (" + config.ConfigPath() + ")",
 			formNote:   "Deny list, admin CIDRs and trusted proxies are not here: the config file seeds them into the audit database on first start and is inert afterwards. Edit them with \"bodega acl deny\", \"bodega acl admin\" and \"bodega acl proxies\".",
 			formFields: fields,
-			onChange: func(p *popupModel) {
-				// When Custom paths is toggled, show/hide per-type fields.
-				custom := fieldValue(p.formFields, "Custom paths") == "yes"
-				hasPerType := false
-				for _, f := range p.formFields {
-					if f.Label == "APT root" {
-						hasPerType = true
-						break
-					}
-				}
-				if custom && !hasPerType {
-					buildRoot := fieldValue(p.formFields, "Build root")
-					p.formFields = append(p.formFields,
-						formField{Label: "APT root", Value: buildRoot},
-						formField{Label: "Git root", Value: buildRoot},
-						formField{Label: "PyPI root", Value: buildRoot},
-						formField{Label: "Binary root", Value: buildRoot},
-					)
-				} else if !custom && hasPerType {
-					var filtered []formField
-					for _, f := range p.formFields {
-						if f.Label != "APT root" && f.Label != "Git root" && f.Label != "PyPI root" && f.Label != "Binary root" {
-							filtered = append(filtered, f)
-						}
-					}
-					p.formFields = filtered
-					if p.formCursor >= len(p.formFields) {
-						p.formCursor = len(p.formFields) - 1
-					}
-				}
-			},
 			onFormSave: func(fields []formField) {
 				cfgRef.Bucket = fieldValue(fields, "Bucket")
 				cfgRef.Region = fieldValue(fields, "Region")
@@ -2812,14 +2785,20 @@ func setFieldValue(fields []formField, key, value string) {
 	}
 }
 
-// configDefaultFields returns the config form fields populated with default values.
-func configDefaultFields() []formField {
+// configDefaultFields returns the fields the "C" form shows, in its order, each
+// holding what Load resolves when the key is absent. An empty root is the
+// absent value: the builder falls back to Build root for it. Manifest dir
+// depends on storage_path, which the form does not edit.
+func configDefaultFields(storagePath string) []formField {
 	return []formField{
 		{Label: "Bucket", Value: ""},
 		{Label: "Region", Value: config.DefaultRegion},
 		{Label: "Build root", Value: config.DefaultBuildRoot},
-		{Label: "Custom paths", Checkbox: true, Value: "no"},
-		{Label: "Manifest dir", Value: "manifests"},
+		{Label: "APT root", Value: ""},
+		{Label: "Git root", Value: ""},
+		{Label: "PyPI root", Value: ""},
+		{Label: "Binary root", Value: ""},
+		{Label: "Manifest dir", Value: config.DefaultManifestDir(storagePath)},
 		{Label: "Log dir", Value: config.DefaultLogDir},
 		{Label: "Log window height", Value: fmt.Sprintf("%d", config.DefaultLogWindowHeight)},
 	}

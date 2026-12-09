@@ -1,0 +1,16 @@
+{
+  "headers": {
+    "Accept": "*/*",
+    "Accept-Encoding": "gzip,deflate",
+    "Authorization-Scheme": "Bearer",
+    "Content-Length": "1158",
+    "Host": "127.0.0.1:18731",
+    "connection": "keep-alive",
+    "content-type": "application/json",
+    "npm-auth-type": "web",
+    "npm-command": "publish",
+    "user-agent": "npm/11.21.3 node/v26.14.0 darwin arm64 workspaces/false"
+  },
+  "method": "PUT",
+  "path": "/npm/bodega-widget"
+}

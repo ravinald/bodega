@@ -581,7 +581,7 @@ The gap closes when the token that identifies a host also gates the codename, wh
 
 bodega re-signs it with bodega's own key, and what bodega verified before signing is the archive's TLS certificate and the SHA256 that the archive's own `Release` publishes for the `Packages` beside it.
 It does not verify the archive's `InRelease` signature, because it holds no distro keyring to check one against.
-So a filtered codename's trust ends at the archive's certificate, where a _mirrored_ codename forwards the archive's signature untouched and the client checks it against the distro keyring already on the host.
+So a filtered codename's trust ends at the archive's certificate, where an unfiltered _mirrored_ codename forwards the archive's signature untouched and the client checks it against the distro keyring already on the host.
 
 That is a real difference and it is the price of filtering: one URL serves one `Release`, and an index bodega narrowed cannot carry a signature over the index it narrowed.
 An operator who wants the upstream signature end to end points the host at the mirrored codename and accepts that it is unfiltered.

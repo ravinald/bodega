@@ -84,6 +84,7 @@ var contents = []source{
 	{"Install and deploy", "docs/usage.md", "HTTP Server"},
 	{"Packages and storage", "docs/usage.md", "Manifest Structure"},
 	{"Packages and storage", "docs/usage.md", "Pipeline"},
+	{"Packages and storage", "docs/usage.md", "Publishing"},
 	{"Packages and storage", "docs/usage.md", "Proxy/Cache"},
 	{"Packages and storage", "docs/usage.md", "Storage Layout"},
 	{"Packages and storage", "docs/usage.md", "Checksum Verification"},

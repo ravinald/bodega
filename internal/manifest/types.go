@@ -6,6 +6,7 @@
 package manifest
 
 import (
+	"encoding/json"
 	"fmt"
 	"path"
 	"sort"
@@ -358,6 +359,15 @@ type VersionEntry struct {
 	// a version missing this installs with nothing in node_modules/.bin. Empty
 	// carries the same meaning as an empty Dependencies.
 	NpmBin map[string]string `json:"npm_bin,omitempty"`
+
+	// NpmVersionManifest is the version object `npm publish` sent, less the
+	// members the registry owns (dist, readme). npm's installer reads more of
+	// it than bodega models (peerDependencies and their meta, optional and
+	// bundled dependencies, engines, os, cpu), and a version that lost them
+	// installs a different dependency tree. Only a publish sets it; the
+	// packument starts each published version from it and then writes the
+	// registry's own members over it.
+	NpmVersionManifest json.RawMessage `json:"npm_version_manifest,omitempty"`
 
 	// PublishedAt is when upstream published this version, RFC 3339 in UTC,
 	// read from the registry at fetch or import. The hosted indexes publish it

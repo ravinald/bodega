@@ -20,7 +20,7 @@ import (
 // through, and reports on the configured sources.
 func newInventoryCmd(gf *globalFlags) *cobra.Command {
 	parent := &cobra.Command{
-		Use:   "inventory <sources|bind|unbind|unbound|report|hosts|accept|baseline>",
+		Use:   "inventory <sources|bind|unbind|unbound|report|hosts|by-package|accept|baseline>",
 		Short: "Inspect inventory sources, map their hosts, and reconcile what hosts installed",
 		Long: `Inventory sources deliver each host's installed packages to bodega, either
 pushed to a route the source registers or polled from a vendor API. Each

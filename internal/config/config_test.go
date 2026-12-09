@@ -278,6 +278,10 @@ func fillConfig(t *testing.T, cfg *config.Config) {
 		"apt_architectures": []string{"amd64", "riscv64"},
 		// Load requires an IEC size, a percentage or off.
 		"memory_limit": "3GiB",
+		// Validated: a registry hostname no oci_upstreams key names, and a
+		// Go duration.
+		"oci_local_registry": "images.corp.example",
+		"oci_upload_ttl":     "2h",
 	}
 
 	v := reflect.ValueOf(cfg).Elem()

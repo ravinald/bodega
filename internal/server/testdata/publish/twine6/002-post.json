@@ -1,0 +1,14 @@
+{
+  "headers": {
+    "Accept": "*/*",
+    "Accept-Encoding": "gzip, deflate, zstd",
+    "Authorization-Scheme": "Basic",
+    "Connection": "keep-alive",
+    "Content-Length": "2357",
+    "Content-Type": "multipart/form-data; boundary=db6d4356b3134b21ac4c7abacf89eacc",
+    "Host": "127.0.0.1:18731",
+    "User-Agent": "twine/6.1.0 CPython/3.15.2"
+  },
+  "method": "POST",
+  "path": "/pypi/legacy/"
+}

@@ -59,6 +59,10 @@ func (s *Server) handleNpm(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		if holdsPublished(pm) && entryVersion(pm, reqVersion) < 0 {
+			http.Error(w, fmt.Sprintf("npm %s is published to this server and holds no version %s; a published name is never fetched from an upstream", pkgName, reqVersion), http.StatusNotFound)
+			return
+		}
 		if !s.entitleGate(w, r, manifest.TypeNpm, pkgName, reqVersion) {
 			return
 		}
@@ -208,7 +212,8 @@ func isVersionHidden(pm *manifest.PackageManifest, version string) bool {
 //
 // What bodega records about a version is the version, its checksum, where
 // its tarball lives, and what the fetch read: dependencies, executables and
-// the upstream publish time. Anything else an upstream packument carries is
+// the upstream publish time. A published version also carries the version
+// object its publisher sent, which is the base its entry is built on. Anything else an upstream packument carries is
 // absent rather than invented: a client resolves against this document, and a
 // dependency list or a publish time bodega guessed would be a claim nobody
 // uploaded. A hosted package with dependencies needs
@@ -318,11 +323,16 @@ func npmPackumentFromManifest(pkgName, base string, pm *manifest.PackageManifest
 		if integrity := npmIntegrity(pkgName, ve, logger); integrity != "" {
 			dist["integrity"] = integrity
 		}
-		entry := map[string]any{
-			"name":    pkgName,
-			"version": ve.Version,
-			"dist":    dist,
+		entry := map[string]any{}
+		if len(ve.NpmVersionManifest) > 0 {
+			if err := json.Unmarshal(ve.NpmVersionManifest, &entry); err != nil {
+				logger.Error("published npm version manifest unreadable", "pkg", pkgName, "version", ve.Version, "error", err)
+				entry = map[string]any{}
+			}
 		}
+		entry["name"] = pkgName
+		entry["version"] = ve.Version
+		entry["dist"] = dist
 		if deps := npmDependencyMap(ve.Dependencies); len(deps) > 0 {
 			entry["dependencies"] = deps
 		}

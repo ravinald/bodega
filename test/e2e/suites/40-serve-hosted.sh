@@ -166,6 +166,123 @@ else
 		"curl $E2E_BASE_URL/pypi/simple/six/" 0 "internal/server/pypi.go:62"
 fi
 
+# The version is the run's epoch seconds because bodega refuses a version it
+# already holds, and the server may keep an earlier run's store. The client
+# joins admin_permit_cidr and the write token exists only for this block,
+# since 60-access asserts the posture with neither.
+
+PUB_ROOT=/tmp/e2e-publish
+PUB_VER="1.0.$(date +%s)"
+PUB_CIDR="${E2E_CLIENT_ADDR:-127.0.0.1}/32"
+PUB_HOSTPORT="${E2E_BASE_URL#*://}"
+
+E2E_HOST=server
+e2e_bodega server "token revoke e2e-publish" >/dev/null 2>&1 || true
+e2e_bodega server "token generate e2e-publish expiry 1d 'e2e publish run' --scope write" || true
+PUB_TOKEN="$(printf '%s' "$E2E_OUT" | awk '!f && /^[[:space:]]*Token:/ {print $2; f = 1}')"
+check_matches SRV-PUB-01 "a write token is minted for publishing" '.{24,}' "${PUB_TOKEN:-none}" \
+	"docs/usage.md" "bodega token generate e2e-publish --scope write"
+e2e_bodega server "acl admin add $PUB_CIDR --comment 'e2e publish run'" || true
+e2e_reload server || true
+sleep 3
+
+E2E_HOST=client
+e2e_on client "rm -rf $PUB_ROOT && mkdir -p $PUB_ROOT" || true
+
+# A client without the tool records a SKIP naming it, never a PASS: a guest
+# image that drops mvn must not read as Maven publishing working.
+e2e_pub_have() {
+	e2e_on client "command -v $1 >/dev/null 2>&1 && echo yes || echo no" || true
+	[ "$E2E_OUT" = yes ]
+}
+
+if e2e_pub_have npm; then
+	e2e_on client "mkdir -p $PUB_ROOT/npm && cd $PUB_ROOT/npm && \
+		printf '{\"name\":\"e2e-bodega-published\",\"version\":\"%s\",\"main\":\"index.js\"}\n' '$PUB_VER' >package.json && \
+		echo 'module.exports = 1;' >index.js && \
+		printf '//%s/npm/:_authToken=%s\n' '$PUB_HOSTPORT' '$PUB_TOKEN' >.npmrc && \
+		npm publish --registry '$E2E_BASE_URL/npm/' --userconfig .npmrc >$PUB_ROOT/out 2>&1; rc=\$?; tail -5 $PUB_ROOT/out; [ \$rc -eq 0 ]" || true
+	check_eq SRV-PUB-NPM-01 "npm publish is accepted" 0 "$E2E_RC" \
+		"internal/server/publish_npm.go" "npm publish --registry $E2E_BASE_URL/npm/" "$E2E_RC"
+	e2e_on client "mkdir -p $PUB_ROOT/npm-use && cd $PUB_ROOT/npm-use && \
+		npm install --no-audit --no-fund --cache $PUB_ROOT/npm-cache --registry '$E2E_BASE_URL/npm' 'e2e-bodega-published@$PUB_VER' >$PUB_ROOT/out 2>&1; rc=\$?; tail -5 $PUB_ROOT/out; [ \$rc -eq 0 ] && \
+		test -f node_modules/e2e-bodega-published/index.js" || true
+	check_eq SRV-PUB-NPM-02 "npm installs the version it published" 0 "$E2E_RC" \
+		"internal/server/npm.go" "npm install e2e-bodega-published@$PUB_VER" "$E2E_RC"
+	e2e_on client "cd $PUB_ROOT/npm && npm publish --registry '$E2E_BASE_URL/npm/' --userconfig .npmrc >$PUB_ROOT/out 2>&1; rc=\$?; cat $PUB_ROOT/out; [ \$rc -eq 0 ]" || true
+	check_ne SRV-PUB-NPM-03 "a second npm publish of the version is refused" 0 "$E2E_RC" \
+		"internal/server/publish_npm.go" "npm publish (again)" "$E2E_RC"
+	# After the 409, npm reads the packument before it reports: npm 11 prints
+	# the 409, npm 9 its own EPUBLISHCONFLICT. A write token that could not make
+	# that read would surface as npm's 403 "forbidden by your security policy".
+	check_matches SRV-PUB-NPM-04 "the refusal is the version conflict" \
+		'409|EPUBLISHCONFLICT|previously published' "$E2E_OUT$E2E_ERR" "internal/server/publish_npm.go" "npm publish (again)" "$E2E_RC"
+	check_lacks SRV-PUB-NPM-05 "the refusal does not call the token forbidden" \
+		"403" "$E2E_OUT$E2E_ERR" "internal/server/middleware.go" "npm publish (again)" "$E2E_RC"
+else
+	e2e_skip SRV-PUB-NPM "npm publish and install" "npm is not installed on the client"
+fi
+
+if e2e_pub_have python3 && e2e_on client "python3 -m venv $PUB_ROOT/venv && $PUB_ROOT/venv/bin/pip install --quiet 'twine==6.1.0' 'build==1.2.2.post1'"; then
+	e2e_on client "mkdir -p $PUB_ROOT/py/src/e2e_bodega_published && cd $PUB_ROOT/py && \
+		printf '[build-system]\nrequires = [\"setuptools>=69\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[project]\nname = \"e2e-bodega-published\"\nversion = \"%s\"\n' '$PUB_VER' >pyproject.toml && \
+		echo 'VALUE = 1' >src/e2e_bodega_published/__init__.py && \
+		$PUB_ROOT/venv/bin/python -m build --wheel --outdir dist . >/dev/null 2>&1 && \
+		TWINE_USERNAME=__token__ TWINE_PASSWORD='$PUB_TOKEN' $PUB_ROOT/venv/bin/twine upload --non-interactive \
+			--repository-url '$E2E_BASE_URL/pypi/legacy/' dist/* >$PUB_ROOT/out 2>&1; rc=\$?; tail -5 $PUB_ROOT/out; [ \$rc -eq 0 ]" || true
+	check_eq SRV-PUB-PYPI-01 "twine upload is accepted" 0 "$E2E_RC" \
+		"internal/server/publish_pypi.go" "twine upload --repository-url $E2E_BASE_URL/pypi/legacy/" "$E2E_RC"
+	# --trusted-host for the reason CLI-PYPI-01 gives: pip ignores an http index.
+	e2e_on client "python3 -m venv $PUB_ROOT/use && $PUB_ROOT/use/bin/pip install --no-cache-dir \
+		--trusted-host '$E2E_SERVER_HOST' --index-url '$E2E_BASE_URL/pypi/simple/' 'e2e-bodega-published==$PUB_VER' >$PUB_ROOT/out 2>&1; rc=\$?; tail -3 $PUB_ROOT/out; [ \$rc -eq 0 ] && \
+		$PUB_ROOT/use/bin/python -c 'import e2e_bodega_published'" || true
+	check_eq SRV-PUB-PYPI-02 "pip installs the version it published" 0 "$E2E_RC" \
+		"internal/server/pypi.go" "pip install e2e-bodega-published==$PUB_VER" "$E2E_RC"
+	e2e_on client "cd $PUB_ROOT/py && TWINE_USERNAME=__token__ TWINE_PASSWORD='$PUB_TOKEN' $PUB_ROOT/venv/bin/twine upload \
+		--non-interactive --repository-url '$E2E_BASE_URL/pypi/legacy/' dist/* >$PUB_ROOT/out 2>&1; rc=\$?; cat $PUB_ROOT/out; [ \$rc -eq 0 ]" || true
+	check_ne SRV-PUB-PYPI-03 "a second twine upload of the file is refused" 0 "$E2E_RC" \
+		"internal/server/publish_pypi.go" "twine upload (again)" "$E2E_RC"
+	check_contains SRV-PUB-PYPI-04 "the refusal is the 409" "409" "$E2E_OUT$E2E_ERR" \
+		"internal/server/publish_pypi.go" "twine upload (again)" "$E2E_RC"
+else
+	e2e_skip SRV-PUB-PYPI "twine upload and pip install" "python3, or twine in a venv, is not available on the client"
+fi
+
+if e2e_pub_have mvn; then
+	e2e_on client "mkdir -p $PUB_ROOT/mvn/src/main/java/e2e && cd $PUB_ROOT/mvn && \
+		echo 'package e2e; public class Published {}' >src/main/java/e2e/Published.java && \
+		printf '<project xmlns=\"http://maven.apache.org/POM/4.0.0\"><modelVersion>4.0.0</modelVersion><groupId>org.example.e2e</groupId><artifactId>bodega-published</artifactId><version>%s</version><distributionManagement><repository><id>bodega</id><url>%s/maven/</url></repository></distributionManagement></project>\n' '$PUB_VER' '$E2E_BASE_URL' >pom.xml && \
+		printf '<settings><servers><server><id>bodega</id><username>ci</username><password>%s</password></server></servers></settings>\n' '$PUB_TOKEN' >settings.xml && \
+		mvn -q -B -s settings.xml -Dmaven.repo.local=$PUB_ROOT/m2 deploy >$PUB_ROOT/out 2>&1; rc=\$?; tail -30 $PUB_ROOT/out; [ \$rc -eq 0 ]" || true
+	check_eq SRV-PUB-MVN-01 "mvn deploy is accepted" 0 "$E2E_RC" \
+		"internal/server/publish_maven.go" "mvn deploy (distributionManagement $E2E_BASE_URL/maven/)" "$E2E_RC"
+	# Maven 3.8+ ships the maven-default-http-blocker mirror, which resolves
+	# nothing from an http repository. Redefining that id with a mirrorOf no
+	# repository matches turns it off for this fetch alone; deploy is not
+	# subject to it, which is why the settings above need no such entry.
+	e2e_on client "cd $PUB_ROOT/mvn && \
+		printf '<settings><mirrors><mirror><id>maven-default-http-blocker</id><mirrorOf>e2e-none</mirrorOf><url>http://0.0.0.0/</url><blocked>false</blocked></mirror></mirrors></settings>\n' >fetch-settings.xml && \
+		mvn -q -B -s fetch-settings.xml -Dmaven.repo.local=$PUB_ROOT/m2-use dependency:get \
+		-DremoteRepositories='bodega::default::$E2E_BASE_URL/maven/' -Dartifact='org.example.e2e:bodega-published:$PUB_VER' >$PUB_ROOT/out 2>&1; rc=\$?; tail -5 $PUB_ROOT/out; [ \$rc -eq 0 ] && \
+		test -f $PUB_ROOT/m2-use/org/example/e2e/bodega-published/$PUB_VER/bodega-published-$PUB_VER.jar" || true
+	check_eq SRV-PUB-MVN-02 "mvn dependency:get fetches the version it deployed" 0 "$E2E_RC" \
+		"internal/server/publish_maven.go" "mvn dependency:get -Dartifact=org.example.e2e:bodega-published:$PUB_VER" "$E2E_RC"
+	e2e_on client "cd $PUB_ROOT/mvn && mvn -q -B -s settings.xml -Dmaven.repo.local=$PUB_ROOT/m2 deploy >$PUB_ROOT/out 2>&1; rc=\$?; cat $PUB_ROOT/out; [ \$rc -eq 0 ]" || true
+	check_ne SRV-PUB-MVN-03 "a second mvn deploy of the version is refused" 0 "$E2E_RC" \
+		"internal/server/publish_maven.go" "mvn deploy (again)" "$E2E_RC"
+	check_contains SRV-PUB-MVN-04 "the refusal is the 409" "409" "$E2E_OUT$E2E_ERR" \
+		"internal/server/publish_maven.go" "mvn deploy (again)" "$E2E_RC"
+else
+	e2e_skip SRV-PUB-MVN "mvn deploy and dependency:get" "mvn is not installed on the client"
+fi
+
+e2e_on client "rm -rf $PUB_ROOT" || true
+E2E_HOST=server
+e2e_bodega server "acl admin remove $PUB_CIDR" || true
+e2e_bodega server "token revoke e2e-publish" || true
+e2e_reload server || true
+unset -f e2e_pub_have
+
 # ---- freebsd, both repopath layouts ----------------------------------------
 #
 # A pkg client reads meta.conf, then packagesite.pkg, then each package at the
@@ -247,4 +364,4 @@ e2e_http client "/no-such-path" || true
 check_eq SRV-05 "an unknown path under the web root is a 404" "404" "$E2E_OUT" \
 	"internal/server/web.go:14" "curl $E2E_BASE_URL/no-such-path"
 
-unset wheel fbrepo fbpath AGE_ROOT age_days
+unset wheel fbrepo fbpath AGE_ROOT age_days PUB_ROOT PUB_VER PUB_CIDR PUB_HOSTPORT PUB_TOKEN

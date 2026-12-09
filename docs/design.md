@@ -14,7 +14,8 @@ One tool, one config file, and one storage backend by default: a local directory
 Three problems kept showing up:
 
 1. **Build reproducibility.** Upstream packages disappear, change, or get compromised.
-   Pinning versions in a manifest and verifying checksums on every fetch means Tuesday's build produces the same artifact as last Tuesday's build.
+   Pinning versions and verifying checksums preserves the dependency bytes a build consumes.
+   Reproducing the built artifact also requires the same toolchain and build environment; bodega does not make arbitrary build commands reproducible.
 
 2. **Air-gapped and restricted networks.** When instances can't reach the internet (or shouldn't), they need a local source for packages.
    Bodega serves everything over standard protocols that apt, dnf, pip, go, helm, npm, cargo, Maven and Gradle, gem and Bundler, Composer, the container runtimes, FreeBSD's pkg, and the ports tree's `make fetch` already understand.
@@ -260,32 +261,49 @@ It carries no claim about upstream, because bodega records no upstream verificat
 
 ### Generated suites and mirrored codenames
 
-A codename is served in one of two modes, and this document and `docs/usage.md` use these two names for them throughout.
-A **generated suite** is a codename in `apt_suites`: bodega builds `Release` and the `Packages` bodies from its own manifest entries and signs them.
-A **mirrored codename** is a codename in `apt_upstreams`: bodega proxies an upstream archive's `dists/` tree and the pool artifacts it names, and forwards the archive's signature untouched.
-A codename is one or the other, never both.
+A configured codename has one source:
 
-`internal/server/apt_mirror.go` proxies `dists/<codename>/...` through `proxyOrCache` — `by-hash/` paths immutable, everything else mutable under `metadata_ttl` — and the pool artifacts the index points at, immutable.
-bodega parses no upstream index: apt reads the proxied `Packages` and composes the next request itself, so every component and architecture the upstream publishes resolves without bodega knowing they exist.
+- A **generated suite** in `apt_suites` publishes bodega's manifest entries.
+  Bodega builds and signs its `Release` and `Packages` documents.
+- A **mirrored codename** in `apt_upstreams` gets its indexes and pool artifacts from an upstream archive.
+  An unfiltered mirror forwards the archive's signatures unchanged, so the client verifies them with the distro keyring.
 
-A mirror gives an operator four things: a chokepoint, because every fetch leaves the network through bodega and the host allow-list (`bodega policy add apt <host>`) decides which archives it may reach at all; a cache, so the second host to install a package pays no upstream bandwidth; an audit row per request; and discovery rows naming the dependency closure the fleet actually installed.
-It gives no per-package control.
+`config.Load` refuses a codename in both lists.
+One URL serves one `Packages` per component and architecture; its `Release` signature must cover those exact bytes.
 
-There is no allow-list, no version pin, and no `hidden` or `frozen` under a mirrored codename, because bodega parses no upstream index and so has nothing to filter against: every package the archive publishes is reachable, and one that was not would 404 mid-install on the first `Depends:` chain that reached it.
-Per-package control is what a generated suite is for, since an `apt_suites` codename publishes the manifest entries an operator put in it and nothing else.
+Mirroring provides a cache, an audit row per request, discovery of fetched dependencies, and a host allow-list controlling which archives bodega may contact.
+Bodega also reads upstream indexes to resolve pool paths, verify artifact sizes and checksums, and produce filtered views.
 
-`InRelease` and `Release.gpg` are forwarded unchanged, so the archive's own signature reaches the client and verifies against the distro keyring already on the host.
-bodega's key signs generated suites and nothing else, and `config.Load` refuses a codename that appears in both `apt_suites` and `apt_upstreams`: a signature over a `Release` is a signature over the digests of the `Packages` beside it, one URL serves one `Packages` per component and architecture, so a shared codename would hand a client an index its signature does not describe.
+Package controls change the view the client reads:
 
-Two alternatives were rejected.
-Leaving the codename in `apt_suites` while `apt_upstreams` takes over its `dists/` tree, with bodega simply not signing it, gives silent partial service: the locally built `.deb`s stay in the store and `bodega status apt` keeps listing them while the forwarded `Packages` names only upstream packages, so nothing serves them and every diagnostic reports success.
+- A closed [host profile](#host-profiles) can derive a filtered codename from a mirrored base.
+  Bodega signs that view with its own apt key.
+- A server-wide [hide of a mirrored version](usage.md#mirrored-apt-versions) rewrites the affected base and its mirrored pockets under bodega's signature.
+  The client must trust bodega's key for those suites.
+- Generated suites publish the local catalog and can also have views filtered for a host's profile.
 
-Merging the two indexes under bodega's own signature is the arrangement that would put a local and an upstream `.deb` in one suite, and it costs the multi-paragraph `deb822` parser deferred in `internal/deb822`, run over an index tens of megabytes uncompressed per component and architecture; a precedence rule for a package name present on both sides, which is a supply-chain decision, because local-wins lets anyone with manifest write access shadow `libc6`; republished or stripped `by-hash/` bodies, since the upstream `Release` advertises digests of the upstream bytes; and a second refresh loop, because a merged index has to track the upstream's freshness as well as bodega's.
+The upstream `catalog` mode used by git and binary is a separate control; apt does not offer it.
+An apt client resolves dependencies from an index, so filtering that index lets it plan around refused packages instead of failing partway through a transaction.
+The pool predicate remains the backstop for direct artifact requests.
 
-An operator who wants both in one apt transaction gets it today by listing two suites in one `.sources` stanza.
+#### Keeping local and upstream suites separate
 
-A pool request carries no codename, so bodega probes the configured archives in sorted order with a `HEAD` and remembers which one answered, positively or negatively, for an hour.
-A pool path a manifest entry owns is never probed: the entry's `Packages` stanza already published a `SHA256` computed at package time, and caching another archive's artifact there would serve bytes the client's own hash check rejects.
+Letting `apt_upstreams` silently replace a generated suite would leave locally built packages in storage and status output but absent from the served index.
+Combining both indexes under one signature would require an explicit rule for duplicate package names, regenerated hashes and `by-hash/` bodies, and refresh coordination with upstream.
+A local-wins rule would let a manifest writer shadow a distribution package such as `libc6`.
+
+Bodega keeps the suites separate.
+An operator who needs both in one apt transaction lists both suites in the client's sources.
+
+#### Resolving pool artifacts
+
+A pool request carries no codename.
+Bodega uses the upstream `Packages` records to choose the archive and verify the bytes; disagreeing records are refused.
+Only a path absent from those records falls back to probing the configured roots.
+The [pool resolution reference](usage.md#resolving-a-pool-path) covers archive isolation, refresh failures, and cache repair.
+
+A pool path owned by a local manifest entry stays with that entry.
+Fetching another archive's artifact there could serve bytes that disagree with the checksum already published in its `Packages` stanza.
 
 ## Manifest structure (config_version 1)
 
@@ -395,10 +413,10 @@ See [Republishing a proxied index](usage.md#republishing-a-proxied-index).
 
 git and binary reach upstream through `git_upstreams` and `binary_upstreams`, which carry a per-namespace `mode` of the same two values.
 
-apt reaches upstream through `apt_upstreams`, and it has **no** `catalog` mode and no per-package allow-list.
-apt decides what to request by reading a `Packages` index, so the first `Depends:` chain reaching a package nobody cataloged would 404 mid-install and surface as a broken dependency rather than a policy refusal.
-`git_upstreams` and `binary_upstreams` can offer `catalog` because a client there asks for one artifact it already named.
-Constraint for apt is the host-level allow-list (`bodega policy add apt <host>`), checked before the fetch and before the pool probe.
+apt reaches upstream through `apt_upstreams` and has no upstream `catalog` mode.
+The host-level allow-list (`bodega policy add apt <host>`) limits which archives it may contact, before either a fetch or a pool probe.
+Package selection uses [filtered indexes](#generated-suites-and-mirrored-codenames), including host profiles and hidden mirrored versions.
+An index must reflect those decisions before apt resolves dependencies; a catalog-only pool gate would turn a missing dependency into a mid-install failure.
 
 ### Startup conditions and log levels
 

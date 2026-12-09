@@ -41,9 +41,14 @@ Preview configuration changes, apply only the intended package managers, then ve
 Use the [client guide](clients.md) for private-CA support and package-manager-specific routes that can still bypass bodega.
 Network controls must enforce any requirement that clients reach no upstream directly.
 
-For CI, distinguish consuming dependencies from publishing build output.
-The [release scope](../README.md#release-scope) requires native npm, PyPI, Maven and OCI publishing.
-Its implementation must supply publish/install examples, type-scoped credentials, namespace rules, size limits and OCI collection procedures before release; the current mirror setup alone does not establish that workflow.
+For CI, configure [Publishing](usage.md#publishing) for npm, PyPI, and Maven output, or [OCI push](usage.md#oci-push) for images, Helm charts, and other artifacts.
+Grant the required write scope and allow the runner's address in `admin_permit_cidr`.
+Enable `oci_local_registry` before pushing OCI content, and size the spool for uploads.
+The publishing reference covers immutable package versions, movable OCI tags, and the request limits.
+
+Validate both publish and consume with the native client.
+Published artifacts record their publisher instead of running the upstream admission checks; apply your build pipeline's checks before publishing.
+Schedule [`bodega gc oci`](usage.md#bodega-gc-oci---apply---grace-duration---json) on the serving host and keep its grace period longer than the slowest push.
 
 ## Check repository health
 
@@ -165,7 +170,7 @@ Record the restored build, backup time, commands and results before switching cl
    Rehearse on an isolated copy with your package types, policies, identities and storage placement.
 3. Pause independent writers, stop the service, install the verified binary, apply documented configuration migrations, then start it.
    Check the journal and repeat native installs and a refusal.
-   Test publishing too when the candidate includes it.
+   Repeat native publishing and OCI collection checks for the formats you use.
 4. Resume clients and jobs after those checks pass.
    Retain the matching old binary and state for the agreed rollback window.
 

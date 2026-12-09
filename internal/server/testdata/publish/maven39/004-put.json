@@ -1,0 +1,15 @@
+{
+  "headers": {
+    "Accept-Encoding": "gzip,deflate",
+    "Authorization-Scheme": "Basic",
+    "Cache-Control": "no-cache, no-store",
+    "Connection": "Keep-Alive",
+    "Content-Length": "2133",
+    "Expect": "100-continue",
+    "Host": "127.0.0.1:18731",
+    "Pragma": "no-cache",
+    "User-Agent": "Apache-Maven/3.9.9 (Java 27.0.1.1; Mac OS X 26.7.2)"
+  },
+  "method": "PUT",
+  "path": "/maven/org/example/bodega/widget/1.0.0/widget-1.0.0.jar"
+}

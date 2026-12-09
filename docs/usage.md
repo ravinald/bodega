@@ -1581,7 +1581,7 @@ See [Audit Trail](#audit-trail).
 | `--since`    |         | Show events after this time (RFC3339 or YYYY-MM-DD)                                                                                   |
 | `--limit`    | `20`    | Max events to show                                                                                                                    |
 
-`--type` takes one of `init`, `reset`, `status`, `fetch`, `build`, `package`, `upload`, `sync`, `create`, `delete`, `repair`, `refresh`, `hide`, `freeze`, `edit`, `show`, `policy`, `revet`, `checksum_database`, `override`, `queue`, `inventory`, `serve_start`, `serve_stop`, `serve_fetch`, `cache` and `denied`.
+`--type` takes one of `init`, `reset`, `status`, `fetch`, `build`, `package`, `upload`, `sync`, `create`, `delete`, `repair`, `refresh`, `hide`, `freeze`, `edit`, `show`, `policy`, `revet`, `checksum_database`, `override`, `queue`, `inventory`, `gc`, `serve_start`, `serve_stop`, `serve_fetch`, `cache` and `denied`.
 `fetch` is one entry of a `bodega build fetch`; a client downloading a package is `serve_fetch`.
 See [Audit Trail](#audit-trail) for what each type records.
 
@@ -1713,6 +1713,35 @@ Check that list before typing the confirmation word.
 A path it cannot remove is named on stderr with the error, "Build artifacts cleared." is withheld, and the command exits non-zero after the audit step.
 A running `bodega serve` is still told to reload, because the manifests are already gone.
 Fix the cause (usually permissions under the path) and run `bodega reset` again.
+
+### `bodega gc oci [--apply] [--grace DURATION] [--json]`
+
+Reports, and with `--apply` removes, the OCI manifests and blobs nothing references.
+A manifest is live when a tag names it, when an `oci` entry's `ref` pins it, when a live index lists it, or when it is a referrer (a signature, an attestation, an SBOM) of a live manifest.
+Every other manifest older than `--grace` (default `24h`) is removed with its media type record, its referrer indexes, the tag resolutions and chart records kept against it, and its descriptor in its subject's referrers index on every backend, so `oras discover` stops naming it.
+
+Then every blob no remaining manifest names and older than `--grace` is removed.
+Blobs are shared by every registry, so the manifests bodega cached from upstreams count as well as those pushed under `oci_local_registry`: a layer a cached pull names is kept.
+Upload sessions idle past `oci_upload_ttl` are removed from `<spool_dir>/oci-uploads/` too.
+
+Without `--apply` nothing is deleted and each line names what would be.
+Nothing written after the run started is removed by it.
+The run reads every manifest first without holding anything up; with `--apply` it then takes an exclusive lock on `<spool_dir>/.bodega-oci-gc.lock`, which the server holds shared for each OCI write (a pushed blob or manifest, a mount, a manifest or tag delete, and a mirrored pull that fills or refreshes a manifest, tag record or blob).
+
+Under that lock it reads the manifests that landed while it was reading, reads each candidate again, keeps one rewritten since and whatever it reaches, and removes the rest, so no write lands between the read that judged an object and its removal.
+Pushes and cache fills wait while the removal runs and then complete.
+Run it on the server's host, as the server's user and with the server's config, so both open the same lock file; a run that cannot take the lock removes nothing and says so.
+
+A manifest that cannot be read stops the run before any blob is judged, since it might name any of them.
+Every run, dry or applied, writes one `gc` audit event with the counts and bytes; `--json` prints the same report with every item.
+
+```text
+manifest oci/manifests/registry.example.com/team/myapp/_digests/sha256/1eeb87... default (400 bytes)
+blob     oci/blobs/sha256/0f41bb... default (31457280 bytes)
+removed 1 manifest(s) (400 bytes), 1 blob(s) (31457280 bytes), 0 upload session(s) (0 bytes); kept 212 manifest(s), 1043 blob(s)
+```
+
+See [Storage and `bodega gc oci`](#storage-and-bodega-gc-oci) for when to schedule it.
 
 ### `bodega pkg checksum list [--type TYPE] [--name NAME]`
 
@@ -3384,26 +3413,26 @@ Doctor completes one TLS handshake with bodega, without verifying it, and verifi
 
 #### Client trust: `goproxy-env`
 
-the system trust store.
-go is configured for bodega when a proxy it can reach in the effective `GOPROXY` is at bodega's host: the environment's value when it is not empty, or else the one the user's go env file assigns (`GOENV`, or `go/env` in the user configuration directory), an empty assignment included, or else the one in `go.env` under `GOROOT`, the defaults a Go distribution ships.
+Go uses the system trust store.
+Go is configured for bodega when a proxy it can reach in the effective `GOPROXY` is at bodega's host: the environment's value when it is not empty, or else the one the user's go env file assigns (`GOENV`, or `go/env` in the user configuration directory), an empty assignment included, or else the one in `go.env` under `GOROOT`, the defaults a Go distribution ships.
 `GOROOT` is the one the user's go env file sets, or the environment's, or the tree around the first `go` on `PATH`, which doctor locates and never runs.
 
 The files are read as go1.27.4 reads them: a file that is absent or does not read sets nothing, `GOENV=off` and a missing user configuration directory mean no user file, and a line that does not open with an uppercase letter or has no `=` is skipped.
 An entry with no scheme is read as `https`.
 The list is walked as the go command walks it, so nothing after `off` or `direct` counts.
-A go env file naming bodega under an environment that names another proxy configures nothing
+A go env file naming bodega under an environment that names another proxy configures nothing.
 
 #### Client trust: `apt-sources`
 
-the file the effective `Acquire::https::CAInfo` names, which replaces the system trust store: the option scoped to bodega's host (`Acquire::https::<host>::CAInfo`) ahead of the unscoped one, each taking its last assignment in the order apt loads its configuration, which is the file `APT_CONFIG` names, the `/etc/apt/apt.conf.d` fragments apt accepts (a name with no extension or `.conf`) in name order, then `/etc/apt/apt.conf`.
+APT uses the file the effective `Acquire::https::CAInfo` names, which replaces the system trust store: the option scoped to bodega's host (`Acquire::https::<host>::CAInfo`) ahead of the unscoped one, each taking its last assignment in the order apt loads its configuration, which is the file `APT_CONFIG` names, the `/etc/apt/apt.conf.d` fragments apt accepts (a name with no extension or `.conf`) in name order, then `/etc/apt/apt.conf`.
 Doctor loads those files whole by apt's grammar, ported from `ReadConfigFile` at APT 3.0.3: nested `{ }` scopes, `#clear` and an `#include` of an absolute path are followed, comments assign nothing, and an option scoped to another host is not bodega's.
 
 A file apt refuses to load, for a statement naming any option, leaves the row unchecked, naming the file and line: apt fails every command on it.
-With none set, the system trust store
+With no `CAInfo` set, APT uses the system trust store.
 
 #### Client trust: `npm-config`
 
-npm's one CA list, built as npm builds it.
+Doctor builds one CA list using npm's configuration rules.
 The sources are the global npmrc (the file npm resolves as its `globalconfig`, in the order [Client configuration](#client-configuration) gives under npm: `npm_config_globalconfig`, else the `globalconfig` npm's builtin `npmrc` sets, which is `/etc/npmrc` on Debian and Ubuntu, else `{prefix}/etc/npmrc`), the per-user one (`~/.npmrc`, or the file `npm_config_userconfig` names in its place) and the environment (`npm_config_ca`, `npm_config_cafile`), lowest first.
 Each source that sets `ca` or `ca[]` replaces the list with those certificates, and each whose `cafile` names a file npm can read replaces it with that file's.
 A `cafile` naming no readable file changes nothing.
@@ -3414,11 +3443,11 @@ Each line is decoded as npm's own reader ([npm/ini](https://github.com/npm/ini))
 A `ca` or `cafile` written with no value, as `cafile[]`, with a `${NAME}` reference or quoted around something other than a string leaves the row unchecked, naming the file and the line, and so do a `ca` of `true` or `false`, a `null` inside a `ca[]` list and a `cafile=` with nothing after it.
 
 The list replaces Node's defaults, and npm tells three states of `ca` apart: a source that does not set it leaves a lower source's list standing; `ca=null`, quoted or not, resets the list, so Node's defaults are read again; and `ca=` with nothing after it is a list holding no certificate, which replaces Node's defaults and `NODE_EXTRA_CA_CERTS` and verifies nothing, so the row warns.
-With none set, Node's default roots (below)
+With no CA list set, npm uses Node's default roots, described below.
 
 #### Client trust: `pip-config`
 
-the bundle `REQUESTS_CA_BUNDLE` names, or else `CURL_CA_BUNDLE`, which requests reads ahead of anything pip sets; or else the bundle `cert` names, from `PIP_CERT` or the last file pip loads that sets it (`[install]` over `[global]`).
+pip uses the bundle `REQUESTS_CA_BUNDLE` names, or else `CURL_CA_BUNDLE`, which requests reads ahead of anything pip sets; or else the bundle `cert` names, from `PIP_CERT` or the last file pip loads that sets it (`[install]` over `[global]`).
 Whichever bundle wins replaces pip's default only under `--use-deprecated=legacy-certs` or on a pip before 24.2; pip 24.2 and later verify through truststore and read it alongside the system trust store, so either one verifying bodega's certificate settles the row.
 When pip cannot be asked which applies, a bundle that does not verify the certificate leaves the row unchecked rather than warning.
 
@@ -3426,37 +3455,41 @@ The files are the ones pip loads, in its order, and no others: the global files 
 A file the row above scans for a public index and pip never opens, such as `/usr/local/etc/pip.conf` on FreeBSD, sets nothing here.
 
 They are read by pip's own rules: `:` delimits as `=` does, and a line indented deeper than the option above it continues that option's value and sets nothing.
-With no bundle named, pip's default store (below)
+With no bundle named, pip uses its default store, described below.
 
 #### Client trust: `oci-docker`
 
-on overlay2, the system trust store plus `/etc/docker/certs.d/<mirror host>/*.crt`; on the containerd image store, the system trust store plus the CA files of each bodega host in the configuration `dockerd` resolves for each registry, from the directory it selects (`<host>_<port>_`, then `<host>:<port>`, then `_default`): the `ca` of its `hosts.toml`, or with none the directory's `*.crt` files, which a `registry-mirrors` entry shares where the registry resolves one host.
+On overlay2, Docker uses the system trust store plus `/etc/docker/certs.d/<mirror host>/*.crt`.
+With the containerd image store, Docker uses the system trust store plus the CA files of each bodega host in the configuration `dockerd` resolves for each registry, from the directory it selects (`<host>_<port>_`, then `<host>:<port>`, then `_default`): the `ca` of its `hosts.toml`, or with none the directory's `*.crt` files, which a `registry-mirrors` entry shares where the registry resolves one host.
 A `.crt` with no PEM certificate leaves the registry with no host and the row unchecked; a `.key` with no `.cert` is not read.
 
 Two or more hosts set aside `registry-mirrors` and `insecure-registries`, and one host takes `insecure-registries` whether or not a mirror is set, as `mergeLegacyConfig` in moby v29.5.3 `daemon/hosts.go` does.
 The mirrors merged ahead of that host share its transport, so an `insecure-registries` entry for any of them, `registry-1.docker.io` included, leaves bodega unverified as well.
-Hosts a `hosts.toml` gives their own `ca` keep their own trust even when they name the same endpoint, so each is judged against its own files
+Hosts a `hosts.toml` gives their own `ca` keep their own trust even when they name the same endpoint, so each is judged against its own files.
 
 #### Client trust: `git-config`
 
-the file `http.sslCAInfo` names, which replaces the system trust store, from the section git picks for each URL under a `[url "<base>"]` rewrite to bodega's host: the longest URL match, then the later file.
+Git uses the file `http.sslCAInfo` names, which replaces the system trust store, from the section git picks for each URL under a `[url "<base>"]` rewrite to bodega's host: the longest URL match, then the later file.
 `GIT_SSL_CAINFO` outranks every file, and with none set git reads the system trust store.
-Each file is read whole by git's own grammar (a port of `config.c` at Git 2.54.0), so a file git refuses to load leaves the row unchecked whichever section the bad line sits in
+Each file is read whole by git's own grammar (a port of `config.c` at Git 2.54.0), so a file git refuses to load leaves the row unchecked whichever section the bad line sits in.
 
 #### Client trust: `helm-repos`
 
-the `caFile` of each `repositories.yaml` entry at bodega's host, which replaces the system trust store, and that store for an entry naming none.
-The file is loaded whole as helm v4.3.0 loads it, every field of every entry with helm's own type, so a file helm refuses to load leaves the row unchecked whichever field is wrong, and so does a null entry in `repositories`, which helm v4.3.0 panics on as it starts
+Helm uses the `caFile` of each `repositories.yaml` entry at bodega's host, which replaces the system trust store.
+An entry naming no `caFile` uses the system trust store.
+The file is loaded whole as helm v4.3.0 loads it, every field of every entry with helm's own type, so a file helm refuses to load leaves the row unchecked whichever field is wrong, and so does a null entry in `repositories`, which helm v4.3.0 panics on as it starts.
 
 #### Client trust: `oci-containerd`
 
-per registry: the system trust store plus the `ca` (a path or a list of them, relative ones resolved beside the file) of the bodega host table in that registry's `hosts.toml`, read from the first root of the effective `config_path` holding a directory for the registry.
+For each registry, containerd uses the system trust store plus the `ca` (a path or a list of them, relative ones resolved beside the file) of the bodega host table in that registry's `hosts.toml`, read from the first root of the effective `config_path` holding a directory for the registry.
 Every registry routed to bodega has to verify.
 A `config.toml` that cannot be read or does not resolve, or whose `disabled_plugins` names the CRI plugin, leaves the row unchecked: the CRI plugin is what reads `hosts.toml`.
 
 Each `hosts.toml` is loaded whole as containerd v2.2.0 loads it, every field of every host with containerd's own type and conversion, and parsed with the TOML grammar of the go-toml v2.2.4 that release uses, so a file containerd discards (it then pulls from the registry's own server) leaves the row unchecked whichever field is wrong, TOML 1.1 syntax such as a trailing comma in an inline table included.
 
-`config.toml` and its imports are held to the same grammar, and to everything containerd v2.2.0 reads of them before it serves a pull: a `config.toml` containerd does not start on leaves the row unchecked, whichever plugin the fault is in (the `--ca-file` input table below lists what is refused)
+`config.toml` and its imports are held to the same grammar, and to everything containerd v2.2.0 reads of them before it serves a pull: a `config.toml` containerd does not start on leaves the row unchecked, whichever plugin the fault is in (the `--ca-file` input reference below lists what is refused).
+
+#### Reading the client trust verdict
 
 A row whose store does not verify the chain turns to `WARN`, names the store with the verification error, and carries `bodega doctor --configure <system> --ca-file <CA certificate PEM> --apply` as its remediation.
 A row that already warned keeps its own finding and remediation and gains these after them.
@@ -3500,7 +3533,7 @@ A header in another form git accepts (a setting on the header's own line, the do
 An `[include]` or `[includeIf]` section is detected and the file it names is not opened, so git's verdict is unchecked and names the section and the file holding it: a setting in the included file can outrank every one doctor reads.
 
 Limits, each a source doctor does not read.
-A project-level `.npmrc`, a scoped npm registry set through the environment, a file a git `[include]` names (the include itself is reported, above), the `pip.conf` beside an interpreter installed anywhere but under `VIRTUAL_ENV` or the platform's packaged prefix (pyenv, Homebrew, a hand-built Python), pip's `use-deprecated` and `use-feature` set in a file rather than the environment, and an `#include` in apt's configuration are not read.
+A project-level `.npmrc`, a scoped npm registry set through the environment, a file a git `[include]` names (the include itself is reported, above), the `pip.conf` beside an interpreter installed anywhere but under `VIRTUAL_ENV` or the platform's packaged prefix (pyenv, Homebrew, a hand-built Python), pip's `use-deprecated` and `use-feature` set in a file rather than the environment, and a relative-path `#include` in apt's configuration are not read.
 
 The roots a Node bundles, whether a Node was built onto OpenSSL's store, and which version of pip a host runs are not read either, since doctor runs neither client: a client left on its default store is reported unchecked where the system store's answer does not settle it.
 And the system store doctor verifies against is the one its own process reads, so `SSL_CERT_FILE` in doctor's environment changes the answer.
@@ -3626,7 +3659,7 @@ Configure those clients in a run without `--ca-file`, and add the CA to the stor
 
 Doctor installs and verifies through the inputs below and no others.
 Each is read by the client's own precedence, and the same list serves the install and the check after it.
-The last column is what doctor detects and does not interpret: with one present, `--apply` refuses that client before anything is written, naming it, and the report's row warns that the certificate is unchecked.
+Each **Detected, not interpreted** subsection names settings doctor detects without interpreting: with one present, `--apply` refuses that client before anything is written, naming it, and the report's row warns that the certificate is unchecked.
 
 | System               | Reference                                                               |
 | -------------------- | ----------------------------------------------------------------------- |
@@ -3645,38 +3678,42 @@ The `npm` configuration check reads these inputs and leaves the named cases unch
 
 **Files.**
 
-the global npmrc npm resolves (`/etc/npmrc` on Debian and Ubuntu, `{prefix}/etc/npmrc` elsewhere) and `~/.npmrc`: `registry`, scoped `<scope>:registry`, `cafile`, `ca`, `ca[]`; a `${NAME}` reference in a registry value is read from the environment
+Doctor reads the global npmrc npm resolves (`/etc/npmrc` on Debian and Ubuntu, `{prefix}/etc/npmrc` elsewhere) and `~/.npmrc`: `registry`, scoped `<scope>:registry`, `cafile`, `ca`, `ca[]`; a `${NAME}` reference in a registry value is read from the environment.
 
 **Environment.**
 
-`npm_config_globalconfig`, `npm_config_userconfig`, `npm_config_registry`, `npm_config_cafile`, `npm_config_ca`, `npm_config_cert`, `npm_config_key` (each in either case), `NODE_OPTIONS`, `NODE_USE_SYSTEM_CA`, `NODE_EXTRA_CA_CERTS`
+Doctor reads `npm_config_globalconfig`, `npm_config_userconfig`, `npm_config_registry`, `npm_config_cafile`, `npm_config_ca`, `npm_config_cert`, `npm_config_key` (each in either case), `NODE_OPTIONS`, `NODE_USE_SYSTEM_CA`, `NODE_EXTRA_CA_CERTS`.
 
 **Detected, not interpreted.**
 
-The lowercase and uppercase spellings of one variable set to different values: npm reads them as one option and the later entry of the environment wins, an order doctor cannot see.
-`cafile` beside `ca` or `ca[]` in any of those files, and `npm_config_cafile` beside `npm_config_ca`: npm keeps one CA list that each replaces in the order its source set them.
-A `ca` or `cafile` with no value, written `cafile[]`, holding a `${NAME}` reference, or quoted around something other than a string; a `ca` of `true` or `false`, a `null` inside a `ca[]` list, and a `cafile=` with nothing after it.
+Doctor detects these cases and leaves the settings unchanged:
 
-A line whose option cannot be told, in any of those files: a name quoted around something other than a string or holding a `${NAME}` reference, a line opening with `[` that is not a section header alone at the start of its line, a carriage return inside a line, and a `registry` or scoped registry with no value, as a `[]` list or quoted around something other than a string.
-For the install alone, which writes `cafile`: `ca` or `ca[]` in the `.npmrc` it edits, `npm_config_ca`, and `npm_config_cafile` naming any file but `<copy>`.
+- The lowercase and uppercase spellings of one variable set to different values: npm reads them as one option and the later entry of the environment wins, an order doctor cannot see.
+  `cafile` beside `ca` or `ca[]` in any of those files, and `npm_config_cafile` beside `npm_config_ca`: npm keeps one CA list that each replaces in the order its source set them.
+  A `ca` or `cafile` with no value, written `cafile[]`, holding a `${NAME}` reference, or quoted around something other than a string; a `ca` of `true` or `false`, a `null` inside a `ca[]` list, and a `cafile=` with nothing after it.
 
-A `ca` or `ca[]` in a file setting no `cafile` is read as npm reads it.
+- A line whose option cannot be told, in any of those files: a name quoted around something other than a string or holding a `${NAME}` reference, a line opening with `[` that is not a section header alone at the start of its line, a carriage return inside a line, and a `registry` or scoped registry with no value, as a `[]` list or quoted around something other than a string.
+  For the install alone, which writes `cafile`: `ca` or `ca[]` in the `.npmrc` it edits, `npm_config_ca`, and `npm_config_cafile` naming any file but `<copy>`.
 
-A `registry` or scoped registry, in those files or `npm_config_registry`, that npm fails every request on (no scheme, which Node's URL parser refuses as `Invalid URL`, or a scheme other than `http` and `https`), and one not written as `http(s)://host[:port]/path`: that parser also takes `https:host/path`, a backslash for a slash and a numeric host in several forms, and sends each somewhere doctor does not work out A credential npm exits on (`ERR_INVALID_AUTH`) before any request: `_auth`, `_authToken`, `username`, `_password`, `_authtoken` or `-authtoken` set outside a registry's own `//host/:` scope in one of those files.
+- A `ca` or `ca[]` in a file setting no `cafile` is read as npm reads it.
 
-An option whose value fails the type npm 11.20.0 declares it with, in those files or as `npm_config_<name>`: npm warns `invalid config` and still hands the value, as written, to whatever reads the option, so `fetch-timeout=abc` fails the request.
-Doctor decides that through a port of `parseField` and of nopt 9.0.0's `clean` and `validate`, and refuses without deciding a `before`, a `local-address`, an `init-version` that is not plain `X.Y.Z`, a proxy or author URL not written `scheme://host`, a typed option written as a `[]` list and one holding a `${NAME}` reference.
-An option declared `String` or `Boolean` takes any value and is not checked.
+- A `registry` or scoped registry, in those files or `npm_config_registry`, that npm fails every request on (no scheme, which Node's URL parser refuses as `Invalid URL`, or a scheme other than `http` and `https`), and one not written as `http(s)://host[:port]/path`: that parser also takes `https:host/path`, a backslash for a slash and a numeric host in several forms, and sends each somewhere doctor does not work out.
 
-A client certificate or key, which npm presents and Node opens no connection on when it does not load: `cert` or `key` in one of those files or as `npm_config_cert` or `npm_config_key`, and a registry's `//host/:certfile` or `:keyfile`, whichever registry it names.
-A `NODE_OPTIONS` holding anything but `--use-bundled-ca`, `--use-openssl-ca` and `--use-system-ca`: Node exits on an option it does not allow there and changes what it loads or verifies on others.
+- A credential npm exits on (`ERR_INVALID_AUTH`) before any request: `_auth`, `_authToken`, `username`, `_password`, `_authtoken` or `-authtoken` set outside a registry's own `//host/:` scope in one of those files.
 
-The value is split as Node v26.13.0 splits it, on spaces outside double quotes and nothing else, so a tab, a newline or a no-break space beside a flag is part of an option Node does not allow, and a quote left open or a backslash ending a quoted string is a value Node exits on.
-A `NODE_OPTIONS` holding `--use-openssl-ca` beside `--use-bundled-ca` or `--use-system-ca`, in either order, or beside `NODE_USE_SYSTEM_CA=1`: each of the three is read alone, `--use-bundled-ca` is read with `--use-system-ca`, and Node exits on the other pairs before npm starts (`either --use-openssl-ca or --use-bundled-ca can be used, not both`).
+- An option whose value fails the type npm 11.20.0 declares it with, in those files or as `npm_config_<name>`: npm warns `invalid config` and still hands the value, as written, to whatever reads the option, so `fetch-timeout=abc` fails the request.
+  Doctor decides that through a port of `parseField` and of nopt 9.0.0's `clean` and `validate`, and refuses without deciding a `before`, a `local-address`, an `init-version` that is not plain `X.Y.Z`, a proxy or author URL not written `scheme://host`, a typed option written as a `[]` list and one holding a `${NAME}` reference.
+  An option declared `String` or `Boolean` takes any value and is not checked.
 
-Two options npm 11.20.0 declares exclusive of one another, set together across those files and `npm_config_<name>`, whatever either is set to: `expect-results` with `expect-result-count`, `provenance` with `provenance-file`, and any two of `save-dev`, `save-optional`, `save-peer` and `save-prod`; npm exits on the second as it loads (`--save-prod cannot be provided when using --save-dev`).
-A variable npm or Node reads that is set and empty is no setting, as both read it.
-Each is left as it is
+- A client certificate or key, which npm presents and Node opens no connection on when it does not load: `cert` or `key` in one of those files or as `npm_config_cert` or `npm_config_key`, and a registry's `//host/:certfile` or `:keyfile`, whichever registry it names.
+  A `NODE_OPTIONS` holding anything but `--use-bundled-ca`, `--use-openssl-ca` and `--use-system-ca`: Node exits on an option it does not allow there and changes what it loads or verifies on others.
+
+- The value is split as Node v26.13.0 splits it, on spaces outside double quotes and nothing else, so a tab, a newline or a no-break space beside a flag is part of an option Node does not allow, and a quote left open or a backslash ending a quoted string is a value Node exits on.
+  A `NODE_OPTIONS` holding `--use-openssl-ca` beside `--use-bundled-ca` or `--use-system-ca`, in either order, or beside `NODE_USE_SYSTEM_CA=1`: each of the three is read alone, `--use-bundled-ca` is read with `--use-system-ca`, and Node exits on the other pairs before npm starts (`either --use-openssl-ca or --use-bundled-ca can be used, not both`).
+
+- Two options npm 11.20.0 declares exclusive of one another, set together across those files and `npm_config_<name>`, whatever either is set to: `expect-results` with `expect-result-count`, `provenance` with `provenance-file`, and any two of `save-dev`, `save-optional`, `save-peer` and `save-prod`; npm exits on the second as it loads (`--save-prod cannot be provided when using --save-dev`).
+  A variable npm or Node reads that is set and empty is no setting, as both read it.
+  Each is left as it is.
 
 #### Client inputs: `pypi`
 
@@ -3684,31 +3721,33 @@ The `pypi` configuration check reads these inputs and leaves the named cases unc
 
 **Files.**
 
-the `pip.conf` files pip loads, listed under `pip-config` above: `index-url`, `extra-index-url`, `no-index` and `cert`, per section
+Doctor reads the `pip.conf` files pip loads, listed under `pip-config` above: `index-url`, `extra-index-url`, `no-index` and `cert`, per section.
 
 **Environment.**
 
-`PIP_CONFIG_FILE`, `XDG_CONFIG_DIRS`, `XDG_CONFIG_HOME`, `VIRTUAL_ENV`, `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`, `PIP_NO_INDEX`, `PIP_PYPI_URL`, `PIP_CERT`, `PIP_CLIENT_CERT`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `PIP_USE_DEPRECATED`
+Doctor reads `PIP_CONFIG_FILE`, `XDG_CONFIG_DIRS`, `XDG_CONFIG_HOME`, `VIRTUAL_ENV`, `PIP_INDEX_URL`, `PIP_EXTRA_INDEX_URL`, `PIP_NO_INDEX`, `PIP_PYPI_URL`, `PIP_CERT`, `PIP_CLIENT_CERT`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `PIP_USE_DEPRECATED`.
 
 **Detected, not interpreted.**
 
-`PIP_CONFIG_FILE=/dev/null`, and a `pip.conf` pip refuses to load, which it aborts on whatever else the file holds: a line that is not a section header, an option with a name and a `=` or `:`, or a deeper-indented continuation of one; an option above the first header; a section declared twice; an option assigned twice in one section.
-A `cert` naming another account's home (`~name/...`) or a relative path, which pip resolves from where it is started.
+Doctor detects these cases and leaves the settings unchanged:
 
-An `index-url` or `extra-index-url` that is not an `https://` URL is not counted as reaching bodega: pip ignores a location with no scheme and has no adapter for `ftp`, so no certificate is verified through it.
-A `cert` opening with `~/` is read under the home directory, as pip expands it.
+- `PIP_CONFIG_FILE=/dev/null`, and a `pip.conf` pip refuses to load, which it aborts on whatever else the file holds: a line that is not a section header, an option with a name and a `=` or `:`, or a deeper-indented continuation of one; an option above the first header; a section declared twice; an option assigned twice in one section.
+  A `cert` naming another account's home (`~name/...`) or a relative path, which pip resolves from where it is started.
 
-A value pip exits on while it converts its options, before any request (`An error occurred during configuration: option timeout: invalid floating-point value: 'abc'`): a number, a boolean, a count or a choice of the wrong type for any option `pip install` declares, under `[global]` or `[install]` in those files or as `PIP_<NAME>` in capitals, and a `python-version`, `config-settings`, `group`, `no-cache-dir`, `no-binary`, `only-binary`, `all-releases`, `only-final` or `refresh-package` its callback refuses.
+- An `index-url` or `extra-index-url` that is not an `https://` URL is not counted as reaching bodega: pip ignores a location with no scheme and has no adapter for `ftp`, so no certificate is verified through it.
+  A `cert` opening with `~/` is read under the home directory, as pip expands it.
 
-Doctor converts each as pip 26.2.1 does (`ConfigOptionParser._update_defaults`): a later file replaces an earlier one's value for the same section, an empty value is no setting, and `[global]` is converted before `[install]` replaces it, so a bad `timeout` under `[global]` stops pip whatever `[install]` holds.
-An option pip does not declare is skipped, as pip skips it.
-Refused without deciding: `python`, which runs pip under another interpreter, and an `uploaded-prior-to` that is not `PnD`, `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS` with an optional `Z` or `+HH:MM`.
+- A value pip exits on while it converts its options, before any request (`An error occurred during configuration: option timeout: invalid floating-point value: 'abc'`): a number, a boolean, a count or a choice of the wrong type for any option `pip install` declares, under `[global]` or `[install]` in those files or as `PIP_<NAME>` in capitals, and a `python-version`, `config-settings`, `group`, `no-cache-dir`, `no-binary`, `only-binary`, `all-releases`, `only-final` or `refresh-package` its callback refuses.
 
-The checks pip runs on its options after converting them, which its command line can satisfy (`python-version` without `--only-binary=:all:`, `require-virtualenv` outside one), are not read.
-A `no-index` pip reads as true, by the same order of `[global]`, `[install]` and `PIP_NO_INDEX`: `pip install` then drops `index-url` and every `extra-index-url` before its first request (`LinkCollector.create` in pip 26.2.1), so an index naming bodega is one pip never asks and no certificate is verified for it; `--apply` refuses it and leaves the setting as it is.
-Refused without deciding as well: `pypi-url`, a second name pip takes for `index-url`, in a file or as `PIP_PYPI_URL`.
+- Doctor converts each as pip 26.2.1 does (`ConfigOptionParser._update_defaults`): a later file replaces an earlier one's value for the same section, an empty value is no setting, and `[global]` is converted before `[install]` replaces it, so a bad `timeout` under `[global]` stops pip whatever `[install]` holds.
+  An option pip does not declare is skipped, as pip skips it.
+  Refused without deciding: `python`, which runs pip under another interpreter, and an `uploaded-prior-to` that is not `PnD`, `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS` with an optional `Z` or `+HH:MM`.
 
-A `client-cert`, under `[global]` or `[install]` or as `PIP_CLIENT_CERT`: pip loads it into every connection and fails each request when the file or its key does not load, which doctor does not read, so it is refused set and left as it is
+- The checks pip runs on its options after converting them, which its command line can satisfy (`python-version` without `--only-binary=:all:`, `require-virtualenv` outside one), are not read.
+  A `no-index` pip reads as true, by the same order of `[global]`, `[install]` and `PIP_NO_INDEX`: `pip install` then drops `index-url` and every `extra-index-url` before its first request (`LinkCollector.create` in pip 26.2.1), so an index naming bodega is one pip never asks and no certificate is verified for it; `--apply` refuses it and leaves the setting as it is.
+  Refused without deciding as well: `pypi-url`, a second name pip takes for `index-url`, in a file or as `PIP_PYPI_URL`.
+
+- A `client-cert`, under `[global]` or `[install]` or as `PIP_CLIENT_CERT`: pip loads it into every connection and fails each request when the file or its key does not load, which doctor does not read, so it is refused set and left as it is.
 
 #### Client inputs: `git`
 
@@ -3716,11 +3755,11 @@ The `git` configuration check reads these inputs and leaves the named cases unch
 
 **Files.**
 
-`/etc/gitconfig`, `$XDG_CONFIG_HOME/git/config` (or `~/.config/git/config`) and `~/.gitconfig`: `[url "<base>"]` `insteadOf`, and `sslCAInfo` in `[http]` and every URL-scoped `[http "<url>"]` section
+Doctor reads `/etc/gitconfig`, `$XDG_CONFIG_HOME/git/config` (or `~/.config/git/config`) and `~/.gitconfig`: `[url "<base>"]` `insteadOf`, and `sslCAInfo` in `[http]` and every URL-scoped `[http "<url>"]` section.
 
 **Environment.**
 
-`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_GLOBAL`, `GIT_SSL_CAINFO`, and the variables in the last column
+Doctor reads `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_GLOBAL`, `GIT_SSL_CAINFO`, and the variables named under **Detected, not interpreted**.
 
 **Detected, not interpreted.**
 
@@ -3752,7 +3791,7 @@ A `GIT_CONFIG_NOSYSTEM` git does not read as a boolean, such as `maybe`: git sto
 Doctor reads the variable through git's own conversion, so `00` and `0k` are false as `0`, `false`, `no` and `off` are.
 Refused without deciding: a `color.advice` slot; a path variable naming another account's home; a `remote.<name>.fetch` or `push` refspec not written `refs/<pattern>:refs/<pattern>` with one `*` in each pattern; `remote.origin.url` and `remote.origin.vcs`, which `git clone` fetches from ahead of the URL it is given; a `clone.defaultRemoteName` holding more than letters, digits, `-` and `_`; a `hook.<name>.event`, which has git run a command; a `core.sharedRepository` file mode; and a `fetch.fsck.largePathname` carrying a length.
 
-Not read: the configuration inside a repository (`.git/config`), which none of these files holds; the URL in `http.proxy`, which git parses when a request needs it; and whether a command git is configured to run (a credential helper, a filter, `core.fsmonitor`) succeeds
+Not read: the configuration inside a repository (`.git/config`), which none of these files holds; the URL in `http.proxy`, which git parses when a request needs it; and whether a command git is configured to run (a credential helper, a filter, `core.fsmonitor`) succeeds.
 
 #### Client inputs: `oci`, Docker Engine
 
@@ -3760,29 +3799,31 @@ The `oci`, Docker Engine configuration check reads these inputs and leaves the n
 
 **Files.**
 
-`/etc/docker/daemon.json` and, on overlay2, `/etc/docker/certs.d/<host>/*.crt`; on the containerd image store, for each registry, the directory under `/etc/docker/certs.d` `dockerd` selects and its `hosts.toml` or certificate files, read as containerd reads them, with `registry-mirrors` and `insecure-registries` only where the registry resolves one host
+Doctor reads `/etc/docker/daemon.json` and, on overlay2, `/etc/docker/certs.d/<host>/*.crt`; on the containerd image store, for each registry, the directory under `/etc/docker/certs.d` `dockerd` selects and its `hosts.toml` or certificate files, read as containerd reads them, with `registry-mirrors` and `insecure-registries` only where the registry resolves one host.
 
 **Environment.**
 
-none
+No environment variables apply.
 
 **Detected, not interpreted.**
 
-a `daemon.json` `dockerd` refuses to load: a JSON syntax error, a key `dockerd` does not know, a wrong type in any key (`"log-driver": 17`) or a value its validation refuses (an unknown `log-level`, a mirror with no scheme), read through a port of the structs, the key check and the validation `dockerd` v28.5.2 loads it with.
+Doctor detects these cases and leaves the settings unchanged:
 
-A `daemon.json` `dockerd` loads and then exits on as it starts, through a port of the checks `NewDaemon` makes on the file alone before it serves (`registry.NewService` and `verifyDaemonSettings` at v28.5.2): an `insecure-registries` entry that is no host, `host:port` or CIDR, an `exec-opts` `native.cgroupdriver` other than `cgroupfs` or `systemd`, a `cgroup-parent` that is no `xxx.slice` beside `native.cgroupdriver=systemd`, `bridge` beside `bip` or `bip6`, `icc` false with `iptables` false (or with `ipv6` true and `ip6tables` false), and a `containerd-namespace` equal to the plugins namespace.
-`dockerd --validate` does not repeat these; starting `dockerd` does.
+- A `daemon.json` `dockerd` refuses to load: a JSON syntax error, a key `dockerd` does not know, a wrong type in any key (`"log-driver": 17`) or a value its validation refuses (an unknown `log-level`, a mirror with no scheme), read through a port of the structs, the key check and the validation `dockerd` v28.5.2 loads it with.
 
-A key that repeats a flag on `dockerd`'s own command line and the `userland-proxy` binary `dockerd` looks up are not read.
-On overlay2, a `certs.d/<host>` directory `dockerd` does not load, which leaves it sending that host nothing: a `.cert` with no `.key` beside it or that does not load with it, a `.key` with no `.cert`, a `.crt` that does not read.
-On the containerd image store, a registry whose selected directory names a CA file that does not read or holds no PEM certificate, or a client certificate that does not load, which leaves `dockerd` resolving no host for it.
+- A `daemon.json` `dockerd` loads and then exits on as it starts, through a port of the checks `NewDaemon` makes on the file alone before it serves (`registry.NewService` and `verifyDaemonSettings` at v28.5.2): an `insecure-registries` entry that is no host, `host:port` or CIDR, an `exec-opts` `native.cgroupdriver` other than `cgroupfs` or `systemd`, a `cgroup-parent` that is no `xxx.slice` beside `native.cgroupdriver=systemd`, `bridge` beside `bip` or `bip6`, `icc` false with `iptables` false (or with `ipv6` true and `ip6tables` false), and a `containerd-namespace` equal to the plugins namespace.
+  `dockerd --validate` does not repeat these; starting `dockerd` does.
 
-Refused without deciding: `tls` or `tlsverify` set true, or a `tlscacert`, `tlscert` or `tlskey`, in `daemon.json`, which have `dockerd` load TLS files for its own listeners as it starts and exit when they do not load.
+- A key that repeats a flag on `dockerd`'s own command line and the `userland-proxy` binary `dockerd` looks up are not read.
+  On overlay2, a `certs.d/<host>` directory `dockerd` does not load, which leaves it sending that host nothing: a `.cert` with no `.key` beside it or that does not load with it, a `.key` with no `.cert`, a `.crt` that does not read.
+  On the containerd image store, a registry whose selected directory names a CA file that does not read or holds no PEM certificate, or a client certificate that does not load, which leaves `dockerd` resolving no host for it.
 
-Any other key `dockerd` acts on against the host as it starts, set to other than `dockerd`'s default: every key but `registry-mirrors`, `insecure-registries`, `debug`, `log-level`, `log-format`, `raw-logs`, `labels`, `log-driver`, `max-concurrent-downloads`, `max-concurrent-uploads`, `max-download-attempts`, `shutdown-timeout`, `experimental`, `exec-opts`, `cgroup-parent`, `default-ipc-mode`, `default-cgroupns-mode` and `no-new-privileges` (`storage-driver`, `data-root`, `log-opts`, `live-restore`, `hosts`, `features` with any member but `containerd-snapshotter`, the bridge and network keys, `runtimes` and the rest), because a directory, a driver, a network, a plugin or swarm state on the host decides whether `dockerd` starts with it.
+- Refused without deciding: `tls` or `tlsverify` set true, or a `tlscacert`, `tlscert` or `tlskey`, in `daemon.json`, which have `dockerd` load TLS files for its own listeners as it starts and exit when they do not load.
 
-A `cgroup-parent` that is no `xxx.slice` with no `native.cgroupdriver` named, because `dockerd` picks systemd's driver on a cgroup v2 host running systemd and refuses the parent only there.
-`--configure oci` without `--ca-file` edits a file holding any of these as before
+- Any other key `dockerd` acts on against the host as it starts, set to other than `dockerd`'s default: every key but `registry-mirrors`, `insecure-registries`, `debug`, `log-level`, `log-format`, `raw-logs`, `labels`, `log-driver`, `max-concurrent-downloads`, `max-concurrent-uploads`, `max-download-attempts`, `shutdown-timeout`, `experimental`, `exec-opts`, `cgroup-parent`, `default-ipc-mode`, `default-cgroupns-mode` and `no-new-privileges` (`storage-driver`, `data-root`, `log-opts`, `live-restore`, `hosts`, `features` with any member but `containerd-snapshotter`, the bridge and network keys, `runtimes` and the rest), because a directory, a driver, a network, a plugin or swarm state on the host decides whether `dockerd` starts with it.
+
+- A `cgroup-parent` that is no `xxx.slice` with no `native.cgroupdriver` named, because `dockerd` picks systemd's driver on a cgroup v2 host running systemd and refuses the parent only there.
+  `--configure oci` without `--ca-file` edits a file holding any of these as before.
 
 #### Client inputs: `oci`, containerd
 
@@ -3790,11 +3831,11 @@ The `oci`, containerd configuration check reads these inputs and leaves the name
 
 **Files.**
 
-`/etc/containerd/config.toml` with the files it imports, and the `hosts.toml` of each registry under the effective `config_path`
+Doctor reads `/etc/containerd/config.toml` with the files it imports, and the `hosts.toml` of each registry under the effective `config_path`.
 
 **Environment.**
 
-none
+No environment variables apply.
 
 **Detected, not interpreted.**
 
@@ -3825,7 +3866,7 @@ These cases are refused without deciding:
 
 Refused as a configuration containerd serves no CRI pull on: a named snapshotter containerd skips on its table alone (devmapper with no `pool_name`, blockfile with `recreate_scratch` and no `scratch_file`).
 Refused without deciding as well: any other `proxy_plugins` entry, selected or not, since containerd builds each proxy's client as it starts and exits when one does not build.
-Not read: whether a plugin that loads also initializes on this host
+Not read: whether a plugin that loads also initializes on this host.
 
 #### Client inputs: `helm`
 
@@ -3833,11 +3874,11 @@ The `helm` configuration check reads these inputs and leaves the named cases unc
 
 **Files.**
 
-`repositories.yaml` in helm's configuration directory: each entry's `url` and `caFile`, and the system trust store for an entry naming no `caFile`
+Doctor reads `repositories.yaml` in helm's configuration directory: each entry's `url` and `caFile`, and the system trust store for an entry naming no `caFile`.
 
 **Environment.**
 
-`HELM_REPOSITORY_CONFIG`, `HELM_CONFIG_HOME`, `XDG_CONFIG_HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`
+Doctor reads `HELM_REPOSITORY_CONFIG`, `HELM_CONFIG_HOME`, `XDG_CONFIG_HOME`, `SSL_CERT_FILE`, `SSL_CERT_DIR`.
 
 **Detected, not interpreted.**
 
@@ -3853,7 +3894,7 @@ The check detects these Helm configuration failures:
 `SSL_CERT_FILE` or `SSL_CERT_DIR`, which off macOS has helm read that file or directory in place of the system trust store: the install is refused, and an entry naming no `caFile` is unchecked; one set and empty is unset to helm and to the go command, as Go's `crypto/x509` reads it.
 
 A `HELM_REPOSITORY_CONFIG` set and empty is read as helm reads it (`envOr` in the `cli` package of Helm v4.3.0 takes the variable whenever it is set): helm then has no repository file, doctor reads none in its place, and `--apply` refuses before anything is written; an empty `HELM_CONFIG_HOME` or `XDG_CONFIG_HOME` is unset to helm.
-A `certFile` and `keyFile` that load are read as helm reads them, with the same Go call, and are not refused
+A `certFile` and `keyFile` that load are read as helm reads them, with the same Go call, and are not refused.
 
 #### Client inputs: `apt`
 
@@ -3861,27 +3902,29 @@ The `apt` configuration check reads these inputs and leaves the named cases unch
 
 **Files.**
 
-`/etc/apt/sources.list` and `/etc/apt/sources.list.d/*`, which say whether apt reaches bodega; `Acquire::https::CAInfo`, scoped to bodega's host or not, in the file `APT_CONFIG` names, `/etc/apt/apt.conf.d/*`, `/etc/apt/apt.conf` and each file one of them names in an `#include` of an absolute path; and the system trust store
+Doctor reads `/etc/apt/sources.list` and `/etc/apt/sources.list.d/*`, which say whether apt reaches bodega; `Acquire::https::CAInfo`, scoped to bodega's host or not, in the file `APT_CONFIG` names, `/etc/apt/apt.conf.d/*`, `/etc/apt/apt.conf` and each file one of them names in an `#include` of an absolute path; and the system trust store.
 
 **Environment.**
 
-`APT_CONFIG`, `SSL_CERT_FILE`, `SSL_CERT_DIR`
+Doctor reads `APT_CONFIG`, `SSL_CERT_FILE`, `SSL_CERT_DIR`.
 
 **Detected, not interpreted.**
 
-a configuration apt refuses to load, which it fails every command on whatever else the files hold: a statement with no closing `;` at the end of a file, a second value after an option's value, a `{` with no name, a directive other than `#clear` and `#include`, a directive inside a scope, or an `#include` that does not load.
-Doctor reads each file whole by apt's grammar, ported from `ReadConfigFile` at APT 3.0.3.
-An `#include` of a relative path, `#x-apt-configure-index`, and a file that sets or clears `RootDir`, `Dir`, `Dir::Etc`, `Dir::Etc::main` or `Dir::Etc::parts` to move where apt reads its configuration from.
+Doctor detects these cases and leaves the settings unchanged:
 
-Sources apt refuses to read, in `sources.list` or a `sources.list.d` file ending `.list` or `.sources`, which leaves it reading none of them: a line with no type or an unknown one, an `[option]` that is not `key=value`, a missing URI, suite or component, a URI with no colon, a component after a suite ending in `/`, a deb822 stanza with no `Types`, `URIs` or `Suites`, read through a port of `sourcelist.cc` at APT 3.0.3.
-A source counts as reaching bodega when an enabled entry's URI names bodega's host and port.
+- A configuration apt refuses to load, which it fails every command on whatever else the files hold: a statement with no closing `;` at the end of a file, a second value after an option's value, a `{` with no name, a directive other than `#clear` and `#include`, a directive inside a scope, or an `#include` that does not load.
+  Doctor reads each file whole by apt's grammar, ported from `ReadConfigFile` at APT 3.0.3.
+  An `#include` of a relative path, `#x-apt-configure-index`, and a file that sets or clears `RootDir`, `Dir`, `Dir::Etc`, `Dir::Etc::main` or `Dir::Etc::parts` to move where apt reads its configuration from.
 
-An option apt's https method stops on before the handshake (`GetContextForHost` and `UnwrapTLS` in `methods/connect.cc` at APT 3.0.3), scoped to bodega's host or not: `Acquire::https::IssuerCert` or `SslForceVersion` set to anything, `Acquire::AllowTLS` read as false, and an `SslCert`, `SslKey` or `CrlFile` that does not read or is a relative path.
-An `SslCert`, `SslKey` or `CrlFile` that does read is refused as well, without deciding: apt parses each with OpenSSL and opens no connection when one does not parse, and a `CrlFile` that parses adds a revocation check, none of which doctor reads; the option is left as it is.
+- Sources apt refuses to read, in `sources.list` or a `sources.list.d` file ending `.list` or `.sources`, which leaves it reading none of them: a line with no type or an unknown one, an `[option]` that is not `key=value`, a missing URI, suite or component, a URI with no colon, a component after a suite ending in `/`, a deb822 stanza with no `Types`, `URIs` or `Suites`, read through a port of `sourcelist.cc` at APT 3.0.3.
+  A source counts as reaching bodega when an enabled entry's URI names bodega's host and port.
 
-`SSL_CERT_FILE` or `SSL_CERT_DIR`, which OpenSSL reads in place of the system trust store, one set and empty included: OpenSSL takes the variable whenever it is set.
-An empty `APT_CONFIG` is unset to apt.
-A boolean or number of the wrong type anywhere else is not an error: apt reads the default in its place
+- An option apt's https method stops on before the handshake (`GetContextForHost` and `UnwrapTLS` in `methods/connect.cc` at APT 3.0.3), scoped to bodega's host or not: `Acquire::https::IssuerCert` or `SslForceVersion` set to anything, `Acquire::AllowTLS` read as false, and an `SslCert`, `SslKey` or `CrlFile` that does not read or is a relative path.
+  An `SslCert`, `SslKey` or `CrlFile` that does read is refused as well, without deciding: apt parses each with OpenSSL and opens no connection when one does not parse, and a `CrlFile` that parses adds a revocation check, none of which doctor reads; the option is left as it is.
+
+- `SSL_CERT_FILE` or `SSL_CERT_DIR`, which OpenSSL reads in place of the system trust store, one set and empty included: OpenSSL takes the variable whenever it is set.
+  An empty `APT_CONFIG` is unset to apt.
+  A boolean or number of the wrong type anywhere else is not an error: apt reads the default in its place.
 
 #### Client inputs: `gomod`
 
@@ -3889,28 +3932,32 @@ The `gomod` configuration check reads these inputs and leaves the named cases un
 
 **Files.**
 
-the `go/env` file in the user configuration directory, or the file `GOENV` names; `go.env` under `GOROOT`, which the go command reads for what that file does not assign; and the system trust store
+Doctor reads the `go/env` file in the user configuration directory, or the file `GOENV` names; `go.env` under `GOROOT`, which the go command reads for what that file does not assign; and the system trust store.
 
 **Environment.**
 
-`GOPROXY`, `GOENV`, `XDG_CONFIG_HOME`, `GOROOT`, `PATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`
+Doctor reads `GOPROXY`, `GOENV`, `XDG_CONFIG_HOME`, `GOROOT`, `PATH`, `SSL_CERT_FILE`, `SSL_CERT_DIR`.
 
 **Detected, not interpreted.**
 
-a `GOPROXY` list the go command refuses: an entry ahead of `off` or `direct` with no scheme, a scheme other than `http`, `https` and `file`, or a `file` URL holding more than a path.
+Doctor detects these cases and leaves the settings unchanged:
 
-The go command checks every entry before it asks the first proxy (`proxyList` in `cmd/go/internal/modfetch/proxy.go` at go1.27.4), so one bad entry behind a working bodega entry still stops every download: the list is refused whole, and the error names the entry with any URL password redacted, and a list holding no entry at all, which the go command refuses once it has walked it (`GOPROXY list is not the empty string, but contains no entries`): an empty assignment in the `go/env` file, or separators and spaces alone.
+- A `GOPROXY` list the go command refuses: an entry ahead of `off` or `direct` with no scheme, a scheme other than `http`, `https` and `file`, or a `file` URL holding more than a path.
 
-`SSL_CERT_FILE` or `SSL_CERT_DIR`, which off macOS has the go command read that file or directory in place of the system trust store this command installs into
+- The go command checks every entry before it asks the first proxy (`proxyList` in `cmd/go/internal/modfetch/proxy.go` at go1.27.4), so one bad entry behind a working bodega entry still stops every download: the list is refused whole, and the error names the entry with any URL password redacted, and a list holding no entry at all, which the go command refuses once it has walked it (`GOPROXY list is not the empty string, but contains no entries`): an empty assignment in the `go/env` file, or separators and spaces alone.
 
-An input outside this table, such as the ones under Limits above, is one doctor neither detects nor reads, and a client configured through it is outside what `--ca-file` establishes.
+- `SSL_CERT_FILE` or `SSL_CERT_DIR`, which off macOS has the go command read that file or directory in place of the system trust store this command installs into.
+
+#### Limits of the client configuration check
+
+An input outside this reference, such as the ones under Limits above, is one doctor neither detects nor reads, and a client configured through it is outside what `--ca-file` establishes.
 
 Within those files, doctor certifies a client only under settings whose effect on the client's startup and TLS handshake it follows.
 Each client has one list of modeled settings, below.
 Any other setting set to something other than the client's default, and any setting that turns certificate verification off for bodega, makes `--apply` refuse that client before anything is written, and makes its `doctor` row and the verdict after an install read `unchecked`.
 Both name the file and the setting, and the setting is left as it is.
 
-Remove it or return it to the client's default and re-run, or keep it and install the CA for that client by hand as the last column says.
+Remove it or return it to the client's default and re-run, or keep it and install the CA for that client by hand as the client input reference describes.
 A setting an npm or pip file can hold is read from its environment spelling too: `npm_config_strict_ssl` (or `NPM_CONFIG_STRICT_SSL`) for npm, and the `PIP_` name of each `pip install` option for pip.
 
 A modeled setting that names a location the client fetches from is judged by where it points as well as by its value.
@@ -3930,7 +3977,7 @@ The same holds for a `GOPROXY` entry, an apt source, a Docker registry mirror an
 | `apt`                | under `Acquire`: `http::Proxy` and `https::Proxy` (per host too) naming an `http` or `socks5h` proxy, `https::CaInfo`, `https::Verify-Peer` and `https::Verify-Host` when true, `AllowTLS` when true, `Retries`, `http::Timeout`, `https::Timeout`, `http::Pipeline-Depth`, `http::No-Cache` and `http::No-Store` (and each of the three under `https`), `BrokenProxy`, `http::User-Agent-Non-Interactive`, `ForceIPv4`, `ForceIPv6`, `Languages`, `GzipIndexes`, `PDiffs`, `Check-Valid-Until`, `CompressionTypes`, `IndexTargets`, `Changelogs`. Any other `Acquire` option is refused. Options outside `Acquire`, such as `APT::Install-Recommends` and `APT::Get::Assume-Yes`, are not inspected | `Acquire::https::Verify-Peer` or `Verify-Host` false, for every host or for bodega's                                    | add the certificate to the system trust store (below), or to the file `Acquire::https::CaInfo` names      |
 | `gomod`              | in the `go/env` file: `GOPROXY`, `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB`, `GOSUMDB` as `off`, `sum.golang.org` or `sum.golang.google.cn`, `GOINSECURE` for hosts other than bodega's, and `GOFLAGS` holding only `-mod=mod`, `-mod=readonly` or `-modcacherw`. Any other assignment must be empty                                                                                                                                                                                                                                                                                                                                                                                                      | `GOINSECURE` with a pattern matching bodega's host                                                                      | add the certificate to the system trust store (below)                                                     |
 
-The last column bounds what `--ca-file` certifies, and nothing else.
+The detected settings above bound what `--ca-file` certifies, and nothing else.
 A configuration the client loads that holds one of those constructs is still configured by a run without `--ca-file`: `--configure oci` writes `config_path` into a `config.toml` that sets `root = "/srv/containerd"`, a value doctor does not follow to containerd's first pull, and keeps the setting.
 Only a file the client itself refuses to load stops that run.
 
@@ -5128,6 +5175,10 @@ bodega policy age remove npm
 `min-age` takes the Go duration formats plus a plain `<N>d` for days.
 The action is `warn`, `block` or `ignore`.
 One rule per ecosystem; `set` overwrites.
+
+A version [published to bodega](#publishing) is never held by the age gate.
+The gate measures how long the public has had to inspect a release before bodega serves it, and a published version has no public release to date: its `published_at` is the moment of the publish, and looking its name up on the public registry would date someone else's package.
+The admission row records the age check as `not_evaluated` with the publisher named, and the write-scoped token is the authorization that takes the gate's place.
 
 Coverage is the set of registry types with an upstream endpoint that carries a publish timestamp:
 
@@ -8228,7 +8279,8 @@ No entry is needed: the first pull fetches and records it, as an image pull does
 
 - **classifiers**: the classified files fetched beside the main artifact and POM.
   A Maven version publishes any number of them (`sources`, `javadoc`, a native build per platform) and no index lists them, so only the ones named here are cataloged.
-  A classifier names a jar; `<classifier>@aar` or `<classifier>@war` names another extension, as Gradle writes it.
+  A classifier names a jar; `<classifier>@<extension>` names another extension, as Gradle writes it: `bin@zip`, `bin@tar.gz`, `linux-x86_64@exe`.
+  A checksum or signature extension (`sha1`, `md5`, `sha256`, `sha512`, `asc`) is a companion of a file, not a classifier, and is refused.
   Import refuses a classifier no repository path can carry.
 
 The fetch records two keys under `metadata`: `maven_extension`, the main artifact's extension as the POM's `<packaging>` decides it (`jar`, `war`, `aar`, or `pom` for a BOM or parent that publishes its POM alone), and `maven_module`, `true` when the upstream published Gradle module metadata beside the POM.
@@ -9122,10 +9174,10 @@ A plaintext bodega also needs the host in Docker's `insecure-registries`, an `ht
 
 A manifest carries the `Content-Type` and `Docker-Content-Digest` the registry sent, from the cache as on the first fetch: the type is recorded beside the manifest when it is fetched, because a Docker manifest need not repeat it in its body.
 A refusal written before a request reaches the registry routes, by the deny list or by a token whose scopes do not reach `oci`, carries the same JSON body.
-`POST`, `PUT`, `PATCH` and `DELETE` anywhere under `/v2/` answer `405` with code `UNSUPPORTED`: bodega is a pull-only mirror.
+`POST`, `PUT`, `PATCH` and `DELETE` on any name outside `oci_local_registry` answer `405` with code `UNSUPPORTED`, naming that key: every mirrored registry is pull only, and [OCI push](#oci-push) describes the local namespace.
 
 Every error under `/v2/` is the spec's JSON body, `{"errors":[{"code":"DENIED","message":"..."}]}`, with bodega's refusal in `message`, because Docker and containerd print the message and nothing else.
-A read is never answered `401`, so a client is never asked for credentials.
+A read is never answered `401`, so a client is never asked for credentials, with one exception: with [`oci_local_registry`](#oci-push) set, the `GET /v2/` ping without a credential answers the Bearer challenge [Who can push](#who-can-push) describes, and every client that pings takes the anonymous bearer it offers and pulls as before.
 
 One route serves every registry, so bodega reads which one a request means, in this order:
 
@@ -9232,8 +9284,8 @@ An `artifactType` that is not a media type is a `400` with code `UNSUPPORTED`, a
 A Helm chart is served by the same routes and judged as `helm`, not `oci`: a manifest whose config media type is `application/vnd.cncf.helm.config.v1+json` passes every gate above under type `helm`, with the same `<registry>/<repository>` name and the tag as version, its discovery row is recorded under `helm`, and a chart tag runs the per-version checks an image tag does, recorded under `helm`, with its verdict carried by the chart's config and layer as an image's is by its blobs.
 
 The release-age gate is not settable for `helm`, so a chart is not judged by age yet; a chart's config carries no `created` time, and the first-seen date the tag record keeps is what dating one would read.
-
 A chart's config and layer follow the chart that names them.
+
 bodega records each blob of every chart manifest it reads, with the tag that reached it, under `oci/tags/<registry>/<repository>/_charts/` in the shared store, before the manifest is stored or any answer is sent, on a first fetch, a refresh and a recovery alike; a record it cannot write refuses the chart with `503` rather than leave its blobs to be judged as an image's.
 
 A blob request against those charts is judged as `helm`: the blob is served when one of them passes hiding, the version constraint, the profile and the allow-list at any tag bodega resolved to it, and refused with the first chart's refusal otherwise, from the cache as well as from the registry.
@@ -9253,11 +9305,14 @@ See [Helm-specific fields](#helm-specific-fields) for the client side.
 An oci entry records the manifest digest in `ref`, which is what names the manifest it holds under `oci/manifests/` and `oci_root`; an entry with no `ref` is a statement about tags alone, enough for hiding and constraints.
 Nothing fetches an image ahead of a client: `bodega build fetch oci` has nothing to do.
 
-**Gaps.** Pull only: push, and serving images bodega built, are out of scope.
-Blobs are never garbage collected; storage grows as the other types' caches do, and `bodega reset` clears the type.
+**Gaps.** Push is taken only under `oci_local_registry` ([OCI push](#oci-push)); every mirrored registry stays pull only.
+Nothing removes a manifest or blob as it serves: [`bodega gc oci`](#bodega-gc-oci---apply---grace-duration---json) reclaims what nothing references, cached and pushed alike, so storage grows between its runs.
+A blob `DELETE` answers `405`, since a blob is shared by every repository naming it.
+An upload session lives in the spool directory of the server that started it, so behind a load balancer a push has to reach one server from start to finish.
 An image index is served whole, with no filtering by platform.
+
 Signatures (cosign, Notation) are served like any other manifest and not verified.
-Docker Engine hosts are identified by address only, because the daemon sends credentials to a mirror only after a `401`, which bodega never sends for a read.
+Docker Engine hosts are identified by address only: with `oci_local_registry` empty bodega sends no challenge, and with it set a pull carries the anonymous bearer, which names no host.
 A profile governs OCI as the `oci` paragraph under [Profiles](#profiles) describes.
 
 **RPM repositories** (dnf on Rocky Linux, AlmaLinux, RHEL and their relatives).
@@ -10095,8 +10150,9 @@ It seals the last hop: the bytes are the ones **this bodega** asserted, and the 
 
 It carries no claim about upstream.
 `apt-get download` does verify against the distro's own keyring on the build host, but that result is recorded nowhere and does not reach the client; a source-built `.deb` never had an upstream signature at all.
-For a mirrored codename the upstream signature is forwarded unchanged instead, which is a stronger claim than bodega could make about the same bytes — see [Mirroring an upstream archive](#mirroring-an-upstream-archive).
-bodega's key signs generated suites and nothing else.
+An unfiltered mirrored codename forwards the upstream signature, which the client verifies against the distro keyring.
+Bodega signs generated suites and rewritten mirrored indexes, including [profile views](#apt-under-a-profile) and [mirrored version hides](#mirrored-apt-versions).
+Those rewrites require the client to trust bodega's key.
 
 It does not catch a tampered `.deb` that manifests were not also edited; the client already catches that.
 `_sha256` is computed once at package time and served from the manifest, never recomputed from disk, so swapping a pooled file fails the client's own hash check whether or not the repository is signed.
@@ -10237,8 +10293,9 @@ The pockets in that list are one choice to a client.
 A host is never handed one pocket on its own: `codename=noble-updates` is refused and the reason names `noble`.
 Mirror the pockets beside the base, because a host reading the base alone cannot install a `-dev` package whose runtime library it already took from `-updates`, and receives no security fixes.
 
-bodega parses no index.
-The upstream `Release` names the components, architectures and `by-hash` digests, apt reads them, and the next request arrives with the path already composed, so any component the upstream publishes resolves, not only `main`.
+In an unfiltered mirror, apt reads the upstream `Release` and `Packages` documents and composes the paths it requests.
+Bodega also reads those indexes for [pool resolution and checksum checks](#resolving-a-pool-path), [profile filtering](#apt-under-a-profile), and [mirrored version hides](#mirrored-apt-versions).
+Rewritten indexes use bodega's signature; unchanged ones retain the archive's.
 
 #### `components`
 
@@ -10502,11 +10559,11 @@ A host with no profile, or one whose profile names no base, is served as above.
 
 #### Open mode only
 
-There is no `catalog` mode for apt, and no per-package allow-list.
+There is no upstream `catalog` mode for apt.
 apt decides what to request by reading a `Packages` index, so the first `Depends:` chain reaching a package nobody cataloged would 404 mid-install — surfacing to the operator as a broken dependency rather than as a policy refusal, at the point where the transaction is already half planned.
 `git_upstreams` and `binary_upstreams` can offer `catalog` because a client there asks for one artifact it already named.
 
-Constraint for apt is the host-level allow-list:
+The upstream host allow-list limits which archives bodega may contact:
 
 ```bash
 bodega policy add apt archive.ubuntu.com
@@ -10515,6 +10572,9 @@ bodega policy add apt security.ubuntu.com
 
 With any apt rule present, an archive not on the list is never contacted: the check runs before the fetch and before the pool probe, and the client gets a 403 with the attempt recorded as `denied`.
 With no apt rule at all, enforcement for the type is off and every configured upstream is reachable, which is the same rule every other type follows.
+
+Package controls apply separately: [host profiles](#apt-under-a-profile) produce filtered views, and [hidden mirrored versions](#mirrored-apt-versions) are removed from the affected indexes and refused at the pool.
+These controls require the client to trust bodega's signing key for the rewritten indexes.
 
 #### Resolving a pool path
 
@@ -11895,14 +11955,14 @@ A token holding `admin` alone cannot read a package or fill the web page, so min
 
 The operator who sets policy does not also approve exceptions to it, and nobody approving exceptions can mint a second voter.
 
-| Scope        | Reaches                                                                                                                                                                                                                                                                                                                                     |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `read`       | Every `GET` and `HEAD` that is not an admin route: the package routes (`/apt/`, `/pypi/`, `/npm/`, `/go/` and the rest), the `/api/v1/packages` reads, `/client/`, status, metrics, git clone                                                                                                                                               |
-| `write`      | `POST /api/v1/packages/{type}`, `POST /api/v1/packages/import`, `DELETE /api/v1/packages/{type}/{name}`, the hide and freeze toggles, and `POST /api/v1/overrides` (requesting an override)                                                                                                                                                 |
-| `admin`      | `/api/v1/policies`, read and write; `GET` on `/api/v1/audit`, `/api/v1/config`, `/api/v1/inventory`, `/api/v1/inventory/{identity}`, `/api/v1/inventory/by-package/{type}/{name}` and `/api/v1/profiles/{name}/pins`, which take no write; `GET /api/v1/overrides` and `GET /api/v1/queue`; the `_origin` metadata key on the package reads |
-| `approve`    | `POST /api/v1/overrides/{id}/approve` and `/reject`, `POST /api/v1/queue/{id}/approve` and `/dismiss`; `GET /api/v1/overrides` and `GET /api/v1/queue`                                                                                                                                                                                      |
-| `superadmin` | `/api/v1/tokens`: minting, listing and revoking tokens                                                                                                                                                                                                                                                                                      |
-| `inventory`  | Reads, plus the push routes inventory sources register. Combines with no other scope; see [Inventory token scope](#inventory-token-scope)                                                                                                                                                                                                   |
+| Scope        | Reaches                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `read`       | Every `GET` and `HEAD` that is not an admin route: the package routes (`/apt/`, `/pypi/`, `/npm/`, `/go/` and the rest), the `/api/v1/packages` reads, `/client/`, status, metrics, git clone                                                                                                                                                                                                                                              |
+| `write`      | `POST /api/v1/packages/{type}`, `POST /api/v1/packages/import`, `DELETE /api/v1/packages/{type}/{name}`, the hide and freeze toggles, `POST /api/v1/overrides` (requesting an override), and the [publish routes](#publishing) `PUT /npm/{package}`, `POST /pypi/legacy/` and `PUT /maven/{path}`, and the [OCI push](#oci-push) routes under `oci_local_registry`, whose token also reaches `GET /v2/` and the reads under that namespace |
+| `admin`      | `/api/v1/policies`, read and write; `GET` on `/api/v1/audit`, `/api/v1/config`, `/api/v1/inventory`, `/api/v1/inventory/{identity}`, `/api/v1/inventory/by-package/{type}/{name}` and `/api/v1/profiles/{name}/pins`, which take no write; `GET /api/v1/overrides` and `GET /api/v1/queue`; the `_origin` metadata key on the package reads                                                                                                |
+| `approve`    | `POST /api/v1/overrides/{id}/approve` and `/reject`, `POST /api/v1/queue/{id}/approve` and `/dismiss`; `GET /api/v1/overrides` and `GET /api/v1/queue`                                                                                                                                                                                                                                                                                     |
+| `superadmin` | `/api/v1/tokens`: minting, listing and revoking tokens                                                                                                                                                                                                                                                                                                                                                                                     |
+| `inventory`  | Reads, plus the push routes inventory sources register. Combines with no other scope; see [Inventory token scope](#inventory-token-scope)                                                                                                                                                                                                                                                                                                  |
 
 The two lists, `GET /api/v1/overrides` and `GET /api/v1/queue`, take `admin` or `approve`: an approver needs the pending rows to vote on, and an operator needs the record of what was granted.
 Every other route takes exactly the scope in its row.
@@ -12211,6 +12271,326 @@ This rule also satisfies the `token-scope` reach check in `bodega doctor`, whate
 
 ---
 
+## Publishing
+
+`npm publish`, `twine upload` and `mvn deploy` (and Gradle's `maven-publish`) publish to bodega with nothing changed but the repository URL and a token.
+Each route speaks the protocol its client already uses:
+
+| Type  | Route                | Client                               | Takes                                                                                                           |
+| ----- | -------------------- | ------------------------------------ | --------------------------------------------------------------------------------------------------------------- |
+| npm   | `PUT /npm/{package}` | `npm publish` (npm 10 and 11)        | The publish document: one version, its tarball base64 under `_attachments`, scoped and unscoped names           |
+| pypi  | `POST /pypi/legacy/` | `twine upload`                       | The `:action=file_upload` multipart form, one wheel or sdist per request                                        |
+| maven | `PUT /maven/{path}`  | `mvn deploy`, Gradle `maven-publish` | Each file of the version (artifact, POM, Gradle module, classified jars), their checksums, `maven-metadata.xml` |
+| oci   | `/v2/` push routes   | docker, podman, helm, oras, crane    | Blobs and manifests under `oci_local_registry`; see [OCI push](#oci-push)                                       |
+
+A published version is hosted: bodega stores the bytes under the key it derives for the type, pins their sha256 to an admission row, signs an attestation for it as it does for any pinned digest, and records `published_at` as the time of the publish.
+The packument, the PEP 503 page and its JSON form, and `maven-metadata.xml` then list it, so `npm install`, `pip install` and `mvn dependency:get` install it from the same server.
+bodega generates `maven-metadata.xml` from the versions it holds.
+
+The copy Maven uploads at the end of a deploy is read and dropped, because Maven merges in whatever the server returned before the upload, and that list is not bodega's to publish.
+
+### Who can publish
+
+A publish needs a token holding `write`, or `write` narrowed to the type (`write:npm`, `write:pypi`, `write:maven`), and an address inside `admin_permit_cidr`.
+Both are checked through the same token cache and the same address rule as the [mutation endpoints](#mutation-endpoints), and both apply on a server whose `admin_permit_cidr` is still localhost alone: a tokenless publish from the bodega host would let any local process claim a package name.
+The token is accepted two ways, because the clients send it two ways:
+
+- `Authorization: Bearer <token>`, which npm sends from `_authToken`.
+- HTTP Basic with the token as the password and any username, which twine (`__token__`) and Maven (a `server` element in `settings.xml`) send.
+
+No credential, or one that matches no token, is `401` with `WWW-Authenticate: Basic`.
+A token without that type's write scope is `403` naming the scope it lacks, and an address outside `admin_permit_cidr` is `403` naming the address.
+
+`mvn deploy` and Gradle's `maven-publish` read the artifact's `maven-metadata.xml` before they upload their own, so `write` and `write:maven` also reach a `GET` or `HEAD` of `maven-metadata.xml` and its checksums under `/maven/`, as `read:maven` does.
+When bodega refuses a publish with 409, npm reads the name's packument before it reports the error, so `write` and `write:npm` also reach a `GET` or `HEAD` of `/npm/{package}`; without that read, npm reports a republish as a token forbidden by your security policy.
+
+That is the whole of what a write scope adds on the read routes: downloading an artifact or a tarball still needs `read`, `write:npm` or `write:pypi` reaches no Maven metadata, and `write:maven` or `write:pypi` reaches no packument.
+Every refusal writes a `denied` audit row.
+The token appears in no log line, audit row or response: a row identifies a token by its id or by a prefix of its peppered hash, as the mutation gate does.
+
+Mint one for a person or a runner with a fixed address:
+
+```bash
+bodega token generate ci-publish expiry 90d 'release pipeline' --scope read,write:npm
+bodega acl admin add 10.20.0.0/24 --comment 'CI runners'
+```
+
+### npm
+
+Point the registry at `/npm/` and give npm the token for that path in `.npmrc`:
+
+```ini
+registry=https://bodega.example.com/npm/
+//bodega.example.com/npm/:_authToken=${BODEGA_TOKEN}
+```
+
+```bash
+npm publish
+```
+
+A scoped package publishes the same way; npm writes the name as `@scope%2fname` and bodega reads it as `@scope/name`.
+The name has to pass npm's own rule for a new package.
+bodega keeps the version object npm sends, less `dist` and the readme, and serves it back in the packument, so `peerDependencies`, `peerDependenciesMeta`, `optionalDependencies`, `bundleDependencies`, `engines`, `os` and `cpu` reach the installer as they were published.
+`dist` is the registry's: `dist.tarball` names this server and `dist.integrity` is computed from the bytes bodega stored.
+`dist-tags.latest` is always the highest version held, so `npm publish --tag next` publishes the version and does not move a tag.
+
+`npm dist-tag` and `npm unpublish` are refused with `405`, and `npm deprecate`, which sends the whole packument back without a tarball, with `400`.
+
+### PyPI
+
+twine reads the repository from `~/.pypirc` or from the `TWINE_*` variables:
+
+```ini
+[distutils]
+index-servers = bodega
+
+[bodega]
+repository = https://bodega.example.com/pypi/legacy/
+username = __token__
+password = bodega_ak_...
+```
+
+```bash
+twine upload --repository bodega dist/*
+# or, in CI:
+TWINE_REPOSITORY_URL=https://bodega.example.com/pypi/legacy/ TWINE_USERNAME=__token__ TWINE_PASSWORD="$BODEGA_TOKEN" twine upload dist/*
+```
+
+bodega holds the file to the form beside it: `sha256_digest` against the bytes received, `filetype` against the extension, and `name` and `version` against the filename.
+A mismatch is `400` and stores nothing.
+twine sends each file of a release as its own request, so a version takes a wheel and then an sdist, as it does on PyPI.
+Each file is immutable rather than the version: a second upload of a filename bodega holds is `409`, whatever its bytes.
+A version that came from an upstream into the same entry takes no upload.
+
+### Maven
+
+The POM names the repository and the Maven `settings.xml` carries the token under the same `id`:
+
+```xml
+<distributionManagement>
+  <repository>
+    <id>bodega</id>
+    <url>https://bodega.example.com/maven/</url>
+  </repository>
+</distributionManagement>
+```
+
+```xml
+<settings>
+  <servers>
+    <server>
+      <id>bodega</id>
+      <username>ci</username>
+      <password>${env.BODEGA_TOKEN}</password>
+    </server>
+  </servers>
+</settings>
+```
+
+```bash
+mvn deploy
+```
+
+Gradle's `maven-publish` takes the same URL with `credentials { username = "ci"; password = System.getenv("BODEGA_TOKEN") }` on the repository.
+
+A deploy is many requests: every file, every file's checksums, then `maven-metadata.xml`.
+bodega computes `.sha1`, `.md5`, `.sha256` and `.sha512` for each file it stores, so Gradle finds the two Maven 3.9 does not send.
+Each checksum a client sends is compared with the file bodega stored; a mismatch is `400` and takes the file back out, so the deploy can send it again.
+The version is open from its first file until the `maven-metadata.xml` upload, which seals it.
+That upload is where the version is dated, admitted, pinned and attested, because only then is the main artifact known; it needs the POM to have arrived.
+
+A classified file may carry any extension the repository layout holds, so an assembly's `-bin.zip` and `-bin.tar.gz` or a CycloneDX `-cyclonedx.json` deploys beside the jar and is recorded in the version's `classifiers` as `bin@zip`, `bin@tar.gz` or `cyclonedx@json`.
+
+**Snapshots are not supported.** A path under a `-SNAPSHOT` version is refused with `400`.
+A published version is immutable and a SNAPSHOT is rewritten by every build, so the two cannot share a route.
+Deploy release versions, or keep snapshots in a repository built for them.
+
+### Publishing from CI
+
+CI needs no stored secret.
+A job exchanges its OIDC ID token for a short-lived bodega token through the [CI token exchange](#ci-token-exchange), with a rule granting `write:<type>`, and the publish runs from a runner whose address is in `admin_permit_cidr`.
+The admission row the publish writes names the ID token's issuer and subject as its identity:
+
+```yaml
+      - name: Publish
+        run: |
+          echo "//bodega.example.com/npm/:_authToken=${BODEGA_TOKEN}" >> .npmrc
+          npm publish --registry https://bodega.example.com/npm/
+```
+
+The `BODEGA_TOKEN` here is the one the exchange step in [CI token exchange](#ci-token-exchange) exports.
+For twine it goes in `TWINE_PASSWORD`, and for Maven in the `server` element above.
+
+### Refusals
+
+| Status | When                                                                                                                                                                                                                                                                        |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `409`  | The name has a proxy-mode entry. Its versions come from upstream, so a published one would be served beside them. The refusal names the entry and the command: `bodega pkg edit <type> <name>` to set every version's mode to `hosted`, or `bodega pkg delete` to remove it |
+| `409`  | A Maven artifact falls under a proxy-mode `<groupId>:*` entry                                                                                                                                                                                                               |
+| `409`  | The version (npm, a sealed Maven version) or the file (pypi, a file of an open Maven deploy) is already held. Published versions are immutable, and identical bytes are refused too                                                                                         |
+| `400`  | A Maven `-SNAPSHOT` path                                                                                                                                                                                                                                                    |
+| `400`  | The bytes disagree with the digest the client sent: npm's `dist.integrity` or `dist.shasum`, twine's `sha256_digest`, a Maven checksum file                                                                                                                                 |
+| `405`  | Any other write method under `/npm/`, `/pypi/` or `/maven/`. The body names what bodega accepts                                                                                                                                                                             |
+| `413`  | The request body is over `max_publish_bytes`                                                                                                                                                                                                                                |
+
+### A published name is closed to upstream
+
+A name is published into only when its entry is hosted, or when it has no entry and the publish creates a hosted one.
+Once an entry holds a published version, every serving route for that type answers the name from bodega's own versions: the packument, the PEP 503 page and `maven-metadata.xml` list those versions alone, and an artifact of any other version is `404` rather than fetched.
+With `proxy_cache_enabled` on, a public package of the same name is never merged in, which is how a dependency confusion attack would reach an internal name.
+
+A published pypi version lists and serves the files twine sent for it and nothing else: a wheel the proxy cache stored for the same name and version before the name was published stays in storage, unlisted and answered `404`.
+A host profile is applied as it is to any other artifact: `maven-metadata.xml` and its checksums for a published artifact the profile excludes answer `404`, and its files `403`.
+
+The per-version checks are recorded on the admission row as `not_evaluated`, with the publisher named in the detail.
+Each judges what an upstream registry published: the age gate dates a release on the public registry, provenance and the integrations look the name up there, and a private name matching a public one would be judged as the other package.
+The allow-list check passes on the token's write scope, which is the authorization this route takes in place of an allow-list rule.
+
+The row's actor is `publish` and its identity is the token's label, or `<issuer>#<subject>` for an exchanged token, so `bodega audit admissions --type npm --name <name>` separates what was published from what was fetched.
+
+### `max_publish_bytes`
+
+One request to a publish route is bounded by `max_publish_bytes` in `config.json`, `536870912` (512 MiB) when absent or `0`.
+A body declaring a larger `Content-Length` is refused with `413` before a byte is read, and one that crosses the limit without declaring it is refused as it crosses.
+An npm document counts at its base64 size, about four thirds of the tarball's.
+
+bodega reads the whole request and checks it before storing anything, so a refused, cut-short or failed upload leaves no object, no version and no admission row; the one exception is a Maven deploy that stops between files, which leaves the files it sent in an open version that a later deploy of the same version can finish.
+
+### OCI push
+
+With `oci_local_registry` set, bodega takes pushes for the names under that registry and serves them back from what it holds.
+The key names the registry component, for example `registry.example.com`, and a client pushes to `{bodega host}/{oci_local_registry}/{repository}:{tag}`.
+Loading the config refuses a value with no dot in it, because bodega reads a first path component holding a dot as the registry a name lives at, and a value that is also a key of `oci_upstreams`, because pushed images would share names with the mirrored registry's.
+With the key empty, the default, every push answers `405`.
+
+A push to any other name, `docker.io/library/alpine` included, answers `405` with code `UNSUPPORTED` and a message naming `oci_local_registry`.
+Nothing under the local namespace is ever fetched from an upstream: a manifest, blob or tag list bodega does not hold answers `404` with `MANIFEST_UNKNOWN`, `BLOB_UNKNOWN` or `NAME_UNKNOWN`, and the referrers of a manifest nothing names answer the empty index.
+A read under the local namespace meets the checks a mirrored read of the same object meets, from bodega's own records: a hidden entry, the entry's version constraint, a hidden version, and the host's [profile](#profiles), judged under `helm` for a chart and `oci` for anything else.
+
+A manifest by digest, its referrers and a chart's blobs are judged by the tags that name them now, so a profile pinned to `1.0` refuses a digest `1.0` has moved off, and a tag list is refused `404` to a host whose profile leaves the repository out.
+The allow-list and its publish-age check judge what an upstream published, so they do not apply.
+
+| Route                                      | What it does                                                                                                                                                                                                                                                                                                 |
+| ------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `POST /v2/<name>/blobs/uploads/`           | Starts an upload session: `202` with `Location`. With `?digest=` and a body, a monolithic upload: `201`. With `?mount=<digest>&from=<name>` and `from` under the local namespace, links a blob bodega holds: `201`. Any other mount falls back to a session                                                  |
+| `PATCH <session>`                          | Appends a chunk: `202` with `Range`. `Content-Range` is checked when sent, and a chunk that does not start at the session's offset answers `416` with the session's `Range`. A body with neither `Content-Range` nor `Content-Length`, which is how Docker Engine streams a layer, is appended at the offset |
+| `PUT <session>?digest=`                    | Appends a final chunk when there is one, checks the digest against every byte received, and stores the blob: `201`. A mismatch answers `400` `DIGEST_INVALID` and stores nothing                                                                                                                             |
+| `GET <session>`                            | The session's progress: `204` with `Range`                                                                                                                                                                                                                                                                   |
+| `DELETE <session>`                         | Abandons the session: `204`                                                                                                                                                                                                                                                                                  |
+| `PUT /v2/<name>/manifests/<tag or digest>` | Stores the manifest byte for byte under its digest and moves the tag when the reference is one: `201` with `Docker-Content-Digest`, and `OCI-Subject` when the manifest names a subject                                                                                                                      |
+| `DELETE /v2/<name>/manifests/<tag>`        | Removes the tag: `202`. The manifest stays, served by digest, until `bodega gc oci` finds nothing naming it                                                                                                                                                                                                  |
+| `DELETE /v2/<name>/manifests/<digest>`     | Removes the manifest, every tag naming it, and its entry in its subject's referrers: `202`                                                                                                                                                                                                                   |
+| `DELETE /v2/<name>/blobs/<digest>`         | `405`: a blob is shared by every repository that names it                                                                                                                                                                                                                                                    |
+
+A pushed manifest is stored and served byte for byte with the `Content-Type` it was pushed under, whatever it describes.
+`PUT` takes an OCI image manifest, an OCI image index, a Docker schema 2 manifest and a Docker manifest list, with any `artifactType`, any config media type and any layer media type, which is what `helm push`, `oras push` and `cosign` write.
+The empty config, `application/vnd.oci.empty.v1+json`, is stored by bodega when the client did not upload it, since its bytes are fixed by its digest.
+Each of these answers `400` and stores nothing:
+
+- `MANIFEST_INVALID`: a `Content-Type` that disagrees with the body's `mediaType`, a body that is not one of the four documents, a Docker schema 1 manifest.
+- `MANIFEST_BLOB_UNKNOWN`: an image manifest naming a config or layer bodega does not hold.
+- `MANIFEST_UNKNOWN`: an index naming a child manifest the repository does not hold.
+  Push the children first, as `docker buildx` and `crane` do.
+- `DIGEST_INVALID`: a manifest pushed by digest whose bytes hash to another.
+
+A manifest carrying `subject` is listed by `GET /v2/<name>/referrers/<subject digest>`, filtered by `artifactType` as for a mirrored registry, so `cosign sign`, `cosign attest` and `oras attach` against a pushed image work.
+`GET /v2/<name>/tags/list` lists the tags bodega holds, paged by `n` and `last`, and never asks an upstream.
+Each tag lists only when a read of its manifest would be served: a chart's tag is judged under `helm` and any other under `oci`, by that type's entry (its hide, version constraint and hidden versions) and the host's profile, membership and version alike.
+
+A repository holding a chart the profile admits beside an image it leaves out lists the chart's tags alone, so `helm pull` with no `--version` picks from the versions the host may read.
+A tag is in the list once its `PUT` answers `201` and gone once its `DELETE` answers `202`.
+A tag may be pushed again and moves to the new digest; a digest is immutable.
+
+An upload streams to a file of its own under `<spool_dir>/oci-uploads/` and is never held whole in memory.
+It is stored under its digest only once the bytes hash to the digest the client names, so no partial or mismatched upload is ever readable.
+A session survives a restart of the server until `oci_upload_ttl` passes.
+
+| Key                  | Default                | Meaning                                                                                                                                                                   |
+| -------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `oci_local_registry` | empty (push off)       | The registry component pushed names live under. Lowercase, at least one dot, not a key of `oci_upstreams`                                                                 |
+| `oci_max_blob_bytes` | `17179869184` (16 GiB) | One blob. A declared or streamed body past it answers `413` with code `SIZE_INVALID`, nothing is stored, and the session is abandoned. `max_publish_bytes` does not apply |
+| `oci_upload_ttl`     | `1h`                   | How long a session may sit idle. A later request on it answers `404` `BLOB_UPLOAD_UNKNOWN`, and the session's file is removed                                             |
+
+A manifest body over 4 MiB answers `413`, which is the limit the distribution spec gives registries.
+
+#### Who can push
+
+A push needs a token holding `write` or `write:oci` and an address inside `admin_permit_cidr`, read through the same token cache and address rule as the other [publish routes](#who-can-publish).
+The token is accepted as the password of HTTP Basic with any username, which is what every login command stores, and as `Authorization: Bearer`.
+The same token reaches `GET /v2/` and every read under the local namespace, because a pushing client checks which blobs and manifests exist before it writes; a read of a mirrored name still needs `read`.
+The token appears in no log line, audit row or response.
+
+With `oci_local_registry` set, `GET /v2/` without a credential answers `401` with `WWW-Authenticate: Bearer realm="{scheme}://{bodega host}/v2/token",service="bodega"`.
+Docker Engine learns a registry's challenge from that ping alone, so without it a saved login is never sent.
+The token endpoint follows the registry token protocol: `GET /v2/token` with the bodega token as the Basic password, or `POST /v2/token` with `grant_type=password` and the token as `password`, which containerd sends first.
+
+It answers `{"token": ..., "access_token": ..., "expires_in": 900}` with an opaque bearer that stands for the token on this server for 30 minutes, never the token itself; the bearer is held in memory, so a restart costs the client one more token request.
+A request with no credential gets an anonymous bearer, under which a read is the anonymous read it always was, so mirrored pulls by Docker, containerd and podman go on working.
+
+A credential that matches no token is refused `401` on a login (no `scope`) or a push scope, and served the anonymous bearer when every scope asked for is a pull, because Docker Engine sends its Docker Hub login to a registry mirror.
+A valid token without `read` gets the anonymous bearer for a pull of a mirrored name, so a CI login with `write:oci` alone still pulls its base images.
+A push with no credential, or with the anonymous bearer, answers `401` with `WWW-Authenticate: Basic realm="bodega"`.
+With `oci_local_registry` empty, `GET /v2/` answers `200` with no challenge, as it always has.
+
+```bash
+echo "$BODEGA_TOKEN" | docker login bodega.example.com --username ci --password-stdin
+echo "$BODEGA_TOKEN" | podman login bodega.example.com --username ci --password-stdin
+echo "$BODEGA_TOKEN" | helm registry login bodega.example.com --username ci --password-stdin
+echo "$BODEGA_TOKEN" | oras login bodega.example.com --username ci --password-stdin
+crane auth login bodega.example.com --username ci --password "$BODEGA_TOKEN"
+```
+
+A login exchanges the token at `/v2/token`, so a wrong or expired token fails `docker login`, `podman login`, `helm registry login` and `oras login` there; `crane auth login` stores the credential without asking the server, so for crane the first push is the check.
+Against a plaintext bodega, Docker Engine pushes only when the host is in `insecure-registries` in `daemon.json`, which [`bodega doctor --configure oci`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) already writes; podman takes `--tls-verify=false`, helm `--insecure` on login and `--plain-http` on push and pull, oras `--plain-http`, and crane `--insecure`.
+
+#### Pushing an image, a chart and a file
+
+```bash
+# An image
+docker tag myapp:1.4 bodega.example.com/registry.example.com/team/myapp:1.4
+docker push bodega.example.com/registry.example.com/team/myapp:1.4
+
+# A Helm chart: helm appends the chart name to the reference
+helm package ./mychart --version 0.3.0
+helm push mychart-0.3.0.tgz oci://bodega.example.com/registry.example.com/charts
+helm pull oci://bodega.example.com/registry.example.com/charts/mychart --version 0.3.0
+
+# A file, as an artifact of its own type
+oras push bodega.example.com/registry.example.com/models/classifier:2026-12 \
+  --artifact-type application/vnd.example.model.v1 weights.bin:application/octet-stream
+oras pull bodega.example.com/registry.example.com/models/classifier:2026-12
+```
+
+A completed manifest push pins its digest and signs an attestation for it, as for any [published](#publishing) version, and writes an admission row whose actor is `publish`, whose identity is the token's label or `<issuer>#<subject>`, and whose version is the manifest's digest.
+The allow-list check's detail names the tag, the manifest's media type, its `artifactType` and the digest the tag named before, or `none`.
+`bodega audit admissions oci registry.example.com/team/myapp` lists them.
+A delete writes a `delete` event with the same actor and identity, naming the tag or digest it removed.
+
+#### Pushing from CI
+
+A job exchanges its OIDC ID token through the [CI token exchange](#ci-token-exchange) under a rule granting `write:oci`, and pushes from a runner whose address is in `admin_permit_cidr`:
+
+```yaml
+      - name: Push
+        run: |
+          echo "${BODEGA_TOKEN}" | docker login bodega.example.com --username ci --password-stdin
+          docker push bodega.example.com/registry.example.com/team/myapp:${GITHUB_SHA}
+```
+
+#### Storage and `bodega gc oci`
+
+Pushed blobs share the one key per digest every mirrored registry's blobs use, so a layer pushed and pulled from Docker Hub is stored once.
+Nothing is removed as a side effect of serving: deleting a tag or a manifest leaves its blobs, and [`bodega gc oci`](#bodega-gc-oci---apply---grace-duration---json) reclaims what nothing references.
+Schedule it daily from a cron job or systemd timer on the server, after any job that deletes tags, with `--apply`; the default `--grace` of `24h` has to stay longer than the slowest push, because a push uploads its blobs before the manifest that names them.
+
+#### Conformance
+
+The [OCI distribution conformance suite](https://github.com/opencontainers/distribution-spec/tree/v1.1.1/conformance), at the commit the distribution-spec `v1.1.1` tag names (`a139cc4`), runs its pull, push, content discovery and content management workflows against the push routes with `make oci-conformance`.
+Last run, 2026-12-08: 74 passed, 0 failed, 5 skipped.
+The five skipped specs are branches bodega does not take: a blob `DELETE` answers `405`, so the check that a deleted blob reads `404` does not run; bodega mounts only with `from` (`OCI_AUTOMATIC_CROSSMOUNT=0`), which skips the automatic-mount spec and, after a mount that succeeds, the nonexistent-blob one; and two setup specs read pre-seeded content the run does not supply.
+
+---
+
 ## REST API
 
 API responses are JSON, apart from the plain-text refusals the reference's introduction describes.
@@ -12445,8 +12825,8 @@ It is the answer to what an emitter would otherwise guess at, and the reason the
 
   A profile that scopes apt with no codename generated for it yet answers `profile` and no `host`: the rebuild refused the base or has not run since the profile was written, and naming the base instead would serve the unfiltered index the profile exists to narrow.
   Check the server's `ERROR` logs for profile refusals, upstream read failures, or a failed rebuild; a rebuild can fail before it evaluates profiles.
-
   Both are absent when the answer is the operator's: no profile scopes apt and this instance serves more than one codename, and a guess there points a host at the wrong suite with nothing reporting it.
+
   `bodega doctor --write-apt-sources --suite <codename>` is the operator giving that answer, and it installs the block `sources` carries for that codename.
 
 - `public_url` is the configured value when there is one.
@@ -12455,15 +12835,18 @@ It is the answer to what an emitter would otherwise guess at, and the reason the
 
 ### Mutation endpoints
 
-| Method | Path                                              | Description                                                  |
-| ------ | ------------------------------------------------- | ------------------------------------------------------------ |
-| POST   | `/api/v1/packages/{type}`                         | Create a new entry (JSON body)                               |
-| POST   | `/api/v1/packages/import[?merge=true]`            | Import many entries across types (JSON array or NDJSON body) |
-| DELETE | `/api/v1/packages/{type}/{name}`                  | Delete an entry                                              |
-| PATCH  | `/api/v1/packages/{type}/{name}/hide`             | Toggle hidden (all versions)                                 |
-| PATCH  | `/api/v1/packages/{type}/{name}/hide/{version}`   | Toggle hidden (specific version)                             |
-| PATCH  | `/api/v1/packages/{type}/{name}/freeze`           | Toggle frozen (all versions)                                 |
-| PATCH  | `/api/v1/packages/{type}/{name}/freeze/{version}` | Toggle frozen (specific version)                             |
+| Method | Path                                              | Description                                                    |
+| ------ | ------------------------------------------------- | -------------------------------------------------------------- |
+| POST   | `/api/v1/packages/{type}`                         | Create a new entry (JSON body)                                 |
+| POST   | `/api/v1/packages/import[?merge=true]`            | Import many entries across types (JSON array or NDJSON body)   |
+| DELETE | `/api/v1/packages/{type}/{name}`                  | Delete an entry                                                |
+| PATCH  | `/api/v1/packages/{type}/{name}/hide`             | Toggle hidden (all versions)                                   |
+| PATCH  | `/api/v1/packages/{type}/{name}/hide/{version}`   | Toggle hidden (specific version)                               |
+| PATCH  | `/api/v1/packages/{type}/{name}/freeze`           | Toggle frozen (all versions)                                   |
+| PATCH  | `/api/v1/packages/{type}/{name}/freeze/{version}` | Toggle frozen (specific version)                               |
+| PUT    | `/npm/{package}`                                  | Publish an npm version ([Publishing](#publishing))             |
+| POST   | `/pypi/legacy/`                                   | Upload a wheel or sdist with twine ([Publishing](#publishing)) |
+| PUT    | `/maven/{path}`                                   | Deploy a Maven file ([Publishing](#publishing))                |
 
 #### `POST /api/v1/packages/import`
 
@@ -13304,6 +13687,7 @@ Batched, the drain stops being what limits either store: on `postgres`, observat
 | `queue`                                                           | A review-queue row approved or dismissed. See [`bodega queue`](#bodega-queue-listapprovedismiss)                                                             |
 | `cache`                                                           | Every proxy outcome: an artifact served from the cache, one fetched from upstream, and the refusals decided on the way                                       |
 | `denied`                                                          | A request the server refused                                                                                                                                 |
+| `gc`                                                              | One `bodega gc oci` run, dry or applied, with what it removed. See [`bodega gc oci`](#bodega-gc-oci---apply---grace-duration---json)                         |
 | `serve_start`, `serve_stop`                                       | `bodega serve` bound its listener / shut down                                                                                                                |
 | `inventory`                                                       | An inventory report holding a refused or unknown component (`bypass`), or two sources disagreeing (`source_disagreement`); see [Audit events](#audit-events) |
 
@@ -13405,6 +13789,10 @@ bodega audit events --name lodash --since 2026-04-07
 ```
 
 Fields on every row: timestamp, event type, package type/name/version, client IP, user agent, status, duration, actor (the OS user, on CLI and TUI events), identity, and the `details` blob.
+
+**Package changes through the REST API.** A package created with `POST /api/v1/packages/{type}`, removed with `DELETE /api/v1/packages/{type}/{name}`, or hidden or frozen with `PATCH /api/v1/packages/{type}/{name}/hide` or `.../freeze` (each optionally ending in `/{version}`) records a `create`, `delete`, `hide` or `freeze` event.
+The row names the caller by client IP and identity rather than an OS user, and carries the same manifest diff in `details` as the CLI writes for that change.
+It is written after the change is saved, so a request that fails or is refused records no such event, only the `denied` or admission rows its refusal writes.
 
 **What a fetch served.** A `serve_fetch` row also carries two fields naming the bytes it handed over, because the name and version come off the URL and cannot tell two builds of one version apart:
 

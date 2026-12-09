@@ -71,6 +71,11 @@ func (s *Server) handleMaven(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if holdsPublished(pm) {
+		s.serveMavenPublished(w, r, mp, p, pm)
+		return
+	}
+
 	forceProxy := pm == nil || packageMode(pm) == manifest.ModeProxy
 	// The index filter rewrites only metadata answered from upstream, and the
 	// artifact route refuses only what such metadata would have withheld, as
