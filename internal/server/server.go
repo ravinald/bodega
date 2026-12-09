@@ -1977,6 +1977,7 @@ func (s *Server) handleCreateEntry(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
+	s.recordPackageChange(r, audit.EventCreate, t, pm.Name, "", nil, manifestJSON(&pm))
 	s.rebuildAptIndexAfterWrite(ctx, t)
 	writeJSON(w, http.StatusCreated, &pm)
 }
@@ -1989,7 +1990,7 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 
 	// Check frozen status.
-	frozen, findErr := s.isFrozen(ctx, t, name)
+	before, frozen, findErr := s.isFrozen(ctx, t, name)
 	if findErr != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": findErr.Error()})
 		return
@@ -2017,6 +2018,7 @@ func (s *Server) handleDeleteEntry(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
+	s.recordPackageChange(r, audit.EventDelete, t, name, "", manifestJSON(before), nil)
 	s.rebuildAptIndexAfterWrite(ctx, t)
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "type": t, "name": name})
@@ -2042,25 +2044,58 @@ func (s *Server) rebuildAptIndexAfterWrite(_ context.Context, t string) {
 	s.rebuildAptSnapshot(ctx)
 }
 
-// isFrozen returns whether all versions of a named package are frozen, or an error if not found.
-func (s *Server) isFrozen(ctx context.Context, t, name string) (bool, error) {
+// isFrozen loads a named package and reports whether all its versions are
+// frozen, or an error if it is not found.
+func (s *Server) isFrozen(ctx context.Context, t, name string) (*manifest.PackageManifest, bool, error) {
 	pm, err := s.store.GetPackage(ctx, t, name)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if pm == nil {
-		return false, fmt.Errorf("%s package %q not found", t, name)
+		return nil, false, fmt.Errorf("%s package %q not found", t, name)
 	}
 	// Consider the package frozen when all versions are frozen.
 	if len(pm.Versions) == 0 {
-		return false, nil
+		return pm, false, nil
 	}
 	for _, ve := range pm.Versions {
 		if !ve.Frozen {
-			return false, nil
+			return pm, false, nil
 		}
 	}
-	return true, nil
+	return pm, true, nil
+}
+
+// manifestJSON is the form the CLI hands audit.FormatDiff, so a row written
+// through the API diffs the same way as one written by bodega pkg.
+func manifestJSON(pm *manifest.PackageManifest) []byte {
+	b, _ := json.MarshalIndent(pm, "", "  ")
+	return b
+}
+
+// recordPackageChange writes the lifecycle row for a package change made
+// through the REST API, once the change is saved. Actor stays empty: an HTTP
+// caller is not the process owner, so the row names the client address and
+// the identity the request resolved to. The bounded context keeps a held
+// audit writer from stalling the response past auditWriteTimeout.
+func (s *Server) recordPackageChange(r *http.Request, ev audit.EventType, t, name, version string, before, after []byte) {
+	if s.auditDB == nil {
+		return
+	}
+	ctx, cancel := auditContext(r)
+	defer cancel()
+	if err := s.auditDB.Record(ctx, audit.Event{
+		EventType:  ev,
+		PkgType:    t,
+		PkgName:    name,
+		PkgVersion: version,
+		ClientIP:   ClientIP(r),
+		Identity:   Identity(r),
+		Status:     "success",
+		Details:    audit.FormatDiff(before, after),
+	}); err != nil {
+		s.logger.Error("audit write failed, package change not recorded", "event", ev, "type", t, "name", name, "error", err)
+	}
 }
 
 // ---- Hide / Freeze API -----------------------------------------------------
@@ -2078,6 +2113,7 @@ func (s *Server) handleToggleHidden(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
 	}
+	before := manifestJSON(pm)
 	for i := range pm.Versions {
 		if version != "" && pm.Versions[i].Version != version {
 			continue
@@ -2089,6 +2125,7 @@ func (s *Server) handleToggleHidden(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
+	s.recordPackageChange(r, audit.EventHide, t, name, version, before, manifestJSON(pm))
 	_ = s.store.SaveIndex(ctx)
 	s.rebuildAptIndexAfterWrite(ctx, t)
 	writeJSON(w, http.StatusOK, s.withoutOrigin(r, pm.Public([]byte(s.pepper))))
@@ -2107,6 +2144,7 @@ func (s *Server) handleToggleFreeze(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
 	}
+	before := manifestJSON(pm)
 	for i := range pm.Versions {
 		if version != "" && pm.Versions[i].Version != version {
 			continue
@@ -2118,6 +2156,7 @@ func (s *Server) handleToggleFreeze(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
+	s.recordPackageChange(r, audit.EventFreeze, t, name, version, before, manifestJSON(pm))
 	_ = s.store.SaveIndex(ctx)
 	s.rebuildAptIndexAfterWrite(ctx, t)
 	writeJSON(w, http.StatusOK, s.withoutOrigin(r, pm.Public([]byte(s.pepper))))

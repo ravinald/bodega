@@ -9131,6 +9131,10 @@ bodega audit events --name lodash --since 2026-04-07
 
 Fields on every row: timestamp, event type, package type/name/version, client IP, user agent, status, duration, actor (the OS user, on CLI and TUI events), identity, and the `details` blob.
 
+**Package changes through the REST API.** A package created with `POST /api/v1/packages/{type}`, removed with `DELETE /api/v1/packages/{type}/{name}`, or hidden or frozen with `PATCH /api/v1/packages/{type}/{name}/hide` or `.../freeze` (each optionally ending in `/{version}`) records a `create`, `delete`, `hide` or `freeze` event.
+The row names the caller by client IP and identity rather than an OS user, and carries the same manifest diff in `details` as the CLI writes for that change.
+It is written after the change is saved, so a request that fails or is refused records no such event, only the `denied` or admission rows its refusal writes.
+
 **What a fetch served.** A `serve_fetch` row also carries two fields naming the bytes it handed over, because the name and version come off the URL and cannot tell two builds of one version apart:
 
 | Field        | Holds                                                                                                                                                                                                                                              | Empty (NULL) when                                                                                                                                                                                                                                                                                                  |
