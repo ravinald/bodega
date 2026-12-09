@@ -136,10 +136,12 @@ func (s *Server) handleOCI(w http.ResponseWriter, r *http.Request) {
 	defer ow.finish()
 	ow.Header().Set(ociAPIVersionHeader, "registry/2.0")
 
+	if lt, ok := parseOCILocal(p, r.URL.Query().Get("ns"), s.ociLocalRegistry()); ok {
+		s.handleOCILocal(ow, r, lt)
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		ow.Header().Set("Allow", "GET, HEAD")
-		ow.writeError(http.StatusMethodNotAllowed, "UNSUPPORTED",
-			fmt.Sprintf("bodega is a pull-only mirror: %s is not served under /v2/. Push to the registry itself.", r.Method))
+		s.ociPushRefusal(ow, r)
 		return
 	}
 	if p == "" {
@@ -997,7 +999,10 @@ func (s *Server) ociManifestOpener(t ociTarget, store storage.ObjectStore, typ s
 			}
 		}
 		if store != nil {
-			if err := store.Put(ctx, manifest.OCIManifestTypeKey(t.registry, t.repo, t.ref), []byte(mediaType)); err != nil {
+			release := s.ociWriteGuard()
+			err := store.Put(ctx, manifest.OCIManifestTypeKey(t.registry, t.repo, t.ref), []byte(mediaType))
+			release()
+			if err != nil {
 				return nil, afterAnswer(fmt.Errorf("record the media type of manifest %s for %s: %w", t.ref, t.name(), err))
 			}
 			s.ociInheritVerdicts(ctx, store, t, body)
@@ -1285,6 +1290,7 @@ func (s *Server) ociStoreManifest(ctx context.Context, t ociTarget, digest, medi
 	if err != nil {
 		return fmt.Errorf("the backend recorded for %s@%s is not configured: %w", t.name(), digest, err)
 	}
+	defer s.ociWriteGuard()()
 	if err := mstore.Put(ctx, manifest.OCIManifestTypeKey(t.registry, t.repo, digest), []byte(mediaType)); err != nil {
 		return fmt.Errorf("record the media type of manifest %s for %s:%s: %w", digest, t.name(), t.ref, err)
 	}
@@ -1803,9 +1809,10 @@ func (o *ociResponseWriter) Write(b []byte) (int, error) {
 }
 
 // finish writes a buffered error. A refusal's text runs to two lines, its
-// summary and its next step, and the message is one. A 401 goes out as 403:
-// a client answers a 401 from a registry by asking it for a token, and
-// bodega issues none, so the 401 would hide the reason behind a failed
+// summary and its next step, and the message is one. A 401 with no
+// challenge goes out as 403: a client answers a 401 from a registry by asking
+// it for a token, and a 401 bodega did not pair with a challenge has no token
+// that changes it, so the 401 would hide the reason behind a failed
 // handshake.
 func (o *ociResponseWriter) finish() {
 	if o.status < http.StatusBadRequest || o.passthrough {
@@ -1816,10 +1823,18 @@ func (o *ociResponseWriter) finish() {
 		msg = http.StatusText(o.status)
 	}
 	status := o.status
-	if status == http.StatusUnauthorized {
+	code := ociErrorCode(status, o.kind)
+	switch {
+	case status == http.StatusUnauthorized && o.Header().Get("WWW-Authenticate") != "":
+		// A push's Basic challenge or the ping's Bearer one, which bodega
+		// does answer: registry clients send credentials only once
+		// challenged.
+		code = "UNAUTHORIZED"
+	case status == http.StatusUnauthorized:
 		status = http.StatusForbidden
+		code = ociErrorCode(status, o.kind)
 	}
-	o.emit(status, ociErrorCode(status, o.kind), msg)
+	o.emit(status, code, msg)
 }
 
 // writeError answers with an error bodega composed itself.

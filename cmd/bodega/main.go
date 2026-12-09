@@ -302,6 +302,7 @@ Configuration priority: flags > env vars (REPO_BUCKET, AWS_REGION) > config.json
 		signalsReload(newRepairCmd(gf)),
 		signalsReload(newResetCmd(gf)),
 		noReloadSignal(newDoctorCmd(gf)),
+		noReloadSignal(newGCCmd(gf)),
 	)
 
 	return root

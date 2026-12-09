@@ -884,6 +884,21 @@ Docker Engine sends no credential to a mirror, so `--identity` finds no row; use
 - **Docker Engine before 29.1.3.** It resolves `docker.io` once per pull even through the mirror and connects nowhere afterwards.
   You see that lookup in the resolver's log on a locked host while pulls succeed.
 
+### Pushing
+
+With `oci_local_registry` set on the server, `docker push` reaches bodega at `{bodega host}/{oci_local_registry}/{repository}:{tag}`, with a token holding `write` or `write:oci` as the password:
+
+```bash
+echo "$BODEGA_TOKEN" | docker login bodega.example:8080 --username ci --password-stdin
+docker tag myapp:1.4 bodega.example:8080/registry.example.com/team/myapp:1.4
+docker push bodega.example:8080/registry.example.com/team/myapp:1.4
+```
+
+Any username works; bodega reads only the password.
+`docker login` exchanges the token at bodega's token endpoint, so a wrong token fails the login rather than the first push.
+A plaintext bodega takes a push only from a daemon with the host in `insecure-registries`, which `bodega doctor --configure oci` writes.
+[OCI push](usage.md#oci-push) has the scope, the limits and `bodega gc oci`.
+
 ## containerd
 
 containerd reads one `hosts.toml` per registry, from the directory `config_path` names:
@@ -991,6 +1006,18 @@ bodega audit events --type serve_fetch --pkg-type oci --client 192.0.2.10
   You see the `oci-podman` row in `bodega doctor` name the file it read.
 - **bodega down.** podman falls back to the registry itself, as containerd does.
   You see bodega's error on a locked host.
+
+### Pushing
+
+`podman push` takes the same reference and the same token:
+
+```bash
+echo "$BODEGA_TOKEN" | podman login bodega.example:8080 --username ci --password-stdin --tls-verify=false
+podman push --tls-verify=false bodega.example:8080/registry.example.com/team/myapp:1.4
+```
+
+`--tls-verify=false` is for a plaintext bodega alone; against one serving TLS, leave it out.
+[OCI push](usage.md#oci-push) has the scope, the limits and `bodega gc oci`.
 
 ## git
 

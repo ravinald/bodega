@@ -993,6 +993,12 @@ func mutationAuth(admin NetsFunc, tokens *tokenCache, auditDB *audit.DB, pepper 
 				}
 				return
 			}
+			if isOCIPush(r) {
+				if r, ok := requirePublish(w, r, admin, tokens, auditDB, pepper, logger, manifest.TypeOCI); ok {
+					next.ServeHTTP(w, r)
+				}
+				return
+			}
 			if isPackageWrite(r) {
 				next.ServeHTTP(w, r)
 				return
@@ -1332,6 +1338,18 @@ func routeScope(r *http.Request) (scopes []string, pkgType string) {
 	}
 	if isRead && isNpmPublishRead(r) {
 		return []string{audit.ScopeRead, audit.ScopeWrite}, manifest.TypeNpm
+	}
+	if isOCIPush(r) {
+		return []string{audit.ScopeWrite}, manifest.TypeOCI
+	}
+	if isOCIRoute(p) && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		// Every other write under /v2/ is answered 405 whatever the token,
+		// and a 403 first would send the client for a token that changes
+		// nothing.
+		return nil, ""
+	}
+	if ociLocalRead(r) {
+		return []string{audit.ScopeRead, audit.ScopeWrite}, manifest.TypeOCI
 	}
 	if isRead {
 		return []string{audit.ScopeRead}, scopeTypeOf(p)

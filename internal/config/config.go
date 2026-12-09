@@ -83,6 +83,14 @@ const (
 	// upstream timeout times upstream bandwidth: about 11 GB at 1 Gbps.
 	DefaultSpoolMaxArtifactBytes int64 = 8 << 30
 
+	// DefaultOCIMaxBlobBytes bounds one blob pushed under
+	// oci_local_registry. A container layer or a model weight file runs far
+	// past what max_publish_bytes was sized for.
+	DefaultOCIMaxBlobBytes int64 = 16 << 30
+
+	// DefaultOCIUploadTTL is how long an OCI upload session may sit idle.
+	DefaultOCIUploadTTL = "1h"
+
 	// DefaultMaxPublishBytes bounds one request to a publish route: an npm
 	// publish document, a twine upload or one file of a Maven deploy. A
 	// publish is held in full before anything is stored, so this is the
@@ -264,6 +272,16 @@ type Config struct {
 	// MaxPublishBytes bounds one request to the npm, PyPI and Maven publish
 	// routes, in bytes. 0 means DefaultMaxPublishBytes.
 	MaxPublishBytes int64 `json:"max_publish_bytes,omitempty"`
+
+	// OCILocalRegistry is the registry component of the names bodega takes
+	// pushes for under /v2/, e.g. registry.example.com. Empty keeps /v2/
+	// pull-only. OCIMaxBlobBytes bounds one pushed blob (0 means
+	// DefaultOCIMaxBlobBytes), and OCIUploadTTL is how long an upload
+	// session may sit idle before it is abandoned (empty means
+	// DefaultOCIUploadTTL).
+	OCILocalRegistry string `json:"oci_local_registry,omitempty"`
+	OCIMaxBlobBytes  int64  `json:"oci_max_blob_bytes,omitempty"`
+	OCIUploadTTL     string `json:"oci_upload_ttl,omitempty"`
 
 	// TrustedProxies names the peers whose X-Real-IP, X-Forwarded-For and
 	// X-Forwarded-Proto bodega will believe. It is deliberately tri-state and
@@ -810,10 +828,57 @@ func resolveOCIUpstreams(cfg *Config) error {
 		resolved[key] = u
 	}
 	cfg.OCIUpstreams = resolved
+	if err := resolveOCILocal(cfg); err != nil {
+		return err
+	}
 	if cfg.OCITokenHosts == nil {
 		cfg.OCITokenHosts = append([]string(nil), DefaultOCITokenHosts...)
 	}
 	return validateHostList("oci_token_hosts", cfg.OCITokenHosts)
+}
+
+// resolveOCILocal validates oci_local_registry and the two keys that bound a
+// push. The registry has to hold a dot, because the server reads a first path
+// component with one as the registry a name lives at, and must not be one
+// bodega mirrors, or a push would land among an upstream's images.
+func resolveOCILocal(cfg *Config) error {
+	cfg.OCILocalRegistry = strings.TrimSpace(cfg.OCILocalRegistry)
+	if r := cfg.OCILocalRegistry; r != "" {
+		if !manifest.OCIValidRegistryName(r) {
+			return fmt.Errorf("oci_local_registry %q is not a registry hostname: lowercase, at least one dot, no scheme, port or path, e.g. \"registry.example.com\"", r)
+		}
+		if _, mirrored := cfg.OCIUpstreams[r]; mirrored {
+			return fmt.Errorf("oci_local_registry %q is also a key of oci_upstreams; pushed images would share names with the mirrored registry's. Pick a name of your own, e.g. \"registry.example.com\"", r)
+		}
+	}
+	if cfg.OCIMaxBlobBytes < 0 {
+		return fmt.Errorf("invalid oci_max_blob_bytes %d (want a byte count, or 0 for the default %d)", cfg.OCIMaxBlobBytes, DefaultOCIMaxBlobBytes)
+	}
+	if cfg.OCIUploadTTL != "" {
+		if v, err := time.ParseDuration(cfg.OCIUploadTTL); err != nil || v <= 0 {
+			return fmt.Errorf("invalid oci_upload_ttl %q (want a positive Go duration, e.g. %q)", cfg.OCIUploadTTL, DefaultOCIUploadTTL)
+		}
+	}
+	return nil
+}
+
+// ResolveOCIMaxBlobBytes is oci_max_blob_bytes, or its default.
+func (c *Config) ResolveOCIMaxBlobBytes() int64 {
+	if c == nil || c.OCIMaxBlobBytes <= 0 {
+		return DefaultOCIMaxBlobBytes
+	}
+	return c.OCIMaxBlobBytes
+}
+
+// ResolveOCIUploadTTL is oci_upload_ttl, or its default.
+func (c *Config) ResolveOCIUploadTTL() time.Duration {
+	if c != nil {
+		if v, err := time.ParseDuration(c.OCIUploadTTL); err == nil && v > 0 {
+			return v
+		}
+	}
+	v, _ := time.ParseDuration(DefaultOCIUploadTTL)
+	return v
 }
 
 // RpmSampleReleasever and RpmSampleBasearch are what resolveRpmUpstreams

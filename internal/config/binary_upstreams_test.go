@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ravinald/bodega/internal/config"
 )
@@ -257,6 +258,43 @@ func TestLoad_OCIUpstreamsAndTokenHosts(t *testing.T) {
 			t.Errorf("error %q does not name %s", err, tc.key)
 		case strings.Contains(err.Error(), "s3cret"):
 			t.Errorf("error %q prints the credential", err)
+		}
+	}
+}
+
+// oci_local_registry is off by default, and refused without a dot or when it
+// names a registry bodega mirrors.
+func TestLoad_OCILocalRegistry(t *testing.T) {
+	writeConfig(t, `{}`)
+	cfg, err := config.Load(t.TempDir(), "", "", "", false, false)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.OCILocalRegistry != "" {
+		t.Errorf("oci_local_registry default = %q, want empty (push off)", cfg.OCILocalRegistry)
+	}
+	if cfg.ResolveOCIMaxBlobBytes() != 16<<30 || cfg.ResolveOCIUploadTTL() != time.Hour {
+		t.Errorf("defaults: oci_max_blob_bytes %d, oci_upload_ttl %s; want 16 GiB and 1h", cfg.ResolveOCIMaxBlobBytes(), cfg.ResolveOCIUploadTTL())
+	}
+
+	writeConfig(t, `{"oci_local_registry":"registry.example.com","oci_max_blob_bytes":1048576,"oci_upload_ttl":"15m"}`)
+	if cfg, err = config.Load(t.TempDir(), "", "", "", false, false); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.OCILocalRegistry != "registry.example.com" || cfg.ResolveOCIMaxBlobBytes() != 1<<20 || cfg.ResolveOCIUploadTTL() != 15*time.Minute {
+		t.Errorf("loaded %q %d %s", cfg.OCILocalRegistry, cfg.ResolveOCIMaxBlobBytes(), cfg.ResolveOCIUploadTTL())
+	}
+
+	for _, tc := range []struct{ doc, says string }{
+		{`{"oci_local_registry":"mycorp"}`, "at least one dot"},
+		{`{"oci_local_registry":"ghcr.io"}`, "also a key of oci_upstreams"},
+		{`{"oci_upstreams":{"registry.example.com":"https://registry.example.com"},"oci_local_registry":"registry.example.com"}`, "also a key of oci_upstreams"},
+		{`{"oci_upload_ttl":"soon"}`, "oci_upload_ttl"},
+		{`{"oci_max_blob_bytes":-1}`, "oci_max_blob_bytes"},
+	} {
+		writeConfig(t, tc.doc)
+		if _, err := config.Load(t.TempDir(), "", "", "", false, false); err == nil || !strings.Contains(err.Error(), tc.says) {
+			t.Errorf("Load(%s) = %v, want an error saying %q", tc.doc, err, tc.says)
 		}
 	}
 }

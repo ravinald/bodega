@@ -112,6 +112,9 @@ const (
 // EventOverride is an override requested, approved or rejected.
 const EventOverride EventType = "override"
 
+// EventGC is one `bodega gc` run: what it removed, or would have.
+const EventGC EventType = "gc"
+
 // EventTypes returns every EventType the package declares, so a caller
 // offering a choice of them (the TUI audit query form) lists a new type
 // without an edit of its own. TestEventTypesListsEveryConstant fails when a
@@ -124,7 +127,7 @@ func EventTypes() []EventType {
 		EventShow, EventPolicy, EventRevet, EventChecksumDatabase,
 		EventServeStart, EventServeStop,
 		EventServeFetch, EventCache,
-		EventDenied, EventOverride, EventInventory, EventQueue,
+		EventDenied, EventOverride, EventInventory, EventQueue, EventGC,
 	}
 }
 

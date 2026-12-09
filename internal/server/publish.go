@@ -385,6 +385,13 @@ func (s *Server) storeEntry(ctx context.Context, store storage.ObjectStore, next
 // allow-list check passes on the token's write scope, the authorization that
 // stands in for an allow-list rule on this route.
 func (s *Server) admitPublished(r *http.Request, store storage.ObjectStore, typ, name, version string, files []publishFile) {
+	s.admitPublishedNote(r, store, typ, name, version, "", files)
+}
+
+// admitPublishedNote is admitPublished with what the publish changed appended
+// to the allow-list check's detail, for a route whose version alone does not
+// say it: an OCI push names a tag, and the digest that tag named before.
+func (s *Server) admitPublishedNote(r *http.Request, store storage.ObjectStore, typ, name, version, note string, files []publishFile) {
 	if s.auditDB == nil {
 		return
 	}
@@ -399,8 +406,11 @@ func (s *Server) admitPublished(r *http.Request, store storage.ObjectStore, typ,
 		"not run: published to bodega by "+who+"; this check judges what an upstream registry published")
 	for i, c := range checks {
 		if c.Check == audit.CheckAllowList {
-			checks[i] = audit.AdmissionCheck{Check: audit.CheckAllowList, Action: audit.ActionNone, Status: audit.CheckPass,
-				Detail: "published by " + who + " with a token holding " + audit.ScopeWrite + ":" + typ}
+			detail := "published by " + who + " with a token holding " + audit.ScopeWrite + ":" + typ
+			if note != "" {
+				detail += "; " + note
+			}
+			checks[i] = audit.AdmissionCheck{Check: audit.CheckAllowList, Action: audit.ActionNone, Status: audit.CheckPass, Detail: detail}
 		}
 	}
 	if err := s.auditDB.RecordAdmission(ctx, audit.Admission{

@@ -334,25 +334,40 @@ type ociGated struct {
 func (s *Server) ociGateFull(w http.ResponseWriter, r *http.Request, typ string, t ociTarget, tags []string, resolved bool, key string, immutable bool) (ociGated, bool) {
 	ctx := r.Context()
 	name := t.name()
+	var g ociGated
+	var ok bool
+	if g.pm, ok = s.ociGateEntry(w, r, typ, t, tags, resolved); !ok {
+		return g, false
+	}
+	g.baseline = s.baselineLookup(ctx, typ, name, key, immutable)
+	g.override = s.allowListOverrideLookup(ctx, typ, name, key, immutable)
+	g.decision, ok = s.ociAllowListVerdict(w, r, typ, t, key, immutable, g.baseline, g.override)
+	return g, ok
+}
+
+// ociGateEntry is the part of ociGateFull that reads bodega's own records,
+// never a registry's: the entry's hide, its version constraint and hidden
+// versions, then the profile. It answers every refusal itself.
+func (s *Server) ociGateEntry(w http.ResponseWriter, r *http.Request, typ string, t ociTarget, tags []string, resolved bool) (*manifest.PackageManifest, bool) {
+	name := t.name()
 	version := t.ref
 	if len(tags) > 0 {
 		version = tags[0]
 	}
-	var g ociGated
-	g.pm, _ = s.store.GetPackage(ctx, typ, name)
-	if pm := g.pm; pm != nil {
+	pm, _ := s.store.GetPackage(r.Context(), typ, name)
+	if pm != nil {
 		if isPackageHidden(pm) {
 			s.refuseHidden(w, r, typ, name, "")
-			return g, false
+			return pm, false
 		}
 		if resolved {
 			if !s.ociJudgeVersion(w, r, typ, pm, name, version) {
-				return g, false
+				return pm, false
 			}
 		} else if ociConstrained(pm) {
 			vc, baseVer := packageVersionConstraint(pm)
 			s.refuseUnresolvedDigest(w, r, typ, name, t.ref, baseVer, vc)
-			return g, false
+			return pm, false
 		}
 	}
 	// A digest is never compared with a pin itself: only the tags resolved
@@ -363,16 +378,12 @@ func (s *Server) ociGateFull(w http.ResponseWriter, r *http.Request, typ string,
 			tag = t.ref
 		}
 		if !s.entitleGateDecided(w, r, p, typ, name, tag, d, http.StatusForbidden) {
-			return g, false
+			return pm, false
 		}
 	} else if !s.entitleGate(w, r, typ, name, version) {
-		return g, false
+		return pm, false
 	}
-	g.baseline = s.baselineLookup(ctx, typ, name, key, immutable)
-	g.override = s.allowListOverrideLookup(ctx, typ, name, key, immutable)
-	var ok bool
-	g.decision, ok = s.ociAllowListVerdict(w, r, typ, t, key, immutable, g.baseline, g.override)
-	return g, ok
+	return pm, true
 }
 
 // ociHelmNames reports whether helm's configuration names the identity
@@ -534,19 +545,25 @@ func (s *Server) ociOwnerVersions(ctx context.Context, t ociTarget, o ociChartOw
 // package hide, the profile's membership and the allow-list) admit the
 // repository under typ. A list names no version, so no constraint applies.
 func (s *Server) ociListAdmits(r *http.Request, typ string, t ociTarget, key string) bool {
-	ctx := r.Context()
-	name := t.name()
-	if pm, _ := s.store.GetPackage(ctx, typ, name); pm != nil && isPackageHidden(pm) {
-		return false
-	}
-	if p := s.profileFor(r); p != nil && !p.Covers(typ, name).Permitted {
+	if !s.ociListEntryAdmits(r, typ, t) {
 		return false
 	}
 	if s.policy == nil {
 		return true
 	}
-	_, violation, err := s.upstreamPolicyVerdict(ctx, typ, name)
+	_, violation, err := s.upstreamPolicyVerdict(r.Context(), typ, t.name())
 	return err == nil && !violation
+}
+
+// ociListEntryAdmits is ociListAdmits without the allow-list: the package
+// hide and the profile's membership.
+func (s *Server) ociListEntryAdmits(r *http.Request, typ string, t ociTarget) bool {
+	name := t.name()
+	if pm, _ := s.store.GetPackage(r.Context(), typ, name); pm != nil && isPackageHidden(pm) {
+		return false
+	}
+	p := s.profileFor(r)
+	return p == nil || p.Covers(typ, name).Permitted
 }
 
 // ociRepoHoldsCharts reports whether bodega recorded a chart in the
