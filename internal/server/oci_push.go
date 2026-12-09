@@ -1172,22 +1172,27 @@ func (s *Server) ociLocalTags(ctx context.Context, store storage.ObjectStore, lo
 	return tags
 }
 
-// ociLocalTagsPermitted keeps the tags the host's profile lets it read, each
-// judged under the type of the manifest it names, as ociLocalReadGate judges
-// that manifest: a chart's tag by the helm rule, anything else by the oci
-// rule. Listing a chart version the profile then refuses sends helm, which
-// picks the newest listed tag when no version is given, to a 403.
+// ociLocalTagsPermitted keeps exactly the tags a manifest read by that tag
+// would be served: each is judged under the type of the manifest it names,
+// helm for a chart and oci for anything else, by that type's entry (hide,
+// version constraint, hidden versions) and the profile's full decision,
+// membership and version alike. Listing a tag the read then refuses sends
+// helm, which picks the newest listed tag when no version is given, to a 403.
 func (s *Server) ociLocalTagsPermitted(r *http.Request, store storage.ObjectStore, local string, t ociLocalTarget, all []string) []string {
+	ctx := r.Context()
 	p := s.profileFor(r)
-	name := t.identity(local)
-	permits := map[string]func(string) bool{
-		manifest.TypeOCI:  profileVersionFilter(p, manifest.TypeOCI, name),
-		manifest.TypeHelm: profileVersionFilter(p, manifest.TypeHelm, name),
+	ot := ociTarget{registry: local, repo: t.repo, kind: ociManifests}
+	name := ot.name()
+	governs := func(typ string) bool {
+		if pm, _ := s.store.GetPackage(ctx, typ, name); pm != nil {
+			return true
+		}
+		return p != nil && p.Covers(typ, name).Governed
 	}
-	if permits[manifest.TypeOCI] == nil && permits[manifest.TypeHelm] == nil {
+	judged := map[string]bool{manifest.TypeOCI: governs(manifest.TypeOCI), manifest.TypeHelm: governs(manifest.TypeHelm)}
+	if !judged[manifest.TypeOCI] && !judged[manifest.TypeHelm] {
 		return all
 	}
-	ctx := r.Context()
 	kept := []string{}
 	for _, tag := range all {
 		typ := manifest.TypeOCI
@@ -1196,7 +1201,15 @@ func (s *Server) ociLocalTagsPermitted(r *http.Request, store storage.ObjectStor
 				typ = ociArtifactType(body)
 			}
 		}
-		if permit := permits[typ]; permit == nil || permit(tag) {
+		if !judged[typ] {
+			kept = append(kept, tag)
+			continue
+		}
+		ot.ref = tag
+		if !s.ociEntryAdmits(r, typ, ot, []string{tag}, true) {
+			continue
+		}
+		if p == nil || p.Permits(typ, name, tag).Permitted {
 			kept = append(kept, tag)
 		}
 	}
