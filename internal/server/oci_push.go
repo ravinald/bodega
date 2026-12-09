@@ -1172,6 +1172,37 @@ func (s *Server) ociLocalTags(ctx context.Context, store storage.ObjectStore, lo
 	return tags
 }
 
+// ociLocalTagsPermitted keeps the tags the host's profile lets it read, each
+// judged under the type of the manifest it names, as ociLocalReadGate judges
+// that manifest: a chart's tag by the helm rule, anything else by the oci
+// rule. Listing a chart version the profile then refuses sends helm, which
+// picks the newest listed tag when no version is given, to a 403.
+func (s *Server) ociLocalTagsPermitted(r *http.Request, store storage.ObjectStore, local string, t ociLocalTarget, all []string) []string {
+	p := s.profileFor(r)
+	name := t.identity(local)
+	permits := map[string]func(string) bool{
+		manifest.TypeOCI:  profileVersionFilter(p, manifest.TypeOCI, name),
+		manifest.TypeHelm: profileVersionFilter(p, manifest.TypeHelm, name),
+	}
+	if permits[manifest.TypeOCI] == nil && permits[manifest.TypeHelm] == nil {
+		return all
+	}
+	ctx := r.Context()
+	kept := []string{}
+	for _, tag := range all {
+		typ := manifest.TypeOCI
+		if d := s.ociLocalTagDoc(ctx, store, local, t.repo, tag).Digest; manifest.OCIValidDigest(d) {
+			if body, err := store.Get(ctx, manifest.OCIManifestKey(local, t.repo, d)); err == nil && body != nil {
+				typ = ociArtifactType(body)
+			}
+		}
+		if permit := permits[typ]; permit == nil || permit(tag) {
+			kept = append(kept, tag)
+		}
+	}
+	return kept
+}
+
 func (s *Server) serveOCILocalTags(w *ociResponseWriter, r *http.Request, t ociLocalTarget) {
 	noSharedCache(w)
 	page, ok := ociPageOf(r.URL.Query())
@@ -1181,20 +1212,13 @@ func (s *Server) serveOCILocalTags(w *ociResponseWriter, r *http.Request, t ociL
 		return
 	}
 	local := s.ociLocalRegistry()
-	all := s.ociLocalTags(r.Context(), s.typeStore(manifest.TypeOCI), local, t.repo)
+	store := s.typeStore(manifest.TypeOCI)
+	all := s.ociLocalTags(r.Context(), store, local, t.repo)
 	if len(all) == 0 {
 		w.writeError(http.StatusNotFound, "NAME_UNKNOWN", fmt.Sprintf("%s holds no tags.", t.identity(local)))
 		return
 	}
-	if permit := profileVersionFilter(s.profileFor(r), manifest.TypeOCI, t.identity(local)); permit != nil {
-		kept := []string{}
-		for _, tag := range all {
-			if permit(tag) {
-				kept = append(kept, tag)
-			}
-		}
-		all = kept
-	}
+	all = s.ociLocalTagsPermitted(r, store, local, t, all)
 	tags, more := page.slice(all)
 	if more {
 		q := url.Values{"n": {fmt.Sprint(page.n)}, "last": {tags[len(tags)-1]}}

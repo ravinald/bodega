@@ -999,7 +999,10 @@ func (s *Server) ociManifestOpener(t ociTarget, store storage.ObjectStore, typ s
 			}
 		}
 		if store != nil {
-			if err := store.Put(ctx, manifest.OCIManifestTypeKey(t.registry, t.repo, t.ref), []byte(mediaType)); err != nil {
+			release := s.ociWriteGuard()
+			err := store.Put(ctx, manifest.OCIManifestTypeKey(t.registry, t.repo, t.ref), []byte(mediaType))
+			release()
+			if err != nil {
 				return nil, afterAnswer(fmt.Errorf("record the media type of manifest %s for %s: %w", t.ref, t.name(), err))
 			}
 			s.ociInheritVerdicts(ctx, store, t, body)
@@ -1287,6 +1290,7 @@ func (s *Server) ociStoreManifest(ctx context.Context, t ociTarget, digest, medi
 	if err != nil {
 		return fmt.Errorf("the backend recorded for %s@%s is not configured: %w", t.name(), digest, err)
 	}
+	defer s.ociWriteGuard()()
 	if err := mstore.Put(ctx, manifest.OCIManifestTypeKey(t.registry, t.repo, digest), []byte(mediaType)); err != nil {
 		return fmt.Errorf("record the media type of manifest %s for %s:%s: %w", digest, t.name(), t.ref, err)
 	}

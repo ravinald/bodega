@@ -444,6 +444,18 @@ func ociGCDropRecords(ctx context.Context, backends []storage.NamedStore, m *oci
 // user created it, the other can still lock it.
 const ociGCLockName = ".bodega-oci-gc.lock"
 
+// ociCollectable reports whether key is one a collection can remove, so its
+// writer has to hold the collection off: a mirrored fill or refresh of a
+// manifest, a tag record or a blob as much as a push.
+func ociCollectable(key string) bool {
+	for _, root := range []string{manifest.OCIBlobsRoot, manifest.OCIManifestsRoot, manifest.OCITagsRoot} {
+		if strings.HasPrefix(key, root) {
+			return true
+		}
+	}
+	return false
+}
+
 // ociWritersMu is the same order within one process, where the flock has no
 // file to take when no spool directory is named.
 var ociWritersMu sync.RWMutex
