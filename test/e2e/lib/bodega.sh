@@ -46,10 +46,18 @@ e2e_config_set() {
 		sudo install -o root -g ${E2E_SERVICE_USER:-bodega} -m 0640 /tmp/e2e-cfg.json /etc/bodega/config.json"
 }
 
+# E2E_READY_BUDGET is the default wait of e2e_restart and e2e_wait_for_health:
+# the unit's TimeoutStartSec (docs/bodega.service) plus 30. systemctl restart
+# returns at READY=1, which comes before the mirrored apt rewrites are read, so
+# the time systemd used to spend blocked in the restart is now spent in the
+# readiness poll. A 30-second default sends a suite on while a mirrored group
+# still answers 503 and doctor refuses to write its stanza.
+E2E_READY_BUDGET=210
+
 # e2e_restart <alias> [seconds] — restart and wait for the listener to answer and
 # the mirrored apt rewrites to publish (see e2e_wait_for_health).
 e2e_restart() {
-	local alias="$1" budget="${2:-30}"
+	local alias="$1" budget="${2:-$E2E_READY_BUDGET}"
 	# reset-failed first, always. systemd's default start limit is 5 starts in
 	# 10 seconds and a suite walking several postures reaches that on a healthy
 	# service; once the limit trips, every later restart in the run is refused
@@ -118,7 +126,7 @@ e2e_apt_version() {
 # until it has, a mirrored group hosts hold a bodega-signed rewrite of answers
 # 503. A suite fetching one right after a restart wants the rewrite.
 e2e_wait_for_health() {
-	local alias="$1" budget="${2:-30}" healthy=no deadline left
+	local alias="$1" budget="${2:-$E2E_READY_BUDGET}" healthy=no deadline left
 	# One deadline on the shell's clock, so the time each ssh and curl takes is
 	# spent from the budget, not only the sleeps between them, and a ready
 	# answer that lands after it is a timeout. Each ssh runs under the time
