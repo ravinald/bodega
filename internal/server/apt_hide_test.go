@@ -1575,6 +1575,7 @@ func TestReviewB201OverlappingRebuildMustNotForgetServedRewrite(t *testing.T) {
 		}
 	}
 	restarted := restartMirrorServer(t, s)
+	restarted.rebuildAptSnapshot(ctx)
 	if !restarted.aptMirrorRewritten(hideGroupBase) {
 		t.Error("restart forgot the concurrently served rewrite and proxied the older upstream Release")
 	}
@@ -2153,6 +2154,8 @@ func TestReviewB215SnapshotHoldReportsEnclosingBuildFailure(t *testing.T) {
 			restarted := newServer(&cfg, s.store, storage.NewSingle(cs), "127.0.0.1:0", slog.New(slog.NewTextHandler(&logs, nil)))
 			restarted.cache = s.cache
 			t.Cleanup(func() { _ = restarted.auditDB.Close() })
+			// The rebuild Start runs once it has signaled readiness.
+			restarted.rebuildAptSnapshot(ctx)
 			if restarted.aptSnap.Load() == nil || cs.listCalls.Load() == 0 {
 				t.Fatal("test requires a complete snapshot and a startup pool listing")
 			}

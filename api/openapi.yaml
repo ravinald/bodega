@@ -3618,6 +3618,15 @@ components:
             `suites` because no apt_suites entry produced them.
           items:
             type: string
+        mirror_rewrites_ready:
+          type: boolean
+          description: >-
+            False from start until the first rebuild that reads the mirrored
+            upstreams has published, true afterwards, including on a server
+            that mirrors nothing. Until then a mirrored group hosts may hold a
+            bodega-signed rewrite of answers 503 with Retry-After for its
+            InRelease, Release and Release.gpg, and a profile's filtered
+            codename answers 503 with Retry-After.
         profile:
           type: string
           description: >-

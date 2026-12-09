@@ -12852,6 +12852,10 @@ It is the answer to what an emitter would otherwise guess at, and the reason the
 
 - `public_url` is the configured value when there is one.
   With none set it is the origin of the request that asked, resolved through `X-Forwarded-Proto` when the peer is trusted.
+- `mirror_rewrites_ready` is `false` from start until the first rebuild that reads the mirrored upstreams has published, and `true` from then on, including on a server that mirrors nothing.
+  The server signals systemd that it is ready before that rebuild, because an upstream read has no bound and a slow archive would otherwise outlast `TimeoutStartSec`.
+  Until it publishes, a mirrored group hosts may hold a bodega-signed rewrite of answers `503` with `Retry-After` for its `InRelease`, `Release` and `Release.gpg`, a profile's filtered codename answers `503` with `Retry-After`, and every other mirrored codename is proxied.
+  A script that restarts the server and then fetches a mirrored index waits for this field rather than for `/healthz`.
 - `notes` are the consequences of the form above them: the permanence of `[trusted=yes]`, or the fact that the first keyring fetch is authenticated by TLS alone.
 
 ### Mutation endpoints

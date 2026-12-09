@@ -1140,6 +1140,57 @@ t_ok "go test bound check: a -timeout under 5m inside its bound is reported" 1 \
 t_ok "go test bound check: -timeout=10m at 900s passes" "" \
 	"$(printf '900|go test -timeout=10m ./x/\n' | go_bound_violations)"
 
+# ---- restart readiness -----------------------------------------------------
+
+# The server answers /healthz before it has read its mirrored apt upstreams.
+# wait_of <healthz-after> <ready-after> <budget> [restart] runs the wait
+# against a curl stub whose /healthz fails for the first <healthz-after> calls
+# and whose status reports mirror_rewrites_ready false for the first
+# <ready-after>, and echoes the return code and the calls each answered.
+mkdir -p "$work/waitbin"
+printf '#!/bin/sh
+exit 0
+' >"$work/waitbin/sudo"
+cat >"$work/waitbin/curl" <<'STUB'
+#!/bin/sh
+case "$*" in
+*/healthz*)
+	n=$(($(cat "$WAIT_STATE/h" 2>/dev/null || echo 0) + 1)); echo "$n" >"$WAIT_STATE/h"
+	[ "$n" -gt "$HEALTH_AFTER" ] ;;
+*/api/v1/status*)
+	n=$(($(cat "$WAIT_STATE/r" 2>/dev/null || echo 0) + 1)); echo "$n" >"$WAIT_STATE/r"
+	ready=false; [ "$n" -gt "$READY_AFTER" ] && ready=true
+	printf '{\n  "apt": {\n    "mirror_rewrites_ready": %s\n  }\n}\n' "$ready" ;;
+esac
+STUB
+chmod +x "$work/waitbin/sudo" "$work/waitbin/curl"
+wait_of() {
+	(
+		state="$(mktemp -d "$work/wait.XXXXXX")"
+		export WAIT_STATE="$state" HEALTH_AFTER="$1" READY_AFTER="$2"
+		# shellcheck disable=SC2329  # invoked by the functions under test
+		e2e_on() {
+			shift
+			PATH="$work/waitbin:$PATH" sh -c "$*"
+		}
+		# shellcheck disable=SC2329  # invoked by the functions under test
+		sleep() { :; }
+		rc=0
+		if [ "${4:-}" = restart ]; then
+			e2e_restart server "$3" || rc=$?
+		else
+			e2e_wait_for_health server "$3" || rc=$?
+		fi
+		printf '%s|%s|%s' "$rc" "$(cat "$state/h" 2>/dev/null || echo 0)" "$(cat "$state/r" 2>/dev/null || echo 0)"
+	)
+}
+t_ok "wait: healthy and ready at once returns 0" "0|1|1" "$(wait_of 0 0 5)"
+t_ok "wait: keeps polling status after /healthz answers until ready" "0|3|4" "$(wait_of 2 3 30)"
+t_ok "wait: ready never reported fails inside the budget" "1|1|10" "$(wait_of 0 1000 10)"
+t_ok "wait: /healthz never answering fails without a status poll" "1|10|0" "$(wait_of 1000 0 10)"
+t_ok "restart: waits for mirror_rewrites_ready too" "0|1|3" "$(wait_of 0 2 30 restart)"
+t_ok "restart: shares one budget between the two polls" "1|3|8" "$(wait_of 2 1000 10 restart)"
+
 # ---- verdict ---------------------------------------------------------------
 
 printf '\n%d case(s), %d failure(s)\n' "$cases" "$fails"

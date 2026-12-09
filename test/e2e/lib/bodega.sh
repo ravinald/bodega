@@ -46,9 +46,10 @@ e2e_config_set() {
 		sudo install -o root -g ${E2E_SERVICE_USER:-bodega} -m 0640 /tmp/e2e-cfg.json /etc/bodega/config.json"
 }
 
-# e2e_restart <alias> [seconds] — restart and wait for the listener to answer.
+# e2e_restart <alias> [seconds] — restart and wait for the listener to answer and
+# the mirrored apt rewrites to publish (see e2e_wait_for_health).
 e2e_restart() {
-	local alias="$1" budget="${2:-30}" waited=0
+	local alias="$1" budget="${2:-30}"
 	# reset-failed first, always. systemd's default start limit is 5 starts in
 	# 10 seconds and a suite walking several postures reaches that on a healthy
 	# service; once the limit trips, every later restart in the run is refused
@@ -57,14 +58,7 @@ e2e_restart() {
 	# reader to the wrong half of the system. A unit that genuinely cannot start
 	# still fails the health poll below, so nothing is masked.
 	e2e_on "$alias" "sudo systemctl reset-failed bodega; sudo systemctl restart bodega" || return 1
-	while [ "$waited" -lt "$budget" ]; do
-		if e2e_on "$alias" "curl -sf -o /dev/null --max-time 5 http://127.0.0.1:8080/healthz" >/dev/null 2>&1; then
-			return 0
-		fi
-		sleep 1
-		waited=$((waited + 1))
-	done
-	return 1
+	e2e_wait_for_health "$alias" "$budget"
 }
 
 # e2e_reload <alias> — SIGHUP, for the things reload does cover.
@@ -112,16 +106,26 @@ e2e_apt_version() {
 	printf '%s' "$E2E_APT_VERSION"
 }
 
-# e2e_wait_for_health <alias> [seconds] — poll /healthz until it answers.
+# e2e_wait_for_health <alias> [seconds] — poll /healthz until it answers, then
+# /api/v1/status until apt.mirror_rewrites_ready is true, both inside one budget.
 #
 # Used after a deliberate kill, where the question is whether the supervisor
 # brings the process back and how long it takes. A fixed sleep answers neither:
 # too short and a working restart reads as a failure, too long and a unit that
 # never comes back costs the budget anyway.
+#
+# The server answers /healthz before it has read the mirrored apt upstreams, and
+# until it has, a mirrored group hosts hold a bodega-signed rewrite of answers
+# 503. A suite fetching one right after a restart wants the rewrite.
 e2e_wait_for_health() {
-	local alias="$1" budget="${2:-30}" waited=0
+	local alias="$1" budget="${2:-30}" waited=0 healthy=no
 	while [ "$waited" -lt "$budget" ]; do
-		if e2e_on "$alias" "curl -sf -o /dev/null --max-time 5 http://127.0.0.1:8080/healthz" >/dev/null 2>&1; then
+		if [ "$healthy" = no ] &&
+			e2e_on "$alias" "curl -sf -o /dev/null --max-time 5 http://127.0.0.1:8080/healthz" >/dev/null 2>&1; then
+			healthy=yes
+		fi
+		if [ "$healthy" = yes ] &&
+			e2e_on "$alias" "curl -s --max-time 5 http://127.0.0.1:8080/api/v1/status | grep -Eq '\"mirror_rewrites_ready\": *true'" >/dev/null 2>&1; then
 			return 0
 		fi
 		sleep 1

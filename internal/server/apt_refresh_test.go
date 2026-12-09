@@ -6,12 +6,17 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +26,7 @@ import (
 
 	"github.com/ravinald/bodega/internal/admit"
 	"github.com/ravinald/bodega/internal/aptsign"
+	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/hostpkg"
 	"github.com/ravinald/bodega/internal/manifest"
@@ -164,6 +170,7 @@ func TestRefreshReloadsManifestsFromDisk(t *testing.T) {
 // the refresh interval however far the retry had walked.
 func TestTickIntervalShortensWithoutASnapshot(t *testing.T) {
 	s, _, _ := refreshTestServer(t)
+	s.rebuildAptSnapshot(t.Context())
 
 	if got := s.aptNextInterval(aptRetryInterval); got != aptRefreshInterval {
 		t.Errorf("interval with a snapshot = %v, want %v", got, aptRefreshInterval)
@@ -695,5 +702,333 @@ func TestCaptureSuiteStaysOutOfThePublishingDecision(t *testing.T) {
 	got := string(s.generateAptPackages(t.Context(), "internal", "amd64", nil, false))
 	if !strings.Contains(got, "Package: libexpat1") {
 		t.Fatalf("a jammy capture served under apt_codename \"internal\" reached no index:\n%s", got)
+	}
+}
+
+// heldUpstream is an archive front that holds every request until release is
+// called, then forwards it to the fixture archive behind it.
+type heldUpstream struct {
+	URL      string
+	held     atomic.Int64
+	canceled atomic.Int64
+	release  func()
+}
+
+func newHeldUpstream(t *testing.T, archive *fixtureArchive) *heldUpstream {
+	t.Helper()
+	target, err := url.Parse(archive.ts.URL)
+	if err != nil {
+		t.Fatalf("parse the archive URL: %v", err)
+	}
+	forward := httputil.NewSingleHostReverseProxy(target)
+	gate := make(chan struct{})
+	var once sync.Once
+	h := &heldUpstream{release: func() { once.Do(func() { close(gate) }) }}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.held.Add(1)
+		select {
+		case <-gate:
+		case <-r.Context().Done():
+			h.canceled.Add(1)
+			return
+		}
+		forward.ServeHTTP(w, r)
+	}))
+	// Cleanups run last-registered first, and Close waits on every handler,
+	// so the gate opens before Close is reached.
+	t.Cleanup(ts.Close)
+	t.Cleanup(h.release)
+	h.URL = ts.URL + "/ubuntu"
+	return h
+}
+
+// heldMirrorRestart is a server holding a published rewrite of hideGroupBase,
+// restarted onto an upstream that answers nothing until released. newServer
+// runs with a deadline: a build that reads the upstream never returns from it.
+func heldMirrorRestart(t *testing.T) (*Server, *heldUpstream, string) {
+	t.Helper()
+	s, archive := hideGroupServer(t, map[string]map[string]string{hideGroupBase: hideGroupIndexes()[hideGroupBase]})
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(t.Context())
+	if !s.aptMirrorRewritten(hideGroupBase) {
+		t.Fatal("the fixture group was not rewritten, so no host could hold a rewrite of it")
+	}
+
+	up := newHeldUpstream(t, archive)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve a port: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	cfg := *s.cfg
+	cfg.AptUpstreams = map[string][]config.AptUpstream{hideGroupBase: {{URL: up.URL}}}
+	built := make(chan *Server, 1)
+	go func() {
+		built <- newServer(&cfg, manifest.NewLocalStore(t.TempDir()), storage.NewSingle(storage.NewMemory()),
+			addr, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	}()
+	var next *Server
+	select {
+	case next = <-built:
+	case <-time.After(10 * time.Second):
+		up.release()
+		next = <-built
+		_ = next.auditDB.Close()
+		t.Fatal("newServer waited on the held upstream: the first apt snapshot read a mirrored upstream before the listener bound")
+	}
+	t.Cleanup(func() { _ = next.auditDB.Close() })
+	next.cache = s.cache
+	next.SetQuiet(true)
+	return next, up, addr
+}
+
+// notifySocket listens where sdNotify writes and points NOTIFY_SOCKET at it.
+func notifySocket(t *testing.T) *net.UnixConn {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "b224")
+	if err != nil {
+		t.Fatalf("temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	path := filepath.Join(dir, "n")
+	conn, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: path, Net: "unixgram"})
+	if err != nil {
+		t.Fatalf("listen on %s: %v", path, err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	t.Setenv("NOTIFY_SOCKET", path)
+	return conn
+}
+
+// startHeld runs Start until the test ends; the returned channel closes when
+// Start has returned.
+func startHeld(t *testing.T, s *Server) (context.CancelFunc, <-chan struct{}) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		if err := s.Start(ctx); err != nil {
+			t.Errorf("Start returned %v", err)
+		}
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(30 * time.Second):
+			t.Error("server did not shut down")
+		}
+	})
+	return cancel, done
+}
+
+func heldGet(t *testing.T, rawURL string) (*http.Response, []byte) {
+	t.Helper()
+	resp, err := http.Get(rawURL) //nolint:gosec,noctx // test-owned loopback URL
+	if err != nil {
+		t.Fatalf("GET %s: %v", rawURL, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read %s: %v", rawURL, err)
+	}
+	return resp, body
+}
+
+func mirrorRewritesReady(t *testing.T, base string) bool {
+	t.Helper()
+	_, body := heldGet(t, base+"/api/v1/status")
+	var st struct {
+		Apt map[string]json.RawMessage `json:"apt"`
+	}
+	if err := json.Unmarshal(body, &st); err != nil {
+		t.Fatalf("decode status: %v\n%s", err, body)
+	}
+	raw, ok := st.Apt["mirror_rewrites_ready"]
+	if !ok {
+		t.Fatalf("status apt block has no mirror_rewrites_ready:\n%s", body)
+	}
+	return string(raw) == "true"
+}
+
+// systemd kills a Type=notify start that has not sent READY=1 within
+// TimeoutStartSec, so a slow upstream must not stand between start and READY.
+// While the only upstream holds every request the server binds, answers, and
+// signals readiness; a group hosts may hold a rewrite of answers 503 rather
+// than anything signed by another key or dated earlier; and the rewrite is
+// served once the upstream answers.
+func TestStartSignalsReadyWhileTheMirroredUpstreamIsHeld(t *testing.T) {
+	notify := notifySocket(t)
+	s, up, addr := heldMirrorRestart(t)
+	startHeld(t, s)
+	base := "http://" + addr
+
+	_ = notify.SetReadDeadline(time.Now().Add(10 * time.Second))
+	buf := make([]byte, 256)
+	n, err := notify.Read(buf)
+	if err != nil {
+		t.Fatalf("no notification reached NOTIFY_SOCKET: %v", err)
+	}
+	if got := string(buf[:n]); got != "READY=1" {
+		t.Fatalf("first notification = %q, want READY=1", got)
+	}
+	waitFor(t, func() bool { return up.held.Load() > 0 })
+
+	if resp, _ := heldGet(t, base+"/healthz"); resp.StatusCode != http.StatusOK {
+		t.Errorf("/healthz while the upstream is held = %d, want 200", resp.StatusCode)
+	}
+	if resp, body := heldGet(t, base+"/apt/dists/local/InRelease"); resp.StatusCode != http.StatusOK {
+		t.Errorf("a generated suite's InRelease while the upstream is held = %d, want 200:\n%s", resp.StatusCode, body)
+	}
+	for _, file := range []string{"InRelease", "Release", "Release.gpg"} {
+		resp, body := heldGet(t, base+"/apt/dists/"+hideGroupBase+"/"+file)
+		if resp.StatusCode != http.StatusServiceUnavailable {
+			t.Errorf("%s of a group hosts may hold a rewrite of, while the upstream is held = %d, want 503:\n%s", file, resp.StatusCode, body)
+		}
+		if resp.Header.Get("Retry-After") == "" {
+			t.Errorf("%s 503 carries no Retry-After", file)
+		}
+		if !strings.Contains(string(body), "first rewrite since bodega started is in progress") {
+			t.Errorf("%s 503 body does not say the first rewrite is in progress:\n%s", file, body)
+		}
+	}
+	if mirrorRewritesReady(t, base) {
+		t.Error("status reports mirror_rewrites_ready true while the first rewrite is held")
+	}
+
+	up.release()
+	waitFor(t, func() bool { return mirrorRewritesReady(t, base) })
+	release := verifyBodegaInRelease(t, s, hideGroupBase)
+	resp, packages := heldGet(t, base+"/apt/dists/"+hideGroupBase+"/main/binary-amd64/Packages")
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(packages), "Package: htop") {
+		t.Errorf("rewritten Packages after release = %d, want 200 without the hidden htop:\n%s", resp.StatusCode, packages)
+	}
+	if got := aptReleaseDigests(release)["main/binary-amd64/Packages"]; got != sha256Hex(string(packages)) {
+		t.Errorf("the served Packages is not the one the signed Release names")
+	}
+}
+
+// A stop during the first rewrite cancels its upstream reads rather than
+// waiting for them.
+func TestStopCancelsTheFirstMirrorRewrite(t *testing.T) {
+	s, up, _ := heldMirrorRestart(t)
+	cancel, done := startHeld(t, s)
+	waitFor(t, func() bool { return up.held.Load() > 0 })
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start did not return while the first mirror rewrite was held")
+	}
+	waitFor(t, func() bool { return up.canceled.Load() > 0 })
+	if s.aptMirrorRewritten(hideGroupBase) {
+		t.Error("a canceled first rewrite published the group as rewritten")
+	}
+}
+
+// A server that mirrors nothing has nothing to wait for, and says so once the
+// first rebuild after start has run.
+func TestMirrorRewritesReadyWithNoMirroredGroups(t *testing.T) {
+	s := newDiscoveryServer(t)
+	if s.aptMirrorRewritesReady() {
+		t.Fatal("ready before any rebuild after start")
+	}
+	if s.aptStatusFor(nil).MirrorRewritesReady {
+		t.Fatal("status reports ready before any rebuild after start")
+	}
+	// The startup snapshot is no reason to wait an hour for the first one.
+	if got := s.aptNextInterval(0); got != aptRetryInterval {
+		t.Errorf("interval holding only the startup snapshot = %v, want %v", got, aptRetryInterval)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go s.aptRefreshLoopClock(ctx, func(time.Duration) <-chan time.Time { return nil })
+	waitFor(t, func() bool { return s.aptStatusFor(nil).MirrorRewritesReady })
+}
+
+// The snapshot newServer publishes reads no upstream and still carries every
+// generated suite, every profile view of one, and every filtered codename's
+// route, so only the upstream-derived indexes wait for the first rebuild.
+func TestLocalAptSnapshotCarriesEverySuiteAndProfileView(t *testing.T) {
+	s, _ := aptProfileServer(t)
+	aptProfileBind(t, s, "web", audit.ExpansionBlock, "nginx")
+	full := s.aptSnap.Load()
+	if len(full.profileSuites) == 0 || len(full.profileViews) == 0 {
+		t.Fatal("the fixture has no filtered codename or profile view to compare")
+	}
+
+	tripwire := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("the local snapshot read upstream: %s", r.URL.Path)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(tripwire.Close)
+	for codename := range s.cfg.AptUpstreams {
+		s.cfg.AptUpstreams[codename] = []config.AptUpstream{{URL: tripwire.URL + "/ubuntu"}}
+	}
+	s.aptUpstreamIdx.Clear()
+
+	local, err := s.buildLocalAptSnapshot(t.Context())
+	if err != nil {
+		t.Fatalf("build the local snapshot: %v", err)
+	}
+	if !local.local {
+		t.Error("the local snapshot is not marked local")
+	}
+	for suite := range full.suites {
+		if full.profileSuites[suite] != "" || full.mirrorRewritten[suite] {
+			continue
+		}
+		if local.suites[suite] == nil {
+			t.Errorf("the local snapshot lacks generated suite %s", suite)
+		}
+	}
+	for profile, views := range full.profileViews {
+		for suite := range views {
+			if local.profileViews[profile][suite] == nil {
+				t.Errorf("the local snapshot lacks profile %s's view of %s", profile, suite)
+			}
+		}
+	}
+	for codename, profile := range full.profileSuites {
+		if local.profileSuites[codename] != profile || local.profileBases[codename] != full.profileBases[codename] {
+			t.Errorf("the local snapshot does not route filtered codename %s", codename)
+		}
+	}
+
+	s.aptSnap.Store(local)
+	for codename := range full.profileSuites {
+		code, header := mirrorGetHeader(t, s, "/apt/dists/"+codename+"/InRelease")
+		if code != http.StatusServiceUnavailable || header.Get("Retry-After") == "" {
+			t.Errorf("filtered codename %s before the first rebuild = %d (Retry-After %q), want 503 with Retry-After",
+				codename, code, header.Get("Retry-After"))
+		}
+	}
+}
+
+// A script that restarts the server learns from the apt status block when a
+// mirrored index stops answering 503, so the field is documented beside the
+// others in that block.
+func TestUsageDocumentsMirrorRewritesReady(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatalf("read usage.md: %v", err)
+	}
+	_, after, ok := strings.Cut(string(raw), "\n#### The `apt` block on `/api/v1/status`")
+	if !ok {
+		t.Fatal("usage.md has no section for the apt block on /api/v1/status")
+	}
+	section, _, _ := strings.Cut(after, "\n#### ")
+	for _, want := range []string{
+		"`mirror_rewrites_ready` is `false` from start until the first rebuild that reads the mirrored upstreams has published",
+		"including on a server that mirrors nothing",
+		"answers `503` with `Retry-After`",
+	} {
+		if !strings.Contains(section, want) {
+			t.Errorf("the apt status section of usage.md does not say %q", want)
+		}
 	}
 }

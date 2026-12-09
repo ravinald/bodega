@@ -529,6 +529,43 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 	return out, reusable, unavailable
 }
 
+// aptPendUpstream fills in, for a snapshot that read no upstream, what
+// aptMirrorRewrites and aptProfileIndexes would have from local state alone.
+//
+// A group hosts may hold a rewrite of answers 503 the way fail answers one
+// with no rewrite published since start: the archive's Release is signed with
+// a key those hosts do not trust or dated before what they hold, so proxying
+// it in the meantime would break them. Every other group proxies, as it does
+// whenever its rewrite cannot be built. A profile's filtered codename is
+// routed under its archive with no index, which aptIndex answers 503 rather
+// than the 404 a codename this server does not serve gets.
+func (s *Server) aptPendUpstream(ctx context.Context, snap *aptSnapshot, views []aptProfileView) {
+	snap.local = true
+	served, servedKnown := s.aptMirrorRewriteDatesFrom(ctx)
+	prev := s.aptSnap.Load()
+	for _, group := range s.aptMirrorGroups() {
+		if !aptMirrorMayHold(group, served, servedKnown, s.aptMirrorRemembered(group, prev)) {
+			continue
+		}
+		if snap.mirrorUnavailable == nil {
+			snap.mirrorUnavailable = map[string]string{}
+		}
+		msg := fmt.Sprintf("the index of mirrored apt group %s is unavailable: bodega has served hosts a rewrite of it, signed with its own key, and the first rewrite since bodega started is in progress; the archive's own Release is signed with a key those hosts do not trust or dated before the rewrite they hold, so it is not proxied in its place; retry shortly",
+			strings.Join(group, " "))
+		for _, codename := range group {
+			snap.mirrorUnavailable[codename] = msg
+		}
+	}
+	for _, ps := range s.aptProfileSuites(views) {
+		if snap.profileSuites == nil {
+			snap.profileSuites = map[string]string{}
+			snap.profileBases = map[string]string{}
+		}
+		snap.profileSuites[ps.key] = ps.profile
+		snap.profileBases[ps.key] = ps.base
+	}
+}
+
 // aptMirrorRewriteDatesFrom reads the Date of the latest rewrite served per
 // codename, and reports false when the read failed and nothing is known.
 func (s *Server) aptMirrorRewriteDatesFrom(ctx context.Context) (map[string]time.Time, bool) {

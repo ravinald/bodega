@@ -206,6 +206,9 @@ func (s *Server) serveAptDists(w http.ResponseWriter, r *http.Request, archive, 
 	// the archive's Release, which its hosts cannot verify (apt_hide.go).
 	if len(parts) == 2 && mirrored && slices.Contains([]string{"InRelease", "Release", "Release.gpg"}, parts[1]) {
 		if msg := s.aptMirrorUnavailable(suite); msg != "" {
+			if snap := s.aptSnap.Load(); snap != nil && snap.local {
+				w.Header().Set("Retry-After", aptPendingRetryAfter)
+			}
 			http.Error(w, msg, http.StatusServiceUnavailable)
 			return
 		}
@@ -395,6 +398,11 @@ func (s *Server) aptIndex(w http.ResponseWriter, r *http.Request, suite string) 
 	if view := snap.profileViews[s.profileFor(r).Name()][suite]; view != nil {
 		idx = view
 	}
+	if idx == nil && snap.local && snap.profileSuites[suite] != "" {
+		w.Header().Set("Retry-After", aptPendingRetryAfter)
+		http.Error(w, fmt.Sprintf("apt codename %q is a profile's filtered view of a mirrored archive, and the first read of that archive since bodega started is in progress; retry shortly", suite), http.StatusServiceUnavailable)
+		return nil, nil, false
+	}
 	if idx == nil {
 		http.NotFound(w, r)
 		return nil, nil, false
@@ -540,6 +548,28 @@ type aptSnapshot struct {
 	// serve, keyed by what it was built from, for the next rebuild to reuse.
 	// Kept on the snapshot so it lives exactly as long as what it describes.
 	mirrorIndexes map[aptMirrorIndexKey]aptMirrorIndex
+
+	// local marks the snapshot newServer publishes before the listener binds,
+	// built without reading any upstream: systemd kills a Type=notify start
+	// that has not sent READY=1 within TimeoutStartSec, and an upstream read
+	// has no bound of its own. Its mirrored groups hosts may hold a rewrite of
+	// answer 503 and its profiles' filtered codenames are routed with no
+	// index, until the first rebuild Start launches publishes a snapshot that
+	// read them.
+	local bool
+}
+
+// aptPendingRetryAfter is the Retry-After a request answered 503 while the
+// first rebuild since start is reading upstream carries. A healthy one
+// takes a minute or two.
+const aptPendingRetryAfter = "30"
+
+// aptMirrorRewritesReady reports whether a snapshot that read the mirrored
+// upstreams has been published since the server started, whatever each group's
+// outcome in it.
+func (s *Server) aptMirrorRewritesReady() bool {
+	snap := s.aptSnap.Load()
+	return snap != nil && !snap.local
 }
 
 // rebuildAptSnapshot regenerates the index and publishes it to every
@@ -547,9 +577,19 @@ type aptSnapshot struct {
 // index is a smaller problem than a truncated one, which would have clients
 // remove packages that are still published.
 func (s *Server) rebuildAptSnapshot(ctx context.Context) {
+	s.publishAptSnapshot(ctx, s.buildAptSnapshot)
+}
+
+// publishLocalAptSnapshot builds and publishes the snapshot a server answers
+// from before its first full rebuild; see aptSnapshot.local.
+func (s *Server) publishLocalAptSnapshot(ctx context.Context) {
+	s.publishAptSnapshot(ctx, s.buildLocalAptSnapshot)
+}
+
+func (s *Server) publishAptSnapshot(ctx context.Context, build func(context.Context) (*aptSnapshot, error)) {
 	s.aptRebuild.Lock()
 	defer s.aptRebuild.Unlock()
-	snap, err := s.buildAptSnapshot(ctx)
+	snap, err := build(ctx)
 	if err != nil {
 		s.logger.Error("apt index rebuild failed, previous snapshot still serving",
 			"error", err, "have_snapshot", s.aptSnap.Load() != nil)
@@ -575,6 +615,9 @@ func (s *Server) aptRefreshLoop(ctx context.Context) {
 // aptRefreshLoopClock is aptRefreshLoop with the wait injected, so a test can
 // drive an hour of retries without spending one.
 func (s *Server) aptRefreshLoopClock(ctx context.Context, after func(time.Duration) <-chan time.Time) {
+	if !s.aptMirrorRewritesReady() {
+		s.rebuildAptSnapshot(ctx)
+	}
 	interval := s.aptNextInterval(0)
 	for {
 		select {
@@ -599,7 +642,7 @@ func (s *Server) aptRefreshLoopClock(ctx context.Context, after func(time.Durati
 // The first snapshot resets it, so a backend that arrives late is served at
 // the same cadence as one that was there from the start.
 func (s *Server) aptNextInterval(prev time.Duration) time.Duration {
-	if s.aptSnap.Load() != nil {
+	if s.aptMirrorRewritesReady() {
 		return aptRefreshInterval
 	}
 	if prev < aptRetryInterval {
@@ -640,6 +683,15 @@ const manifestWarmWorkers = 16
 // buildAptSnapshot generates every served suite's index from current manifest
 // and pool state.
 func (s *Server) buildAptSnapshot(ctx context.Context) (*aptSnapshot, error) {
+	return s.buildAptSnapshotReading(ctx, true)
+}
+
+// buildLocalAptSnapshot is buildAptSnapshot without a read of any upstream.
+func (s *Server) buildLocalAptSnapshot(ctx context.Context) (*aptSnapshot, error) {
+	return s.buildAptSnapshotReading(ctx, false)
+}
+
+func (s *Server) buildAptSnapshotReading(ctx context.Context, upstream bool) (*aptSnapshot, error) {
 	served := s.cfg.ServedAptSuites()
 	poolMap, sharedPool, err := s.aptPoolMapForIndex(ctx, served)
 	if err != nil {
@@ -683,6 +735,10 @@ func (s *Server) buildAptSnapshot(ctx context.Context) (*aptSnapshot, error) {
 			"error", err, "kept", hidden.count())
 	}
 	snap.hidden = hidden
+	if !upstream {
+		s.aptPendUpstream(ctx, snap, views)
+		return snap, nil
+	}
 	for _, ps := range s.aptProfileIndexes(ctx, views, snap.hidden, date, snap.validUntil) {
 		snap.suites[ps.key] = ps.index
 		if snap.profileSuites == nil {
@@ -1218,6 +1274,12 @@ type aptStatus struct {
 	// suite with nothing reporting it.
 	Profile string              `json:"profile,omitempty"`
 	Host    *aptsources.Sources `json:"host,omitempty"`
+
+	// MirrorRewritesReady is false from start until the first rebuild that
+	// reads the mirrored upstreams has published. Until then a mirrored group
+	// hosts may hold a rewrite of answers 503, so a caller that has just
+	// restarted the server waits on this before fetching one.
+	MirrorRewritesReady bool `json:"mirror_rewrites_ready"`
 }
 
 // aptUnservedEntry is one manifest entry that names no suite this server
@@ -1322,6 +1384,8 @@ func (s *Server) aptStatusFor(r *http.Request) aptStatus {
 		PublicURL:     st.PublicURL,
 		Filtered:      filtered,
 		Sources:       make([]aptsources.Sources, 0, len(st.Suites)+len(mirrored)+len(filtered)),
+
+		MirrorRewritesReady: s.aptMirrorRewritesReady(),
 	}
 	if st.Signed {
 		out.KeyringURL = aptsources.KeyringRoute
@@ -1329,7 +1393,8 @@ func (s *Server) aptStatusFor(r *http.Request) aptStatus {
 	if len(st.Suites) == 0 && len(mirrored) == 0 && len(filtered) == 0 {
 		return aptStatus{Signed: out.Signed, Fingerprints: out.Fingerprints, KeyringURL: out.KeyringURL,
 			Suites: []string{}, Unserved: out.Unserved, UnservedCount: out.UnservedCount,
-			PublicURL: out.PublicURL, Sources: []aptsources.Sources{aptsources.Render(st)}}
+			PublicURL: out.PublicURL, Sources: []aptsources.Sources{aptsources.Render(st)},
+			MirrorRewritesReady: out.MirrorRewritesReady}
 	}
 	for _, suite := range st.Suites {
 		one := st

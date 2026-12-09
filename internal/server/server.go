@@ -596,7 +596,9 @@ func newServer(cfg *config.Config, store *manifest.Store, stores storage.Resolve
 	// Build the first apt index here rather than in Start, so a Server can
 	// never answer an apt request from an empty snapshot. loadStore has
 	// already run LoadIndex by this point, so the manifests are current.
-	s.rebuildAptSnapshot(context.Background())
+	// Local state only: what the upstreams add is read by the rebuild
+	// aptRefreshLoop runs once Start has signaled readiness.
+	s.publishLocalAptSnapshot(context.Background())
 	return s
 }
 
@@ -949,6 +951,8 @@ func (s *Server) Start(ctx context.Context) error {
 	// Apt index refresh. Valid-Until is stamped when a snapshot is built and
 	// does not move, so without this loop a long-running server eventually
 	// serves an expired Release and every client fails apt update at once.
+	// Its first rebuild reads the mirrored upstreams newServer left out, under
+	// ctx, so a stop cancels it.
 	go s.aptRefreshLoop(ctx)
 
 	// The store opened with an empty cache. Filled in the background, so the
