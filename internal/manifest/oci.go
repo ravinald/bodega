@@ -223,6 +223,57 @@ func OCIResolvedByTag(prefix, key string) (string, bool) {
 	return tag, ok && OCIValidTag(tag)
 }
 
+// The roots of the three OCI trees, for a caller that walks one whole.
+const (
+	OCIBlobsRoot     = ociBlobPrefix
+	OCIManifestsRoot = ociManifestPrefix
+	OCITagsRoot      = ociTagPrefix
+)
+
+// ParseOCIBlobKey is the digest an OCIBlobKey names.
+func ParseOCIBlobKey(key string) (string, bool) {
+	hex, ok := strings.CutPrefix(key, ociBlobPrefix+"sha256/")
+	if !ok || !OCIValidDigest(OCIDigestPrefix+hex) {
+		return "", false
+	}
+	return OCIDigestPrefix + hex, true
+}
+
+// ParseOCIManifestKey is the <registry>/<repository> and digest an
+// OCIManifestKey names. A media type record beside it is not one.
+func ParseOCIManifestKey(key string) (name, digest string, ok bool) {
+	rest, ok := strings.CutPrefix(key, ociManifestPrefix)
+	if !ok {
+		return "", "", false
+	}
+	i := strings.LastIndex(rest, ociDigestsMarker)
+	if i <= 0 {
+		return "", "", false
+	}
+	name, digest = ociNameVersion(rest[:i], ociDigestVersion(rest[i+len(ociDigestsMarker):]))
+	return name, digest, name != ""
+}
+
+// ParseOCITagKey is the <registry>/<repository> and tag an OCITagKey names.
+func ParseOCITagKey(key string) (name, tag string, ok bool) {
+	rest, ok := strings.CutPrefix(key, ociTagPrefix)
+	if !ok {
+		return "", "", false
+	}
+	i := strings.LastIndex(rest, ociTagsMarker)
+	if i <= 0 || !OCIValidTag(rest[i+len(ociTagsMarker):]) {
+		return "", "", false
+	}
+	name, tag = ociNameVersion(rest[:i], rest[i+len(ociTagsMarker):])
+	return name, tag, name != ""
+}
+
+// OCIReferrersPrefix lists every referrers index of digest in a repository,
+// the unfiltered one and each artifactType filter.
+func OCIReferrersPrefix(registry, repo, digest string) string {
+	return OCIReferrersKey(registry, repo, digest, "")
+}
+
 // parseOCIKey is ParseKey for the oci tree. The name is <registry>/<repository>
 // and the version a tag or a digest; a blob names no repository.
 func parseOCIKey(key string) (name, version string) {

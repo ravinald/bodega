@@ -40,7 +40,7 @@ Every package your hosts install passes through bodega, which gives it a few job
 | maven     | `mvn`, Gradle              | Maven repository                            |
 | rubygems  | `gem`, Bundler             | RubyGems registry                           |
 | composer  | `composer`                 | Composer v2 repository                      |
-| oci       | Docker, containerd, podman | OCI distribution, pull only                 |
+| oci       | Docker, containerd, podman | OCI distribution, pull and local push       |
 | freebsd   | `pkg`                      | pkg repository, mirrored or generated       |
 | distfiles | `make fetch`               | Ports distfiles, checked against `distinfo` |
 

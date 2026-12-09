@@ -113,7 +113,7 @@ PREFIX  ?= $(DEFAULT_PREFIX)
 BINDIR  ?= $(PREFIX)/bin
 DESTDIR ?=
 
-.PHONY: all depend build install uninstall test test-verbose test-apt bench lint vet fmt fmt-check clean tidy tidy-check ci-drift pin-check check cross harness e2e help
+.PHONY: all depend build install uninstall test test-verbose test-apt oci-conformance bench lint vet fmt fmt-check clean tidy tidy-check ci-drift pin-check check cross harness e2e help
 
 all: build
 
@@ -258,6 +258,13 @@ test-verbose:
 # filtered index rather than what the index says.
 test-apt:
 	go test -tags apt_integration -count=1 -timeout 20m -run TestRealApt ./internal/server/
+
+## oci-conformance: Run the OCI distribution conformance suite against push
+# Out of `check` on purpose: it downloads the suite at the commit the
+# distribution-spec v1.1.1 tag names (checksum-verified against the Go checksum
+# database) and compiles it. docs/usage.md records the last result.
+oci-conformance:
+	go test -tags oci_conformance -count=1 -v -run TestOCIDistributionConformance ./internal/server/
 
 ## harness: Lint the e2e harness and run its own tests (no VM needed)
 #

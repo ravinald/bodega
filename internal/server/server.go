@@ -664,6 +664,7 @@ func (s *Server) handler() http.Handler {
 	h = AuditMiddleware(s.auditQueue)(h)
 	tokens := &tokenCache{db: s.auditDB, logger: s.logger}
 	h = mutationAuth(s.adminNetsFunc(), tokens, s.auditDB, s.pepper, s.logger, s.selfAuthenticated)(h)
+	h = s.ociLocalMiddleware(h)
 	h = s.clientMiddleware(h)
 	h = s.sessionCSRFMiddleware(h)
 	h = principalMiddleware(tokens, s.pepper)(h)
@@ -1289,10 +1290,11 @@ func (s *Server) registerRoutes() {
 	// Composer repository (composer config repositories.bodega composer https://bodega/composer)
 	m.HandleFunc("GET /composer/{path...}", s.handleComposer)
 
-	// OCI registry, pull only. The push methods reach the handler too, which
-	// answers them with the spec's 405 rather than the mux's bare one, since
-	// docker and containerd print only the JSON body. A method-less pattern
-	// would conflict with the web UI's GET /.
+	// OCI registry: the pull-only mirror, and push under oci_local_registry.
+	// Every push method reaches the handler, which answers one outside the
+	// local namespace with the spec's 405 rather than the mux's bare one,
+	// since docker and containerd print only the JSON body. A method-less
+	// pattern would conflict with the web UI's GET /.
 	for _, method := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
 		m.HandleFunc(method+" /v2/{path...}", s.handleOCI)
 	}

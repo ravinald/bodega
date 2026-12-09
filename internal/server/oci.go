@@ -136,10 +136,12 @@ func (s *Server) handleOCI(w http.ResponseWriter, r *http.Request) {
 	defer ow.finish()
 	ow.Header().Set(ociAPIVersionHeader, "registry/2.0")
 
+	if lt, ok := parseOCILocal(p, r.URL.Query().Get("ns"), s.ociLocalRegistry()); ok {
+		s.handleOCILocal(ow, r, lt)
+		return
+	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		ow.Header().Set("Allow", "GET, HEAD")
-		ow.writeError(http.StatusMethodNotAllowed, "UNSUPPORTED",
-			fmt.Sprintf("bodega is a pull-only mirror: %s is not served under /v2/. Push to the registry itself.", r.Method))
+		s.ociPushRefusal(ow, r)
 		return
 	}
 	if p == "" {
@@ -1816,10 +1818,17 @@ func (o *ociResponseWriter) finish() {
 		msg = http.StatusText(o.status)
 	}
 	status := o.status
-	if status == http.StatusUnauthorized {
+	code := ociErrorCode(status, o.kind)
+	switch {
+	case status == http.StatusUnauthorized && o.Header().Get("WWW-Authenticate") != "":
+		// A push's Basic challenge, which bodega does answer: Docker Engine
+		// sends credentials only once challenged.
+		code = "UNAUTHORIZED"
+	case status == http.StatusUnauthorized:
 		status = http.StatusForbidden
+		code = ociErrorCode(status, o.kind)
 	}
-	o.emit(status, ociErrorCode(status, o.kind), msg)
+	o.emit(status, code, msg)
 }
 
 // writeError answers with an error bodega composed itself.

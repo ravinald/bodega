@@ -267,6 +267,57 @@ e2e_on client "rm -rf $CLIENT_ROOT/chart && mkdir -p $CLIENT_ROOT/chart && \
 check_contains CLI-HELM-03 "helm pulls the chart tarball" "podinfo-6.7.0.tgz" "$E2E_OUT" \
 	"internal/server/helm.go:53" "helm pull bodega/podinfo --version 6.7.0"
 
+# ---- helm push to the local OCI namespace ----------------------------------
+#
+# The push half of /v2/: oci_local_registry is set for this block alone, the
+# client joins admin_permit_cidr, and a write:oci token exists only here, so
+# 60-access still asserts the posture with none of them. The chart version is
+# the run's epoch seconds, so a server that kept an earlier run's store still
+# takes it as a new tag. The server is plain HTTP, which helm reaches with
+# --plain-http (push, pull) and --insecure (login).
+
+OCI_PUSH_REGISTRY=push.e2e.example
+OCI_PUSH_VER="0.1.$(date +%s)"
+OCI_PUSH_CIDR="${E2E_CLIENT_ADDR:-127.0.0.1}/32"
+OCI_PUSH_HOSTPORT="${E2E_BASE_URL#*://}"
+
+E2E_HOST=server
+e2e_config_set server ".oci_local_registry = \"$OCI_PUSH_REGISTRY\"" || true
+e2e_restart server || true
+e2e_bodega server "token revoke e2e-oci-push" >/dev/null 2>&1 || true
+e2e_bodega server "token generate e2e-oci-push expiry 1d 'e2e helm push' --scope write:oci" || true
+OCI_PUSH_TOKEN="$(printf '%s' "$E2E_OUT" | awk '!f && /^[[:space:]]*Token:/ {print $2; f = 1}')"
+check_matches CLI-OCI-PUSH-01 "a write:oci token is minted for helm push" '.{24,}' "${OCI_PUSH_TOKEN:-none}" \
+	"docs/usage.md" "bodega token generate e2e-oci-push --scope write:oci"
+e2e_bodega server "acl admin add $OCI_PUSH_CIDR --comment 'e2e helm push run'" || true
+e2e_reload server || true
+sleep 3
+
+E2E_HOST=client
+e2e_on client "rm -rf $CLIENT_ROOT/ocipush && mkdir -p $CLIENT_ROOT/ocipush && cd $CLIENT_ROOT/ocipush && \
+	helm create e2epush >/dev/null && helm package e2epush --version $OCI_PUSH_VER 2>&1 | tail -1" || true
+e2e_on client "printf '%s' '$OCI_PUSH_TOKEN' | helm registry login $OCI_PUSH_HOSTPORT --insecure --username ci --password-stdin 2>&1 | tail -2" || true
+check_contains CLI-OCI-PUSH-02 "helm registry login takes the token" "Login Succeeded" "$E2E_OUT" \
+	"internal/server/oci_push.go" "helm registry login $OCI_PUSH_HOSTPORT --insecure"
+e2e_on client "cd $CLIENT_ROOT/ocipush && helm push e2epush-$OCI_PUSH_VER.tgz \
+	oci://$OCI_PUSH_HOSTPORT/$OCI_PUSH_REGISTRY/e2e --plain-http 2>&1 | tail -3" || true
+check_contains CLI-OCI-PUSH-03 "helm push stores the chart under the local namespace" "Digest: sha256:" "$E2E_OUT" \
+	"internal/server/oci_push.go" "helm push e2epush-$OCI_PUSH_VER.tgz oci://$OCI_PUSH_HOSTPORT/$OCI_PUSH_REGISTRY/e2e --plain-http"
+e2e_on client "cd $CLIENT_ROOT/ocipush && rm -rf pulled && mkdir pulled && \
+	helm pull oci://$OCI_PUSH_HOSTPORT/$OCI_PUSH_REGISTRY/e2e/e2epush --version $OCI_PUSH_VER --plain-http -d pulled 2>&1 | tail -2; \
+	cmp e2epush-$OCI_PUSH_VER.tgz pulled/e2epush-$OCI_PUSH_VER.tgz && echo same-bytes" || true
+check_contains CLI-OCI-PUSH-04 "helm pull reads the pushed chart back byte for byte" "same-bytes" "$E2E_OUT" \
+	"internal/server/oci_push.go" "helm pull oci://$OCI_PUSH_HOSTPORT/$OCI_PUSH_REGISTRY/e2e/e2epush --version $OCI_PUSH_VER --plain-http"
+
+e2e_on client "helm registry logout $OCI_PUSH_HOSTPORT >/dev/null 2>&1; rm -rf $CLIENT_ROOT/ocipush" || true
+E2E_HOST=server
+e2e_bodega server "acl admin remove $OCI_PUSH_CIDR" || true
+e2e_bodega server "token revoke e2e-oci-push" || true
+e2e_config_set server 'del(.oci_local_registry)' || true
+e2e_restart server || true
+unset OCI_PUSH_REGISTRY OCI_PUSH_VER OCI_PUSH_CIDR OCI_PUSH_HOSTPORT OCI_PUSH_TOKEN
+E2E_HOST=client
+
 # ---- git -------------------------------------------------------------------
 
 e2e_on client "rm -rf $CLIENT_ROOT/git && mkdir -p $CLIENT_ROOT/git && cd $CLIENT_ROOT/git && \
