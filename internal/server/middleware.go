@@ -275,6 +275,11 @@ func deniedClientText(ip string, cidr *net.IPNet) string {
 		ip, cidr, cidr, hostPrefix(ip))
 }
 
+// adminCIDRDenial is the detail an admin_only row carries: the address rule
+// refused the caller, not its scopes, so an operator reading the trail widens
+// the range rather than re-checking the user's groups.
+var adminCIDRDenial = map[string]string{"rule": "admin_permit_cidr"}
+
 // recordDenial writes one audit row for a request the server refused, so the
 // only queryable record of who was turned away does not live in a journal that
 // rotates. reason is one of the audit.Denial* constants and lands in the
@@ -286,10 +291,6 @@ func deniedClientText(ip string, cidr *net.IPNet) string {
 //
 // A nil db is a no-op: the server keeps serving when the audit DB could not be
 // opened, and a denial must not become the thing that panics it.
-// adminCIDRDenial is the detail an admin_only row carries: the address rule
-// refused the caller, not its scopes, so an operator reading the trail widens
-// the range rather than re-checking the user's groups.
-var adminCIDRDenial = map[string]string{"rule": "admin_permit_cidr"}
 
 func recordDenial(db *audit.DB, r *http.Request, reason string, extra map[string]string) {
 	pkgType, pkgName := parseAPIPackagePath(r.URL.Path)

@@ -1695,16 +1695,16 @@ type aptKeyDelivery struct {
 // systemctlShow answers `systemctl show bodega.service` for the properties
 // named, one per key. A variable so a test can stand in for systemd.
 var systemctlShow = func(props ...string) (map[string]string, error) {
-	args := []string{"show", "bodega.service"}
+	args := []string{"systemctl", "show", "bodega.service"}
 	for _, p := range props {
 		args = append(args, "-p", p)
 	}
-	out, err := exec.Command("systemctl", args...).Output()
+	out, err := runLocalTool(args)
 	if err != nil {
 		return nil, err
 	}
 	vals := map[string]string{}
-	for _, line := range strings.Split(string(out), "\n") {
+	for _, line := range strings.Split(out, "\n") {
 		if k, v, ok := strings.Cut(line, "="); ok {
 			vals[k] = v
 		}
