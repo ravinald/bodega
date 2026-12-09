@@ -1173,8 +1173,10 @@ wait_of() {
 			shift
 			PATH="$work/waitbin:$PATH" sh -c "$*"
 		}
+		# The wait's budget runs on SECONDS, so the stub spends it instead
+		# of the wall clock.
 		# shellcheck disable=SC2329  # invoked by the functions under test
-		sleep() { :; }
+		sleep() { SECONDS=$((SECONDS + $1)); }
 		rc=0
 		if [ "${4:-}" = restart ]; then
 			e2e_restart server "$3" || rc=$?
@@ -1190,6 +1192,8 @@ t_ok "wait: ready never reported fails inside the budget" "1|1|10" "$(wait_of 0 
 t_ok "wait: /healthz never answering fails without a status poll" "1|10|0" "$(wait_of 1000 0 10)"
 t_ok "restart: waits for mirror_rewrites_ready too" "0|1|3" "$(wait_of 0 2 30 restart)"
 t_ok "restart: shares one budget between the two polls" "1|3|8" "$(wait_of 2 1000 10 restart)"
+t_ok "wait and restart: a ready answer after the deadline times out" 0 \
+	"$(bash test/e2e/lib/readiness-budget_test.sh >/dev/null 2>&1 && echo 0 || echo 1)"
 
 # ---- verdict ---------------------------------------------------------------
 

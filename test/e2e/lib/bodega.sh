@@ -118,18 +118,24 @@ e2e_apt_version() {
 # until it has, a mirrored group hosts hold a bodega-signed rewrite of answers
 # 503. A suite fetching one right after a restart wants the rewrite.
 e2e_wait_for_health() {
-	local alias="$1" budget="${2:-30}" waited=0 healthy=no
-	while [ "$waited" -lt "$budget" ]; do
-		if [ "$healthy" = no ] &&
-			e2e_on "$alias" "curl -sf -o /dev/null --max-time 5 http://127.0.0.1:8080/healthz" >/dev/null 2>&1; then
-			healthy=yes
-		fi
-		if [ "$healthy" = yes ] &&
-			e2e_on "$alias" "curl -s --max-time 5 http://127.0.0.1:8080/api/v1/status | grep -Eq '\"mirror_rewrites_ready\": *true'" >/dev/null 2>&1; then
-			return 0
+	local alias="$1" budget="${2:-30}" healthy=no deadline left
+	# One deadline on the shell's clock, so the time each ssh and curl takes is
+	# spent from the budget, not only the sleeps between them, and a ready
+	# answer that lands after it is a timeout.
+	deadline=$((SECONDS + budget))
+	while left=$((deadline - SECONDS)) && [ "$left" -gt 0 ]; do
+		if [ "$healthy" = no ]; then
+			if e2e_on "$alias" "curl -sf -o /dev/null --max-time $left http://127.0.0.1:8080/healthz" >/dev/null 2>&1; then
+				healthy=yes
+				continue
+			fi
+		elif e2e_on "$alias" "curl -s --max-time $left http://127.0.0.1:8080/api/v1/status | grep -Eq '\"mirror_rewrites_ready\": *true'" >/dev/null 2>&1; then
+			if [ "$SECONDS" -le "$deadline" ]; then
+				return 0
+			fi
+			return 1
 		fi
 		sleep 1
-		waited=$((waited + 1))
 	done
 	return 1
 }

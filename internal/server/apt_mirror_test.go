@@ -4790,3 +4790,26 @@ func TestUsageSaysFirstPoolRequestWaitsForIndexBuild(t *testing.T) {
 		t.Error("docs/usage.md, Resolving a pool path, does not say the first pool request after a start or a configuration change waits for the index build and is answered when it completes")
 	}
 }
+
+func TestReviewB224RestartBannerKeepsMirrorTrust(t *testing.T) {
+	s, _, _ := datedHideGroupServer(t, time.Now().UTC().Add(-24*time.Hour))
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(t.Context())
+	if !s.aptMirrorRewritten(hideGroupBase) {
+		t.Fatal("fixture did not publish a rewrite")
+	}
+	restarted := restartMirrorServer(t, s)
+	banner := restarted.aptSourcesBanner()
+	restarted.rebuildAptSnapshot(t.Context())
+	verifyBodegaInRelease(t, restarted, hideGroupBase)
+	for _, stanza := range strings.Split(banner, "\n\n") {
+		if !strings.Contains(stanza, "Suites: "+hideGroupBase+"\n") {
+			continue
+		}
+		if !strings.Contains(stanza, "Signed-By: "+aptsources.ClientKeyringPath) {
+			t.Fatalf("startup tells a host to trust the distro keyring for a bodega-signed rewrite:\n%s", stanza)
+		}
+		return
+	}
+	t.Fatalf("startup carries no stanza for %s:\n%s", hideGroupBase, banner)
+}

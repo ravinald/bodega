@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ravinald/bodega/internal/aptsources"
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/deb822"
@@ -788,6 +789,30 @@ func (s *Server) aptMirrorRewrite(ctx context.Context, codename string, pass *ap
 func (s *Server) aptMirrorRewritten(codename string) bool {
 	snap := s.aptSnap.Load()
 	return snap != nil && snap.mirrorRewritten[codename]
+}
+
+// aptMirrorBodegaSigned reports whether a host verifies this mirrored
+// codename against bodega's key rather than the distro keyring: the snapshot
+// serves a rewrite of it, or holds its group at 503 because hosts may already
+// hold one, which is also what it serves once a rewrite publishes. A held
+// group on a server with no signing key keeps the distro trust: bodega cannot
+// sign one, and the only other stanza would turn verification off.
+func (s *Server) aptMirrorBodegaSigned(codename string) bool {
+	if s.aptMirrorRewritten(codename) {
+		return true
+	}
+	return s.aptSign.Load() != nil && s.aptMirrorUnavailable(codename) != ""
+}
+
+// aptMirrorSignedComponents is the Components: line of a mirrored codename
+// aptMirrorBodegaSigned says bodega signs: what the rewrite declares, or,
+// while the group is held with no rewrite in the snapshot, the components
+// the rewrite is built from.
+func (s *Server) aptMirrorSignedComponents(codename string) []string {
+	if c := s.aptServedComponents([]string{codename}); len(c) > 0 {
+		return c
+	}
+	return aptsources.MirroredComponentList(s.cfg.AptComponentsFor(codename))
 }
 
 // aptMirrorUnavailable returns why the loaded snapshot serves this mirrored

@@ -12086,7 +12086,8 @@ Downgrading past 037 narrows the widened tokens back to `admin` and deletes any 
 | `rules[].scopes`     | The scopes the rule grants, in the [token scope](#token-scopes) syntax. `inventory` cannot be granted                                                                                                                                |
 | `oidc_token_ttl`     | Lifetime of every token an exchange mints. Default `15m`                                                                                                                                                                             |
 
-`bodega serve` fetches each issuer's discovery document and signing keys at startup and caches the keys.
+`bodega serve` fetches each issuer's discovery document and signing keys once it is listening and has told systemd it is ready, so a slow issuer never holds the start, and caches the keys.
+A request that needs a provider before that fetch has finished fetches the provider's document itself.
 A token naming a key the cache does not hold triggers a refetch, which is how a key rotation lands without a restart.
 An issuer that cannot be reached at startup is logged at `ERROR` and its tokens are refused; the server starts and serves everything else, and the next exchange naming that issuer tries discovery again, at most once a minute.
 

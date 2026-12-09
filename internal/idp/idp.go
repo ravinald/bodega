@@ -87,10 +87,21 @@ func refuse(format string, args ...any) error {
 	return &Refusal{Status: http.StatusUnauthorized, Reason: fmt.Sprintf(format, args...)}
 }
 
-// New discovers every provider. One that cannot be reached is logged at ERROR
-// and its tokens are refused until a later exchange reaches it; the others,
-// and everything else the server does, carry on. client may be nil.
+// New builds a registry and discovers every provider before returning. One
+// that cannot be reached is logged at ERROR and its tokens are refused until a
+// later exchange reaches it; the others, and everything else the server does,
+// carry on. client may be nil.
 func New(ctx context.Context, providers []config.OIDCProvider, client *http.Client, logger *slog.Logger) *Registry {
+	r := NewRegistry(providers, client, logger)
+	r.Discover(ctx)
+	return r
+}
+
+// NewRegistry builds a registry that has read nothing from any issuer. Each
+// provider is discovered by Discover or by the first request that needs it,
+// whichever comes first, so a caller that must not block on an issuer (a
+// server that has yet to tell its supervisor it is ready) can build one.
+func NewRegistry(providers []config.OIDCProvider, client *http.Client, logger *slog.Logger) *Registry {
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
@@ -98,20 +109,32 @@ func New(ctx context.Context, providers []config.OIDCProvider, client *http.Clie
 		logger = slog.New(slog.DiscardHandler)
 	}
 	r := &Registry{client: client, logger: logger, now: time.Now}
-	var wg sync.WaitGroup
 	for _, pc := range providers {
-		p := &provider{cfg: pc}
-		r.providers = append(r.providers, p)
+		r.providers = append(r.providers, &provider{cfg: pc})
+	}
+	return r
+}
+
+// Discover fetches the discovery document of every provider not yet
+// discovered, concurrently, and returns when each has answered or failed. A
+// provider a request already discovered is left alone.
+func (r *Registry) Discover(ctx context.Context) {
+	if r == nil {
+		return
+	}
+	var wg sync.WaitGroup
+	for _, p := range r.providers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			p.mu.Lock()
 			defer p.mu.Unlock()
-			r.discoverLocked(ctx, p)
+			if p.verifier == nil {
+				r.discoverLocked(ctx, p)
+			}
 		}()
 	}
 	wg.Wait()
-	return r
 }
 
 // SetNow replaces the clock expiry is judged against. For tests.

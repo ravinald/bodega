@@ -703,7 +703,7 @@ func (s *Server) planApt(r *http.Request, h *clientHost, one func(clientconf.Fil
 			}
 			key := s.aptSourceKey(served)
 			reason := ""
-			if served.Mirrored || s.aptMirrorRewritten(key) {
+			if served.Mirrored || s.aptMirrorBodegaSigned(key) {
 				if _, ok := s.aptPocketBase(key); ok {
 					continue
 				}
@@ -932,7 +932,7 @@ func (s *Server) aptUnresolvedPocketsReason(base string, unresolved []string) st
 // hidden version is rewritten whole (apt_hide.go), so its stanzas are
 // bodega-signed and each suite names what its generated Release declares.
 func (s *Server) aptPocketStanza(r *http.Request, base string, pockets []string) aptsources.Sources {
-	return s.aptStanzas(r, append([]string{base}, pockets...), !s.aptMirrorRewritten(base))
+	return s.aptStanzas(r, append([]string{base}, pockets...), !s.aptMirrorBodegaSigned(base))
 }
 
 // aptStanzas renders suites as one sources block: a stanza per archive root
@@ -957,6 +957,9 @@ func (s *Server) aptStanzas(r *http.Request, suites []string, mirrored bool) apt
 	for _, suite := range suites {
 		archive := s.aptSuiteArchive(suite)
 		components := s.aptServedComponents([]string{suite})
+		if !mirrored && len(s.cfg.AptUpstreams[suite]) > 0 {
+			components = s.aptMirrorSignedComponents(suite)
+		}
 		if mirrored {
 			components = aptsources.MirroredComponentList(s.cfg.AptComponentsFor(suite))
 		}

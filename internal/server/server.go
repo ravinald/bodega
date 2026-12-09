@@ -955,6 +955,10 @@ func (s *Server) Start(ctx context.Context) error {
 	// ctx, so a stop cancels it.
 	go s.aptRefreshLoop(ctx)
 
+	// OIDC discovery left out of newServer for the same reason: an issuer
+	// that answers slowly must not hold READY.
+	go s.oidc.Discover(ctx)
+
 	// The store opened with an empty cache. Filled in the background, so the
 	// first page load after a restart does not read the catalog one manifest
 	// at a time; requests meanwhile read through as before.

@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	cryptoRand "crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -24,14 +23,16 @@ const (
 	exchangeMaxBody = 64 << 10
 )
 
-// setupOIDC discovers every configured provider. It runs before the routes are
-// registered and blocks on discovery, bounded by the client timeout, so a
-// provider that answers is ready by the time the first CI job asks.
+// setupOIDC builds the registry for every configured provider without
+// reading any issuer: it runs in newServer, before Start tells systemd the
+// server is ready, and an issuer that answers slowly must not hold that.
+// Start discovers them once it has; a request that arrives first discovers
+// the provider it needs itself.
 func (s *Server) setupOIDC() {
 	if len(s.cfg.OIDCProviders) == 0 {
 		return
 	}
-	s.oidc = idp.New(context.Background(), s.cfg.OIDCProviders, s.oidcClient, s.logger)
+	s.oidc = idp.NewRegistry(s.cfg.OIDCProviders, s.oidcClient, s.logger)
 }
 
 // isAuthExchange reports whether r is the token exchange, which skips the

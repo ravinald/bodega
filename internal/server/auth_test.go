@@ -823,3 +823,24 @@ func TestEveryServingRouteHasAScopeType(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewB224ConstructorDoesNotReadOIDCUpstream(t *testing.T) {
+	reads := make(chan string, 4)
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads <- r.URL.Path
+		writeJSON(w, http.StatusOK, map[string]any{
+			"issuer":                                "http://" + r.Host,
+			"jwks_uri":                              "http://" + r.Host + "/jwks",
+			"id_token_signing_alg_values_supported": []string{"RS256"},
+		})
+	}))
+	t.Cleanup(issuer.Close)
+	newOIDCServerAt(t, "10.0.0.0/8", func(cfg *config.Config) {
+		cfg.OIDCProviders[0].Issuer = issuer.URL
+	})
+	select {
+	case path := <-reads:
+		t.Fatalf("newServer read OIDC upstream %s before Start could call sdNotifyReady", path)
+	default:
+	}
+}

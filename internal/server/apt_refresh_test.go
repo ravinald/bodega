@@ -26,6 +26,7 @@ import (
 
 	"github.com/ravinald/bodega/internal/admit"
 	"github.com/ravinald/bodega/internal/aptsign"
+	"github.com/ravinald/bodega/internal/aptsources"
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/hostpkg"
@@ -1031,4 +1032,28 @@ func TestUsageDocumentsMirrorRewritesReady(t *testing.T) {
 			t.Errorf("the apt status section of usage.md does not say %q", want)
 		}
 	}
+}
+
+// A group held for its first rewrite since start is what hosts will verify
+// against bodega's key once it publishes, so the status renderer that the
+// client plan reads gives it bodega's trust rather than the distro keyring's.
+func TestHeldMirrorStatusKeepsBodegaTrust(t *testing.T) {
+	s, _, _ := datedHideGroupServer(t, time.Now().UTC().Add(-24*time.Hour))
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(t.Context())
+	restarted := restartMirrorServer(t, s)
+	if restarted.aptMirrorRewritesReady() || restarted.aptMirrorUnavailable(hideGroupBase) == "" {
+		t.Fatal("the restarted server is not holding the group for its first rewrite")
+	}
+	st := restarted.aptStatusFor(httptest.NewRequest(http.MethodGet, "/api/v1/status", nil))
+	for _, src := range st.Sources {
+		if src.Suite != hideGroupBase {
+			continue
+		}
+		if src.Mirrored || !strings.Contains(src.Deb822, "Signed-By: "+aptsources.ClientKeyringPath) {
+			t.Fatalf("status gives a held bodega-signed group the distro trust:\n%s", src.Deb822)
+		}
+		return
+	}
+	t.Fatalf("status carries no source for %s", hideGroupBase)
 }

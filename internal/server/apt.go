@@ -1413,8 +1413,8 @@ func (s *Server) aptStatusFor(r *http.Request) aptStatus {
 		one := st
 		one.Suites = []string{config.AptCodenameOf(codename)}
 		one.Archive = s.cfg.AptArchiveOf(codename)
-		if s.aptMirrorRewritten(codename) {
-			one.Components = s.aptServedComponents([]string{codename})
+		if s.aptMirrorBodegaSigned(codename) {
+			one.Components = s.aptMirrorSignedComponents(codename)
 		} else {
 			one.Mirrored = true
 			one.Components = s.cfg.AptComponentsFor(codename)
@@ -2189,7 +2189,7 @@ func (s *Server) requireStorage(w http.ResponseWriter, store storage.ObjectStore
 func (s *Server) mirroredStanzas() []aptsources.Sources {
 	var proxied, rewritten []string
 	for _, codename := range s.cfg.MirroredAptCodenames() {
-		if s.aptMirrorRewritten(codename) {
+		if s.aptMirrorBodegaSigned(codename) {
 			rewritten = append(rewritten, codename)
 		} else {
 			proxied = append(proxied, codename)
