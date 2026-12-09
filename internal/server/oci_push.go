@@ -220,18 +220,96 @@ func (s *Server) handleOCILocal(w *ociResponseWriter, r *http.Request, t ociLoca
 	}
 }
 
-// ociLocalReadGate holds a read of a pushed name to the entry's hidden flag
-// and the host's profile, as every other OCI read is. The allow-list and the
-// per-version checks judge what an upstream published, and nothing under the
-// local namespace came from one.
+// ociLocalReadGate judges a read under the local namespace as a mirrored
+// read of the same object is judged, from bodega's own records: the entry's
+// hide, its version constraint and hidden versions, and the host's profile,
+// under helm for a chart and oci for anything else. A manifest by digest, its
+// referrers and a chart's blobs are judged by the tags that name them now.
+// The allow-list is not consulted, since its rules and its publish-age check
+// judge what an upstream published, and nothing here came from one.
 func (s *Server) ociLocalReadGate(w http.ResponseWriter, r *http.Request, t ociLocalTarget) bool {
-	name := t.identity(s.ociLocalRegistry())
-	pm, _ := s.store.GetPackage(r.Context(), manifest.TypeOCI, name)
-	if pm != nil && isPackageHidden(pm) {
-		s.refuseHidden(w, r, manifest.TypeOCI, name, "")
+	ctx := r.Context()
+	local := s.ociLocalRegistry()
+	store := s.typeStore(manifest.TypeOCI)
+	ot := ociTarget{registry: local, repo: t.repo, kind: t.kind, ref: t.ref}
+	switch t.kind {
+	case ociTags:
+		typ := manifest.TypeOCI
+		if s.ociRepoHoldsCharts(ctx, ot) && !s.ociListEntryAdmits(r, manifest.TypeOCI, ot) && s.ociListEntryAdmits(r, manifest.TypeHelm, ot) {
+			typ = manifest.TypeHelm
+		}
+		name := ot.name()
+		if pm, _ := s.store.GetPackage(ctx, typ, name); pm != nil && isPackageHidden(pm) {
+			s.refuseHidden(w, r, typ, name, "")
+			return false
+		}
+		return s.entitleGateAnswering(w, r, typ, name, "", http.StatusNotFound)
+	case ociBlobs:
+		return s.ociLocalBlobGate(w, r, ot)
+	case ociReferrers:
+		ot.kind = ociManifests
+	}
+	digest := ot.ref
+	var tags []string
+	if !manifest.OCIValidDigest(digest) {
+		tags = []string{ot.ref}
+		digest = s.ociLocalTagDoc(ctx, store, local, t.repo, ot.ref).Digest
+	} else {
+		tags = s.ociResolvedByTags(ctx, store, ot, "")
+	}
+	typ := manifest.TypeOCI
+	if manifest.OCIValidDigest(digest) {
+		if body, err := store.Get(ctx, manifest.OCIManifestKey(local, t.repo, digest)); err == nil && body != nil {
+			typ = ociArtifactType(body)
+		}
+	}
+	_, ok := s.ociGateEntry(w, r, typ, ot, tags, len(tags) > 0)
+	return ok
+}
+
+// ociLocalBlobGate is ociBlobGate for a pushed blob, without the allow-list:
+// a blob a chart of the repository names is judged as helm by that chart's
+// tags, and any other blob by the repository's oci entry and the profile.
+func (s *Server) ociLocalBlobGate(w http.ResponseWriter, r *http.Request, t ociTarget) bool {
+	ctx := r.Context()
+	name := t.name()
+	owners, err := s.ociChartOwners(ctx, t)
+	if err != nil {
+		s.logger.Error("oci chart records unreadable", "name", name, "blob", t.ref, "error", err)
+		f := newRefusal(checkSchema, manifest.TypeOCI, name, t.ref, http.StatusServiceUnavailable)
+		f.reason = fmt.Sprintf("bodega could not read which charts in %s name blob %s, so it cannot say which verdict the blob follows.", name, t.ref)
+		f.next = "retry; if it repeats, an operator should check that bodega's object store is reachable."
+		f.write(w, r)
 		return false
 	}
-	return s.entitleGateAnswering(w, r, manifest.TypeOCI, name, "", http.StatusNotFound)
+	if len(owners) == 0 {
+		if pm, _ := s.store.GetPackage(ctx, manifest.TypeOCI, name); pm != nil && isPackageHidden(pm) {
+			s.refuseHidden(w, r, manifest.TypeOCI, name, "")
+			return false
+		}
+		return s.entitleGate(w, r, manifest.TypeOCI, name, "")
+	}
+	chosen := owners[0]
+	for _, o := range owners {
+		if tags, resolved := s.ociOwnerVersions(ctx, t, o); s.ociEntryAdmits(r, manifest.TypeHelm, ociByChart(t, o), tags, resolved) && s.ociLocalProfileAdmits(r, ociByChart(t, o), tags) {
+			chosen = o
+			break
+		}
+	}
+	tags, resolved := s.ociOwnerVersions(ctx, t, chosen)
+	_, ok := s.ociGateEntry(w, r, manifest.TypeHelm, ociByChart(t, chosen), tags, resolved)
+	return ok
+}
+
+// ociLocalProfileAdmits answers, writing nothing, whether the profile admits
+// a chart by any of the tags naming it.
+func (s *Server) ociLocalProfileAdmits(r *http.Request, t ociTarget, tags []string) bool {
+	p := s.profileFor(r)
+	if p == nil {
+		return true
+	}
+	d, _ := p.PermitsOneOf(manifest.TypeHelm, t.name(), tags)
+	return d.Permitted
 }
 
 // ---- uploads ---------------------------------------------------------------
@@ -265,6 +343,22 @@ func (l *ociUploadLocks) forget(id string) {
 }
 
 var ociUploadLocking ociUploadLocks
+
+// ociWriteGuard holds `bodega gc oci` off one OCI write, and returns its
+// release. A write that cannot take the cross-process lock still goes ahead,
+// since refusing a push over the collector's lock would fail the client for
+// bodega's own housekeeping; the log says the write was not ordered.
+func (s *Server) ociWriteGuard() func() {
+	dir := ""
+	if s.spool != nil {
+		dir = s.spool.dir
+	}
+	release, err := lockOCIWriters(dir, false)
+	if err != nil {
+		s.logger.Warn("oci write not ordered against bodega gc oci", "error", err)
+	}
+	return release
+}
 
 // ociUploadDir is where upload sessions are spooled.
 func (s *Server) ociUploadDir() string {
@@ -336,6 +430,7 @@ func (s *Server) ociMount(w *ociResponseWriter, r *http.Request, t ociLocalTarge
 	if registry, repo := ociRegistryOf(from, ""); registry != s.ociLocalRegistry() || !manifest.OCIValidRepository(repo) {
 		return false
 	}
+	defer s.ociWriteGuard()()
 	info, err := s.typeStore(manifest.TypeOCI).Head(r.Context(), manifest.OCIBlobKey(digest))
 	if err != nil || info == nil || !info.Exists {
 		return false
@@ -562,7 +657,10 @@ func (s *Server) ociFinishUpload(w *ociResponseWriter, r *http.Request, t ociLoc
 			fmt.Sprintf("the uploaded bytes hash to %s, not %s; nothing was stored.", got, digest))
 		return
 	}
-	if err := s.typeStore(manifest.TypeOCI).PutFile(r.Context(), path, manifest.OCIBlobKey(digest)); err != nil {
+	release := s.ociWriteGuard()
+	err = s.typeStore(manifest.TypeOCI).PutFile(r.Context(), path, manifest.OCIBlobKey(digest))
+	release()
+	if err != nil {
 		s.logger.Error("pushed oci blob not stored", "digest", digest, "error", err)
 		w.writeError(http.StatusInternalServerError, "UNKNOWN", fmt.Sprintf("bodega could not store blob %s: the storage backend failed. Retry the push.", digest))
 		return
@@ -699,9 +797,18 @@ func (s *Server) ociPutManifest(w *ociResponseWriter, r *http.Request, t ociLoca
 		w.writeError(http.StatusBadRequest, "DIGEST_INVALID", fmt.Sprintf("the manifest hashes to %s, not the %s it was pushed under; nothing was stored.", digest, t.ref))
 		return
 	}
+	defer s.ociWriteGuard()()
 	if code, why := s.ociManifestRefsMissing(ctx, store, local, t.repo, mediaType, m); code != "" {
 		w.writeError(http.StatusBadRequest, code, why+" Push it first; nothing was stored.")
 		return
+	}
+	ot := ociTarget{registry: local, repo: t.repo, kind: ociManifests, ref: t.ref}
+	if ociArtifactType(body) == manifest.TypeHelm {
+		if err := s.ociRecordChart(ctx, ot, digest, body); err != nil {
+			s.logger.Error("pushed chart's blobs not recorded", "name", t.identity(local), "digest", digest, "error", err)
+			w.writeError(http.StatusInternalServerError, "UNKNOWN", "bodega could not record the chart's blobs as the chart's, so it stored nothing rather than serve them under an image's rules. Retry the push.")
+			return
+		}
 	}
 	if err := s.ociWriteLocalManifest(ctx, store, local, t.repo, digest, mediaType, body); err != nil {
 		s.logger.Error("pushed oci manifest not stored", "name", t.identity(local), "digest", digest, "error", err)
@@ -717,11 +824,15 @@ func (s *Server) ociPutManifest(w *ociResponseWriter, r *http.Request, t ociLoca
 			doc.FirstSeen = prev.FirstSeen
 		}
 		raw, _ := json.Marshal(doc)
+		if replaced != "" && replaced != digest {
+			s.ociForgetTagResolution(ctx, store, local, t.repo, t.ref, replaced)
+		}
 		if err := store.Put(ctx, manifest.OCITagKey(local, t.repo, t.ref), raw); err != nil {
 			s.logger.Error("pushed oci tag not stored", "name", t.identity(local), "tag", t.ref, "error", err)
 			w.writeError(http.StatusInternalServerError, "UNKNOWN", fmt.Sprintf("bodega stored manifest %s but could not move tag %s to it. Retry the push.", digest, t.ref))
 			return
 		}
+		s.recordOCIResolvedBy(ctx, store, ot, digest, body)
 	}
 	if m.Subject != nil {
 		if err := s.ociAddReferrer(ctx, store, local, t.repo, m.Subject.Digest, ociReferrerDescriptor(m, mediaType, digest, int64(len(body)))); err != nil {
@@ -799,6 +910,25 @@ func (s *Server) ociLocalTagDoc(ctx context.Context, store storage.ObjectStore, 
 	return doc
 }
 
+// ociForgetTagResolution removes the record that tag resolved to digest, and
+// to each child of digest when it is an index, once the tag no longer names
+// it: a digest is judged by the tags naming it now, not the tags that once
+// did.
+func (s *Server) ociForgetTagResolution(ctx context.Context, store storage.ObjectStore, local, repo, tag, digest string) {
+	if !manifest.OCIValidDigest(digest) {
+		return
+	}
+	digests := []string{digest}
+	if body, err := store.Get(ctx, manifest.OCIManifestKey(local, repo, digest)); err == nil && body != nil {
+		digests = append(digests, ociIndexChildren(body)...)
+	}
+	for _, d := range digests {
+		if err := store.Delete(ctx, manifest.OCIResolvedByKey(local, repo, d, tag)); err != nil {
+			s.logger.Warn("stale oci tag resolution not removed", "name", local+"/"+repo, "tag", tag, "digest", d, "error", err)
+		}
+	}
+}
+
 // ociReferrersMu serializes the read-modify-write of a local referrers
 // index. One process writes the local namespace, so a lock here is enough.
 var ociReferrersMu sync.Mutex
@@ -822,7 +952,21 @@ func (s *Server) ociAddReferrer(ctx context.Context, store storage.ObjectStore, 
 func (s *Server) ociRemoveReferrer(ctx context.Context, store storage.ObjectStore, local, repo, subject, digest string) error {
 	ociReferrersMu.Lock()
 	defer ociReferrersMu.Unlock()
-	idx := s.ociLocalReferrers(ctx, store, local, repo, subject)
+	return ociDropReferrerAt(ctx, store, manifest.OCIReferrersKey(local, repo, subject, ""), digest)
+}
+
+// ociDropReferrerAt removes digest's descriptor from the referrers index at
+// key and leaves every other descriptor and field as it was. Callers hold
+// ociReferrersMu.
+func ociDropReferrerAt(ctx context.Context, store storage.ObjectStore, key, digest string) error {
+	b, err := store.Get(ctx, key)
+	if err != nil || b == nil {
+		return err
+	}
+	var idx ociReferrersIndex
+	if err := json.Unmarshal(b, &idx); err != nil {
+		return fmt.Errorf("referrers index %s does not parse: %w", key, err)
+	}
 	kept := []json.RawMessage{}
 	for _, raw := range idx.Manifests {
 		var have ociDescriptor
@@ -835,8 +979,11 @@ func (s *Server) ociRemoveReferrer(ctx context.Context, store storage.ObjectStor
 		return nil
 	}
 	idx.Manifests = kept
-	doc, _ := json.Marshal(idx)
-	return store.Put(ctx, manifest.OCIReferrersKey(local, repo, subject, ""), doc)
+	doc, err := json.Marshal(idx)
+	if err != nil {
+		return err
+	}
+	return store.Put(ctx, key, doc)
 }
 
 func (s *Server) ociLocalReferrers(ctx context.Context, store storage.ObjectStore, local, repo, subject string) ociReferrersIndex {
@@ -884,6 +1031,7 @@ func (s *Server) ociDeleteManifest(w *ociResponseWriter, r *http.Request, t ociL
 		info, err := store.Head(ctx, key)
 		return err == nil && info != nil && info.Exists
 	}
+	defer s.ociWriteGuard()()
 	detail := map[string]string{}
 	if !manifest.OCIValidDigest(t.ref) {
 		key := manifest.OCITagKey(local, t.repo, t.ref)
@@ -897,6 +1045,7 @@ func (s *Server) ociDeleteManifest(w *ociResponseWriter, r *http.Request, t ociL
 			w.writeError(http.StatusInternalServerError, "UNKNOWN", fmt.Sprintf("bodega could not delete tag %s: %v", t.ref, err))
 			return
 		}
+		s.ociForgetTagResolution(ctx, store, local, t.repo, t.ref, detail["digest"])
 	} else {
 		key := manifest.OCIManifestKey(local, t.repo, t.ref)
 		body, err := store.Get(ctx, key)
@@ -909,6 +1058,7 @@ func (s *Server) ociDeleteManifest(w *ociResponseWriter, r *http.Request, t ociL
 		for _, tag := range s.ociLocalTags(ctx, store, local, t.repo) {
 			if s.ociLocalTagDoc(ctx, store, local, t.repo, tag).Digest == t.ref {
 				_ = store.Delete(ctx, manifest.OCITagKey(local, t.repo, tag))
+				s.ociForgetTagResolution(ctx, store, local, t.repo, tag, t.ref)
 				untagged = append(untagged, tag)
 			}
 		}
@@ -924,6 +1074,11 @@ func (s *Server) ociDeleteManifest(w *ociResponseWriter, r *http.Request, t ociL
 			return
 		}
 		_ = store.Delete(ctx, manifest.OCIManifestTypeKey(local, t.repo, t.ref))
+		if ociArtifactType(body) == manifest.TypeHelm {
+			for _, blob := range ociChartBlobs(body) {
+				_ = store.Delete(ctx, manifest.OCIChartBlobKey(local, t.repo, blob, t.ref))
+			}
+		}
 	}
 	s.recordOCIDelete(r, t.identity(local), t.ref, detail)
 	w.Header().Set("Content-Length", "0")

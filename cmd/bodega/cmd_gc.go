@@ -41,8 +41,11 @@ registry, so the manifests bodega cached from upstreams count as well as the
 ones pushed under oci_local_registry. Upload sessions idle past oci_upload_ttl
 are removed too.
 
-Nothing written after the run started is removed by it, so a push racing the
-run keeps its blobs. Each run writes one gc audit row with its counts.`,
+Nothing written after the run started is removed by it. With --apply the run
+holds the server's OCI writes off while it removes, through a lock file in
+spool_dir, so run it on the server's host as the server's user; pushes and
+cache fills wait for the removal and then complete. Each run writes one gc
+audit row with its counts.`,
 		Example: `  bodega gc oci
   bodega gc oci --apply
   bodega gc oci --apply --grace 72h --json`,
@@ -71,7 +74,8 @@ run keeps its blobs. Each run writes one gc audit row with its counts.`,
 			rep, err := server.CollectOCI(ctx, server.OCIGCOptions{
 				Stores: stores, Packages: store,
 				UploadDir: server.OCIUploadDir(cfg.ResolveSpoolDir()), UploadTTL: cfg.ResolveOCIUploadTTL(),
-				Grace: grace, Apply: apply, AuditDB: db,
+				LockDir: cfg.ResolveSpoolDir(),
+				Grace:   grace, Apply: apply, AuditDB: db,
 			})
 			if err != nil {
 				return err

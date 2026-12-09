@@ -70,10 +70,12 @@ var contentTypes = map[string]string{
 
 // Server is the bodega HTTP package server.
 type Server struct {
-	cfg    *config.Config
-	store  *manifest.Store
-	stores storage.Resolver
-	mux    *http.ServeMux
+	// ociBearers are the bearers the OCI token endpoint minted.
+	ociBearers ociBearerStore
+	cfg        *config.Config
+	store      *manifest.Store
+	stores     storage.Resolver
+	mux        *http.ServeMux
 	// routePatterns is every pattern registerRoutes put on the mux, in
 	// registration order. Read by the OpenAPI conformance test.
 	routePatterns []string
@@ -677,6 +679,9 @@ func (s *Server) handler() http.Handler {
 	// Outside everything that reads a credential, so each of them finds the
 	// session's token where it would otherwise hash a bearer one.
 	h = s.sessionMiddleware(h)
+	// Outside the session and every credential reader, so each reads the
+	// token a minted OCI bearer stands for rather than the bearer.
+	h = s.ociAuthMiddleware(tokens)(h)
 	h = DenyListMiddleware(s.denyNetsFunc(), s.auditDB)(h)
 	h = ociErrorMiddleware(h)
 	h = RequestLogger(s.logger)(h)

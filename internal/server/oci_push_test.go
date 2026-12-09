@@ -2,16 +2,19 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -776,5 +779,261 @@ func TestOCIGCCollectsUnreferenced(t *testing.T) {
 	}
 	if applied == nil || applied["manifests"] != float64(1) || applied["blob_bytes"] == float64(0) {
 		t.Errorf("no gc audit row carries the applied run's counts: %+v", evs)
+	}
+}
+
+// The /v2/ ping challenges for a Bearer token when push is on, and the token
+// endpoint keeps mirrored pulls anonymous while a bodega token pushes.
+func TestOCIPushTokenExchange(t *testing.T) {
+	e := newPushEnv(t)
+	ts := httptest.NewServer(e.s.Handler())
+	t.Cleanup(ts.Close)
+	send := func(method, path, auth string, body io.Reader, header ...string) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), method, ts.URL+path, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		for i := 0; i+1 < len(header); i += 2 {
+			req.Header.Set(header[i], header[i+1])
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return resp, b
+	}
+	basic := func(pass string) string {
+		return "Basic " + base64.StdEncoding.EncodeToString([]byte("ci:"+pass))
+	}
+	token := func(resp *http.Response, b []byte) string {
+		t.Helper()
+		var doc struct {
+			Token       string `json:"token"`
+			AccessToken string `json:"access_token"`
+		}
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(b, &doc) != nil || doc.Token == "" || doc.Token != doc.AccessToken {
+			t.Fatalf("token endpoint = %d %s", resp.StatusCode, b)
+		}
+		return doc.Token
+	}
+	pullScope := "?service=bodega&scope=" + url.QueryEscape("repository:library/nginx:pull")
+	pushScope := "?service=bodega&scope=" + url.QueryEscape("repository:"+ociLocal+"/team/app:push,pull")
+
+	resp, _ := send(http.MethodGet, "/v2/", "", nil)
+	if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("WWW-Authenticate") != `Bearer realm="`+ts.URL+`/v2/token",service="bodega"` {
+		t.Fatalf("unauthenticated ping = %d %q", resp.StatusCode, resp.Header.Get("WWW-Authenticate"))
+	}
+
+	anon := token(send(http.MethodGet, "/v2/token"+pullScope, "", nil))
+	if anon != ociAnonymousBearer {
+		t.Fatalf("anonymous token = %q", anon)
+	}
+	if resp, b := send(http.MethodGet, "/v2/", "Bearer "+anon, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("ping with the anonymous bearer = %d %s", resp.StatusCode, b)
+	}
+	if resp, b := send(http.MethodGet, "/v2/library/nginx/manifests/1.27", "Bearer "+anon, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("mirrored pull with the anonymous bearer = %d %s", resp.StatusCode, b)
+	}
+	// Docker Engine sends its Docker Hub login to a mirror; a pull with it
+	// stays anonymous rather than falling back to Docker Hub.
+	if got := token(send(http.MethodGet, "/v2/token"+pullScope, basic("docker-hub-password"), nil)); got != ociAnonymousBearer {
+		t.Fatalf("another registry's login on a pull = %q, want the anonymous bearer", got)
+	}
+	for _, q := range []string{"?service=bodega", pushScope} {
+		if resp, b := send(http.MethodGet, "/v2/token"+q, basic("not-a-token"), nil); resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("bad password at token%s = %d %s", q, resp.StatusCode, b)
+		}
+	}
+	// A write:oci login still pulls mirrored images, anonymously.
+	if got := token(send(http.MethodGet, "/v2/token"+pullScope, basic(ociPushToken), nil)); got != ociAnonymousBearer {
+		t.Fatalf("write:oci token on a mirrored pull = %q, want the anonymous bearer", got)
+	}
+
+	resp, b := send(http.MethodGet, "/v2/token"+pushScope, basic(ociPushToken), nil)
+	if strings.Contains(string(b), ociPushToken) {
+		t.Fatalf("the token endpoint echoed the token: %s", b)
+	}
+	bearer := token(resp, b)
+	if resp, b := send(http.MethodGet, "/v2/", "Bearer "+bearer, nil); resp.StatusCode != http.StatusOK {
+		t.Fatalf("login check with the minted bearer = %d %s", resp.StatusCode, b)
+	}
+	if resp, b := send(http.MethodPost, localPath("team/app", "blobs/uploads/"), "Bearer "+bearer, nil); resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("upload start with the minted bearer = %d %s", resp.StatusCode, b)
+	}
+	if resp, b := send(http.MethodPost, localPath("team/app", "blobs/uploads/"), "Bearer "+anon, nil); resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("upload start with the anonymous bearer = %d %s", resp.StatusCode, b)
+	}
+
+	form := url.Values{"grant_type": {"password"}, "username": {"ci"}, "password": {ociPushToken}, "service": {"bodega"},
+		"scope": {"repository:" + ociLocal + "/team/app:push,pull"}, "client_id": {"containerd"}}
+	grant := token(send(http.MethodPost, "/v2/token", "", strings.NewReader(form.Encode()), "Content-Type", "application/x-www-form-urlencoded"))
+	if grant == ociAnonymousBearer || strings.Contains(grant, ociPushToken) {
+		t.Fatalf("password grant = %q", grant)
+	}
+	if resp, b := send(http.MethodPost, localPath("team/app", "blobs/uploads/"), "Bearer "+grant, nil); resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("upload start with the granted bearer = %d %s", resp.StatusCode, b)
+	}
+	if strings.Contains(e.logs.String(), ociPushToken) {
+		t.Fatal("a log line carries the token")
+	}
+
+	e.s.cfg.OCILocalRegistry = ""
+	if resp, _ := send(http.MethodGet, "/v2/", "", nil); resp.StatusCode != http.StatusOK || resp.Header.Get("WWW-Authenticate") != "" {
+		t.Fatalf("ping with push off = %d %q, want the bare 200", resp.StatusCode, resp.Header.Get("WWW-Authenticate"))
+	}
+}
+
+// gc and the server are separate processes: a lock on another open file
+// description of the lock file stands in for the other one, in each
+// direction.
+func TestOCIGCHoldsServerWritesOff(t *testing.T) {
+	e := newPushEnv(t)
+	dir := e.s.spool.dir
+	lock := func(how int) func() {
+		t.Helper()
+		f, err := os.OpenFile(filepath.Join(dir, ociGCLockName), os.O_RDONLY|os.O_CREATE, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Flock(int(f.Fd()), how); err != nil {
+			t.Fatal(err)
+		}
+		return func() { _ = f.Close() }
+	}
+	held := func(done <-chan int, what string) {
+		t.Helper()
+		select {
+		case c := <-done:
+			t.Fatalf("%s finished (%d) while the other process held the lock", what, c)
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	finished := func(done <-chan int, what string) int {
+		t.Helper()
+		select {
+		case c := <-done:
+			return c
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not finish once the lock was released", what)
+			return 0
+		}
+	}
+
+	release := lock(syscall.LOCK_EX)
+	payload := []byte("pushed while gc removes")
+	done := make(chan int, 1)
+	go func() {
+		done <- e.do(http.MethodPost, localPath("team/app", "blobs/uploads/?digest="+ociDigest(payload)), bytes.NewReader(payload)).Code
+	}()
+	held(done, "a blob upload")
+	release()
+	if c := finished(done, "the blob upload"); c != http.StatusCreated {
+		t.Fatalf("upload after gc released = %d", c)
+	}
+
+	release = lock(syscall.LOCK_SH)
+	gc := make(chan int, 1)
+	go func() {
+		rep, err := CollectOCI(context.Background(), OCIGCOptions{Stores: e.s.stores, Packages: e.s.store, LockDir: dir, Grace: time.Hour, Apply: true})
+		if err != nil {
+			gc <- -1
+			return
+		}
+		gc <- rep.Blobs
+	}()
+	held(gc, "gc --apply")
+	release()
+	if c := finished(gc, "gc --apply"); c < 0 {
+		t.Fatal("gc failed after the writer released")
+	}
+}
+
+// A manifest that lands while gc marks keeps what it reaches: an index
+// pushed naming an old untagged child, and an old untagged manifest tagged
+// by a push of its own bytes.
+func TestOCIGCKeepsWhatLandsWhileMarking(t *testing.T) {
+	e := newPushEnv(t)
+	child, childBody := e.pushImage(t, "team/app", "", []byte("child layer"))
+	retag, retagBody := e.pushImage(t, "team/app", "", []byte("retagged layer"))
+	index, _ := json.Marshal(map[string]any{"schemaVersion": 2, "mediaType": mediaOCIIndex,
+		"manifests": []ociDescriptor{{MediaType: mediaOCIManifest, Digest: child, Size: int64(len(childBody))}}})
+	hooked := &f131ListHook{ObjectStore: e.s.typeStore(manifest.TypeOCI), prefix: manifest.OCITagsRoot}
+	hooked.hook = func() {
+		e.pushManifest(t, "team/app", "multi", mediaOCIIndex, index)
+		e.pushManifest(t, "team/app", "late", mediaOCIManifest, retagBody)
+	}
+	e.s.stores = storage.NewSingle(hooked)
+	rep, err := CollectOCI(t.Context(), OCIGCOptions{Stores: e.s.stores, Packages: e.s.store, Grace: 24 * time.Hour, Apply: true,
+		Now: func() time.Time { return time.Now().Add(48 * time.Hour) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hooked.fired {
+		t.Fatal("the pushes never ran during the mark")
+	}
+	if rep.Manifests != 0 || rep.Blobs != 0 {
+		t.Fatalf("gc removed what a manifest pushed during the run reaches: %+v", rep.Items)
+	}
+	for _, d := range []string{child, retag} {
+		if rec := e.do(http.MethodGet, localPath("team/app", "manifests/"+d), nil); rec.Code != http.StatusOK {
+			t.Errorf("manifest %s = %d after gc", d, rec.Code)
+		}
+	}
+	for _, layer := range []string{"child layer", "retagged layer"} {
+		if !e.blobStored(t, ociDigest([]byte(layer))) {
+			t.Errorf("gc removed the %s", layer)
+		}
+	}
+}
+
+type f131ListHook struct {
+	storage.ObjectStore
+	prefix string
+	hook   func()
+	fired  bool
+}
+
+func (s *f131ListHook) List(ctx context.Context, prefix string) ([]string, error) {
+	keys, err := s.ObjectStore.List(ctx, prefix)
+	if prefix == s.prefix && !s.fired && s.hook != nil {
+		s.fired = true
+		s.hook()
+	}
+	return keys, err
+}
+
+// A digest is judged by the tags naming it now: once a tag moves off it, a
+// profile pinned to that tag refuses it and its referrers.
+func TestOCIPushLocalReadsFollowCurrentTags(t *testing.T) {
+	e := newPushEnv(t)
+	before, _ := e.pushImage(t, "team/app", "1.0", []byte("first 1.0"))
+	after, _ := e.pushImage(t, "team/app", "1.0", []byte("second 1.0"))
+	pf := bindProfile(t, e.s, "prod", "prod01",
+		[]audit.ProfileTypeRule{closedRule(manifest.TypeOCI, audit.VersionFloating, audit.ExpansionBlock)},
+		[]audit.ProfileEntry{{Type: manifest.TypeOCI, Name: ociLocal + "/team/app", Constraint: manifest.ConstraintExact, Version: "1.0"}})
+	for _, c := range []struct {
+		tail string
+		want int
+	}{
+		{"manifests/" + after, http.StatusOK},
+		{"referrers/" + after, http.StatusOK},
+		{"manifests/" + before, http.StatusForbidden},
+		{"referrers/" + before, http.StatusForbidden},
+	} {
+		if rec := pf.oci(localPath("team/app", c.tail)); rec.Code != c.want {
+			t.Errorf("GET %s = %d, want %d: %s", c.tail, rec.Code, c.want, rec.Body)
+		}
+	}
+	other := bindProfile(t, e.s, "elsewhere", "web02",
+		[]audit.ProfileTypeRule{closedRule(manifest.TypeOCI, audit.VersionFloating, audit.ExpansionBlock)},
+		[]audit.ProfileEntry{{Type: manifest.TypeOCI, Name: ociLocal + "/team/other"}})
+	if rec := other.oci(localPath("team/app", "tags/list")); rec.Code != http.StatusNotFound {
+		t.Errorf("tag list for a host whose profile excludes the repository = %d, want 404", rec.Code)
 	}
 }

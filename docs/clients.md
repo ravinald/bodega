@@ -895,6 +895,7 @@ docker push bodega.example:8080/registry.example.com/team/myapp:1.4
 ```
 
 Any username works; bodega reads only the password.
+`docker login` exchanges the token at bodega's token endpoint, so a wrong token fails the login rather than the first push.
 A plaintext bodega takes a push only from a daemon with the host in `insecure-registries`, which `bodega doctor --configure oci` writes.
 [OCI push](usage.md#oci-push) has the scope, the limits and `bodega gc oci`.
 

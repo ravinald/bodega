@@ -1805,9 +1805,10 @@ func (o *ociResponseWriter) Write(b []byte) (int, error) {
 }
 
 // finish writes a buffered error. A refusal's text runs to two lines, its
-// summary and its next step, and the message is one. A 401 goes out as 403:
-// a client answers a 401 from a registry by asking it for a token, and
-// bodega issues none, so the 401 would hide the reason behind a failed
+// summary and its next step, and the message is one. A 401 with no
+// challenge goes out as 403: a client answers a 401 from a registry by asking
+// it for a token, and a 401 bodega did not pair with a challenge has no token
+// that changes it, so the 401 would hide the reason behind a failed
 // handshake.
 func (o *ociResponseWriter) finish() {
 	if o.status < http.StatusBadRequest || o.passthrough {
@@ -1821,8 +1822,9 @@ func (o *ociResponseWriter) finish() {
 	code := ociErrorCode(status, o.kind)
 	switch {
 	case status == http.StatusUnauthorized && o.Header().Get("WWW-Authenticate") != "":
-		// A push's Basic challenge, which bodega does answer: Docker Engine
-		// sends credentials only once challenged.
+		// A push's Basic challenge or the ping's Bearer one, which bodega
+		// does answer: registry clients send credentials only once
+		// challenged.
 		code = "UNAUTHORIZED"
 	case status == http.StatusUnauthorized:
 		status = http.StatusForbidden
