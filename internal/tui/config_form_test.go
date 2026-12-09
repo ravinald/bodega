@@ -401,3 +401,65 @@ func savedConfigKeys(t *testing.T, path string) map[string]string {
 	}
 	return out
 }
+
+// TestConfigDefaultFieldsMatchTheForm keeps Ctrl+T's field list and the keys
+// Save writes in step. A label in one and not the other is a field the reset
+// drops or a checkbox the form no longer has (#406).
+func TestConfigDefaultFieldsMatchTheForm(t *testing.T) {
+	fields := configDefaultFields("")
+	got := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		if got[f.Label] {
+			t.Errorf("configDefaultFields repeats %q", f.Label)
+		}
+		got[f.Label] = true
+		if _, ok := configFormKeys[f.Label]; !ok {
+			t.Errorf("configDefaultFields returns %q, which configFormKeys does not map to a config key", f.Label)
+		}
+	}
+	for label := range configFormKeys {
+		if !got[label] {
+			t.Errorf("configDefaultFields omits %q, which the form edits", label)
+		}
+	}
+}
+
+// TestConfigFormCtrlTResetKeepsTheRootsEditable drives the reset the way a
+// keystroke reaches it, then saves a root typed into the reset form. Before
+// #406 the reset swapped the roots for a Custom paths checkbox, so there was no
+// APT root field left to type into.
+func TestConfigFormCtrlTResetKeepsTheRootsEditable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"region": "us-east-1"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	am, cfg := openConfigForm(t, path, "")
+	opened := make([]string, 0, len(am.popup.formFields))
+	for _, f := range am.popup.formFields {
+		opened = append(opened, f.Label)
+	}
+
+	next, _ := am.handlePopupKey(tea.KeyMsg{Type: tea.KeyCtrlT})
+	am, ok := next.(appModel)
+	if !ok {
+		t.Fatalf("handlePopupKey returned %T, want appModel", next)
+	}
+	reset := make([]string, 0, len(am.popup.formFields))
+	for _, f := range am.popup.formFields {
+		reset = append(reset, f.Label)
+	}
+	if strings.Join(reset, "|") != strings.Join(opened, "|") {
+		t.Fatalf("ctrl+t fields = %v, want the form C opens: %v", reset, opened)
+	}
+	if got, want := fieldValue(am.popup.formFields, "Manifest dir"), config.DefaultManifestDir(cfg.StoragePath); got != want {
+		t.Errorf("Manifest dir after ctrl+t = %q, want the built-in %q", got, want)
+	}
+
+	typeInto(t, &am.popup, "APT root", "/srv/apt")
+	am.popup.onFormSave(am.popup.formFields)
+
+	if got, want := savedConfigKeys(t, path)["apt_root"], `"/srv/apt"`; got != want {
+		t.Errorf("apt_root after ctrl+t and save = %s, want %s", got, want)
+	}
+}
