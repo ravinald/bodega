@@ -295,7 +295,7 @@ func NewChange(rec PlanRecord, content []byte, home string) (Change, error) {
 	}
 	if rec.System == manifest.TypeOCI {
 		switch {
-		case strings.HasSuffix(rec.Path, "/docker/daemon.json"):
+		case IsDockerDaemonPath(rec.Path):
 			c.New, err = MergeDockerDaemon(c.Old, content)
 		case strings.HasSuffix(rec.Path, "/containerd/config.toml"):
 			if c.New, err = MergeContainerdConfig(c.Old, content); err == nil {

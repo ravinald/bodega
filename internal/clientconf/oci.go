@@ -47,6 +47,16 @@ const (
 	RegistriesConfDropIn = "/etc/containers/registries.conf.d/99-bodega.conf"
 )
 
+// DockerDesktopDaemonPath is the daemon.json Docker Desktop on macOS hands
+// the engine in its VM; Settings > Docker Engine edits the same file.
+const DockerDesktopDaemonPath = "~/.docker/daemon.json"
+
+// IsDockerDaemonPath reports whether p is Docker's daemon.json, Linux's
+// under any root or Docker Desktop's in a home directory.
+func IsDockerDaemonPath(p string) bool {
+	return strings.HasSuffix(p, "/docker/daemon.json") || strings.HasSuffix(p, "/.docker/daemon.json")
+}
+
 // RuntimeBinaries names, per runtime, the commands whose presence on PATH
 // says the host runs it. dockerd rather than docker: the CLI alone talks to
 // a daemon elsewhere, whose daemon.json is not this host's.
@@ -111,7 +121,7 @@ func OCIClient(base string, upstreams map[string]string) []OCIFile {
 // the whole path so a test can root the plan under a scratch home.
 func OCIRuntimeOf(p string) string {
 	switch {
-	case strings.HasSuffix(p, "/docker/daemon.json"), strings.Contains(p, "/docker/certs.d/") && strings.HasSuffix(p, "/hosts.toml"):
+	case IsDockerDaemonPath(p), strings.Contains(p, "/docker/certs.d/") && strings.HasSuffix(p, "/hosts.toml"):
 		return RuntimeDocker
 	case strings.Contains(p, "/containerd/"):
 		return RuntimeContainerd
@@ -137,8 +147,6 @@ func ociPlaintext(base string) string {
 // existing file. registries is oci_upstreams' names, for the note saying
 // which of them Docker Engine reaches bodega for under each image store.
 func DockerDaemon(base string, registries []string) File {
-	b := trim(base)
-	doc := []member{{"registry-mirrors", json.RawMessage("[" + jsonString(b+"/") + "]")}}
 	var others []string
 	for _, r := range registries {
 		if r != "docker.io" {
@@ -149,9 +157,26 @@ func DockerDaemon(base string, registries []string) File {
 	if len(others) > 0 {
 		scope = "an image from " + strings.Join(others, " or ")
 	}
+	f := dockerDaemon(base, "Docker Engine on the containerd image store (the default on a fresh Docker 29 install) reads "+DockerCertsDir+"/<registry>/hosts.toml for every registry, and doctor writes one per registry beside this file there; "+
+		"on the overlay2 image store registry-mirrors covers Docker Hub only and "+scope+" still pulls from its own registry, until the containerd image store is turned on, which hides every image and container dockerd already holds until each is pulled and recreated")
+	f.Paths = map[string]string{OSLinux: DockerDaemonPath}
+	return f
+}
+
+// DockerDesktopDaemon renders the same keys as DockerDaemon for Docker
+// Desktop on macOS. Its engine runs in a VM that reads no certs.d on the
+// Mac, so registry-mirrors is the whole of what reaches it.
+func DockerDesktopDaemon(base string) File {
+	f := dockerDaemon(base, "Docker Desktop reads this file when it starts; registry-mirrors covers Docker Hub only, and an image from any other registry still pulls from its own registry")
+	f.Paths = map[string]string{OSDarwin: DockerDesktopDaemonPath}
+	return f
+}
+
+func dockerDaemon(base, reach string) File {
+	b := trim(base)
+	doc := []member{{"registry-mirrors", json.RawMessage("[" + jsonString(b+"/") + "]")}}
 	notes := []string{
-		"Docker Engine on the containerd image store (the default on a fresh Docker 29 install) reads " + DockerCertsDir + "/<registry>/hosts.toml for every registry, and doctor writes one per registry beside this file there; " +
-			"on the overlay2 image store registry-mirrors covers Docker Hub only and " + scope + " still pulls from its own registry, until the containerd image store is turned on, which hides every image and container dockerd already holds until each is pulled and recreated",
+		reach,
 		"An existing daemon.json keeps every other key; registry-mirrors is replaced, since a second mirror is one Docker may pull from instead of bodega",
 	}
 	if hp := ociPlaintext(b); hp != "" {
@@ -162,7 +187,6 @@ func DockerDaemon(base string, registries []string) File {
 	return File{
 		System:  manifest.TypeOCI,
 		Label:   "Docker daemon.json",
-		Paths:   map[string]string{OSLinux: DockerDaemonPath},
 		Content: string(content),
 		Notes:   notes,
 	}

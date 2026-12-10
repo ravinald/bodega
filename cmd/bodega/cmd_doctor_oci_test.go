@@ -1014,3 +1014,93 @@ func TestB216ReviewContainerdOnlyNonHubReferrers(t *testing.T) {
 		})
 	}
 }
+
+// A Mac with no docker CLI keeps no Docker Desktop record and names the CLI
+// it looked for; one with it is told to restart Docker Desktop, not dockerd.
+func TestDoctorDarwinDockerDesktopRestartAndAbsence(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	file := clientconf.DockerDesktopDaemon("https://bodega.internal")
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /client/plan", func(w http.ResponseWriter, r *http.Request) {
+		sum := sha256.Sum256([]byte(file.Content))
+		_ = json.NewEncoder(w).Encode(clientconf.Plan{Records: []clientconf.PlanRecord{
+			{System: manifest.TypeOCI, Action: clientconf.PlanInstall, Path: file.Path(clientconf.OSDarwin),
+				URL: srv.URL + "/client/oci?os=darwin", SHA256: hex.EncodeToString(sum[:])},
+		}})
+	})
+	mux.HandleFunc("GET /client/oci", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, file.Content)
+	})
+	srv = httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	stubRuntimes(t, "dockerd")
+	if out, err := runDoctor(t, "--configure", "oci", "--url", srv.URL, "--allow-plaintext"); err == nil || !strings.Contains(err.Error(), "looked for docker)") {
+		t.Fatalf("no docker CLI = %v, want the refusal naming docker alone:\n%s", err, out)
+	}
+	stubRuntimes(t, "docker")
+	out, err := runDoctor(t, "--configure", "oci", "--url", srv.URL, "--allow-plaintext", "--apply")
+	if err != nil || !strings.Contains(out, "docker desktop restart") || strings.Contains(out, "systemctl") {
+		t.Fatalf("--apply = %v, want Docker Desktop's restart and no systemctl:\n%s", err, out)
+	}
+}
+
+func TestReviewB227DoctorConsumesDarwinDockerPlan(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	stubRuntimes(t, "docker")
+	prev := doctorPlanGOOS
+	doctorPlanGOOS = clientconf.OSDarwin
+	t.Cleanup(func() { doctorPlanGOOS = prev })
+	daemon := filepath.Join(home, ".docker", "daemon.json")
+	if err := os.MkdirAll(filepath.Dir(daemon), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	original := `{"debug":true}`
+	if err := os.WriteFile(daemon, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file := clientconf.OCI("https://bodega.internal")[0]
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /client/plan", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("os") != clientconf.OSDarwin {
+			http.Error(w, "expected os=darwin", http.StatusBadRequest)
+			return
+		}
+		sum := sha256.Sum256([]byte(file.Content))
+		_ = json.NewEncoder(w).Encode(clientconf.Plan{Records: []clientconf.PlanRecord{
+			{System: manifest.TypeOCI, Action: clientconf.PlanInstall, Path: file.Path(clientconf.OSDarwin),
+				URL: srv.URL + "/client/oci?os=darwin", SHA256: hex.EncodeToString(sum[:])},
+		}})
+	})
+	mux.HandleFunc("GET /client/oci", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, file.Content)
+	})
+	srv = httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	out, err := runDoctor(t, "--configure", "oci", "--url", srv.URL, "--allow-plaintext")
+	if err != nil || !strings.Contains(out, daemon) || !strings.Contains(out, "registry-mirrors") {
+		t.Fatalf("doctor --configure oci with Docker Desktop's darwin file = %v:\n%s", err, out)
+	}
+	if got, err := os.ReadFile(daemon); err != nil || string(got) != original {
+		t.Fatalf("dry run changed daemon.json: %s, %v", got, err)
+	}
+	out, err = runDoctor(t, "--configure", "oci", "--url", srv.URL, "--allow-plaintext", "--apply")
+	if err != nil {
+		t.Fatalf("--apply = %v:\n%s", err, out)
+	}
+	got, err := os.ReadFile(daemon)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(got, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["debug"] != true || !strings.Contains(string(got), "https://bodega.internal/") {
+		t.Errorf("daemon.json must keep existing settings and add the mirror: %s", got)
+	}
+}

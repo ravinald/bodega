@@ -3176,7 +3176,7 @@ A host bound by `bodega identity bind cidr` needs no token, which is the ordinar
 ### `bodega doctor [--write-credentials --token TOKEN [--url URL]] [--configure SYSTEMS [--apply] [--suite CODENAME] [--abi ABI] [--release N] [--archive ARCHIVE] [--ca-file PEM] [--quiet-ubuntu-pro] [--quiet-os-callers]] [--composer-lock PATH] [--restore-ubuntu-pro] [--restore-os-callers] [--restore-apt-sources] [--ntp-server HOST] [--write-apt-sources] [--write-pkg-repo] [--allow-plaintext]`
 
 Without flags, `doctor` reports and changes nothing.
-It runs on Linux, FreeBSD and macOS clients; `--configure` asks the server for this host's operating system's plan, so a Mac gets the per-user files that have a macOS path and none of the host package managers.
+It runs on Linux, FreeBSD and macOS clients; `--configure` asks the server for this host's operating system's plan, so a Mac gets the per-user files that have a macOS path, Docker Desktop's `daemon.json`, and none of the host package managers.
 It has five writes, `--write-credentials`, `--configure`, `--restore-ubuntu-pro`, `--restore-os-callers` and `--restore-apt-sources`, and they run one at a time.
 `--composer-lock {path}` writes nothing either: it adds a row reporting whether that `composer.lock` fetches its `dist.url` entries through bodega's `/composer/` route; see [Composer](clients.md#composer).
 
@@ -3557,8 +3557,8 @@ bodega doctor --configure apt,pypi --url https://bodega.internal
 sudo bodega doctor --configure apt,pypi --url https://bodega.internal --apply
 ```
 
-On macOS the plan is `os=darwin`, and it carries the systems whose files have a macOS path: `npm` (`~/.npmrc`), `pypi` (`/Library/Application Support/pip/pip.conf`), `cargo`, `rubygems` (`~/.gemrc` and Bundler's config), `gomod` (`~/Library/Application Support/go/env`), `helm` (`~/Library/Preferences/helm/repositories.yaml`), `maven` (`settings.xml` and Gradle's init script), `composer` (`~/.composer/config.json`) and `git`.
-It never carries `apt`, `rpm`, `freebsd`, `distfiles`, `oci` or `osquery`: each is a skip naming why, so `--configure apt` on a Mac is refused with that reason and the systems the plan installs.
+On macOS the plan is `os=darwin`, and it carries the systems whose files have a macOS path: `npm` (`~/.npmrc`), `pypi` (`/Library/Application Support/pip/pip.conf`), `cargo`, `rubygems` (`~/.gemrc` and Bundler's config), `gomod` (`~/Library/Application Support/go/env`), `helm` (`~/Library/Preferences/helm/repositories.yaml`), `maven` (`settings.xml` and Gradle's init script), `composer` (`~/.composer/config.json`), `git`, and `oci` (Docker Desktop's `~/.docker/daemon.json` alone).
+It never carries `apt`, `rpm`, `freebsd`, `distfiles` or `osquery`: each is a skip naming why, so `--configure apt` on a Mac is refused with that reason and the systems the plan installs.
 npm's node-gyp mirror file has no macOS path either: where a nodejs.org namespace is open, node-gyp keeps reading nodejs.org and the `npm` record's reason says so.
 
 ```bash
@@ -3575,7 +3575,7 @@ pip ignores an `http` index whose host is not trusted, and does so as a warning 
 The bare host matches the index on any port.
 An `https` base writes no `trusted-host`.
 
-`--configure oci` points each container runtime on the host at bodega's registry under `/v2/`, Linux only.
+`--configure oci` points each container runtime on the host at bodega's registry under `/v2/`, on Linux and macOS.
 The server cannot see which runtimes a host runs, so its plan carries every runtime's files and doctor keeps those whose commands are on `PATH`; `oci` named on a host with none of `dockerd`, `containerd`, `podman`, `buildah` or `crio` is an error.
 The registries are the keys of the server's `oci_upstreams`:
 
@@ -3586,6 +3586,11 @@ The registries are the keys of the server's `oci_upstreams`:
 | containerd                | `/etc/containerd/certs.d/<registry>/hosts.toml`    | one per registry: `server` the upstream, without its credential, and one `[host."<bodega base URL>"]` with `capabilities = ["pull", "resolve"]`, plus `"referrers"` on containerd 2.2 and later; containerd appends `/v2/` and `ns`    |
 | containerd                | `/etc/containerd/config.toml`                      | `config_path = "/etc/containerd/certs.d"` in the CRI registry table, only when no `config_path` is set; the rest of the file, comments included, is kept                                                                               |
 | podman, buildah and CRI-O | `/etc/containers/registries.conf.d/99-bodega.conf` | a `[[registry]]` per registry, each with a `[[registry.mirror]]` at `<bodega-host>/<registry>`                                                                                                                                         |
+
+On macOS the plan carries Docker Desktop's `~/.docker/daemon.json` alone, the file Settings > Docker Engine edits, with `registry-mirrors` merged in the same way; containerd and podman there run inside a VM whose files no Mac path reaches.
+doctor keeps it where the `docker` CLI is on `PATH`, since Docker Desktop's engine runs in that VM, and after `--apply` prints `docker desktop restart` for the engine to read it.
+Docker Desktop honors `registry-mirrors` for Docker Hub only.
+`--ca-file` refuses it: Docker Desktop trusts the CAs in the macOS keychain, so add the CA there by hand.
 
 Docker Engine on the containerd image store, the default on a fresh Docker 29 install, covers every registry: `dockerd` reads `/etc/docker/certs.d/<registry>/hosts.toml` in containerd's format, and doctor writes one per registry there beside `registry-mirrors`, with the `ca` line `--ca-file` gives containerd's files.
 A plan writing `/etc/docker/certs.d/<host>:<port>/hosts.toml` beside an existing `<host>_<port>_` directory, which `dockerd` reads first, is refused with nothing written, naming that directory.
@@ -3648,9 +3653,9 @@ The CA goes where each system named in `--configure` reads one, as part of the s
 `pip` is accepted for `pypi`.
 
 `--ca-file` installs a CA for `apt`, `pypi`, `npm`, `git`, `helm`, `gomod` and, under `oci`, Docker Engine and containerd.
-Every other client type is refused: `maven`, `rpm`, `cargo`, `freebsd`, `rubygems`, `composer`, `distfiles`, `binary` and `osquery`, and under `oci` podman, buildah and CRI-O.
+Every other client type is refused: `maven`, `rpm`, `cargo`, `freebsd`, `rubygems`, `composer`, `distfiles`, `binary` and `osquery`, and under `oci` podman, buildah and CRI-O, and Docker Desktop.
 A `--configure` list naming one of those types stops before the server is asked for the plan.
-`--configure oci` stops once the plan shows the host runs podman, buildah or CRI-O, since the plan then carries their `registries.conf` drop-in.
+`--configure oci` stops once the plan shows the host runs podman, buildah or CRI-O, since the plan then carries their `registries.conf` drop-in, and on macOS, where the plan carries Docker Desktop's `daemon.json`.
 
 Either way nothing is written, for any system in the list, and the error names the type or the runtimes and says private-CA installation for it is not supported.
 Configure those clients in a run without `--ca-file`, and add the CA to the store each one reads by hand.

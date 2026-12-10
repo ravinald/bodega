@@ -129,8 +129,9 @@ beside the original, suffixed .bodega-<UTC timestamp>, then writes.
 A system the plan does not list is an error naming the ones it does, and so
 is a named system the plan refuses or skips, with the server's reason and
 the systems the plan installs. On macOS the plan carries the per-user files
-(npm, pypi, cargo, rubygems, gomod, helm, maven, composer, git) and never
-apt, rpm, freebsd, distfiles, oci or osquery.
+(npm, pypi, cargo, rubygems, gomod, helm, maven, composer, git) and Docker
+Desktop's ~/.docker/daemon.json (oci), and never apt, rpm, freebsd,
+distfiles or osquery.
 
 --configure osquery runs alone and installs bodega's osquery extension, for
 a host whose server-mode osquery source sets origins: it links this binary,
@@ -1334,9 +1335,25 @@ func runtimeReferrers() map[string]clientconf.ReferrersSupport {
 	return out
 }
 
+// recordBinaries names the commands whose presence on PATH says this host
+// runs the runtime that reads the file at p. Docker Desktop's engine runs in
+// a VM on macOS and the docker CLI is all the Mac has, so the CLI stands for
+// it there.
+func recordBinaries(p string) []string {
+	if p == clientconf.DockerDesktopDaemonPath {
+		return []string{"docker"}
+	}
+	return clientconf.RuntimeBinaries[clientconf.OCIRuntimeOf(p)]
+}
+
 // runtimePresent reports whether any of rt's commands is on PATH.
 func runtimePresent(rt string) bool {
-	for _, bin := range clientconf.RuntimeBinaries[rt] {
+	return anyOnPath(clientconf.RuntimeBinaries[rt])
+}
+
+// anyOnPath reports whether any of bins is on PATH.
+func anyOnPath(bins []string) bool {
+	for _, bin := range bins {
 		if _, err := doctorLookPath(bin); err == nil {
 			return true
 		}
@@ -1353,13 +1370,19 @@ func runtimePresent(rt string) bool {
 func keepPresentRuntimes(records []clientconf.PlanRecord, named bool) ([]clientconf.PlanRecord, error) {
 	var out []clientconf.PlanRecord
 	sawOCI := false
+	var bins []string
 	for _, r := range records {
 		if r.System != manifest.TypeOCI || r.Action != clientconf.PlanInstall {
 			out = append(out, r)
 			continue
 		}
 		sawOCI = true
-		if rt := clientconf.OCIRuntimeOf(r.Path); rt != "" && runtimePresent(rt) {
+		for _, b := range recordBinaries(r.Path) {
+			if !slices.Contains(bins, b) {
+				bins = append(bins, b)
+			}
+		}
+		if anyOnPath(recordBinaries(r.Path)) {
 			out = append(out, r)
 		}
 	}
@@ -1369,10 +1392,6 @@ func keepPresentRuntimes(records []clientconf.PlanRecord, named bool) ([]clientc
 		}
 	}
 	if sawOCI && named {
-		var bins []string
-		for _, rt := range []string{clientconf.RuntimeDocker, clientconf.RuntimeContainerd, clientconf.RuntimePodman} {
-			bins = append(bins, clientconf.RuntimeBinaries[rt]...)
-		}
 		return nil, fmt.Errorf("the oci system configures a container runtime, and none is on PATH here (looked for %s), so nothing was written.\n"+
 			"  Install the runtime first; doctor looks for it on this process's PATH, so run it with the PATH the runtime's service uses", strings.Join(bins, ", "))
 	}
@@ -1399,6 +1418,10 @@ func printRuntimeRestarts(changes []clientconf.Change) {
 		done[rt] = true
 		switch rt {
 		case clientconf.RuntimeDocker:
+			if c.Record.Path == clientconf.DockerDesktopDaemonPath {
+				fmt.Println("\nRestart Docker Desktop to read it (running containers stop):  docker desktop restart, or Quit Docker Desktop and open it again")
+				break
+			}
 			fmt.Println("\nRestart dockerd to read it (running containers stop unless live-restore is set):  systemctl restart docker")
 		case clientconf.RuntimeContainerd:
 			fmt.Println("\nRestart containerd to read config_path:  systemctl restart containerd")

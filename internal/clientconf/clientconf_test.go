@@ -759,6 +759,13 @@ func TestAddCARefusesEveryOtherClient(t *testing.T) {
 			t.Errorf("CAUnsupported(%s) = %v, want a refusal for podman's file alone", rec.Path, err)
 		}
 	}
+	desktop := DockerDesktopDaemon(testBase)
+	if err := CAUnsupported(PlanRecord{System: desktop.System, Path: desktop.Path(OSDarwin)}); err == nil || !strings.Contains(err.Error(), "Docker Desktop") {
+		t.Errorf("CAUnsupported(%s) = %v, want a refusal naming Docker Desktop", desktop.Path(OSDarwin), err)
+	}
+	if OCIRuntimeOf(DockerDesktopDaemonPath) != RuntimeDocker || !IsDockerDaemonPath(DockerDesktopDaemonPath) {
+		t.Errorf("%s is not read as Docker's daemon.json", DockerDesktopDaemonPath)
+	}
 }
 
 // F116 R1: a file under /etc names the shared copy rather than one in a home

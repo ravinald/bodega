@@ -604,15 +604,22 @@ func planComposer(h *clientHost, one func(clientconf.File) []planFile) []planFil
 // and the registries.conf drop-in podman, buildah and CRI-O read. The server
 // cannot see which runtimes a host runs, so the plan carries all of them and
 // the host keeps the ones it finds. Each runtime's notes ride on one record
-// of its own, so a host that drops a runtime drops its notes with it.
+// of its own, so a host that drops a runtime drops its notes with it. macOS
+// gets Docker Desktop's daemon.json alone: containerd and podman there run
+// inside a VM whose files no Mac path reaches.
 func (s *Server) planOCI(h *clientHost) []planFile {
-	if h.q.OS != clientconf.OSLinux {
+	if h.q.OS != clientconf.OSLinux && h.q.OS != clientconf.OSDarwin {
 		return []planFile{{system: manifest.TypeOCI, action: planSkip,
-			reason: "container runtimes are configured on Linux, not " + h.q.OS}}
+			reason: "container runtimes are configured on Linux and macOS, not " + h.q.OS}}
 	}
 	if len(s.cfg.OCIUpstreams) == 0 {
 		return []planFile{{system: manifest.TypeOCI, action: planSkip,
 			reason: "this server configures no oci_upstreams registry, so there is nothing to mirror"}}
+	}
+	if h.q.OS == clientconf.OSDarwin {
+		f := clientconf.DockerDesktopDaemon(h.base)
+		return []planFile{{system: manifest.TypeOCI, action: planInstall, path: f.Path(h.q.OS),
+			content: []byte(f.Content), reason: strings.Join(f.Notes, ". ")}}
 	}
 	var out []planFile
 	for _, f := range clientconf.OCIClient(h.base, s.cfg.OCIUpstreams) {

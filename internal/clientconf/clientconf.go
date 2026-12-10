@@ -295,7 +295,7 @@ func HelmDocument(repositories string) string {
 // server's oci_upstreams names, under each runtime that reads one.
 func OCI(base string) []File {
 	daemon := DockerDaemon(base, nil)
-	daemon.Paths = map[string]string{OSLinux: DockerDaemonPath, OSDarwin: "~/.docker/daemon.json"}
+	daemon.Paths = map[string]string{OSLinux: DockerDaemonPath, OSDarwin: DockerDesktopDaemonPath}
 	containerd := ContainerdHosts(base, "docker.io", "https://registry-1.docker.io")
 	containerd.Notes = append(ContainerdConfig(base).Notes,
 		"Copy the file to certs.d/ghcr.io/ and certs.d/quay.io/ with server set to that registry; containerd names the registry to bodega with ?ns=")
