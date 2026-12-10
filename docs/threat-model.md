@@ -621,6 +621,19 @@ What reaches upstream depends on the entry's mode:
 
 An operator who wants a mirror no client request can make phone home sets `proxy_cache_enabled: false` and accepts that a package the mirror lacks is a 404.
 
+### A quantum adversary
+
+TLS key exchange is post-quantum.
+bodega's listener and its outbound connections negotiate the hybrid `X25519MLKEM768` group with any TLS 1.3 peer that offers it, so traffic recorded now cannot be decrypted once a quantum computer can break `X25519`.
+A proxy terminating TLS in front of bodega has to offer the group itself; the `tls-key-exchange` row of `bodega doctor` reports what a URL negotiates (see [TLS](usage.md#tls)).
+
+These parts are not post-quantum, and are known gaps:
+
+- **The TLS certificate.** Server authentication still rests on a classical signature, because no WebPKI certificate authority issues ML-DSA certificates.
+  A quantum adversary able to forge it could impersonate bodega to a client in real time, though not decrypt traffic recorded earlier.
+- **The apt and attestation signing keys.** `InRelease`, the pkg catalogue and attestations are signed with Ed25519 or RSA keys, which a quantum computer could forge; the clients that verify them (apt, pkg, the verifiers that pin an attestation key ID) accept no post-quantum signature algorithm today.
+- **State backups encrypted with `age`.** An `age` X25519 recipient is a classical key exchange, so a backup copied today could be decrypted by a quantum computer later.
+
 ## Host inventory reconciliation
 
 Everything above protects the path through bodega.

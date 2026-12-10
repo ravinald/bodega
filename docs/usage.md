@@ -11779,6 +11779,12 @@ A certificate from a private or self-signed CA is refused by every client until 
 [`bodega doctor --configure <systems> --ca-file <CA certificate PEM>`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) installs the CA where apt, pip, npm, git, helm, go, Docker Engine and containerd each read one, and refuses every other client type.
 Bare `bodega doctor` warns for each of those clients that is configured for bodega and cannot verify the certificate it serves.
 
+The listener and every outbound connection bodega makes (upstream fetches, the builder's index queries, `bodega doctor`) negotiate the hybrid post-quantum key exchange `X25519MLKEM768` with any peer that offers it, so traffic recorded today cannot be decrypted later by a quantum computer.
+The group exists only in TLS 1.3: a TLS 1.2 client, which `tls_min_version: "1.2"` admits, negotiates a classical group.
+A client that offers only classical groups still connects, over `X25519` or a NIST curve.
+A proxy that terminates TLS in front of bodega negotiates with clients itself, so it must offer the group too: nginx built against OpenSSL 3.5 or later with `ssl_ecdh_curve X25519MLKEM768:X25519;`, or an AWS ALB on a post-quantum TLS security policy.
+`bodega doctor --url https://bodega.example.com` (or a configured `public_url`) prints a `tls-key-exchange` row naming the group that URL negotiates: `OK` for `X25519MLKEM768`, `WARN` for anything else, and `N/A` for a plain-http URL.
+
 #### Certificate renewal
 
 A renewed certificate takes effect without a restart.

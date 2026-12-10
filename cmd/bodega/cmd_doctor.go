@@ -348,6 +348,9 @@ See docs/threat-model.md for the rationale behind each check.`,
 				findings[i] = aptSources.rootFinding(findings[i], base, aptServedRootsAt(base, token, allowPlaintext))
 			}
 			findings = append(findings, retiredConfigKeys(gf), pepperPosture(), aptKeyPosture(gf))
+			if f, ok := host.KeyExchange(base, nil); ok {
+				findings = append(findings, f)
+			}
 			for i := range findings {
 				findings[i].Detail = clientconf.RedactLocations(findings[i].Detail)
 				findings[i].Remediation = clientconf.RedactLocations(findings[i].Remediation)
@@ -667,16 +670,7 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 	if ca != nil {
 		// This run fetches the plan from the server the CA is for, on a host
 		// that by definition does not trust it yet.
-		pool, err := x509.SystemCertPool()
-		if err != nil || pool == nil {
-			pool = x509.NewCertPool()
-		}
-		for _, cert := range ca.Certs {
-			pool.AddCert(cert)
-		}
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
-		client.HTTP.Transport = tr
+		client.HTTP.Transport = caTransport(ca.Certs)
 	}
 	q := url.Values{"os": {runtime.GOOS}}
 	if req.abi == "" && runtime.GOOS == clientconf.OSFreeBSD {
@@ -993,6 +987,21 @@ var doctorTrustProbe = func() host.TrustProbe {
 		Root: doctorOCIRoot, Home: home, GOOS: doctorCAGOOS, Getenv: os.Getenv, LookupEnv: os.LookupEnv, ConfigDir: doctorConfigDir,
 		Node: doctorNode, Pip: doctorPip,
 	}
+}
+
+// caTransport is net/http's default transport trusting certs beside the
+// system store.
+func caTransport(certs []*x509.Certificate) *http.Transport {
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	for _, cert := range certs {
+		pool.AddCert(cert)
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	return tr
 }
 
 // doctorConfigDir is the per-user configuration directory of the platform

@@ -1279,10 +1279,7 @@ func (s *served) get() error {
 		return s.err
 	}
 	s.done = true
-	hostport := s.u.Host
-	if s.u.Port() == "" {
-		hostport = net.JoinHostPort(s.u.Hostname(), "443")
-	}
+	hostport := hostPort(s.u)
 	dial, system := s.t.Chain, s.t.System
 	if dial == nil {
 		dial = dialChain
@@ -1515,13 +1512,69 @@ func VerifySystem(chain []*x509.Certificate, dnsName string) error {
 // thing being measured: Apply verifies it against each store by hand, and
 // nothing is sent over the connection.
 func dialChain(hostport string) ([]*x509.Certificate, error) {
+	st, err := handshake(hostport)
+	return st.PeerCertificates, err
+}
+
+// handshake offers Go's default key-exchange groups, so what it negotiates is
+// what any Go client of bodega gets.
+func handshake(hostport string) (tls.ConnectionState, error) {
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", hostport,
-		&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}) //nolint:gosec // see the comment above
+		&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}) //nolint:gosec // see dialChain
 	if err != nil {
-		return nil, err
+		return tls.ConnectionState{}, err
 	}
 	defer func() { _ = conn.Close() }()
-	return conn.ConnectionState().PeerCertificates, nil
+	return conn.ConnectionState(), nil
+}
+
+// KeyExchange reports the key-exchange group the server at base negotiates
+// with a client offering Go's default list, which leads with the hybrid
+// X25519MLKEM768. bodega's own listener negotiates it with any client that
+// offers it, so a different answer comes from whatever terminates TLS in
+// front of bodega. dial nil handshakes for real. ok is false when base is
+// empty: nothing names a server to ask.
+func KeyExchange(base string, dial func(hostport string) (tls.ConnectionState, error)) (f Finding, ok bool) {
+	if base == "" {
+		return Finding{}, false
+	}
+	f.Check = "tls-key-exchange"
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme != "https" || u.Host == "" {
+		f.Status, f.Detail = StatusNA, "not an https URL, so no TLS key exchange to measure"
+		return f, true
+	}
+	if dial == nil {
+		dial = handshake
+	}
+	st, err := dial(hostPort(u))
+	if err != nil {
+		f.Status, f.Detail = StatusSkip, "TLS handshake with "+u.Host+" failed: "+err.Error()
+		f.Remediation = "Check that " + u.Host + " answers TLS from this host, then run doctor again"
+		return f, true
+	}
+	if st.CurveID == tls.X25519MLKEM768 {
+		f.Status, f.Detail = StatusOK, u.Host+" negotiates X25519MLKEM768, a post-quantum hybrid key exchange"
+		return f, true
+	}
+	group := st.CurveID.String()
+	if st.CurveID == 0 {
+		group = "no (EC)DHE group"
+	}
+	f.Status = StatusWarn
+	f.Detail = fmt.Sprintf("%s negotiates %s over %s: the TLS terminator in front of bodega does not offer a post-quantum key exchange",
+		u.Host, group, tls.VersionName(st.Version))
+	f.Remediation = "Offer X25519MLKEM768 over TLS 1.3 on the terminator: nginx built against OpenSSL 3.5 or later with " +
+		"`ssl_ecdh_curve X25519MLKEM768:X25519;`, or an AWS ALB on a post-quantum TLS security policy"
+	return f, true
+}
+
+// hostPort is u's host with the https port filled in when u names none.
+func hostPort(u *url.URL) string {
+	if u.Port() == "" {
+		return net.JoinHostPort(u.Hostname(), "443")
+	}
+	return u.Host
 }
 
 // TrustSystems maps each doctor row TrustProbe judges to the --configure
