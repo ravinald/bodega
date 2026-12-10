@@ -45,11 +45,13 @@ var (
 )
 
 // -ldflags can only reach package main, and nothing under internal/ may import
-// it, so the builder is handed the version here rather than at each call site.
+// it, so the builder and the server are handed the stamps here rather than at
+// each call site.
 // init rather than main: a command stamps an artifact through cobra, and the
 // tests that drive those commands never run main.
 func init() {
 	builder.Version = version
+	server.Commit = commit
 	policy.UserAgent = "bodega/" + version
 }
 

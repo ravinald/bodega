@@ -15129,8 +15129,10 @@ The wordmark, the filter box and the expand and collapse buttons stay at the top
 Clicking the wordmark re-reads the package list and both header counts, then shows the dashboard; the page otherwise loads them once.
 
 Under the counts, the header names the running server's version, `bodega v1.4.0`, read from the `version` field of `GET /api/v1/status` on load and again when the wordmark is clicked; hovering the wordmark shows the same text.
-A release tag (`v` and a semantic version with no suffix) links to its release notes on GitHub, and any other build stamp, such as `dev` or a `git describe` form, is plain text.
-The server leaves `version` out for a caller outside `admin_permit_cidr`, so that reader sees no version at all.
+A release stamp, `X.Y.Z` or `X.Y.Z-{prerelease}` with or without a leading `v` (`0.2.0-rc.1` from a GoReleaser build), links to its release notes on GitHub at the `v` tag, `releases/tag/v0.2.0-rc.1`.
+Any other build, such as `dev`, a bare commit (`5a1cdb7d`) or a `git describe` form (`v0.2.0-rc.1-12-g5a1cdb7`), links to the commit it was built from, the full SHA in the `commit` field of the same response.
+A stamp ending in `-dirty`, or a build whose `commit` is `none` or missing, is plain text, because no published commit holds what it runs.
+The server leaves `version` and `commit` out for a caller outside `admin_permit_cidr`, so that reader sees no version at all.
 
 Beside it, a **GitHub** link to [the bodega repository](https://github.com/ravinald/bodega) is shown to every reader and opens in a new tab.
 

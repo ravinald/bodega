@@ -230,3 +230,46 @@ func TestStatusMemoryIsAdminOnly(t *testing.T) {
 		t.Errorf("a server with no limit does not say so: %q", MemoryLimit{Source: "none"}.String())
 	}
 }
+
+// The commit rides the version's gate: a full SHA pins the build as exactly
+// as the stamp does, so a caller denied one is denied the other.
+func TestStatusCommitIsAdminOnly(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		AptCodename:     "noble",
+		LogDir:          dir,
+		StoragePath:     dir,
+		AuditDB:         filepath.Join(dir, "audit.db"),
+		AdminPermitCIDR: []string{"127.0.0.0/8"},
+	}
+	s := newServer(cfg, manifest.NewLocalStore(t.TempDir()), nil, "127.0.0.1:0",
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if s.auditDB != nil {
+		t.Cleanup(func() { _ = s.auditDB.Close() })
+	}
+	const sha = "5a1cdb7d0e4f6a8b9c2d3e4f5a6b7c8d9e0f1a2b"
+	prev := Commit
+	Commit = sha
+	t.Cleanup(func() { Commit = prev })
+
+	for _, tc := range []struct {
+		remote string
+		want   string
+	}{{"127.0.0.1:40000", sha}, {"203.0.113.9:40000", ""}} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+		req.RemoteAddr = tc.remote
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		var got map[string]json.RawMessage
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode %q: %v", rec.Body.String(), err)
+		}
+		raw, present := got["commit"]
+		switch {
+		case tc.want == "" && present:
+			t.Errorf("%s: commit = %s, want the key withheld", tc.remote, raw)
+		case tc.want != "" && string(raw) != `"`+tc.want+`"`:
+			t.Errorf("%s: commit = %s, want %q", tc.remote, raw, tc.want)
+		}
+	}
+}

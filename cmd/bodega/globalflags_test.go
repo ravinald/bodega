@@ -5,6 +5,7 @@ import (
 
 	"github.com/ravinald/bodega/internal/builder"
 	"github.com/ravinald/bodega/internal/config"
+	"github.com/ravinald/bodega/internal/server"
 )
 
 // TestStringFlagsDoNotShadowConfig covers the class rather than the cell that
@@ -32,7 +33,8 @@ func TestStringFlagsDoNotShadowConfig(t *testing.T) {
 	}
 }
 
-// TestBuildVersionReachesTheBuilder pins main's init, which is the whole wire.
+// TestBuildVersionReachesTheBuilder pins main's init, which is the whole wire,
+// for the version and for the commit /api/v1/status reports.
 // -ldflags can only stamp package main and internal/builder cannot import it,
 // so a Config built anywhere else stamps builder's own default. The defaults
 // differ on purpose: delete the init and this reads "unknown" against main's
@@ -41,6 +43,9 @@ func TestStringFlagsDoNotShadowConfig(t *testing.T) {
 func TestBuildVersionReachesTheBuilder(t *testing.T) {
 	if builder.Version != version {
 		t.Errorf("builder.Version = %q, want main.version %q", builder.Version, version)
+	}
+	if server.Commit != commit {
+		t.Errorf("server.Commit = %q, want main.commit %q", server.Commit, commit)
 	}
 	if builder.NewConfig(&config.Config{}, nil).BodegaVersion != version {
 		t.Errorf("NewConfig stamps %q, want %q",

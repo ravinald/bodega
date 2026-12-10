@@ -1764,6 +1764,12 @@ func (s *Server) handleAPIPackageVersion(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusOK, scoped)
 }
 
+// Commit is the git SHA the running binary was built from. main stamps it at
+// init, as it does builder.Version, because -ldflags reaches only package
+// main and nothing under internal/ may import it. Empty means nothing wired
+// main to this.
+var Commit string
+
 // statusResponse is the JSON shape for /api/v1/status.
 type statusResponse struct {
 	Healthy bool `json:"healthy"`
@@ -1771,7 +1777,10 @@ type statusResponse struct {
 	// repository answers the whole fleet, so its build number is a public
 	// statement of which advisories apply to it unless the field is gated the
 	// way spool.Dir is.
-	Version    string         `json:"version,omitempty"`
+	Version string `json:"version,omitempty"`
+	// Commit is the full SHA the binary was built from, gated with Version
+	// for the same reason: it names the build as exactly as the stamp does.
+	Commit     string         `json:"commit,omitempty"`
 	EntryCount map[string]int `json:"entry_count"`
 	Apt        aptStatus      `json:"apt"`
 	FreeBSD    freebsdStatus  `json:"freebsd"`
@@ -1809,12 +1818,12 @@ type backendEntryStatus struct {
 
 func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 	spool := s.spool.stats()
-	version := builder.Version
+	version, commit := builder.Version, Commit
 	freebsd := s.freeBSDStatusFor(r)
 	admin := s.isAdminRequest(r)
 	if !admin {
 		spool.Dir = ""
-		version = ""
+		version, commit = "", ""
 		// key_error quotes a load failure, and pkgsign's likeliest one names
 		// the key file by path and reports that its mode leaves the private
 		// key readable beyond its owner. That is the storage root, the
@@ -1845,6 +1854,7 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		Healthy:    true,
 		Memory:     memory,
 		Version:    version,
+		Commit:     commit,
 		Apt:        s.aptStatusFor(r),
 		FreeBSD:    freebsd,
 		Spool:      spool,

@@ -521,7 +521,7 @@ async function load() {
     if (status.version) {
       document.getElementById('wordmark').title = 'bodega ' + status.version;
     }
-    document.getElementById('server-version').innerHTML = versionHtml(status.version);
+    document.getElementById('server-version').innerHTML = versionHtml(status.version, status.commit);
     // The header reports what the server serves and never the filtered view.
     // It is written once, here, while the filter box re-runs render() on every
     // keystroke; counting matches instead would make it jump while an operator
@@ -1801,21 +1801,35 @@ document.getElementById('filter').addEventListener('input', render);
   window.addEventListener('resize', () => apply(panel.getBoundingClientRect().width, false));
 })();
 
+// A release stamp is a semantic version, with the leading v GoReleaser drops
+// or without it. A git describe stamp (v0.2.0-rc.1-12-g5a1cdb7) parses as one
+// too, its distance and hash read as a prerelease, so DESCRIBE_TAIL rules it
+// out: no tag points at that commit.
+const RELEASE_TAG = /^v?((0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)$/;
+const DESCRIBE_TAIL = /-\d+-g[0-9a-f]{4,}$/;
+const FULL_SHA = /^[0-9a-f]{40}$/;
+
+// versionHtml is empty for a status that carries no version, so the header
+// shows nothing rather than a placeholder. A release links to its tag's
+// release notes and any other build to the commit it was built from. A dirty
+// build, or one whose commit the server does not know, is plain text: no
+// published commit holds what it runs.
+function versionHtml(version, commit) {
+  if (!version) return '';
+  var text = 'bodega ' + escapeHtml(version);
+  if (/-dirty$/.test(version)) return text;
+  var rel = RELEASE_TAG.exec(version);
+  if (rel && !DESCRIBE_TAIL.test(version)) {
+    var tag = 'v' + rel[1];
+    return '<a href="https://github.com/ravinald/bodega/releases/tag/' + encodeURIComponent(tag) + '" target="_blank" rel="noopener noreferrer" title="Release notes for ' + escapeHtml(tag) + '">' + text + '</a>';
+  }
+  if (!FULL_SHA.test(commit || '')) return text;
+  return '<a href="https://github.com/ravinald/bodega/commit/' + commit + '" target="_blank" rel="noopener noreferrer" title="Commit ' + commit.slice(0, 8) + '\u2026">' + text + '</a>';
+}
+
 // refresh re-reads the package list and the header counts before showing the
 // dashboard. The dashboard fetches its own metrics, so redrawing it alone left
 // the tree and its header on the numbers from page load.
-const RELEASE_TAG = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
-
-// versionHtml is empty for a status that carries no version, so the header
-// shows nothing rather than a placeholder. Only a release tag has a release
-// page to link to; a dev build or a git describe string is plain text.
-function versionHtml(version) {
-  if (!version) return '';
-  var text = 'bodega ' + escapeHtml(version);
-  if (!RELEASE_TAG.test(version)) return text;
-  return '<a href="https://github.com/ravinald/bodega/releases/tag/' + encodeURIComponent(version) + '" target="_blank" rel="noopener noreferrer" title="Release notes for ' + escapeHtml(version) + '">' + text + '</a>';
-}
-
 async function refresh() {
   var gen = detailGen;
   if (await load() && gen === detailGen) showDashboard();

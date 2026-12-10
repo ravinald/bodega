@@ -3378,6 +3378,13 @@ components:
             `admin_permit_cidr`. A package repository answers a whole fleet, so
             its build number is a public statement of which advisories apply to
             it.
+        commit:
+          type: string
+          description: >-
+            Full git SHA the running server was built from, `none` for a binary
+            built without the stamp. Gated as `version` is: present only for a
+            caller inside `admin_permit_cidr`. The web UI links a build that is
+            not a release to this commit on GitHub.
         entry_count:
           type: object
           additionalProperties:

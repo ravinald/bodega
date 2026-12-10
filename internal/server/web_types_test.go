@@ -1507,7 +1507,8 @@ func TestUsageFilterPassageDescribesExpansionAndBadgeToggle(t *testing.T) {
 }
 
 // TestUsageWebDashboardNamesVersionAndRepoLink holds the Web Dashboard section
-// of docs/usage.md to the version line: it sits in the header, a reader outside
+// of docs/usage.md to the version line: it sits in the header, which stamps
+// link to a release, which to a commit and which stay plain, a reader outside
 // admin_permit_cidr does not see it, and every reader gets the repository link.
 func TestUsageWebDashboardNamesVersionAndRepoLink(t *testing.T) {
 	raw, err := os.ReadFile("../../docs/usage.md")
@@ -1528,9 +1529,12 @@ func TestUsageWebDashboardNamesVersionAndRepoLink(t *testing.T) {
 		"`bodega v1.4.0`",
 		"`version` field of `GET /api/v1/status`",
 		"again when the wordmark is clicked",
-		"links to its release notes on GitHub",
-		"such as `dev` or a `git describe` form, is plain text",
-		"The server leaves `version` out for a caller outside `admin_permit_cidr`, so that reader sees no version at all.",
+		"`X.Y.Z` or `X.Y.Z-{prerelease}` with or without a leading `v`",
+		"links to its release notes on GitHub at the `v` tag",
+		"such as `dev`, a bare commit (`5a1cdb7d`) or a `git describe` form (`v0.2.0-rc.1-12-g5a1cdb7`), links to the commit it was built from",
+		"the full SHA in the `commit` field of the same response",
+		"A stamp ending in `-dirty`, or a build whose `commit` is `none` or missing, is plain text",
+		"The server leaves `version` and `commit` out for a caller outside `admin_permit_cidr`, so that reader sees no version at all.",
 		"[the bodega repository](https://github.com/ravinald/bodega) is shown to every reader and opens in a new tab",
 	} {
 		if !strings.Contains(paragraph, want) {
@@ -1563,10 +1567,23 @@ type versionLine struct{ HTML, Title string }
 
 func runVersionProbe(t *testing.T, first, second string) (a, b versionLine) {
 	t.Helper()
-	envelope := func(version string) string {
+	fields := func(version string) map[string]any {
+		if version == "" {
+			return map[string]any{}
+		}
+		return map[string]any{"version": version}
+	}
+	return runVersionProbeStatus(t, fields(first), fields(second))
+}
+
+// runVersionProbeStatus is runVersionProbe with the status fields given
+// whole, entry_count aside.
+func runVersionProbeStatus(t *testing.T, first, second map[string]any) (a, b versionLine) {
+	t.Helper()
+	envelope := func(fields map[string]any) string {
 		status := map[string]any{"entry_count": map[string]int{"apt": 0}}
-		if version != "" {
-			status["version"] = version
+		for k, v := range fields {
+			status[k] = v
 		}
 		j, _ := json.Marshal(map[string]any{
 			"/api/v1/packages": map[string]any{"apt": []any{}},
@@ -1636,32 +1653,91 @@ func TestWebHidesVersionOutsideAdminCIDR(t *testing.T) {
 	}
 }
 
-func TestWebVersionLinksOnlyReleaseTags(t *testing.T) {
-	for _, tc := range []struct {
-		version string
-		release bool
-	}{
-		{"v1.4.0", true},
-		{"v0.12.3", true},
-		{"dev", false},
-		{"v1.4.0-3-gabc1234", false},
-		{"v1.4.0-rc.1", false},
-		{"1.4.0", false},
-		{"v01.4.0", false},
+// versionHTMLProbe calls the page's own versionHtml on each [version, commit]
+// pair in HARNESS_CASES, so the whole table costs one node run.
+const versionHTMLProbe = `
+console.log(JSON.stringify(JSON.parse(process.env.HARNESS_CASES).map(c => versionHtml(c[0], c[1]))));
+`
+
+// TestWebVersionLinksReleaseOrCommit walks every stamp form a build carries
+// against a known, an unstamped and an absent commit. A release links to its
+// tag whatever the commit; anything else links to the commit only when it is
+// a full SHA and the tree was clean.
+func TestWebVersionLinksReleaseOrCommit(t *testing.T) {
+	const sha = "5a1cdb7d0e4f6a8b9c2d3e4f5a6b7c8d9e0f1a2b"
+	const (
+		releases = "https://github.com/ravinald/bodega/releases/tag/"
+		commits  = "https://github.com/ravinald/bodega/commit/"
+	)
+	type row struct{ version, commit, href, title string }
+	var rows []row
+	for _, v := range []struct{ version, tag string }{
+		{"v0.2.0", "v0.2.0"},
+		{"0.2.0", "v0.2.0"},
+		{"0.2.0-rc.1", "v0.2.0-rc.1"},
+		{"v0.2.0-rc.1-12-g5a1cdb7", ""},
+		{"5a1cdb7d", ""},
+		{"5a1cdb7d-dirty", ""},
+		{"dev", ""},
+		{"", ""},
 	} {
-		t.Run(tc.version, func(t *testing.T) {
-			first, _ := runVersionProbe(t, tc.version, tc.version)
-			want := `href="https://github.com/ravinald/bodega/releases/tag/` + tc.version + `"`
-			if tc.release && !strings.Contains(first.HTML, want) {
-				t.Errorf("version line %q does not carry %s", first.HTML, want)
+		for _, c := range []string{sha, "none", ""} {
+			r := row{version: v.version, commit: c}
+			switch {
+			case v.version == "" || strings.HasSuffix(v.version, "-dirty"):
+			case v.tag != "":
+				r.href, r.title = releases+v.tag, "Release notes for "+v.tag
+			case c == sha:
+				r.href, r.title = commits+sha, "Commit 5a1cdb7d\u2026"
 			}
-			if !tc.release && strings.Contains(first.HTML, "<a") {
-				t.Errorf("version line %q links a version that is not a release tag", first.HTML)
+			rows = append(rows, r)
+		}
+	}
+	cases := make([][2]string, len(rows))
+	for i, r := range rows {
+		cases[i] = [2]string{r.version, r.commit}
+	}
+	j, _ := json.Marshal(cases)
+	var got []string
+	out := runScript(t, versionHTMLProbe, "HARNESS_CASES="+string(j))
+	if err := json.Unmarshal(out, &got); err != nil || len(got) != len(rows) {
+		t.Fatalf("decode %q into %d results: %v", out, len(rows), err)
+	}
+	for i, r := range rows {
+		html := got[i]
+		name := fmt.Sprintf("version %q commit %q", r.version, r.commit)
+		if r.version == "" {
+			if html != "" {
+				t.Errorf("%s: version line = %q, want nothing", name, html)
 			}
-			if tc.release && (!strings.Contains(first.HTML, `target="_blank"`) || !strings.Contains(first.HTML, `rel="noopener noreferrer"`)) {
-				t.Errorf("release link %q does not open in a new tab with rel=\"noopener noreferrer\"", first.HTML)
+			continue
+		}
+		if want := "bodega " + r.version; reTag.ReplaceAllString(html, "") != want {
+			t.Errorf("%s: version text = %q, want %q", name, reTag.ReplaceAllString(html, ""), want)
+		}
+		if r.href == "" {
+			if strings.Contains(html, "<a") {
+				t.Errorf("%s: version line %q links a build no published commit holds", name, html)
 			}
-		})
+			continue
+		}
+		for _, want := range []string{`href="` + r.href + `"`, `title="` + r.title + `"`, `target="_blank"`, `rel="noopener noreferrer"`} {
+			if !strings.Contains(html, want) {
+				t.Errorf("%s: version line %q does not carry %s", name, html, want)
+			}
+		}
+	}
+}
+
+// TestWebVersionReadsCommitFromStatus drives a whole load, so the commit link
+// is proved to come from the status response rather than from a direct call.
+func TestWebVersionReadsCommitFromStatus(t *testing.T) {
+	const sha = "5a1cdb7d0e4f6a8b9c2d3e4f5a6b7c8d9e0f1a2b"
+	first, _ := runVersionProbeStatus(t,
+		map[string]any{"version": "5a1cdb7d", "commit": sha},
+		map[string]any{"version": "5a1cdb7d", "commit": sha})
+	if want := `href="https://github.com/ravinald/bodega/commit/` + sha + `"`; !strings.Contains(first.HTML, want) {
+		t.Errorf("version line %q does not carry %s", first.HTML, want)
 	}
 }
 
@@ -1799,8 +1875,8 @@ func TestWebUIOpenLinksTakeThemeColor(t *testing.T) {
 // TestWebUIScriptLinksHaveThemeColor checks every link the page's script
 // builds for a color of its own: an inline var(--...) style, or a class a
 // style rule colors. A link with neither renders in the browser default,
-// the #405 defect. The release link is the one exception, colored by the
-// .build-line a rule because versionHtml only ever fills the header's
+// the #405 defect. The release and commit links are the exceptions, colored
+// by the .build-line a rule because versionHtml only ever fills the header's
 // build line.
 func TestWebUIScriptLinksHaveThemeColor(t *testing.T) {
 	src := webIndex(t)
@@ -1809,6 +1885,7 @@ func TestWebUIScriptLinksHaveThemeColor(t *testing.T) {
 	colored := coloredClasses(css)
 	inherits := map[string]string{
 		"https://github.com/ravinald/bodega/releases/tag/": ".build-line a",
+		"https://github.com/ravinald/bodega/commit/":       ".build-line a",
 	}
 	hasColor := func(class string) bool {
 		for _, tok := range reClassToken.FindAllString(class, -1) {
