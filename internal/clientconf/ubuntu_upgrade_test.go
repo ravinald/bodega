@@ -29,6 +29,16 @@ func TestMergeMetaRelease(t *testing.T) {
 			want: "[METARELEASE]\nURI_LTS = https://pkg.example.com/ubuntu/meta-release-lts\nURI = https://pkg.example.com/ubuntu/meta-release\n",
 		},
 		{
+			name: "a replaced value's continuation lines go with it; a comment between stays",
+			old:  "[METARELEASE]\nURI = https://changelogs.ubuntu.com/\n# note\n    meta-release\nURI_LTS = https://changelogs.ubuntu.com/meta-release-lts\n",
+			want: "[METARELEASE]\nURI = https://pkg.example.com/ubuntu/meta-release\n# note\nURI_LTS = https://pkg.example.com/ubuntu/meta-release-lts\n",
+		},
+		{
+			name: "a missing option takes the indentation of the options below it",
+			old:  "[METARELEASE]\n  URI = https://changelogs.ubuntu.com/meta-release\n  URI_UNSTABLE_POSTFIX = -development\n",
+			want: "[METARELEASE]\n  URI_LTS = https://pkg.example.com/ubuntu/meta-release-lts\n  URI = https://pkg.example.com/ubuntu/meta-release\n  URI_UNSTABLE_POSTFIX = -development\n",
+		},
+		{
 			name: "no section",
 			old:  "# empty",
 			want: "# empty\n[METARELEASE]\nURI = https://pkg.example.com/ubuntu/meta-release\nURI_LTS = https://pkg.example.com/ubuntu/meta-release-lts\n",
@@ -44,6 +54,19 @@ func TestMergeMetaRelease(t *testing.T) {
 	uri, lts := MetaReleaseURIs([]byte(cases[0].old))
 	if uri != "https://changelogs.ubuntu.com/meta-release" || lts != "https://changelogs.ubuntu.com/meta-release-lts" {
 		t.Errorf("MetaReleaseURIs = %q, %q", uri, lts)
+	}
+	for _, tc := range cases {
+		merged := MergeMetaRelease([]byte(tc.old), planned)
+		if uri, lts := MetaReleaseURIs(merged); uri != "https://pkg.example.com/ubuntu/meta-release" || lts != "https://pkg.example.com/ubuntu/meta-release-lts" {
+			t.Errorf("%s: ConfigParser would read the merge as URI %q, URI_LTS %q", tc.name, uri, lts)
+		}
+	}
+	broken := "[METARELEASE]\nURI_LTS = https://pkg.example.com/ubuntu/meta-release-lts\n  URI_LTS = https://changelogs.ubuntu.com/meta-release-lts\n"
+	if _, lts := MetaReleaseURIs([]byte(broken)); lts != "https://pkg.example.com/ubuntu/meta-release-lts\nURI_LTS = https://changelogs.ubuntu.com/meta-release-lts" {
+		t.Errorf("MetaReleaseURIs read a continued value as %q", lts)
+	}
+	if got := UbuntuMetaReleaseFor("https://pkg.example.com/", "noble").Content; !strings.Contains(got, "URI_LTS = https://pkg.example.com/ubuntu/meta-release-lts?dist=noble\n") {
+		t.Errorf("UbuntuMetaReleaseFor does not name the host's release:\n%s", got)
 	}
 }
 
@@ -81,5 +104,23 @@ func TestUsageDocumentsUbuntuReleaseUpgrades(t *testing.T) {
 		if !strings.Contains(doc[:mirror], want) {
 			t.Errorf("the release-upgrade-check docs do not say %q", want)
 		}
+	}
+}
+
+func TestF133ReviewIndentedMetaReleaseOptions(t *testing.T) {
+	original := "[METARELEASE]\n  URI = https://changelogs.ubuntu.com/meta-release\n  URI_LTS = https://changelogs.ubuntu.com/meta-release-lts\n  URI_UNSTABLE_POSTFIX = -development\n  URI_PROPOSED_POSTFIX = -proposed\n"
+	want := strings.ReplaceAll(original, "https://changelogs.ubuntu.com/", "https://pkg.example.com/ubuntu/")
+	got := string(MergeMetaRelease([]byte(original), []byte(UbuntuMetaRelease("https://pkg.example.com").Content)))
+	if got != want {
+		t.Fatalf("merge did not replace the two existing option lines:\ngot  %q\nwant %q", got, want)
+	}
+}
+
+func TestF133ReviewMergeOnlyURIOptions(t *testing.T) {
+	original := "[METARELEASE]\nURI = https://changelogs.ubuntu.com/meta-release\nURI_LTS = https://changelogs.ubuntu.com/meta-release-lts\nURI_UNSTABLE_POSTFIX = -development \nURI_PROPOSED_POSTFIX = -proposed \n"
+	want := strings.ReplaceAll(original, "https://changelogs.ubuntu.com/", "https://pkg.example.com/ubuntu/")
+	got := string(MergeMetaRelease([]byte(original), []byte(UbuntuMetaRelease("https://pkg.example.com").Content)))
+	if got != want {
+		t.Fatalf("merge changed lines other than URI and URI_LTS:\ngot  %q\nwant %q", got, want)
 	}
 }

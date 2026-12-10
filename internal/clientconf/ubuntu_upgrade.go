@@ -1,7 +1,10 @@
 package clientconf
 
 import (
+	"net/url"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/ravinald/bodega/internal/manifest"
 )
@@ -20,22 +23,38 @@ const (
 const (
 	UbuntuMetaReleaseRoute    = "/ubuntu/meta-release"
 	UbuntuMetaReleaseLTSRoute = "/ubuntu/meta-release-lts"
+	// MetaReleaseDistParam is the query parameter naming the host's own
+	// release on either route.
+	MetaReleaseDistParam = "dist"
 )
 
 // UbuntuMetaRelease is /etc/update-manager/meta-release pointing the
-// new-release check and do-release-upgrade at bodega. The other two lines are
-// ubuntu-release-upgrader-core's defaults, so a host without the file gets a
-// complete one; MergeMetaRelease takes only URI and URI_LTS from it into a
-// file the host already has.
+// new-release check and do-release-upgrade at bodega's bare routes, which
+// carry no release; UbuntuMetaReleaseFor is the form a plan writes.
 func UbuntuMetaRelease(base string) File {
+	return UbuntuMetaReleaseFor(base, "")
+}
+
+// UbuntuMetaReleaseFor is /etc/update-manager/meta-release pointing the
+// new-release check and do-release-upgrade at bodega, naming dist, the host's
+// own release, in a query the server reads to keep that release's stanza: the
+// upgrader sends nothing else that says which release it runs. The other two
+// lines are ubuntu-release-upgrader-core's defaults, so a host without the
+// file gets a complete one; MergeMetaRelease takes only URI and URI_LTS from
+// it into a file the host already has.
+func UbuntuMetaReleaseFor(base, dist string) File {
 	base = strings.TrimRight(base, "/")
+	query := ""
+	if dist != "" {
+		query = "?" + url.Values{MetaReleaseDistParam: {dist}}.Encode()
+	}
 	return File{
 		System: manifest.TypeApt,
 		Label:  "Release upgrader index",
 		Paths:  map[string]string{OSLinux: UbuntuMetaReleasePath},
 		Content: "[METARELEASE]\n" +
-			"URI = " + base + UbuntuMetaReleaseRoute + "\n" +
-			"URI_LTS = " + base + UbuntuMetaReleaseLTSRoute + "\n" +
+			"URI = " + base + UbuntuMetaReleaseRoute + query + "\n" +
+			"URI_LTS = " + base + UbuntuMetaReleaseLTSRoute + query + "\n" +
 			"URI_UNSTABLE_POSTFIX = -development\n" +
 			"URI_PROPOSED_POSTFIX = -proposed\n",
 	}
@@ -60,52 +79,50 @@ func UbuntuUpgraderConfig() File {
 	}
 }
 
-// metaReleaseKeys are the options MergeMetaRelease carries over, lowercased
-// as ConfigParser's optionxform reads them.
+// metaReleaseKeys are the options MergeMetaRelease sets, lowercased as
+// ConfigParser's optionxform reads them. No other option is touched.
 var metaReleaseKeys = []string{"uri", "uri_lts"}
 
 // MergeMetaRelease sets URI and URI_LTS in the [METARELEASE] section of old
 // to the values planned carries and changes no other byte: each line keeps
-// its key spelling, separator and line ending. An option old lacks is added
-// under the section header, and a file with no such section gets one
-// appended.
+// its indentation, key spelling, separator and line ending, and only the
+// continuation lines of a replaced option go with its old value. An option
+// old lacks is added under the section header, indented like the line after
+// it so ConfigParser does not read either as a continuation of the other, and
+// a file with no such section gets one appended.
 func MergeMetaRelease(old, planned []byte) []byte {
 	want := map[string]string{}
-	section := ""
-	for line := range strings.Lines(string(planned)) {
-		if s, ok := cfgSection(line); ok {
-			section = s
-			continue
-		}
-		if key, value, ok := cfgOption(line); ok && section == "METARELEASE" {
-			want[key] = value
+	for _, l := range parseCfg(string(planned)) {
+		if l.kind == cfgOptionLine && l.section == "METARELEASE" && slices.Contains(metaReleaseKeys, l.key) {
+			want[l.key] = l.value
 		}
 	}
+	parsed := parseCfg(string(old))
 	set := map[string]bool{}
 	var out []string
-	section, header := "", -1
-	for line := range strings.Lines(string(old)) {
-		if s, ok := cfgSection(line); ok {
-			section = s
-			if s == "METARELEASE" && header < 0 {
+	header, insertIndent := -1, ""
+	for i, l := range parsed {
+		_, planned := want[l.key]
+		ours := l.section == "METARELEASE" && planned
+		switch {
+		case l.kind == cfgSectionLine:
+			if l.name == "METARELEASE" && header < 0 {
 				header = len(out)
+				insertIndent = cfgInsertIndent(parsed, i)
 			}
-			out = append(out, line)
+		case l.kind == cfgOptionLine && ours:
+			set[l.key] = true
+			out = append(out, cfgReplaceValue(l.text, want[l.key]))
+			continue
+		case l.kind == cfgContinuationLine && ours:
 			continue
 		}
-		key, _, ok := cfgOption(line)
-		value, planned := want[key]
-		if !ok || section != "METARELEASE" || !planned {
-			out = append(out, line)
-			continue
-		}
-		set[key] = true
-		out = append(out, cfgReplaceValue(line, value))
+		out = append(out, l.text)
 	}
 	var missing []string
 	for _, key := range metaReleaseKeys {
 		if value, ok := want[key]; ok && !set[key] {
-			missing = append(missing, strings.ToUpper(key)+" = "+value+"\n")
+			missing = append(missing, insertIndent+strings.ToUpper(key)+" = "+value+"\n")
 		}
 	}
 	if len(missing) == 0 {
@@ -122,26 +139,92 @@ func MergeMetaRelease(old, planned []byte) []byte {
 	return []byte(text + "[METARELEASE]\n" + strings.Join(missing, ""))
 }
 
-// cfgSection reads a ConfigParser section header, which starts at column 0.
-func cfgSection(line string) (string, bool) {
-	t := strings.TrimRight(line, " \t\r\n")
-	if !strings.HasPrefix(t, "[") || !strings.HasSuffix(t, "]") {
-		return "", false
+// cfgInsertIndent is the indentation for an option inserted under the
+// section header at parsed[header]: that of the next option or header, so
+// neither reads as a continuation of the other, or the header's own when the
+// section ends the file.
+func cfgInsertIndent(parsed []cfgLine, header int) string {
+	for _, l := range parsed[header+1:] {
+		if l.kind != cfgBlankLine {
+			return l.text[:l.indent]
+		}
 	}
-	return t[1 : len(t)-1], true
+	return parsed[header].text[:parsed[header].indent]
 }
 
-// cfgOption reads a ConfigParser option line: unindented (an indented line
-// continues the value above), not a comment, split at the first = or :.
-func cfgOption(line string) (key, value string, ok bool) {
-	if line == "" || strings.ContainsRune(" \t#;[", rune(line[0])) {
-		return "", "", false
+// The kinds of line parseCfg tells apart.
+const (
+	cfgBlankLine = iota // empty, whitespace or a full-line comment
+	cfgSectionLine
+	cfgOptionLine
+	cfgContinuationLine
+	cfgOtherLine // ConfigParser reports a ParsingError for it
+)
+
+// cfgLine is one line of an INI file as Python's ConfigParser reads it.
+type cfgLine struct {
+	text    string
+	kind    int
+	indent  int    // bytes of leading whitespace
+	name    string // the header's name, on a section line
+	section string // the section the line sits in
+	key     string // the option an option or continuation line belongs to, lowercased
+	value   string // the stripped value of an option or continuation line
+}
+
+// parseCfg reads an INI file by the rules of Python 3.12's
+// ConfigParser._read with its defaults, which is how ubuntu-release-upgrader
+// reads /etc/update-manager/meta-release: a full-line comment opens with # or
+// ; after any indentation and, like a blank line, leaves the option above
+// open; a line indented deeper than the option or header that set the
+// current level continues that option's value; any other line is a header or
+// an option, and sets the level. An option indented under its section header
+// is an option, not a continuation, because a header closes the open option.
+func parseCfg(text string) []cfgLine {
+	var out []cfgLine
+	section, option, level := "", "", 0
+	for line := range strings.Lines(text) {
+		l := cfgLine{text: line, section: section}
+		value := strings.TrimSpace(line)
+		if value == "" || strings.HasPrefix(value, "#") || strings.HasPrefix(value, ";") {
+			l.kind = cfgBlankLine
+			out = append(out, l)
+			continue
+		}
+		l.indent = strings.IndexFunc(line, func(r rune) bool { return !unicode.IsSpace(r) })
+		if option != "" && l.indent > level {
+			l.kind, l.key, l.value = cfgContinuationLine, option, value
+			out = append(out, l)
+			continue
+		}
+		level = l.indent
+		if name, ok := cfgHeader(value); ok {
+			section, option = name, ""
+			l.kind, l.name, l.section = cfgSectionLine, name, name
+			out = append(out, l)
+			continue
+		}
+		i := strings.IndexAny(value, "=:")
+		if i < 0 || section == "" {
+			l.kind = cfgOtherLine
+			out = append(out, l)
+			continue
+		}
+		option = strings.ToLower(strings.TrimSpace(value[:i]))
+		l.kind, l.key, l.value = cfgOptionLine, option, strings.TrimSpace(value[i+1:])
+		out = append(out, l)
 	}
-	i := strings.IndexAny(line, "=:")
-	if i < 0 {
-		return "", "", false
+	return out
+}
+
+// cfgHeader matches ConfigParser's SECTCRE, \[(?P<header>.+)\], against a
+// stripped line: an opening bracket, then the name up to the last closing one.
+func cfgHeader(value string) (string, bool) {
+	end := strings.LastIndex(value, "]")
+	if !strings.HasPrefix(value, "[") || end < 2 {
+		return "", false
 	}
-	return strings.ToLower(strings.TrimSpace(line[:i])), strings.TrimSpace(line[i+1:]), true
+	return value[1:end], true
 }
 
 // cfgReplaceValue swaps an option line's value, keeping everything around it.
@@ -156,25 +239,22 @@ func cfgReplaceValue(line, value string) string {
 }
 
 // MetaReleaseURIs reads URI and URI_LTS from the [METARELEASE] section of an
-// /etc/update-manager/meta-release file. Either is empty when the file does
-// not set it, which leaves the upgrader on changelogs.ubuntu.com.
+// /etc/update-manager/meta-release file as ConfigParser does, continuation
+// lines joined to the value with a newline, which no URL parses with. Either
+// is empty when the file does not set it, which leaves the upgrader on
+// changelogs.ubuntu.com.
 func MetaReleaseURIs(data []byte) (uri, lts string) {
-	section := ""
-	for line := range strings.Lines(string(data)) {
-		if s, ok := cfgSection(line); ok {
-			section = s
+	values := map[string]string{}
+	for _, l := range parseCfg(string(data)) {
+		if l.section != "METARELEASE" {
 			continue
 		}
-		key, value, ok := cfgOption(line)
-		if !ok || section != "METARELEASE" {
-			continue
-		}
-		switch key {
-		case "uri":
-			uri = value
-		case "uri_lts":
-			lts = value
+		switch l.kind {
+		case cfgOptionLine:
+			values[l.key] = l.value
+		case cfgContinuationLine:
+			values[l.key] += "\n" + l.value
 		}
 	}
-	return uri, lts
+	return values["uri"], values["uri_lts"]
 }

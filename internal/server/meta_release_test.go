@@ -3,7 +3,9 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -73,6 +75,7 @@ func TestMetaReleaseRewrite(t *testing.T) {
 		name      string
 		ups       map[string][]config.AptUpstream
 		archives  map[string][]string
+		current   string
 		dists     []string
 		rewritten map[string]string // dist -> the root its URLs move to
 		unchanged []string
@@ -111,6 +114,28 @@ func TestMetaReleaseRewrite(t *testing.T) {
 			rewritten: map[string]string{"resolute": base + "/apt/ubuntu/dists/resolute-updates/"},
 		},
 		{
+			name:      "a noble host keeps its own stanza when noble-updates is not mirrored",
+			ups:       ubuntuUpstreams("https://archive.ubuntu.com/ubuntu", "jammy", "jammy-updates", "noble", "noble-security", "resolute", "resolute-updates"),
+			current:   "noble",
+			dists:     all,
+			rewritten: map[string]string{"jammy": base + "/apt/dists/jammy-updates/", "resolute": base + "/apt/dists/resolute-updates/"},
+			unchanged: []string{"focal", "noble"},
+		},
+		{
+			name:      "a jammy host of the same server is not offered noble",
+			ups:       ubuntuUpstreams("https://archive.ubuntu.com/ubuntu", "jammy", "jammy-updates", "noble", "noble-security", "resolute", "resolute-updates"),
+			current:   "jammy",
+			dists:     slices.DeleteFunc(slices.Clone(all), func(d string) bool { return d == "noble" }),
+			rewritten: map[string]string{"jammy": base + "/apt/dists/jammy-updates/", "resolute": base + "/apt/dists/resolute-updates/"},
+		},
+		{
+			name:      "a release absent from the index counts from the oldest mirrored",
+			ups:       ubuntuUpstreams("https://archive.ubuntu.com/ubuntu", "noble", "noble-updates", "resolute"),
+			current:   "zzzz",
+			dists:     upTo("noble"),
+			rewritten: map[string]string{"noble": base + "/apt/dists/noble-updates/"},
+		},
+		{
 			name:  "nothing mirrored",
 			ups:   map[string][]config.AptUpstream{},
 			dists: nil,
@@ -119,7 +144,7 @@ func TestMetaReleaseRewrite(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &config.Config{AptUpstreams: tc.ups, AptArchives: tc.archives}
-			got := string(rewriteMetaRelease([]byte(upstream), cfg, base))
+			got := string(rewriteMetaRelease([]byte(upstream), cfg, base, tc.current))
 			if d := metaReleaseDists(got); strings.Join(d, " ") != strings.Join(tc.dists, " ") {
 				t.Errorf("stanzas = %v\nwant %v", d, tc.dists)
 			}
@@ -212,6 +237,12 @@ func TestMetaReleaseCacheLastGoodAnd503(t *testing.T) {
 		t.Errorf("upstream fetched %d times, want 3: an expired copy is retried before it is served", fetches.Load())
 	}
 
+	for _, dist := range []string{"noble-development", "noble-proposed", "Noble"} {
+		if code, got := getMetaRelease(t, s, clientconf.UbuntuMetaReleaseLTSRoute+"?dist="+dist); code != http.StatusNotFound || !strings.Contains(got, "not an Ubuntu codename") {
+			t.Errorf("GET ?dist=%s = %d, want 404 naming the codename:\n%s", dist, code, got)
+		}
+	}
+
 	code, got := getMetaRelease(t, s, clientconf.UbuntuMetaReleaseRoute)
 	if code != http.StatusServiceUnavailable || !strings.Contains(got, "meta-release") {
 		t.Errorf("GET %s with no copy and upstream failing = %d, want 503:\n%s", clientconf.UbuntuMetaReleaseRoute, code, got)
@@ -241,8 +272,8 @@ func TestClientAptPlanUbuntuUpgraderFiles(t *testing.T) {
 	for path, want := range map[string][]string{
 		clientconf.UbuntuMetaReleasePath: {
 			"[METARELEASE]\n",
-			"URI = http://bodega.example.com:8080/ubuntu/meta-release\n",
-			"URI_LTS = http://bodega.example.com:8080/ubuntu/meta-release-lts\n",
+			"URI = http://bodega.example.com:8080/ubuntu/meta-release?dist=noble\n",
+			"URI_LTS = http://bodega.example.com:8080/ubuntu/meta-release-lts?dist=noble\n",
 		},
 		clientconf.UbuntuUpgraderConfigPath: {"bodega", "[Sources]\nAllowThirdParty=yes\n"},
 	} {
@@ -276,5 +307,37 @@ func TestClientAptPlanUbuntuUpgraderFiles(t *testing.T) {
 	}
 	if recs := upgraderRecords(planRecordFor(planJSON(t, s, f.token, ubuntu), manifest.TypeApt)); len(recs) != 0 {
 		t.Errorf("a server mirroring no -updates plans %+v", recs)
+	}
+}
+
+func TestF133ReviewCurrentReleaseWithoutUpdates(t *testing.T) {
+	s, f := pocketServer(t)
+	for _, suite := range []string{"jammy", "jammy-updates", "jammy-security"} {
+		s.cfg.AptUpstreams[suite] = []config.AptUpstream{{URL: "https://archive.ubuntu.com/ubuntu"}}
+	}
+	delete(s.cfg.AptUpstreams, "noble-updates")
+	upstream := metaReleaseLTS(t)
+	s.metaRelease.put("meta-release-lts", []byte(upstream), time.Now())
+	recs := upgraderRecords(planRecordFor(planJSON(t, s, f.token,
+		"os=linux&codename=noble&os_id=ubuntu&os_version_id=24.04"), manifest.TypeApt))
+	rec, ok := recs[clientconf.UbuntuMetaReleasePath]
+	if !ok {
+		t.Fatal("Ubuntu plan omitted meta-release")
+	}
+	code, file := clientGet(t, s, f.token, strings.TrimPrefix(rec.URL, s.cfg.PublicURL))
+	if code != http.StatusOK {
+		t.Fatalf("GET plan file = %d: %s", code, file)
+	}
+	_, lts := clientconf.MetaReleaseURIs([]byte(file))
+	endpoint, err := url.Parse(lts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, got := getMetaRelease(t, s, endpoint.RequestURI())
+	if code != http.StatusOK {
+		t.Fatalf("GET index = %d: %s", code, got)
+	}
+	if metaReleaseStanzaOf(got, "noble") != metaReleaseStanzaOf(upstream, "noble") {
+		t.Errorf("current noble stanza must survive unchanged without noble-updates; returned releases: %v", metaReleaseDists(got))
 	}
 }

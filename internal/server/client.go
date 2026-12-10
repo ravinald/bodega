@@ -795,7 +795,7 @@ func (s *Server) ubuntuUpgraderFiles(h *clientHost) map[string]clientconf.File {
 		return nil
 	}
 	return map[string]clientconf.File{
-		clientFileMetaRelease: clientconf.UbuntuMetaRelease(h.base),
+		clientFileMetaRelease: clientconf.UbuntuMetaReleaseFor(h.base, config.AptCodenameOf(h.q.Codename)),
 		clientFileUpgrader:    clientconf.UbuntuUpgraderConfig(),
 	}
 }
@@ -1641,14 +1641,26 @@ func (c *metaReleaseCache) put(name string, body []byte, at time.Time) {
 
 // handleUbuntuMetaRelease serves GET /ubuntu/meta-release and
 // /ubuntu/meta-release-lts: Canonical's index with every release this server
-// mirrors the -updates pocket of pointed at /apt/, and every newer release it
-// does not mirror left out, so do-release-upgrade either runs entirely
-// through bodega or reports no new release.
+// mirrors the -updates pocket of pointed at /apt/, and every release newer
+// than the host's that it does not mirror left out, so do-release-upgrade
+// either runs entirely through bodega or reports no new release.
+//
+// ?dist= names the host's release; the plan writes it into the meta-release
+// file, because update-manager sends nothing else that says which release it
+// runs. A value that is not a bare codename is refused, which is also what a
+// URL with the upgrader's -development or -proposed postfix appended gets:
+// bodega serves neither index.
 //
 // It sits outside /client/ admission because update-manager sends no token
 // and no host facts; the index names releases, not anything about a host.
 func (s *Server) handleUbuntuMetaRelease(w http.ResponseWriter, r *http.Request) {
 	name := path.Base(r.URL.Path)
+	dist := r.URL.Query().Get(clientconf.MetaReleaseDistParam)
+	if dist != "" && !metaReleaseDistRe.MatchString(dist) {
+		http.Error(w, fmt.Sprintf("%s=%q is not an Ubuntu codename, and bodega serves no development or proposed index. Run bodega doctor --configure apt --apply to rewrite %s",
+			clientconf.MetaReleaseDistParam, dist, clientconf.UbuntuMetaReleasePath), http.StatusNotFound)
+		return
+	}
 	body, err := s.ubuntuMetaRelease(r.Context(), name)
 	if err != nil {
 		w.Header().Set("Retry-After", "60")
@@ -1658,8 +1670,12 @@ func (s *Server) handleUbuntuMetaRelease(w http.ResponseWriter, r *http.Request)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(rewriteMetaRelease(body, s.cfg, s.publicBase(r)))
+	_, _ = w.Write(rewriteMetaRelease(body, s.cfg, s.publicBase(r), dist))
 }
+
+// metaReleaseDistRe is an Ubuntu codename as a meta-release Dist: field
+// spells it.
+var metaReleaseDistRe = regexp.MustCompile(`^[a-z]+$`)
 
 // ubuntuMetaRelease returns the cached index while it is under an hour old,
 // fetches it otherwise, and falls back to the last good copy when the fetch
@@ -1701,33 +1717,40 @@ func (s *Server) fetchUbuntuMetaRelease(ctx context.Context, name string) ([]byt
 	return body, err
 }
 
-// rewriteMetaRelease applies bodega's mirror to a meta-release index.
+// rewriteMetaRelease applies bodega's mirror to a meta-release index for a
+// host running current.
 //
 // A stanza whose {dist}-updates apt_upstreams mirrors has every URL under
 // that pocket's upstream archive rewritten to this server's /apt/ root: the
 // upgrader tarball, its signature, the release notes and the Release file all
-// live in dists/{dist}-updates/. Stanzas for releases older than the host's
-// stay as Canonical wrote them, because the upgrader finds its place by the
-// host's own stanza and reads nothing from the others.
+// live in dists/{dist}-updates/. The host's own stanza and every older one
+// stay otherwise as Canonical wrote them, mirrored or not: the upgrader finds
+// its place by the host's own stanza (MetaReleaseCore.parse offers nothing
+// without it) and reads nothing from the older ones.
 //
-// A stanza for a newer release whose -updates is not mirrored is dropped. The
-// upgrader takes the first newer supported release, so leaving one in sends
-// it to archive.ubuntu.com for the tarball: on a locked host that fails
-// mid-fetch, and on one with egress the upgrade bypasses bodega.
+// A stanza for a release newer than the host's whose -updates is not mirrored
+// is dropped. The upgrader takes the first newer supported release, so
+// leaving one in sends it to archive.ubuntu.com for the tarball: on a locked
+// host that fails mid-fetch, and on one with egress the upgrade bypasses
+// bodega. Which releases are newer depends on the host, so a server that
+// mirrors noble without noble-updates keeps noble for a noble host and drops
+// it for a jammy one.
 //
-// The request carries nothing naming the host's release, so the host's own
-// is taken to be the oldest release this server mirrors (its codename or its
-// -updates): a host bodega configured runs one of them, and for every such
-// host a stanza from that one on is current or newer. With no release
+// With current empty or absent from the index, as on a bare route, the
+// host's release is taken to be the oldest this server mirrors (its codename
+// or its -updates). That is right for a host on that release and drops the
+// stanza of a newer host whose own -updates is not mirrored; with no release
 // mirrored at all, every stanza counts as newer.
-func rewriteMetaRelease(body []byte, cfg *config.Config, base string) []byte {
+func rewriteMetaRelease(body []byte, cfg *config.Config, base, current string) []byte {
 	stanzas := metaReleaseStanzas(string(body))
-	oldest := -1
-	for i, st := range stanzas {
-		if st.dist != "" && (metaReleaseMirrors(cfg, st.dist) || metaReleaseMirrors(cfg, st.dist+"-updates")) {
-			oldest = i
-			break
-		}
+	host := -1
+	if current != "" {
+		host = slices.IndexFunc(stanzas, func(st metaReleaseStanza) bool { return st.dist == current })
+	}
+	if host < 0 {
+		host = slices.IndexFunc(stanzas, func(st metaReleaseStanza) bool {
+			return st.dist != "" && (metaReleaseMirrors(cfg, st.dist) || metaReleaseMirrors(cfg, st.dist+"-updates"))
+		})
 	}
 	var out strings.Builder
 	for i, st := range stanzas {
@@ -1739,7 +1762,7 @@ func rewriteMetaRelease(body []byte, cfg *config.Config, base string) []byte {
 		switch {
 		case ok:
 			out.WriteString(rewriteMetaReleaseStanza(st.text, cfg.AptUpstreams[key], aptServedRoot(base, cfg.AptArchiveOf(key))))
-		case oldest < 0 || i > oldest:
+		case host < 0 || i > host:
 		default:
 			out.WriteString(st.text)
 		}

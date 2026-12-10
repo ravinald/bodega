@@ -4175,8 +4175,9 @@ sudo bodega doctor --restore-apt-sources
 
 On an Ubuntu host (`ID=ubuntu` in `/etc/os-release`) of a server that mirrors at least one `-updates` pocket, the apt plan also writes the two files `do-release-upgrade` reads, so a release upgrade runs through bodega (see [Upgrading hosts to the next Ubuntu release](#upgrading-hosts-to-the-next-ubuntu-release)):
 
-- `/etc/update-manager/meta-release` gets `URI` and `URI_LTS` set to the server's `/ubuntu/meta-release` and `/ubuntu/meta-release-lts`.
-  Those two values change and no other byte of the file does; a host without the file gets `ubuntu-release-upgrader-core`'s default with the two URLs swapped.
+- `/etc/update-manager/meta-release` gets `URI` and `URI_LTS` set to the server's `/ubuntu/meta-release?dist={codename}` and `/ubuntu/meta-release-lts?dist={codename}`, `{codename}` being the host's release (or `--suite`).
+  Those two values change and no other byte of the file does: each option keeps its indentation, spelling and separator, the file is read by the same rules as the upgrader's ConfigParser, and a missing option is added under `[METARELEASE]` indented like the options below it.
+  A host without the file gets `ubuntu-release-upgrader-core`'s default with the two URLs swapped.
 - `/etc/update-manager/release-upgrades.d/bodega.cfg` holds `[Sources]` and `AllowThirdParty=yes` under a comment naming bodega.
   Without it the upgrader disables every source not on its own mirror list, `bodega.sources` included, and falls back to `archive.ubuntu.com`.
 
@@ -10801,7 +10802,11 @@ The scheme is not compared, because the index names `http://archive.ubuntu.com/u
 A URL under any other host, such as the release notes of an end-of-life release on `changelogs.ubuntu.com`, is left as Canonical wrote it.
 
 The upgrader takes the first newer supported release in the index, so a newer release whose `-updates` the server does not mirror is dropped: the host then reports no new release, rather than fetching the tarball from `archive.ubuntu.com` and either failing mid-fetch on a locked host or upgrading around bodega on one with egress.
-The request carries nothing naming the host's release, so the server counts every release from the oldest one it mirrors (its codename or its `-updates`) as current or newer; older releases stay in the index unchanged, because the upgrader finds its place by its own release's entry.
+
+Which releases are newer depends on the host, so the meta-release file names the host's release in `?dist=`, and the host's own entry and every older one stay in the index whether or not the server mirrors their `-updates`: the upgrader finds its place by its own release's entry and offers nothing without it.
+A server mirroring `noble` and `noble-security` but not `noble-updates` keeps `noble` for a noble host and drops it for a jammy host, which would otherwise be sent to `archive.ubuntu.com` for noble's upgrader.
+A request with no `dist`, or one naming a release absent from the index, counts from the oldest release the server mirrors (its codename or its `-updates`).
+A `dist` that is not a bare lowercase codename gets `404`, and so does the URL `do-release-upgrade -d` or `--proposed` builds by appending `-development` or `-proposed`: bodega serves neither index.
 
 When `changelogs.ubuntu.com` does not answer, the server keeps serving the last copy it fetched, and logs the failure.
 A server that has never fetched one answers `503`.
@@ -10844,10 +10849,12 @@ Rehearse on one host before the fleet, from a snapshot you can return to:
    ```
 
 4. After the reboot, ask doctor for the new release's plan.
-   Every file reporting `unchanged` says the upgrader left the host as bodega would configure it for `{new}`:
+   Every file reporting `unchanged` says the upgrader left the host as bodega would configure it for `{new}`.
+   The meta-release file is the one that reports `changed`, because it still names the old release in `?dist=` and the upgrader has no reason to rewrite it; apply the plan to move it to `{new}`:
 
    ```bash
    sudo bodega doctor --configure apt --suite resolute --url https://bodega.internal
+   sudo bodega doctor --configure apt --suite resolute --apply --url https://bodega.internal
    ```
 
 A host with `Prompt=never` in `/etc/update-manager/release-upgrades`, which `--quiet-os-callers` sets, refuses to upgrade; set `Prompt=lts` for the window, or run `sudo bodega doctor --restore-os-callers`.
