@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -55,7 +56,7 @@ var doctorExit = os.Exit
 // docs/threat-model.md.
 func newDoctorCmd(gf *globalFlags) *cobra.Command {
 	var writeCreds, writeAptSources, writePkgRepo, apply, allowPlaintext, quietPro, restorePro, quietOS, restoreOS, restoreApt bool
-	var token, baseURL, pkgABI, aptSuite, composerLock, caFile string
+	var token, tokenFile, baseURL, pkgABI, aptSuite, composerLock, caFile string
 	var configure, ntpServers, aptArchives []string
 	var pkgRelease int
 	c := &cobra.Command{
@@ -108,8 +109,8 @@ no marker comment: Python's netrc module refuses a comment that follows a
 blank line, and refuses the whole file for it, so a marker there would cost
 pip every credential in the file. The machine <host> stanza is the anchor.
 
-  bodega token generate web-01 --scope read
-  bodega doctor --write-credentials --token bodega_ak_... --url https://bodega.internal
+  bodega token generate web-01 --scope read --output web-01.token
+  bodega doctor --write-credentials --token-file web-01.token --url https://bodega.internal
 
 The token names the host through bodega identity bind token <id> <name>. The
 write changes what an audit row says, never what the host may fetch. Mint it
@@ -234,6 +235,10 @@ is the operator's to choose. --restore-os-callers undoes the recorded steps.
 See docs/threat-model.md for the rationale behind each check.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			var err error
+			if token, err = resolveDoctorToken(token, tokenFile, cmd.InOrStdin()); err != nil {
+				return err
+			}
 			// pip is the client and pypi the plan's name for it; both select
 			// the one system.
 			var systems []string
@@ -418,12 +423,54 @@ See docs/threat-model.md for the rationale behind each check.`,
 	c.Flags().IntVar(&pkgRelease, "release", 0,
 		"FreeBSD major release whose repository tags the override disables; defaults to the one the ABI names")
 	c.Flags().StringVar(&token, "token", "",
-		"The token to write (bodega token generate <label>)")
+		"The token to write (bodega token generate <label>), or - to read one line from stdin. "+
+			"A literal value is visible in shell history and to other users through ps; prefer --token-file or -")
+	c.Flags().StringVar(&tokenFile, "token-file", "",
+		"Read the token from this file, readable by its owner alone (bodega token generate <label> --output <file>)")
 	c.Flags().StringVar(&baseURL, "url", "",
 		"Base URL clients reach this bodega at; defaults to public_url from the config file")
 	c.Flags().BoolVar(&allowPlaintext, "allow-plaintext", false,
 		"Permit --url over http; refused by default because a bearer token would travel in the clear")
 	return c
+}
+
+// resolveDoctorToken returns the token doctor writes. --token - reads one line
+// from stdin and --token-file reads a file, so the secret stays out of shell
+// history and the process list that a literal --token value lands in.
+func resolveDoctorToken(token, tokenFile string, stdin io.Reader) (string, error) {
+	switch {
+	case tokenFile != "" && token != "":
+		return "", fmt.Errorf("--token and --token-file both name the token; give one")
+	case tokenFile != "":
+		f, err := os.Open(tokenFile)
+		if err != nil {
+			return "", fmt.Errorf("--token-file: %w", err)
+		}
+		defer f.Close()
+		fi, err := f.Stat()
+		if err != nil {
+			return "", fmt.Errorf("--token-file: %w", err)
+		}
+		if perm := fi.Mode().Perm(); perm&0o044 != 0 {
+			return "", fmt.Errorf("--token-file %s is mode %04o, readable by group or other; chmod 600 %s and rotate the token if others could read it", tokenFile, perm, tokenFile)
+		}
+		return readTokenLine(f, "--token-file "+tokenFile)
+	case token == "-":
+		return readTokenLine(stdin, "--token - (stdin)")
+	}
+	return token, nil
+}
+
+func readTokenLine(r io.Reader, from string) (string, error) {
+	line, err := bufio.NewReader(r).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("%s: %w", from, err)
+	}
+	line = strings.TrimRight(line, "\r\n \t")
+	if line == "" {
+		return "", fmt.Errorf("%s: no token on the first line", from)
+	}
+	return line, nil
 }
 
 // redactedErr is the boundary every --configure error crosses on its way to
@@ -516,8 +563,8 @@ func doctorSummary(w io.Writer, actionable, skipped int) int {
 // configure seven clients and name the one it could not.
 func writeClientCredentials(gf *globalFlags, token, baseURL string) error {
 	if token == "" {
-		return fmt.Errorf("--write-credentials needs a --token to write.\n" +
-			"  Mint one:  bodega token generate <label>\n" +
+		return fmt.Errorf("--write-credentials needs a token to write: --token-file <file> or --token - (stdin).\n" +
+			"  Mint one:  bodega token generate <label> --output <file>\n" +
 			"  Name the host it belongs to:  bodega identity bind token <id> <name>")
 	}
 	if baseURL == "" {
