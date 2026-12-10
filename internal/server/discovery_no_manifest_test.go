@@ -302,3 +302,37 @@ func TestUncatalogedPypiIndexNamesTheCatalogCommand(t *testing.T) {
 		t.Errorf("cataloged, nothing stored: %d %q, want a bare 404 with no create hint", code, body)
 	}
 }
+
+// helm reads index.yaml at `helm repo add`, before it names a chart, so the
+// index is where a repository with nothing published is refused, and the
+// refusal has to carry the lines to run: the chart route's hint never reached
+// the operator, who got a bare "404 page not found". A stored index is served
+// as it was written.
+func TestUnpublishedHelmIndexNamesTheCatalogCommand(t *testing.T) {
+	s := newDiscoveryServer(t)
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(ts.Close)
+
+	get := func(path string) (int, string) {
+		t.Helper()
+		resp, err := http.Get(ts.URL + path) //nolint:gosec,noctx // test-owned loopback URL
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	code, body := get("/helm/index.yaml")
+	if code != http.StatusNotFound || !strings.Contains(body, "bodega pkg create helm") || !strings.Contains(body, "bodega build upload helm") {
+		t.Errorf("nothing stored: %d %q, want 404 naming `bodega pkg create helm` and `bodega build upload helm`", code, body)
+	}
+
+	const index = "apiVersion: v1\nentries: {}\n"
+	seed(t, s, manifest.TypeHelm, map[string]string{manifest.HelmIndexKey: index})
+	code, body = get("/helm/index.yaml")
+	if code != http.StatusOK || body != index {
+		t.Errorf("stored index: %d %q, want 200 %q", code, body, index)
+	}
+}
