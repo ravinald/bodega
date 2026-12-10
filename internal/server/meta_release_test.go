@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/clientconf"
 	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/manifest"
@@ -272,8 +273,8 @@ func TestClientAptPlanUbuntuUpgraderFiles(t *testing.T) {
 	for path, want := range map[string][]string{
 		clientconf.UbuntuMetaReleasePath: {
 			"[METARELEASE]\n",
-			"URI = http://bodega.example.com:8080/ubuntu/meta-release?dist=noble\n",
-			"URI_LTS = http://bodega.example.com:8080/ubuntu/meta-release-lts?dist=noble\n",
+			"URI = http://bodega.example.com:8080/ubuntu/meta-release\n",
+			"URI_LTS = http://bodega.example.com:8080/ubuntu/meta-release-lts\n",
 		},
 		clientconf.UbuntuUpgraderConfigPath: {"bodega", "[Sources]\nAllowThirdParty=yes\n"},
 	} {
@@ -339,5 +340,145 @@ func TestF133ReviewCurrentReleaseWithoutUpdates(t *testing.T) {
 	}
 	if metaReleaseStanzaOf(got, "noble") != metaReleaseStanzaOf(upstream, "noble") {
 		t.Errorf("current noble stanza must survive unchanged without noble-updates; returned releases: %v", metaReleaseDists(got))
+	}
+}
+
+func TestF133ReviewProfileSelectedCurrentRelease(t *testing.T) {
+	s, archive := aptProfileServer(t)
+	for _, suite := range []string{"jammy", "jammy-updates", "noble", "noble-security", "resolute", "resolute-updates"} {
+		aptProfileAddPocket(t, s, archive, suite)
+	}
+	f := aptProfileBindBase(t, s, "noble-host", "noble", audit.ExpansionBlock, "nginx")
+	upstream := metaReleaseLTS(t)
+	s.metaRelease.put("meta-release-lts", []byte(upstream), time.Now())
+	recs := planRecordFor(planJSON(t, s, f.token,
+		"os=linux&os_id=ubuntu&os_version_id=24.04"), manifest.TypeApt)
+	if len(recs) == 0 || recs[0].Action != planInstall {
+		t.Fatalf("profile-selected apt plan = %+v, want install", recs)
+	}
+	rec, ok := upgraderRecords(recs)[clientconf.UbuntuMetaReleasePath]
+	if !ok {
+		t.Fatal("profile-selected Ubuntu plan omitted meta-release")
+	}
+	fileURL, err := url.Parse(rec.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, file := clientGet(t, s, f.token, fileURL.RequestURI())
+	if code != http.StatusOK {
+		t.Fatalf("GET plan file = %d: %s", code, file)
+	}
+	_, lts := clientconf.MetaReleaseURIs([]byte(file))
+	endpoint, err := url.Parse(lts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, got := getMetaRelease(t, s, endpoint.RequestURI())
+	if code != http.StatusOK {
+		t.Fatalf("GET index = %d: %s", code, got)
+	}
+	if metaReleaseStanzaOf(got, "noble") != metaReleaseStanzaOf(upstream, "noble") {
+		t.Errorf("profile-selected noble host lost its current stanza: URI_LTS=%s; returned releases: %v", lts, metaReleaseDists(got))
+	}
+}
+
+func TestF133ReviewPostUpgradePlanUnchanged(t *testing.T) {
+	s, f := pocketServer(t)
+	home := t.TempDir()
+	changesFor := func(query string) []clientconf.Change {
+		t.Helper()
+		recs := upgraderRecords(planRecordFor(planJSON(t, s, f.token, query), manifest.TypeApt))
+		if len(recs) != 2 {
+			t.Fatalf("upgrader plan has %d files, want 2", len(recs))
+		}
+		var changes []clientconf.Change
+		for _, path := range []string{clientconf.UbuntuMetaReleasePath, clientconf.UbuntuUpgraderConfigPath} {
+			rec := recs[path]
+			endpoint, err := url.Parse(rec.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, body := clientGet(t, s, f.token, endpoint.RequestURI())
+			if code != http.StatusOK {
+				t.Fatalf("GET %s = %d: %s", path, code, body)
+			}
+			rec.Path = "~" + rec.Path
+			change, err := clientconf.NewChange(rec, []byte(body), home)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changes = append(changes, change)
+		}
+		return changes
+	}
+	before := changesFor("os=linux&codename=noble&os_id=ubuntu&os_version_id=24.04")
+	if _, err := clientconf.Apply(before, ".review-backup"); err != nil {
+		t.Fatal(err)
+	}
+	// The upgrader rewrites apt sources, not its meta-release configuration.
+	after := changesFor("os=linux&codename=resolute&os_id=ubuntu&os_version_id=26.04")
+	for _, change := range after {
+		if !change.Unchanged() {
+			t.Errorf("post-upgrade %s reports changed; R4 requires unchanged:\nbefore:\n%safter:\n%s", change.Record.Path, change.Old, change.New)
+		}
+	}
+}
+
+// F133 R1, R5: the index follows each host's own release, by the address its
+// plan came from. One server mirrors jammy and resolute with -updates and noble
+// without: the noble host keeps noble, the jammy host beside it is not offered
+// noble, a noble host whose plan named --suite resolute is still noble, and an
+// address no plan came from counts from the oldest release mirrored.
+func TestMetaReleaseIndexFollowsEachHostsRelease(t *testing.T) {
+	s, f := pocketServer(t)
+	for _, suite := range []string{"jammy", "jammy-updates", "jammy-security"} {
+		s.cfg.AptUpstreams[suite] = []config.AptUpstream{{URL: "https://archive.ubuntu.com/ubuntu"}}
+	}
+	delete(s.cfg.AptUpstreams, "noble-updates")
+	upstream := metaReleaseLTS(t)
+	s.metaRelease.put("meta-release-lts", []byte(upstream), time.Now())
+	from := func(addr, route, token string) (int, string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, route, nil)
+		req.RemoteAddr = addr + ":40000"
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	plan := func(addr, query string) {
+		t.Helper()
+		if code, body := from(addr, "/client/plan?"+query, f.token); code != http.StatusOK {
+			t.Fatalf("plan from %s = %d: %s", addr, code, body)
+		}
+	}
+	index := func(addr string) []string {
+		t.Helper()
+		code, body := from(addr, clientconf.UbuntuMetaReleaseLTSRoute, "")
+		if code != http.StatusOK {
+			t.Fatalf("index for %s = %d: %s", addr, code, body)
+		}
+		return metaReleaseDists(body)
+	}
+	plan("198.51.100.10", "os=linux&codename=noble&os_id=ubuntu&os_version_id=24.04")
+	plan("198.51.100.11", "os=linux&codename=jammy&os_id=ubuntu&os_version_id=22.04")
+	plan("198.51.100.12", "os=linux&codename=resolute&os_id=ubuntu&os_version_id=24.04")
+	for _, tc := range []struct {
+		addr  string
+		noble bool
+	}{
+		{"198.51.100.10", true},
+		{"198.51.100.11", false},
+		{"198.51.100.12", true},
+		{"198.51.100.99", false},
+	} {
+		if got := slices.Contains(index(tc.addr), "noble"); got != tc.noble {
+			t.Errorf("index for %s carries noble = %v, want %v: %v", tc.addr, got, tc.noble, index(tc.addr))
+		}
+	}
+	if !slices.Contains(index("198.51.100.11"), "resolute") {
+		t.Errorf("jammy host lost resolute, whose -updates is mirrored: %v", index("198.51.100.11"))
 	}
 }

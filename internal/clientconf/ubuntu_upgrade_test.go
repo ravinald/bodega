@@ -65,9 +65,6 @@ func TestMergeMetaRelease(t *testing.T) {
 	if _, lts := MetaReleaseURIs([]byte(broken)); lts != "https://pkg.example.com/ubuntu/meta-release-lts\nURI_LTS = https://changelogs.ubuntu.com/meta-release-lts" {
 		t.Errorf("MetaReleaseURIs read a continued value as %q", lts)
 	}
-	if got := UbuntuMetaReleaseFor("https://pkg.example.com/", "noble").Content; !strings.Contains(got, "URI_LTS = https://pkg.example.com/ubuntu/meta-release-lts?dist=noble\n") {
-		t.Errorf("UbuntuMetaReleaseFor does not name the host's release:\n%s", got)
-	}
 }
 
 // F133 R3, R4: the usage guide carries the upgrade section after "Mirroring
@@ -96,6 +93,11 @@ func TestUsageDocumentsUbuntuReleaseUpgrades(t *testing.T) {
 	} {
 		if !strings.Contains(section, want) {
 			t.Errorf("the upgrade section does not say %q", want)
+		}
+	}
+	for _, unwanted := range []string{"reports `changed`", "--suite resolute --apply"} {
+		if strings.Contains(section, unwanted) {
+			t.Errorf("the rehearsal expects a post-upgrade change, %q, where R4 requires every file unchanged", unwanted)
 		}
 	}
 	for _, want := range []string{

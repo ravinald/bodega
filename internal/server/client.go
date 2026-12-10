@@ -775,7 +775,7 @@ func (s *Server) planApt(r *http.Request, h *clientHost, one func(clientconf.Fil
 			content: ring, url: h.base + aptsources.KeyringRoute,
 		})
 	}
-	out = append(out, s.planUbuntuUpgrader(h)...)
+	out = append(out, s.planUbuntuUpgrader(r, h)...)
 	return append(out, s.planAptArchives(r, h, aptStanzaSources(src.Deb822))...)
 }
 
@@ -788,20 +788,28 @@ func (s *Server) planApt(r *http.Request, h *clientHost, one func(clientconf.Fil
 // release upgrades do not (Debian ships no ubuntu-release-upgrader), and none
 // from a server mirroring no -updates pocket: the upgrader tarball lives
 // there, so the index would offer the host nothing to upgrade to.
-func (s *Server) ubuntuUpgraderFiles(h *clientHost) map[string]clientconf.File {
+//
+// Rendering them records the host's release against its address, which is
+// how the index learns it: see metaReleaseHosts.
+func (s *Server) ubuntuUpgraderFiles(r *http.Request, h *clientHost) map[string]clientconf.File {
 	if h.q.OSID != "ubuntu" || !slices.ContainsFunc(slices.Collect(maps.Keys(s.cfg.AptUpstreams)), func(key string) bool {
 		return strings.HasSuffix(config.AptCodenameOf(key), "-updates")
 	}) {
 		return nil
 	}
+	codename := h.q.Codename
+	if codename == "" {
+		codename, _ = h.profile.AptScope()
+	}
+	s.metaReleaseHosts.put(ClientIP(r), ubuntuHostRelease{version: h.q.OSVersionID, codename: config.AptCodenameOf(codename)})
 	return map[string]clientconf.File{
-		clientFileMetaRelease: clientconf.UbuntuMetaReleaseFor(h.base, config.AptCodenameOf(h.q.Codename)),
+		clientFileMetaRelease: clientconf.UbuntuMetaRelease(h.base),
 		clientFileUpgrader:    clientconf.UbuntuUpgraderConfig(),
 	}
 }
 
-func (s *Server) planUbuntuUpgrader(h *clientHost) []planFile {
-	files := s.ubuntuUpgraderFiles(h)
+func (s *Server) planUbuntuUpgrader(r *http.Request, h *clientHost) []planFile {
+	files := s.ubuntuUpgraderFiles(r, h)
 	var out []planFile
 	for _, key := range []string{clientFileMetaRelease, clientFileUpgrader} {
 		f, ok := files[key]
@@ -1346,7 +1354,7 @@ func (s *Server) serveClientUbuntuUpgrader(w http.ResponseWriter, r *http.Reques
 		s.writeClientErrorFor(w, r, sys, h, http.StatusForbidden, audit.DenialClientExcluded, reason+"\n")
 		return
 	}
-	f, ok := s.ubuntuUpgraderFiles(h)[h.q.File]
+	f, ok := s.ubuntuUpgraderFiles(r, h)[h.q.File]
 	if !ok {
 		s.writeClientErrorFor(w, r, sys, h, http.StatusNotFound, "",
 			"file="+h.q.File+" is rendered only for an Ubuntu host (os_id=ubuntu) of a server mirroring a -updates pocket\n")
@@ -1639,17 +1647,82 @@ func (c *metaReleaseCache) put(name string, body []byte, at time.Time) {
 	c.files[name] = metaReleaseCopy{body: body, at: at}
 }
 
+// metaReleaseHosts holds, per client address, the release an Ubuntu host
+// reported the last time the server rendered its upgrader files.
+//
+// update-manager fetches the index with nothing that names the host's release:
+// no token, urllib's default User-Agent, and the URL from the meta-release
+// file. That file cannot carry the release either, because it outlives the
+// upgrade, so a release written into it would describe the host it was written
+// for rather than the one reading it, and the post-upgrade plan would rewrite
+// it. The address is what the plan request and the index request share.
+//
+// The record lags an upgrade until the host's next plan: a host just moved to
+// a new release reads its index as the old one. That host reached the new
+// release through this server's mirror of its -updates pocket, so that stanza
+// stays in the index regardless, and every release the old one rules out as
+// newer and unmirrored is newer than the new one too.
+type metaReleaseHosts struct {
+	mu    sync.Mutex
+	hosts map[string]ubuntuHostRelease
+}
+
+// ubuntuHostRelease is the release a host reported: /etc/os-release's
+// VERSION_ID, which is the release it runs, and the codename its plan was
+// rendered for, from --suite or its profile's apt base, which stands in when
+// the version matches no stanza.
+type ubuntuHostRelease struct {
+	version  string
+	codename string
+}
+
+func (m *metaReleaseHosts) put(addr string, rel ubuntuHostRelease) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.hosts == nil {
+		m.hosts = map[string]ubuntuHostRelease{}
+	}
+	m.hosts[addr] = rel
+}
+
+func (m *metaReleaseHosts) get(addr string) (ubuntuHostRelease, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rel, ok := m.hosts[addr]
+	return rel, ok
+}
+
+// metaReleaseHostDist is the Dist of the stanza in body for the release rel
+// reports: the one whose Version, "24.04.5 LTS", is VERSION_ID 24.04 or a
+// point release of it, else rel's codename.
+func metaReleaseHostDist(body []byte, rel ubuntuHostRelease) string {
+	if rel.version != "" {
+		for _, st := range metaReleaseStanzas(string(body)) {
+			for line := range strings.Lines(st.text) {
+				k, v, ok := strings.Cut(line, ":")
+				if !ok || !strings.EqualFold(strings.TrimSpace(k), "Version") {
+					continue
+				}
+				if f := strings.Fields(v); len(f) > 0 && (f[0] == rel.version || strings.HasPrefix(f[0], rel.version+".")) {
+					return st.dist
+				}
+			}
+		}
+	}
+	return rel.codename
+}
+
 // handleUbuntuMetaRelease serves GET /ubuntu/meta-release and
 // /ubuntu/meta-release-lts: Canonical's index with every release this server
 // mirrors the -updates pocket of pointed at /apt/, and every release newer
 // than the host's that it does not mirror left out, so do-release-upgrade
 // either runs entirely through bodega or reports no new release.
 //
-// ?dist= names the host's release; the plan writes it into the meta-release
-// file, because update-manager sends nothing else that says which release it
-// runs. A value that is not a bare codename is refused, which is also what a
-// URL with the upgrader's -development or -proposed postfix appended gets:
-// bodega serves neither index.
+// The host's release is the one its last plan reported from the same address
+// (metaReleaseHosts), or ?dist= in a meta-release file written by hand. A
+// ?dist= that is not a bare codename is refused, which is also what a URL
+// with the upgrader's -development or -proposed postfix appended gets: bodega
+// serves neither index.
 //
 // It sits outside /client/ admission because update-manager sends no token
 // and no host facts; the index names releases, not anything about a host.
@@ -1666,6 +1739,11 @@ func (s *Server) handleUbuntuMetaRelease(w http.ResponseWriter, r *http.Request)
 		w.Header().Set("Retry-After", "60")
 		http.Error(w, fmt.Sprintf("bodega has no copy of %s to serve: %v. do-release-upgrade cannot find a new release until changelogs.ubuntu.com answers this server; the server log names the failure", name, err), http.StatusServiceUnavailable)
 		return
+	}
+	if dist == "" {
+		if rel, ok := s.metaReleaseHosts.get(ClientIP(r)); ok {
+			dist = metaReleaseHostDist(body, rel)
+		}
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -1736,8 +1814,8 @@ func (s *Server) fetchUbuntuMetaRelease(ctx context.Context, name string) ([]byt
 // mirrors noble without noble-updates keeps noble for a noble host and drops
 // it for a jammy one.
 //
-// With current empty or absent from the index, as on a bare route, the
-// host's release is taken to be the oldest this server mirrors (its codename
+// With current empty or absent from the index, as for an address no Ubuntu
+// plan has come from, the host's release is taken to be the oldest this server mirrors (its codename
 // or its -updates). That is right for a host on that release and drops the
 // stanza of a newer host whose own -updates is not mirrored; with no release
 // mirrored at all, every stanza counts as newer.

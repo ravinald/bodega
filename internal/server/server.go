@@ -287,6 +287,9 @@ type Server struct {
 	// metaRelease holds the last good copy of each Ubuntu meta-release index,
 	// so an upgrade window keeps working while changelogs.ubuntu.com does not.
 	metaRelease metaReleaseCache
+	// metaReleaseHosts is the release each Ubuntu host last reported, by
+	// address, so its index keeps its own release.
+	metaReleaseHosts metaReleaseHosts
 	// aptReleaseRecorded holds, per codename, the identity of the last
 	// Release whose digests reached the audit database, so the readers
 	// sharing one Release do not rewrite its rows on every read.

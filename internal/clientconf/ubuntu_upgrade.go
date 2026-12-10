@@ -1,7 +1,6 @@
 package clientconf
 
 import (
-	"net/url"
 	"slices"
 	"strings"
 	"unicode"
@@ -23,38 +22,28 @@ const (
 const (
 	UbuntuMetaReleaseRoute    = "/ubuntu/meta-release"
 	UbuntuMetaReleaseLTSRoute = "/ubuntu/meta-release-lts"
-	// MetaReleaseDistParam is the query parameter naming the host's own
-	// release on either route.
+	// MetaReleaseDistParam names a host's release on either route, for a
+	// meta-release file written by hand; the one a plan writes leaves it out.
 	MetaReleaseDistParam = "dist"
 )
 
 // UbuntuMetaRelease is /etc/update-manager/meta-release pointing the
-// new-release check and do-release-upgrade at bodega's bare routes, which
-// carry no release; UbuntuMetaReleaseFor is the form a plan writes.
+// new-release check and do-release-upgrade at bodega. The URLs name no
+// release: the file outlives the upgrade it serves, since the upgrader
+// rewrites apt sources and not this, so a release in it would be stale on the
+// host it was written for. The server learns the host's release from the
+// plan request instead. The other two lines are ubuntu-release-upgrader-core's
+// defaults, so a host without the file gets a complete one; MergeMetaRelease
+// takes only URI and URI_LTS from it into a file the host already has.
 func UbuntuMetaRelease(base string) File {
-	return UbuntuMetaReleaseFor(base, "")
-}
-
-// UbuntuMetaReleaseFor is /etc/update-manager/meta-release pointing the
-// new-release check and do-release-upgrade at bodega, naming dist, the host's
-// own release, in a query the server reads to keep that release's stanza: the
-// upgrader sends nothing else that says which release it runs. The other two
-// lines are ubuntu-release-upgrader-core's defaults, so a host without the
-// file gets a complete one; MergeMetaRelease takes only URI and URI_LTS from
-// it into a file the host already has.
-func UbuntuMetaReleaseFor(base, dist string) File {
 	base = strings.TrimRight(base, "/")
-	query := ""
-	if dist != "" {
-		query = "?" + url.Values{MetaReleaseDistParam: {dist}}.Encode()
-	}
 	return File{
 		System: manifest.TypeApt,
 		Label:  "Release upgrader index",
 		Paths:  map[string]string{OSLinux: UbuntuMetaReleasePath},
 		Content: "[METARELEASE]\n" +
-			"URI = " + base + UbuntuMetaReleaseRoute + query + "\n" +
-			"URI_LTS = " + base + UbuntuMetaReleaseLTSRoute + query + "\n" +
+			"URI = " + base + UbuntuMetaReleaseRoute + "\n" +
+			"URI_LTS = " + base + UbuntuMetaReleaseLTSRoute + "\n" +
 			"URI_UNSTABLE_POSTFIX = -development\n" +
 			"URI_PROPOSED_POSTFIX = -proposed\n",
 	}
