@@ -10810,7 +10810,8 @@ A server mirroring `noble` and `noble-security` but not `noble-updates` keeps `n
 The upgrader's request names no release and carries no credential, so the server takes the release from the host's last apt plan, found by the `?host={key}` the plan wrote into the meta-release file: the release whose `Version` matches `VERSION_ID` in the host's `/etc/os-release`, or the plan's `--suite` or profile base when none matches.
 The key is an HMAC, under the server's pepper, of the identity the host was admitted as and the `host_id` doctor sends, a digest of `/etc/machine-id` (the machine ID itself never leaves the host).
 Neither depends on the release, so the key survives the upgrade; hosts behind one NAT address, and hosts sharing one token or one CIDR binding, each get their own.
-Hosts cloned from one image without a fresh `/etc/machine-id` share a `host_id`, and so a key when they share an identity too; `systemd-machine-id-setup` on each clone separates them.
+Hosts cloned from one image without a fresh `/etc/machine-id` share a `host_id`, and so a key when they share an identity too.
+Provision each clone with a fresh machine ID before running doctor; `systemd-machine-id-setup` initializes a missing or empty file and leaves an existing ID intact.
 
 That record lives in the server's memory.
 After an upgrade it names the old release until the host's next plan, which is harmless: the host upgraded through this server's mirror of the new release's `-updates`, so the new release's entry stays in the index either way.
