@@ -1,6 +1,11 @@
 package clientconf
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 // F133 R2: the merge changes the URI and URI_LTS values and keeps every other
 // byte, each line's own spelling and separator included; a missing option or
@@ -39,5 +44,42 @@ func TestMergeMetaRelease(t *testing.T) {
 	uri, lts := MetaReleaseURIs([]byte(cases[0].old))
 	if uri != "https://changelogs.ubuntu.com/meta-release" || lts != "https://changelogs.ubuntu.com/meta-release-lts" {
 		t.Errorf("MetaReleaseURIs = %q, %q", uri, lts)
+	}
+}
+
+// F133 R3, R4: the usage guide carries the upgrade section after "Mirroring
+// an upstream archive", with what to mirror, the one-LTS-at-a-time rule, the
+// rehearsal and what still reaches Canonical, and the release-upgrade-check
+// row names Prompt=never's effect on do-release-upgrade and the way back.
+func TestUsageDocumentsUbuntuReleaseUpgrades(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "docs", "usage.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(b)
+	mirror := strings.Index(doc, "\n### Mirroring an upstream archive\n")
+	upgrade := strings.Index(doc, "\n### Upgrading hosts to the next Ubuntu release\n")
+	next := strings.Index(doc, "\n### Mirroring a FreeBSD pkg repository\n")
+	if mirror < 0 || upgrade < mirror || next < upgrade {
+		t.Fatalf("section order: mirroring %d, upgrading %d, freebsd %d", mirror, upgrade, next)
+	}
+	section := doc[upgrade:next]
+	for _, want := range []string{
+		"`{new}`, `{new}-updates` and `{new}-security`", "every vendor archive",
+		"one LTS at a time", "`noble`, `noble-updates` and `noble-security`",
+		"Snapshot the host", "doctor --configure apt --apply", "do-release-upgrade -f DistUpgradeViewNonInteractive", "--suite resolute", "`unchanged`",
+		"No snap store connectivity", "esm.ubuntu.com",
+		UbuntuMetaReleaseRoute, UbuntuMetaReleaseLTSRoute,
+	} {
+		if !strings.Contains(section, want) {
+			t.Errorf("the upgrade section does not say %q", want)
+		}
+	}
+	for _, want := range []string{
+		"`Prompt=never` also stops `do-release-upgrade`", "set `Prompt=lts`", "sudo bodega doctor --restore-os-callers", "no longer reaches Canonical",
+	} {
+		if !strings.Contains(doc[:mirror], want) {
+			t.Errorf("the release-upgrade-check docs do not say %q", want)
+		}
 	}
 }
