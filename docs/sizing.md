@@ -139,6 +139,28 @@ The same line is logged at `INFO`, and `GET /api/v1/status` carries it as `memor
 After each pool index build bodega collects once and compares the live heap with the limit.
 Past 90% it logs a `WARN` naming `memory_limit`, the limit, the live heap and the paragraph count: the limit sits below what the index needs, and the fix is a larger `memory_limit` or a larger host, not a smaller `metadata_ttl`.
 
+## The OSV sync
+
+`bodega policy osv sync`, which [`bodega-osv-sync.service`](bodega-osv-sync.service) runs daily before `bodega policy osv rescan`, is a process of its own.
+`memory_limit` does not cover it, and its peak lands on the host beside whatever the server holds.
+
+The sync distills one export at a time and writes each index a package at a time, so its peak is the largest export's distilled index and the collector's headroom over it.
+The aggregate `Ubuntu` export, which every Ubuntu release in the apt set is read out of, is the largest by far.
+
+These figures were measured on December 10, 2026, against that day's exports, on a 4-core, 8 GB Linux host, with the apt set resolving to one Ubuntu release (noble).
+Peaks are the process's maximum resident set size.
+
+| Run                                        | Peak    | Time  |
+| ------------------------------------------ | ------- | ----- |
+| `sync` with no arguments, every ecosystem  | 669 MiB | 127 s |
+| `sync apt`, one Ubuntu release             | 648 MiB | 93 s  |
+| `sync npm`                                 | 362 MiB | 9 s   |
+| `sync pypi`                                | 108 MiB | 14 s  |
+| `rescan` over six pypi versions and no apt | 96 MiB  | 0.4 s |
+
+The default `memory_limit` of 85% leaves about 300 MB of a 2 GB host outside the server's limit, which a sync that fetches apt does not fit in.
+On a host that small, lower `memory_limit` by the sync's peak.
+
 ## Not yet measured
 
 - A rebuild with this release's streaming parse and Packages reuse.
@@ -146,3 +168,4 @@ Past 90% it logs a `WARN` naming `memory_limit`, the limit, the live heap and th
 - A rebuild under a memory limit.
   The capped runs measured the cold build only.
 - Servers whose `apt_architectures` names more than two architectures.
+- An OSV sync whose apt set names more than one release, or a Debian release.

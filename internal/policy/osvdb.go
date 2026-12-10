@@ -2,15 +2,18 @@ package policy
 
 import (
 	"archive/zip"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -823,7 +826,7 @@ func (d *OSVDatabase) writeIndex(ecosystem string, idx *osvIndex) (int64, error)
 		return 0, err
 	}
 	gz := gzip.NewWriter(tmp)
-	if err := json.NewEncoder(gz).Encode(idx); err != nil {
+	if err := encodeIndex(gz, idx); err != nil {
 		tmp.Close()
 		os.Remove(tmp.Name())
 		return 0, err
@@ -849,6 +852,68 @@ func (d *OSVDatabase) writeIndex(ecosystem string, idx *osvIndex) (int64, error)
 		return 0, err
 	}
 	return st.Size(), nil
+}
+
+// encodeIndex writes the bytes json.NewEncoder(w).Encode(idx) writes, one
+// package at a time.
+//
+// Encode marshals the whole value into one buffer before its first write, and
+// that buffer was the sync's peak: measured on the 2026-12-10 export, the
+// Ubuntu:24.04:LTS index is 180 MB of JSON, held beside the 204 MiB index it
+// renders, and `policy osv sync apt` peaked at 1,162 MiB resident against
+// 648 MiB written this way.
+//
+// Every field other than Packages still goes through json.Marshal, and the
+// packages are spliced in at the one place a nil map renders, so a field added
+// to osvIndex is written without a change here. That place cannot be inside a
+// string: every quote inside an encoded string is escaped, and the hole holds
+// an unescaped one. Keys are written sorted bytewise, which is the order
+// encoding/json writes a map[string] in.
+func encodeIndex(w io.Writer, idx *osvIndex) error {
+	shell := *idx
+	shell.Packages = nil
+	envelope, err := json.Marshal(&shell)
+	if err != nil {
+		return err
+	}
+	head, tail, found := bytes.Cut(envelope, []byte(`"packages":null`))
+	if !found {
+		return fmt.Errorf("encode %s index: no packages member in %s", idx.Ecosystem, envelope)
+	}
+	if idx.Packages == nil {
+		_, err := w.Write(append(envelope, '\n'))
+		return err
+	}
+	if err := writeAll(w, head, []byte(`"packages":{`)); err != nil {
+		return err
+	}
+	for i, key := range slices.Sorted(maps.Keys(idx.Packages)) {
+		name, err := json.Marshal(key)
+		if err != nil {
+			return err
+		}
+		records, err := json.Marshal(idx.Packages[key])
+		if err != nil {
+			return err
+		}
+		sep := []byte{','}
+		if i == 0 {
+			sep = nil
+		}
+		if err := writeAll(w, sep, name, []byte{':'}, records); err != nil {
+			return err
+		}
+	}
+	return writeAll(w, []byte{'}'}, tail, []byte{'\n'})
+}
+
+func writeAll(w io.Writer, parts ...[]byte) error {
+	for _, p := range parts {
+		if _, err := w.Write(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (d *OSVDatabase) writeMeta(meta OSVDBMeta) error {

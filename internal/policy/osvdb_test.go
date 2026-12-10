@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -1073,4 +1074,80 @@ func TestOSVRpmUncoveredNotRunBeforeEveryPass(t *testing.T) {
 			t.Errorf("%s: %+v, want not_evaluated naming epel", tc.name, r)
 		}
 	}
+}
+
+// TestOSVIndexWritesPackageByPackage holds both halves of what encodeIndex
+// promises: the archive is the bytes json.Encoder writes for the same index,
+// and no single write carries more than one package's records. The second is
+// the reason it exists; see encodeIndex.
+func TestOSVIndexWritesPackageByPackage(t *testing.T) {
+	at := time.Date(2026, 12, 1, 5, 15, 0, 0, time.UTC)
+	rec := func(id string) *osvRecord {
+		return &osvRecord{ID: id, Summary: `<b>escaped</b> & "quoted"`, Affected: osvAffectedList{{Versions: osvVersions{"1.0"}}}}
+	}
+	// An ecosystem spelled like the splice point proves the splice is not
+	// found inside a string.
+	every := &osvIndex{
+		Ecosystem: `Rocky Linux:9 "packages":null`, FetchedAt: at, ByRelease: true, Patterns: []string{"py*-<x>"},
+		Packages: map[string]osvRecordList{"zlib": {rec("A")}, "a&b": {rec("B"), rec("C")}, "é": {rec("D")}, "Z": {rec("E")}},
+	}
+	v := reflect.ValueOf(*every)
+	for i := range v.NumField() {
+		if v.Field(i).IsZero() {
+			t.Fatalf("the fixture leaves osvIndex.%s unset; set it, so its encoding is checked", v.Type().Field(i).Name)
+		}
+	}
+	indexes := map[string]*osvIndex{
+		"every field":    every,
+		"nil packages":   {Ecosystem: "PyPI", FetchedAt: at},
+		"empty packages": {Ecosystem: "PyPI", FetchedAt: at, Packages: map[string]osvRecordList{}},
+	}
+	for _, pop := range osvSharePopulations(t) {
+		distilled, _, err := distill(pop.ecosystems, exportZip(t, "write-"+pop.name, pop.records), trimEnumerated)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, eco := range pop.ecosystems {
+			distilled[eco].FetchedAt = at
+			indexes[pop.name+"/"+eco] = distilled[eco]
+		}
+	}
+
+	for name, idx := range indexes {
+		var want bytes.Buffer
+		if err := json.NewEncoder(&want).Encode(idx); err != nil {
+			t.Fatal(err)
+		}
+		var got largestWrite
+		if err := encodeIndex(&got, idx); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if !bytes.Equal(got.buf.Bytes(), want.Bytes()) {
+			t.Errorf("%s: encodeIndex wrote\n%s\nwant what json.Encoder writes\n%s", name, got.buf.Bytes(), want.Bytes())
+			continue
+		}
+		shell := *idx
+		shell.Packages = nil
+		bound := len(marshalOSV(t, &shell)) + len("\n")
+		for _, recs := range idx.Packages {
+			bound = max(bound, len(marshalOSV(t, recs)))
+		}
+		if got.largest > bound {
+			t.Errorf("%s: one write carried %d bytes of a %d-byte index; the largest package's records are %d",
+				name, got.largest, want.Len(), bound)
+		}
+		if len(idx.Packages) > 1 && got.largest >= want.Len() {
+			t.Errorf("%s: the index was written in one piece", name)
+		}
+	}
+}
+
+type largestWrite struct {
+	buf     bytes.Buffer
+	largest int
+}
+
+func (w *largestWrite) Write(p []byte) (int, error) {
+	w.largest = max(w.largest, len(p))
+	return w.buf.Write(p)
 }
