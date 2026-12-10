@@ -353,7 +353,7 @@ func (h *aptSourcesHost) rootFinding(f host.Finding, base string, served func() 
 // so a server that does not answer cannot hold the report.
 func aptServedRootsAt(base, token string, allowPlaintext bool) func() (map[string]string, error) {
 	return func() (map[string]string, error) {
-		client, err := NewClient(base, token, allowPlaintext)
+		client, err := doctorClient(base, token, allowPlaintext, nil)
 		if err != nil {
 			return nil, err
 		}

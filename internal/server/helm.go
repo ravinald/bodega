@@ -29,7 +29,7 @@ func (s *Server) handleHelmIndex(w http.ResponseWriter, r *http.Request) {
 	noSharedCache(w)
 	prof := s.profileFor(r)
 	if prof == nil {
-		s.proxyS3(w, r, s.typeStore(manifest.TypeHelm), manifest.HelmIndexKey)
+		s.serveHelmIndex(w, r)
 		return
 	}
 	covers := func(chart string) bool { return prof.Covers(manifest.TypeHelm, chart).Permitted }
@@ -44,10 +44,36 @@ func (s *Server) handleHelmIndex(w http.ResponseWriter, r *http.Request) {
 		subject:        "the helm chart index",
 		filter:         func(b []byte) []byte { return filterHelmIndex(b, covers, permit) },
 	}
-	s.proxyS3(rw, r, s.typeStore(manifest.TypeHelm), manifest.HelmIndexKey)
+	s.serveHelmIndex(rw, r)
 	if err := rw.flush(); err != nil {
 		s.logger.Error("helm index response failed", "error", err)
 	}
+}
+
+// serveHelmIndex is proxyS3 for the chart index with the miss answered. helm
+// fetches index.yaml at `helm repo add`, before it names any chart, so this is
+// where a repository with nothing published is first refused, and the chart
+// route's hint never reached the operator, who got a bare "404 page not found".
+func (s *Server) serveHelmIndex(w http.ResponseWriter, r *http.Request) {
+	store := s.typeStore(manifest.TypeHelm)
+	if !s.requireStorage(w, store) {
+		return
+	}
+	result, err := store.GetStream(r.Context(), manifest.HelmIndexKey)
+	if err != nil {
+		s.logFor(r.Context()).Error("object proxy error", "key", manifest.HelmIndexKey, "error", err)
+		http.Error(w, "upstream error", http.StatusBadGateway)
+		return
+	}
+	if result == nil {
+		http.Error(w, "no helm chart index is stored, and bodega serves index.yaml only as generated from cataloged charts "+
+			"(it proxies no upstream index); catalog a chart first: bodega pkg create helm, then publish the index with "+
+			"bodega build upload helm",
+			http.StatusNotFound)
+		return
+	}
+	defer func() { _ = result.Body.Close() }()
+	s.serveStored(w, r, manifest.HelmIndexKey, result)
 }
 
 func (s *Server) handleHelmChart(w http.ResponseWriter, r *http.Request) {

@@ -1876,6 +1876,19 @@ Generates a cryptographically random API token.
 The raw token is displayed once and cannot be retrieved later.
 A SHA-256 hash (with a server-side pepper) is stored in the audit database.
 
+Where the token goes depends on where stdout points:
+
+- **A terminal:** the token appears on the terminal's alternate screen, the one `less` and `vim` draw on, with "Copy the token, then press Enter. It will not be shown again."
+  xterm, iTerm2, Terminal.app, GNOME Terminal, `tmux` and `screen` keep the alternate screen out of scrollback, so after Enter the main screen holds the summary (ID, label, scope, expiry, comment) and no token.
+  Ctrl-C while the token is shown still restores the screen, and the error names the stored token's ID and `bodega token revoke {id}` to run if it was not copied.
+  Without a `/dev/tty` to read Enter from, the output is the piped form below.
+- **`--output {path}`:** the token alone and a newline go to a new file created with mode `0600`, and the summary goes to stdout.
+  An existing path is refused by name and nothing is minted.
+- **`--output -`:** the token alone and a newline go to stdout and the summary to stderr, for a pipe into `pbcopy`, `wl-copy` or a secret manager.
+- **Anything else** (a pipe, a file, ssh without a terminal): the output is unchanged, with the token on the `Token:` line scripts read.
+
+A token printed before this behavior, or on a terminal that ignores the alternate screen, stays in scrollback until it is cleared: Cmd-K in Terminal.app and iTerm2, `clear && printf '\e[3J'` elsewhere.
+
 ```bash
 bodega token generate ci-pipeline --scope read,write:npm                 # expires in 365 days (default)
 bodega token generate ci-pipeline expiry 90d --scope write:pypi          # expires in 90 days
@@ -1883,6 +1896,8 @@ bodega token generate ops expiry 2027-06-01 --scope admin                # expir
 bodega token generate mirror-reader expiry never --scope read            # no expiry
 bodega token generate ci-pipeline "Jenkins deploy key" --scope write:npm # with a comment
 bodega token create web-01 --scope inventory                             # a host's inventory push credential
+bodega token generate web-01 --scope read --output web-01.token          # the token to a new 0600 file
+bodega token generate ci-pipeline --scope read --output - | pbcopy       # the token to the clipboard, the summary to stderr
 ```
 
 `create` is an alias for `generate`.
@@ -2162,6 +2177,8 @@ A credential that matches no token, matches an expired one, or matches a token n
 
 The address a CIDR binding matches on is the one `trusted_proxies` resolved, not the socket's peer.
 So a client behind a proxy resolves to the client, and two clients behind the same proxy resolve to different identities rather than both to the proxy.
+Network address translation is different: a NAT gateway rewrites the source address and adds no header, so every client behind one gateway arrives as the gateway's address and resolves to one identity.
+To tell those clients apart, give each its own token, or route them to bodega without translation.
 
 #### A forwarded address needs `trusted_proxies` answered
 
@@ -3178,6 +3195,10 @@ A host bound by `bodega identity bind cidr` needs no token, which is the ordinar
 Without flags, `doctor` reports and changes nothing.
 It has five writes, `--write-credentials`, `--configure`, `--restore-ubuntu-pro`, `--restore-os-callers` and `--restore-apt-sources`, and they run one at a time.
 `--composer-lock {path}` writes nothing either: it adds a row reporting whether that `composer.lock` fetches its `dist.url` entries through bodega's `/composer/` route; see [Composer](clients.md#composer).
+
+`--token-file {path}` reads the token `--write-credentials` and `--configure` send from a file, such as one `bodega token generate --output` wrote, and refuses a file group or other can read, naming the path and its mode.
+`--token -` reads it as one line from stdin, with the trailing newline and spaces trimmed.
+`--token {secret}` still takes a literal value, which lands in shell history and is visible to other users through `ps`.
 
 It exits 0 when every check is clean, 2 when one or more produced a finding, and 3 when one or more could not run at all.
 A check reports `SKIPPED` rather than `N/A` when the file or store it reads would not open, and the `Could not run:` block names what it needed: an unprivileged run against the root-owned `/etc/bodega/config.json` the service unit prescribes measures no policy posture, and three `N/A` rows beside the checks that passed said nothing about that.
@@ -4255,9 +4276,9 @@ See [Client configuration](#client-configuration) for what lands in the file and
 With `--write-credentials` it writes one token into the file each of the eight clients reads its credential from, because a feature that costs eight hand edits does not get adopted:
 
 ```bash
-bodega token generate devbox-3 --scope read
+bodega token generate devbox-3 --scope read --output devbox-3.token
 bodega identity bind token <id> devbox-3
-bodega doctor --write-credentials --token bodega_ak_... --url https://bodega.internal
+bodega doctor --write-credentials --token-file devbox-3.token --url https://bodega.internal
 ```
 
 `--url` defaults to `public_url` from the config file.
@@ -6705,10 +6726,12 @@ All fields are optional.
   "admin_permit_cidr": ["127.0.0.0/8", "::1/128"],
   "trusted_proxies": null,
   "web_session_ttl": "8h",
-  "tls_min_version": "1.3"
+  "tls_min_version": "1.3",
+  "upstream_tls_post_quantum": true
 }
 ```
 
+`upstream_tls_post_quantum` (default `true`) lets bodega's outbound TLS connections offer the post-quantum key exchange `X25519MLKEM768`; `false` makes them classical, for a server behind a middlebox that drops the larger ClientHello. See [TLS](#tls).
 `server_url` and `token` are read only on a host that pushes to a bodega server rather than running one; keep the token in `BODEGA_TOKEN` where you can, so it is never written to disk.
 The OSV keys are described under [`bodega policy osv`](#bodega-policy-osv-syncsetlistremoverescanmalware), the `revet_*` keys under [`bodega policy revet`](#bodega-policy-revet---type-type---name-name---version-version---older-than-duration), `storage_by_group` under [Named backends](#named-backends-and-per-type-placement), and `apt_signing_name` and `apt_signing_email` under [Signing the apt repository](#signing-the-apt-repository).
 
@@ -9599,12 +9622,12 @@ A credential buys attribution.
 With one written, the `serve_fetch` row and the discovery observation name the host rather than the address it happened to hold, which is the difference between reading an audit trail and correlating one against DHCP leases.
 
 ```bash
-bodega token generate devbox-3 --scope read                             # on the server
+bodega token generate devbox-3 --scope read --output devbox-3.token     # on the server
 bodega identity bind token <id> devbox-3                                # on the server
-bodega doctor --write-credentials --token bodega_ak_... --url https://bodega-host:8080
+bodega doctor --write-credentials --token-file devbox-3.token --url https://bodega-host:8080
 ```
 
-The last line runs on the client and writes the token into the file each of its package managers reads.
+The last line runs on the client, with `devbox-3.token` copied there at mode `0600`, and writes the token into the file each of its package managers reads.
 See [`bodega doctor`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) for what lands where, and [`bodega identity`](#bodega-identity-bindunbindlist) for the CIDR binding that covers a whole subnet with no credential to distribute.
 
 **FreeBSD pkg** (`/usr/local/etc/pkg/repos/bodega.conf`).
@@ -10035,9 +10058,9 @@ A `service` naming anything other than `git-upload-pack` is a 403.
   Only a transfer that keeps moving gets the hour.
   `git` sends a progress line or keepalive at least every five seconds while it builds a pack, so a minute of silence means something is stuck.
   The `WARN git-http-backend failed` line carries a `cause` naming which bound fired.
-  Before the child starts, the mirror steps (the 30-second wait on a first clone, then a refresh that can queue behind another clone or refresh of the same repository) run under a deadline sized to the longest those steps can take, just under 21 minutes, instead of the write timeout.
+  Before the child starts, the catalog and allow-list lookups and the mirror steps (the 30-second wait on a first clone, then a refresh that can queue behind another clone or refresh of the same repository) run under a deadline sized to the longest those steps can take, 21 minutes, instead of the write timeout.
 
-  Over HTTP/2 the write timeout is a timer per stream that resets the stream with `INTERNAL_ERROR` when it fires, even if nothing has been written, so a slow refresh would otherwise reach the client as a protocol error instead of refs or the 503.
+  Over HTTP/2 the write timeout is a timer per stream that resets the stream with `INTERNAL_ERROR` when it fires, even if nothing has been written, so a slow catalog lookup or refresh would otherwise reach the client as a protocol error instead of refs or the 503.
 
 #### Legacy bundle route
 
@@ -11883,6 +11906,24 @@ A certificate from a private or self-signed CA is refused by every client until 
 [`bodega doctor --configure <systems> --ca-file <CA certificate PEM>`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) installs the CA where apt, pip, npm, git, helm, go, Docker Engine and containerd each read one, and refuses every other client type.
 Bare `bodega doctor` warns for each of those clients that is configured for bodega and cannot verify the certificate it serves.
 
+The listener and every outbound connection bodega makes (upstream fetches, the builder's index queries, `bodega doctor`) negotiate the hybrid post-quantum key exchange `X25519MLKEM768` with any peer that offers it, so traffic recorded today cannot be decrypted later by a quantum computer.
+The group exists only in TLS 1.3: a TLS 1.2 client, which `tls_min_version: "1.2"` admits, negotiates a classical group.
+A client that offers only classical groups still connects, over `X25519` or a NIST curve.
+A proxy that terminates TLS in front of bodega negotiates with clients itself, so it must offer the group too: nginx built against OpenSSL 3.5 or later with `ssl_ecdh_curve X25519MLKEM768:X25519;`, or an AWS ALB on a post-quantum TLS security policy.
+`bodega doctor --url https://bodega.example.com` (or a configured `public_url`) prints a `tls-key-exchange` row naming the group that URL negotiates: `OK` for `X25519MLKEM768`, `WARN` for anything else, and `N/A` for a plain-http URL.
+
+`upstream_tls_post_quantum`, default `true`, is the opt-out for outbound connections only.
+The `X25519MLKEM768` key share makes the ClientHello about 1.2 KB larger, so it spans two TCP segments, and some TLS-inspecting proxies and older firewall firmware drop or reset it: behind one, every upstream fetch fails, and the operator of that server cannot fix the middlebox.
+Set to `false`, the upstream proxy fetches, the builder's upstream index queries, and `bodega doctor`'s CA transport and certificate probe offer `X25519` then `P-256` and no post-quantum key share.
+`bodega serve` logs one `WARN` at startup naming the key, `GET /api/v1/status` reports `"upstream_tls_post_quantum": false` to an admin caller, and `bodega doctor` prints an `upstream-key-exchange` `WARN` row saying outbound key exchange is classical.
+The listener is unaffected: a client offering only classical groups pays nothing for bodega accepting `X25519MLKEM768`.
+Neither is the `tls-key-exchange` row, which always offers Go's default list so that it judges the terminator rather than this host's setting.
+The key is a `CurvePreferences` list, not `GODEBUG=tlsmlkem=0`, because Go retires `GODEBUG` settings.
+
+In FIPS 140-3 mode (`GODEBUG=fips140=on`), Go 1.27 permits `X25519MLKEM768`, `P-256`, `P-384` and `P-521` and drops `X25519`.
+The listener and the outbound connections still negotiate `X25519MLKEM768` with a peer that offers it.
+A client offering only `X25519` cannot connect, and with `upstream_tls_post_quantum: false` the outbound connections offer `P-256` alone.
+
 #### Certificate renewal
 
 A renewed certificate takes effect without a restart.
@@ -11911,7 +11952,7 @@ The rest of a `SIGHUP` reload (manifests, signing keys, access lists) proceeds e
 A renewer that writes the two files a moment apart can be caught between them; bodega reports the mismatch once and loads the pair at the next check, when the second file's time has changed.
 A failed pair is not retried until one of the files changes again or a reload is sent.
 
-Two things still take a restart: changing the `tls_cert` or `tls_key` path, and changing `tls_min_version`.
+Three things still take a restart: changing the `tls_cert` or `tls_key` path, changing `tls_min_version`, and changing `upstream_tls_post_quantum`.
 And a server started with an expired certificate serves it: the expiry check applies to a reload, where there is a working certificate to keep.
 
 Responses include `Strict-Transport-Security` (HSTS) whenever clients reach bodega over https, which is not the same question as whether this listener terminates TLS.

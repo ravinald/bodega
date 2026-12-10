@@ -1045,7 +1045,7 @@ func (s *Server) isCacheStale(status *storage.ObjectInfo) bool {
 // client's until Timeout fires.
 var upstreamClient = &http.Client{
 	Timeout:   90 * time.Second,
-	Transport: upstreamTransport,
+	Transport: upstreamRoundTripper{},
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= maxUpstreamRedirects {
 			return fmt.Errorf("stopped after %d redirects", len(via))
@@ -1054,9 +1054,37 @@ var upstreamClient = &http.Client{
 	},
 }
 
-// upstreamTransport is the one transport every upstream client in this
-// package dials through, so upstream_connect_timeout bounds all of them.
-var upstreamTransport = newUpstreamTransport()
+// upstreamTransport is the transport every upstream client in this package
+// dials through while upstream_tls_post_quantum is on, offering Go's default
+// key-exchange groups. upstreamClassicalTransport is its twin for the opt-out.
+// Both share one dialer, so upstream_connect_timeout bounds all of them.
+var (
+	upstreamTransport          = newUpstreamTransport(true)
+	upstreamClassicalTransport = newUpstreamTransport(false)
+)
+
+// upstreamPostQuantum is upstream_tls_post_quantum, set by newServer. It
+// selects a transport per request rather than rewriting one transport's
+// TLSClientConfig, which a dial in flight reads without a lock.
+var upstreamPostQuantum atomic.Bool
+
+func init() { upstreamPostQuantum.Store(true) }
+
+// upstreamTLSTransport is the transport upstream_tls_post_quantum selects.
+func upstreamTLSTransport() *http.Transport {
+	if upstreamPostQuantum.Load() {
+		return upstreamTransport
+	}
+	return upstreamClassicalTransport
+}
+
+// upstreamRoundTripper is what every upstream client in this package carries:
+// each request goes through the transport selected when it is sent.
+type upstreamRoundTripper struct{}
+
+func (upstreamRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return upstreamTLSTransport().RoundTrip(req)
+}
 
 // upstreamConnectTimeout is upstream_connect_timeout in nanoseconds, set by
 // newServer. upstreamClient is shared by every Server in the process, so the
@@ -1072,12 +1100,16 @@ func init() {
 // dialer waits 30s on a SYN nobody answers, which outlasts every package
 // client's own timeout, so a blackholed upstream held each request until the
 // client had already given up. The clone keeps the environment proxy, the TLS
-// handshake timeout and the idle-connection limits.
-func newUpstreamTransport() *http.Transport {
+// handshake timeout and the idle-connection limits. postQuantum false offers
+// only classical key-exchange groups.
+func newUpstreamTransport(postQuantum bool) *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		d := net.Dialer{Timeout: time.Duration(upstreamConnectTimeout.Load()), KeepAlive: 30 * time.Second}
 		return d.DialContext(ctx, network, addr)
+	}
+	if !postQuantum {
+		t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, CurvePreferences: config.UpstreamCurvePreferences(false)}
 	}
 	return t
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/ravinald/bodega/internal/audit"
+	"github.com/ravinald/bodega/internal/manifest"
 	"github.com/ravinald/bodega/internal/policy"
 )
 
@@ -18,20 +20,31 @@ func newPolicyAgeCmd(gf *globalFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "age",
 		Short: "Minimum-publish-age gate per ecosystem",
-		Long: `Configure a minimum-publish-age gate for each package ecosystem.
+		Long: fmt.Sprintf(`Configure a minimum-publish-age gate for each package ecosystem.
 
 A version is rejected (or flagged) when its upstream publish timestamp is
-newer than the ecosystem's minimum age. Coverage is npm, pypi, gomod and
-cargo. Ecosystems without a reliable upstream timestamp (apt, binary, git,
-helm) have no source to date a version against, so set refuses them.
+newer than the ecosystem's minimum age.
+
+Coverage is %s.
+
+Ecosystems without a reliable upstream timestamp (%s) have no source to
+date a version against, so set refuses them.
 
   bodega policy age set npm 7d warn
   bodega policy age set pypi 72h block
   bodega policy age list
-  bodega policy age remove npm`,
+  bodega policy age remove npm`, strings.Join(policy.AgeEcosystems(), ", "), strings.Join(undatedEcosystems(), ", ")),
 	}
 	cmd.AddCommand(newPolicyAgeSetCmd(gf), newPolicyAgeListCmd(gf), newPolicyAgeRemoveCmd(gf))
 	return cmd
+}
+
+// undatedEcosystems is every registry type the age gate cannot date, in
+// manifest.AllTypes order.
+func undatedEcosystems() []string {
+	return slices.DeleteFunc(slices.Clone(manifest.AllTypes), func(t string) bool {
+		return slices.Contains(policy.AgeEcosystems(), t)
+	})
 }
 
 func newPolicyAgeSetCmd(gf *globalFlags) *cobra.Command {

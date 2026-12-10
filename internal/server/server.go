@@ -425,6 +425,14 @@ func newServer(cfg *config.Config, store *manifest.Store, stores storage.Resolve
 	s.rpmProfileBuilds.timeout, _ = time.ParseDuration(cfg.RpmProfileBuildTimeout)
 	s.rpmProfileBuilds.coldWait, _ = time.ParseDuration(cfg.RpmProfileColdWait)
 	setPrivateUpstreamHosts(cfg.PrivateUpstreamHosts)
+	upstreamPostQuantum.Store(cfg.UpstreamPostQuantum())
+	builder.SetUpstreamPostQuantum(cfg.UpstreamPostQuantum())
+	if !cfg.UpstreamPostQuantum() {
+		logger.Warn("outbound TLS key exchange is classical: upstream_tls_post_quantum is false",
+			"key", "upstream_tls_post_quantum",
+			"reason", "it exists for a TLS-inspecting proxy or firewall that drops the larger post-quantum ClientHello; "+
+				"upstream traffic recorded now can be decrypted once a quantum computer can break X25519")
+	}
 	if d, _ := time.ParseDuration(cfg.UpstreamConnectTimeout); d > 0 {
 		upstreamConnectTimeout.Store(int64(d))
 	}
@@ -1805,6 +1813,10 @@ type statusResponse struct {
 	ClientSetupSHA256 string `json:"client_setup_sha256"`
 	// OsqueryShipSHA256 is the digest of GET /client/osquery-ship.sh.
 	OsqueryShipSHA256 string `json:"osquery_ship_sha256"`
+	// UpstreamTLSPostQuantum is upstream_tls_post_quantum in force, for an
+	// admin caller only, so an opt-out to classical key exchange is visible
+	// without reading the config file.
+	UpstreamTLSPostQuantum *bool `json:"upstream_tls_post_quantum,omitempty"`
 }
 
 // backendEntryStatus is one probe row, reported against the backend that
@@ -1856,9 +1868,12 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		entryCount[typ] = len(s.store.ListPackages(typ))
 	}
 	var memory *MemoryLimit
+	var postQuantum *bool
 	if admin {
 		m := s.memory
 		memory = &m
+		pq := s.cfg.UpstreamPostQuantum()
+		postQuantum = &pq
 	}
 	resp := statusResponse{
 		Healthy:    true,
@@ -1872,6 +1887,8 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 
 		ClientSetupSHA256: clientSetupSHA256,
 		OsqueryShipSHA256: osqueryShipSHA256,
+
+		UpstreamTLSPostQuantum: postQuantum,
 	}
 
 	if s.stores == nil {

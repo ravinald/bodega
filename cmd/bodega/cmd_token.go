@@ -1,17 +1,24 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"github.com/ravinald/bodega/internal/audit"
 )
@@ -77,12 +84,20 @@ any credential exists.`,
 // bodega token generate <label> [expiry <days|date|never>] [comment]
 func newTokenGenerateCmd(gf *globalFlags) *cobra.Command {
 	var scopeArgs []string
+	var output string
 	c := &cobra.Command{
 		Use:     "generate <label> [expiry <duration|date|never>] [comment]",
 		Aliases: []string{"create"},
 		Short:   "Generate a new API token",
 		Long: `Generate a cryptographically random API token. The raw token is displayed
 once and cannot be retrieved later. A SHA-256 hash (with pepper) is stored.
+
+On a terminal the token is shown on the alternate screen, which terminals,
+tmux and screen keep out of scrollback, until Enter is pressed; the summary
+left behind omits it. --output <file> writes the token alone to a new file
+with mode 0600, and --output - writes it alone to stdout with the summary on
+stderr, for a pipe into pbcopy or a secret manager. Output that is not a
+terminal carries the token on its Token: line, as it always has.
 
 --scope is required and says what the token may do. It is one or more of:
 
@@ -113,7 +128,9 @@ Examples:
   bodega token generate ops expiry 2027-06-01 --scope admin
   bodega token generate mirror-reader expiry never --scope read
   bodega token generate ci-pipeline expiry 90d "Jenkins deploy key" --scope write:npm
-  bodega token create web-01 --scope inventory`,
+  bodega token create web-01 --scope inventory
+  bodega token generate web-01 --scope read --output web-01.token
+  bodega token generate ci-pipeline --scope read --output - | pbcopy`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(scopeArgs) == 0 {
@@ -140,6 +157,23 @@ Examples:
 				return fmt.Errorf("could not open audit database")
 			}
 			defer adb.Close()
+
+			// The file is created before the token is stored, so a path that
+			// cannot take it fails the command with nothing minted.
+			var outFile *os.File
+			stored := false
+			if output != "" && output != "-" {
+				outFile, err = createTokenFile(output)
+				if err != nil {
+					return err
+				}
+				defer func() {
+					if !stored {
+						_ = outFile.Close()
+						_ = os.Remove(output)
+					}
+				}()
+			}
 
 			pepper, err := mintPepper("token")
 			if err != nil {
@@ -178,6 +212,7 @@ Examples:
 			if err := adb.InsertScopedToken(ctx, id, label, hash, comment, scope, audit.CurrentActor(), expiresAt); err != nil {
 				return fmt.Errorf("store token: %w", err)
 			}
+			stored = true
 
 			// Record audit event.
 			_ = adb.Record(ctx, audit.Event{
@@ -189,33 +224,136 @@ Examples:
 				Details:   fmt.Sprintf("id=%s scope=%s", id, scope),
 			})
 
-			// Display.
-			fmt.Println("Token generated. Save this now — it cannot be retrieved later.")
-			fmt.Println()
-			fmt.Printf("  Token:   %s\n", token)
-			fmt.Printf("  ID:      %s\n", id)
-			fmt.Printf("  Label:   %s\n", label)
-			fmt.Printf("  Scope:   %s\n", scope)
-			if note := scopeReadNote(scope); note != "" {
-				fmt.Printf("  %s\n", note)
-			}
+			sum := tokenSummary{id: id, label: label, scope: scope, comment: comment, expires: "never"}
 			if expiresAt != nil {
-				fmt.Printf("  Expires: %s\n", expiresAt.Format("2006-01-02"))
-			} else {
-				fmt.Printf("  Expires: never\n")
+				sum.expires = expiresAt.Format("2006-01-02")
 			}
-			if comment != "" {
-				fmt.Printf("  Comment: %s\n", comment)
+			switch {
+			case outFile != nil:
+				if _, err := fmt.Fprintln(outFile, token); err != nil {
+					return fmt.Errorf("--output %s: %w (token %s is stored; revoke it: bodega token revoke %s)", output, err, id, id)
+				}
+				if err := outFile.Close(); err != nil {
+					return fmt.Errorf("--output %s: %w (token %s is stored; revoke it: bodega token revoke %s)", output, err, id, id)
+				}
+				fmt.Printf("Token generated and written to %s. It cannot be retrieved later.\n\n", output)
+				sum.write(os.Stdout)
+			case output == "-":
+				fmt.Println(token)
+				fmt.Fprint(os.Stderr, "Token generated and written to stdout. It cannot be retrieved later.\n\n")
+				sum.write(os.Stderr)
+			default:
+				return showToken(token, sum)
 			}
-			if scope == audit.ScopeInventory {
-				fmt.Printf("\nBind it to the host it was minted for:\n  bodega identity bind token %s <identity>\n", id)
-			}
-
 			return nil
 		},
 	}
+	c.Flags().StringVar(&output, "output", "",
+		"Write the token alone to this new file (mode 0600) instead of showing it, or to stdout with -, the summary then going to stderr")
 	c.Flags().StringArrayVar(&scopeArgs, "scope", nil, "What the token may do: read, write (each optionally :<type>,..., e.g. write:npm,pypi), admin, approve, superadmin; or inventory. Required")
 	return c
+}
+
+// tokenSummary is what token generate says about a token besides the secret,
+// which is all that stays on the screen once the secret has been shown.
+type tokenSummary struct {
+	id, label, scope, expires, comment string
+}
+
+func (s tokenSummary) write(w io.Writer) {
+	fmt.Fprintf(w, "  ID:      %s\n", s.id)
+	fmt.Fprintf(w, "  Label:   %s\n", s.label)
+	fmt.Fprintf(w, "  Scope:   %s\n", s.scope)
+	if note := scopeReadNote(s.scope); note != "" {
+		fmt.Fprintf(w, "  %s\n", note)
+	}
+	fmt.Fprintf(w, "  Expires: %s\n", s.expires)
+	if s.comment != "" {
+		fmt.Fprintf(w, "  Comment: %s\n", s.comment)
+	}
+	if s.scope == audit.ScopeInventory {
+		fmt.Fprintf(w, "\nBind it to the host it was minted for:\n  bodega identity bind token %s <identity>\n", s.id)
+	}
+}
+
+// Seams for the terminal path: tests report stdout as a terminal and supply
+// the reader Enter arrives on.
+var (
+	tokenStdoutIsTerminal = func() bool { return term.IsTerminal(int(os.Stdout.Fd())) }
+	tokenOpenTTY          = func() (io.ReadCloser, error) { return os.Open("/dev/tty") }
+)
+
+const (
+	altScreenEnter = "\x1b[?1049h"
+	altScreenLeave = "\x1b[?1049l"
+)
+
+// showToken puts the secret on the terminal's alternate screen, which
+// terminals, tmux and screen keep out of scrollback, and leaves only the
+// summary on the main screen. Output that is not a terminal keeps the Token:
+// line every script reading it parses.
+func showToken(token string, sum tokenSummary) error {
+	if !tokenStdoutIsTerminal() {
+		printTokenPlain(token, sum)
+		return nil
+	}
+	tty, err := tokenOpenTTY()
+	if err != nil {
+		printTokenPlain(token, sum)
+		return nil
+	}
+	defer tty.Close()
+
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigs)
+
+	fmt.Print(altScreenEnter + "\x1b[H\x1b[2J")
+	fmt.Printf("Token for %s (ID %s):\n\n  %s\n\nCopy the token, then press Enter. It will not be shown again.\n", sum.label, sum.id, token)
+	entered := make(chan struct{})
+	go func() {
+		_, _ = bufio.NewReader(tty).ReadString('\n')
+		close(entered)
+	}()
+	select {
+	case <-entered:
+	case <-sigs:
+		fmt.Print(altScreenLeave)
+		return fmt.Errorf("interrupted: token %s is stored. If you did not copy it, revoke it: bodega token revoke %s", sum.id, sum.id)
+	}
+	fmt.Print(altScreenLeave)
+	fmt.Println("Token generated. It was shown once and cannot be retrieved later.")
+	fmt.Println()
+	sum.write(os.Stdout)
+	return nil
+}
+
+func printTokenPlain(token string, sum tokenSummary) {
+	fmt.Println("Token generated. Save this now — it cannot be retrieved later.")
+	fmt.Println()
+	fmt.Printf("  Token:   %s\n", token)
+	sum.write(os.Stdout)
+}
+
+// createTokenFile opens a new file for the token, readable by its owner
+// alone. O_EXCL refuses a path that exists, a symlink included, so the token
+// never lands in a file someone else created or can already read.
+func createTokenFile(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, fs.ErrExist) {
+		return nil, fmt.Errorf("--output %s already exists; name a new file, or remove it first", path)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("--output %s: %w", path, err)
+	}
+	// The umask can only narrow 0600, never widen it; Chmod makes the mode
+	// exactly 0600 whatever the umask is.
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return nil, fmt.Errorf("--output %s: %w", path, err)
+	}
+	return f, nil
 }
 
 // mintPepper loads or creates the pepper a new credential is keyed on, and

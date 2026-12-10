@@ -118,8 +118,8 @@ func TestSaveKeepsGeneratedComments(t *testing.T) {
 			t.Errorf("Save rewrote %q:\n got %s\nwant %s", k, got, want)
 		}
 	}
-	if comments != 41 {
-		t.Errorf("generated config carries %d comment blocks, want 41 — update this count with the guidance, not around it", comments)
+	if comments != 42 {
+		t.Errorf("generated config carries %d comment blocks, want 42 — update this count with the guidance, not around it", comments)
 	}
 
 	// Key by key is not enough. The comments are only useful beside what they
