@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -273,8 +274,8 @@ func TestClientAptPlanUbuntuUpgraderFiles(t *testing.T) {
 	for path, want := range map[string][]string{
 		clientconf.UbuntuMetaReleasePath: {
 			"[METARELEASE]\n",
-			"URI = http://bodega.example.com:8080/ubuntu/meta-release\n",
-			"URI_LTS = http://bodega.example.com:8080/ubuntu/meta-release-lts\n",
+			"URI = http://bodega.example.com:8080/ubuntu/meta-release?host=",
+			"URI_LTS = http://bodega.example.com:8080/ubuntu/meta-release-lts?host=",
 		},
 		clientconf.UbuntuUpgraderConfigPath: {"bodega", "[Sources]\nAllowThirdParty=yes\n"},
 	} {
@@ -424,11 +425,14 @@ func TestF133ReviewPostUpgradePlanUnchanged(t *testing.T) {
 	}
 }
 
-// F133 R1, R5: the index follows each host's own release, by the address its
-// plan came from. One server mirrors jammy and resolute with -updates and noble
-// without: the noble host keeps noble, the jammy host beside it is not offered
-// noble, a noble host whose plan named --suite resolute is still noble, and an
-// address no plan came from counts from the oldest release mirrored.
+// F133 R1, R5: the index follows each host's own release, by the host key its
+// meta-release file names. Every host here shares one token and one address,
+// as a fleet behind NAT under one binding does, and only doctor's host_id
+// tells them apart. One server mirrors jammy and resolute with -updates and
+// noble without: the noble host keeps noble, the jammy host beside it is not
+// offered noble, a noble host whose plan named --suite resolute is still
+// noble, and a URL naming no host counts from the oldest release mirrored.
+// A host key with the upgrader's -proposed postfix appended is refused.
 func TestMetaReleaseIndexFollowsEachHostsRelease(t *testing.T) {
 	s, f := pocketServer(t)
 	for _, suite := range []string{"jammy", "jammy-updates", "jammy-security"} {
@@ -437,48 +441,140 @@ func TestMetaReleaseIndexFollowsEachHostsRelease(t *testing.T) {
 	delete(s.cfg.AptUpstreams, "noble-updates")
 	upstream := metaReleaseLTS(t)
 	s.metaRelease.put("meta-release-lts", []byte(upstream), time.Now())
-	from := func(addr, route, token string) (int, string) {
+	endpoint := func(query string) string {
 		t.Helper()
-		req := httptest.NewRequest(http.MethodGet, route, nil)
-		req.RemoteAddr = addr + ":40000"
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
+		rec, ok := upgraderRecords(planRecordFor(planJSON(t, s, f.token, query), manifest.TypeApt))[clientconf.UbuntuMetaReleasePath]
+		if !ok {
+			t.Fatalf("plan %s omitted meta-release", query)
 		}
-		rec := httptest.NewRecorder()
-		s.Handler().ServeHTTP(rec, req)
-		return rec.Code, rec.Body.String()
-	}
-	plan := func(addr, query string) {
-		t.Helper()
-		if code, body := from(addr, "/client/plan?"+query, f.token); code != http.StatusOK {
-			t.Fatalf("plan from %s = %d: %s", addr, code, body)
+		fileURL, err := url.Parse(rec.URL)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	index := func(addr string) []string {
-		t.Helper()
-		code, body := from(addr, clientconf.UbuntuMetaReleaseLTSRoute, "")
+		code, file := clientGet(t, s, f.token, fileURL.RequestURI())
 		if code != http.StatusOK {
-			t.Fatalf("index for %s = %d: %s", addr, code, body)
+			t.Fatalf("meta-release file = %d: %s", code, file)
+		}
+		_, lts := clientconf.MetaReleaseURIs([]byte(file))
+		u, err := url.Parse(lts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u.RequestURI()
+	}
+	index := func(route string) []string {
+		t.Helper()
+		code, body := getMetaRelease(t, s, route)
+		if code != http.StatusOK {
+			t.Fatalf("index %s = %d: %s", route, code, body)
 		}
 		return metaReleaseDists(body)
 	}
-	plan("198.51.100.10", "os=linux&codename=noble&os_id=ubuntu&os_version_id=24.04")
-	plan("198.51.100.11", "os=linux&codename=jammy&os_id=ubuntu&os_version_id=22.04")
-	plan("198.51.100.12", "os=linux&codename=resolute&os_id=ubuntu&os_version_id=24.04")
+	hostID := func(n string) string { return clientconf.HostID([]byte("machine-" + n)) }
+	noble := endpoint("os=linux&codename=noble&os_id=ubuntu&os_version_id=24.04&host_id=" + hostID("a"))
+	jammy := endpoint("os=linux&codename=jammy&os_id=ubuntu&os_version_id=22.04&host_id=" + hostID("b"))
+	suiteAhead := endpoint("os=linux&codename=resolute&os_id=ubuntu&os_version_id=24.04&host_id=" + hostID("c"))
+	if noble == jammy || noble == suiteAhead {
+		t.Fatalf("hosts sharing a token and an address share an index URL: %s, %s, %s", noble, jammy, suiteAhead)
+	}
 	for _, tc := range []struct {
-		addr  string
-		noble bool
+		name, route string
+		noble       bool
 	}{
-		{"198.51.100.10", true},
-		{"198.51.100.11", false},
-		{"198.51.100.12", true},
-		{"198.51.100.99", false},
+		{"noble host", noble, true},
+		{"jammy host", jammy, false},
+		{"noble host planned for resolute", suiteAhead, true},
+		{"no host key", clientconf.UbuntuMetaReleaseLTSRoute, false},
 	} {
-		if got := slices.Contains(index(tc.addr), "noble"); got != tc.noble {
-			t.Errorf("index for %s carries noble = %v, want %v: %v", tc.addr, got, tc.noble, index(tc.addr))
+		if got := slices.Contains(index(tc.route), "noble"); got != tc.noble {
+			t.Errorf("%s (%s) carries noble = %v, want %v: %v", tc.name, tc.route, got, tc.noble, index(tc.route))
 		}
 	}
-	if !slices.Contains(index("198.51.100.11"), "resolute") {
-		t.Errorf("jammy host lost resolute, whose -updates is mirrored: %v", index("198.51.100.11"))
+	if !slices.Contains(index(jammy), "resolute") {
+		t.Errorf("jammy host lost resolute, whose -updates is mirrored: %v", index(jammy))
+	}
+	if code, body := getMetaRelease(t, s, noble+"-proposed"); code != http.StatusNotFound {
+		t.Errorf("index with the -proposed postfix = %d, want 404: %s", code, body)
+	}
+}
+
+func TestF133ReviewSharedAddressReleaseIsolation(t *testing.T) {
+	for _, order := range [][]string{{"jammy", "noble"}, {"noble", "jammy"}} {
+		t.Run(strings.Join(order, "_then_"), func(t *testing.T) {
+			s, jammy := pocketServer(t)
+			noble := bindProfile(t, s, "noble-review", "noble-host", nil, nil)
+			for _, suite := range []string{"jammy", "jammy-updates", "jammy-security"} {
+				s.cfg.AptUpstreams[suite] = []config.AptUpstream{{URL: "https://archive.ubuntu.com/ubuntu"}}
+			}
+			delete(s.cfg.AptUpstreams, "noble-updates")
+			upstream := metaReleaseLTS(t)
+			s.metaRelease.put("meta-release-lts", []byte(upstream), time.Now())
+			tokens := map[string]string{"jammy": jammy.token, "noble": noble.token}
+			versions := map[string]string{"jammy": "22.04", "noble": "24.04"}
+			endpoints := map[string]string{}
+			// These helpers use the same RemoteAddr, as two hosts behind NAT do.
+			// Their separate tokens still resolve to separate admitted identities.
+			for _, dist := range order {
+				recs := planRecordFor(planJSON(t, s, tokens[dist],
+					"os=linux&codename="+dist+"&os_id=ubuntu&os_version_id="+versions[dist]), manifest.TypeApt)
+				if len(recs) == 0 || recs[0].Action != planInstall {
+					t.Fatalf("%s apt plan = %+v, want install", dist, recs)
+				}
+				rec, ok := upgraderRecords(recs)[clientconf.UbuntuMetaReleasePath]
+				if !ok {
+					t.Fatalf("%s plan omitted meta-release", dist)
+				}
+				fileURL, err := url.Parse(rec.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				code, file := clientGet(t, s, tokens[dist], fileURL.RequestURI())
+				if code != http.StatusOK {
+					t.Fatalf("%s meta-release file = %d: %s", dist, code, file)
+				}
+				_, lts := clientconf.MetaReleaseURIs([]byte(file))
+				endpoint, err := url.Parse(lts)
+				if err != nil {
+					t.Fatal(err)
+				}
+				endpoints[dist] = endpoint.RequestURI()
+			}
+			for _, dist := range []string{"jammy", "noble"} {
+				code, body := getMetaRelease(t, s, endpoints[dist])
+				if code != http.StatusOK {
+					t.Fatalf("%s index = %d: %s", dist, code, body)
+				}
+				nobleStanza := metaReleaseStanzaOf(body, "noble")
+				if dist == "jammy" && nobleStanza != "" {
+					t.Errorf("jammy host received unmirrored newer noble after both hosts configured: URI_LTS=%s\n%s", endpoints[dist], nobleStanza)
+				}
+				if dist == "noble" && nobleStanza != metaReleaseStanzaOf(upstream, "noble") {
+					t.Errorf("noble host lost its current stanza after both hosts configured: URI_LTS=%s; returned releases: %v", endpoints[dist], metaReleaseDists(body))
+				}
+			}
+		})
+	}
+}
+
+// F133 R1: host_id is the client's to choose, so the record of host releases
+// stays under its cap, losing the least recently planned key first, and a key
+// already held is updated in place without evicting another.
+func TestMetaReleaseHostsCap(t *testing.T) {
+	var m metaReleaseHosts
+	for i := range metaReleaseHostsCap {
+		m.put(fmt.Sprintf("%032x", i), ubuntuHostRelease{codename: "noble"})
+	}
+	m.put(fmt.Sprintf("%032x", 1), ubuntuHostRelease{codename: "resolute"})
+	m.put("newcomer", ubuntuHostRelease{codename: "jammy"})
+	if len(m.hosts) != metaReleaseHostsCap {
+		t.Fatalf("record holds %d keys, cap %d", len(m.hosts), metaReleaseHostsCap)
+	}
+	if _, ok := m.get(fmt.Sprintf("%032x", 0)); ok {
+		t.Error("the least recently planned key survived past the cap")
+	}
+	for key, want := range map[string]string{fmt.Sprintf("%032x", 1): "resolute", "newcomer": "jammy", fmt.Sprintf("%032x", 2): "noble"} {
+		if rel, ok := m.get(key); !ok || rel.codename != want {
+			t.Errorf("key %s = %+v, %v; want %s", key, rel, ok, want)
+		}
 	}
 }

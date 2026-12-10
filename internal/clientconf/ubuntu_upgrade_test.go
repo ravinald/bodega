@@ -126,3 +126,28 @@ func TestF133ReviewMergeOnlyURIOptions(t *testing.T) {
 		t.Fatalf("merge changed lines other than URI and URI_LTS:\ngot  %q\nwant %q", got, want)
 	}
 }
+
+// F133 R1: host_id is a fixed-length hex digest of the machine ID, the same
+// for the same machine across the trailing newline systemd writes, different
+// for another machine, and absent for an empty file.
+func TestHostID(t *testing.T) {
+	a := HostID([]byte("4f3c2b1a0e9d8c7b6a5f4e3d2c1b0a99\n"))
+	if len(a) != 32 || strings.Trim(a, "0123456789abcdef") != "" {
+		t.Fatalf("HostID = %q, want 32 hex digits", a)
+	}
+	if b := HostID([]byte("4f3c2b1a0e9d8c7b6a5f4e3d2c1b0a99")); b != a {
+		t.Errorf("trailing newline changed HostID: %q != %q", b, a)
+	}
+	if c := HostID([]byte("00000000000000000000000000000001\n")); c == a {
+		t.Errorf("two machines share HostID %q", a)
+	}
+	if strings.Contains(a, "4f3c2b1a") {
+		t.Errorf("HostID %q carries the machine ID", a)
+	}
+	if got := HostID([]byte(" \n")); got != "" {
+		t.Errorf("HostID of an empty file = %q", got)
+	}
+	if got := UbuntuMetaReleaseForHost("https://pkg.example.com/", a).Content; !strings.Contains(got, "URI_LTS = https://pkg.example.com"+UbuntuMetaReleaseLTSRoute+"?"+MetaReleaseHostParam+"="+a+"\n") {
+		t.Errorf("meta-release for a host key:\n%s", got)
+	}
+}

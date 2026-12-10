@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -207,5 +208,61 @@ func TestReleaseUpgradeCheckNamesUpgradeWindowAndBodega(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// F133 R1, R2: an Ubuntu host's plan request carries host_id, a digest of
+// /etc/machine-id, so the server can tell apart hosts that share one token or
+// one NAT address. A Debian host and a host without the file send none, and
+// no request carries the machine ID itself.
+func TestDoctorPlanSendsUbuntuHostID(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	var queries []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /client/plan", func(w http.ResponseWriter, r *http.Request) {
+		queries = append(queries, r.URL.RawQuery)
+		_ = json.NewEncoder(w).Encode(clientconf.Plan{})
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	dir := t.TempDir()
+	osRelease, machineID := filepath.Join(dir, "os-release"), filepath.Join(dir, "machine-id")
+	prevRelease, prevMachine := doctorOSRelease, doctorMachineID
+	doctorOSRelease, doctorMachineID = osRelease, machineID
+	t.Cleanup(func() { doctorOSRelease, doctorMachineID = prevRelease, prevMachine })
+	const mid = "4f3c2b1a0e9d8c7b6a5f4e3d2c1b0a99"
+
+	for _, tc := range []struct {
+		name, osRelease, machineID, want string
+	}{
+		{"ubuntu", "ID=ubuntu\nVERSION_ID=\"24.04\"\n", mid + "\n", clientconf.HostID([]byte(mid))},
+		{"debian", "ID=debian\nVERSION_ID=\"13\"\n", mid + "\n", ""},
+		{"ubuntu without machine-id", "ID=ubuntu\nVERSION_ID=\"24.04\"\n", "", ""},
+	} {
+		if err := os.WriteFile(osRelease, []byte(tc.osRelease), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Remove(machineID)
+		if tc.machineID != "" {
+			if err := os.WriteFile(machineID, []byte(tc.machineID), 0o444); err != nil {
+				t.Fatal(err)
+			}
+		}
+		queries = nil
+		_, _ = runDoctor(t, "--configure", "apt", "--url", srv.URL, "--allow-plaintext")
+		if len(queries) != 1 {
+			t.Fatalf("%s: plan requests = %q, want one", tc.name, queries)
+		}
+		q, err := url.ParseQuery(queries[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := q.Get("host_id"); got != tc.want {
+			t.Errorf("%s: host_id = %q, want %q", tc.name, got, tc.want)
+		}
+		if strings.Contains(queries[0], mid) {
+			t.Errorf("%s: the plan request carries the machine ID itself: %s", tc.name, queries[0])
+		}
 	}
 }

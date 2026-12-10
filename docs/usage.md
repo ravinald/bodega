@@ -4175,7 +4175,7 @@ sudo bodega doctor --restore-apt-sources
 
 On an Ubuntu host (`ID=ubuntu` in `/etc/os-release`) of a server that mirrors at least one `-updates` pocket, the apt plan also writes the two files `do-release-upgrade` reads, so a release upgrade runs through bodega (see [Upgrading hosts to the next Ubuntu release](#upgrading-hosts-to-the-next-ubuntu-release)):
 
-- `/etc/update-manager/meta-release` gets `URI` and `URI_LTS` set to the server's `/ubuntu/meta-release` and `/ubuntu/meta-release-lts`.
+- `/etc/update-manager/meta-release` gets `URI` and `URI_LTS` set to the server's `/ubuntu/meta-release` and `/ubuntu/meta-release-lts`, each with `?host={key}` naming this host to the server.
   The URLs name no release, so the file is the same before and after an upgrade.
   Those two values change and no other byte of the file does: each option keeps its indentation, spelling and separator, the file is read by the same rules as the upgrader's ConfigParser, and a missing option is added under `[METARELEASE]` indented like the options below it.
   A host without the file gets `ubuntu-release-upgrader-core`'s default with the two URLs swapped.
@@ -10807,14 +10807,16 @@ The upgrader takes the first newer supported release in the index, so a newer re
 Which releases are newer depends on the host, and the host's own entry and every older one stay in the index whether or not the server mirrors their `-updates`: the upgrader finds its place by its own release's entry and offers nothing without it.
 A server mirroring `noble` and `noble-security` but not `noble-updates` keeps `noble` for a noble host and drops it for a jammy host, which would otherwise be sent to `archive.ubuntu.com` for noble's upgrader.
 
-The upgrader's request names no release, so the server takes it from the host's last apt plan from the same address: the release whose `Version` matches `VERSION_ID` in the host's `/etc/os-release`, or the plan's `--suite` or profile base when none matches.
+The upgrader's request names no release and carries no credential, so the server takes the release from the host's last apt plan, found by the `?host={key}` the plan wrote into the meta-release file: the release whose `Version` matches `VERSION_ID` in the host's `/etc/os-release`, or the plan's `--suite` or profile base when none matches.
+The key is an HMAC, under the server's pepper, of the identity the host was admitted as and the `host_id` doctor sends, a digest of `/etc/machine-id` (the machine ID itself never leaves the host).
+Neither depends on the release, so the key survives the upgrade; hosts behind one NAT address, and hosts sharing one token or one CIDR binding, each get their own.
+Hosts cloned from one image without a fresh `/etc/machine-id` share a `host_id`, and so a key when they share an identity too; `systemd-machine-id-setup` on each clone separates them.
 
 That record lives in the server's memory.
 After an upgrade it names the old release until the host's next plan, which is harmless: the host upgraded through this server's mirror of the new release's `-updates`, so the new release's entry stays in the index either way.
-A host behind the same address as another Ubuntu host reads the index for whichever of the two last fetched its plan.
-An address no Ubuntu plan has come from since the server started, or a release absent from the index, counts from the oldest release the server mirrors (its codename or its `-updates`); running `doctor --configure apt` on the host before `do-release-upgrade` records it.
+A key no Ubuntu plan has recorded since the server started, a URL without one, or a release absent from the index, counts from the oldest release the server mirrors (its codename or its `-updates`); running `doctor --configure apt` on the host before `do-release-upgrade` records it.
 A meta-release file written by hand can name the release instead, as `?dist={codename}` on either URL.
-A `dist` that is not a bare lowercase codename gets `404`, and so does the URL `do-release-upgrade -d` or `--proposed` builds by appending `-development` or `-proposed`: bodega serves neither index.
+A `dist` that is not a bare lowercase codename, or a `host` that is not 32 lowercase hex digits, gets `404`, and so does the URL `do-release-upgrade -d` or `--proposed` builds by appending `-development` or `-proposed`: bodega serves neither index.
 
 When `changelogs.ubuntu.com` does not answer, the server keeps serving the last copy it fetched, and logs the failure.
 A server that has never fetched one answers `503`.

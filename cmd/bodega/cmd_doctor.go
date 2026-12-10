@@ -710,6 +710,13 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 		if clientconf.OSReleaseValueValid(id) && clientconf.OSReleaseValueValid(ver) {
 			q.Set("os_id", id)
 			q.Set("os_version_id", ver)
+			if id == "ubuntu" {
+				if mid, err := os.ReadFile(doctorMachineID); err == nil {
+					if hostID := clientconf.HostID(mid); hostID != "" {
+						q.Set("host_id", hostID)
+					}
+				}
+			}
 		}
 	}
 	var plan clientconf.Plan
@@ -1469,6 +1476,9 @@ func doctorBaseURL(gf *globalFlags, baseURL string) string {
 
 // doctorOSRelease is where suiteHint reads this host's codename.
 var doctorOSRelease = osReleasePath
+
+// doctorMachineID is where an Ubuntu host's host_id comes from.
+var doctorMachineID = clientconf.MachineIDPath
 
 // suiteHint suggests --suite when the refusal Select returned holds the apt
 // skip for a server that would not choose among its suites, and this host's

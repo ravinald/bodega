@@ -1,6 +1,9 @@
 package clientconf
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"net/url"
 	"slices"
 	"strings"
 	"unicode"
@@ -25,25 +28,40 @@ const (
 	// MetaReleaseDistParam names a host's release on either route, for a
 	// meta-release file written by hand; the one a plan writes leaves it out.
 	MetaReleaseDistParam = "dist"
+	// MetaReleaseHostParam carries the opaque key the server recorded the
+	// host's release under when it rendered the plan.
+	MetaReleaseHostParam = "host"
 )
 
 // UbuntuMetaRelease is /etc/update-manager/meta-release pointing the
 // new-release check and do-release-upgrade at bodega. The URLs name no
 // release: the file outlives the upgrade it serves, since the upgrader
 // rewrites apt sources and not this, so a release in it would be stale on the
-// host it was written for. The server learns the host's release from the
-// plan request instead. The other two lines are ubuntu-release-upgrader-core's
+// host it was written for. They name the host instead, by hostKey, an opaque
+// key the server derives from the host's identity and machine and records the
+// release its plan reported under; an empty key leaves the parameter out. The
+// source address cannot stand in for it, since hosts behind one NAT share it.
+// The other two lines are ubuntu-release-upgrader-core's
 // defaults, so a host without the file gets a complete one; MergeMetaRelease
 // takes only URI and URI_LTS from it into a file the host already has.
 func UbuntuMetaRelease(base string) File {
+	return UbuntuMetaReleaseForHost(base, "")
+}
+
+// UbuntuMetaReleaseForHost is UbuntuMetaRelease naming the host by hostKey.
+func UbuntuMetaReleaseForHost(base, hostKey string) File {
 	base = strings.TrimRight(base, "/")
+	query := ""
+	if hostKey != "" {
+		query = "?" + MetaReleaseHostParam + "=" + url.QueryEscape(hostKey)
+	}
 	return File{
 		System: manifest.TypeApt,
 		Label:  "Release upgrader index",
 		Paths:  map[string]string{OSLinux: UbuntuMetaReleasePath},
 		Content: "[METARELEASE]\n" +
-			"URI = " + base + UbuntuMetaReleaseRoute + "\n" +
-			"URI_LTS = " + base + UbuntuMetaReleaseLTSRoute + "\n" +
+			"URI = " + base + UbuntuMetaReleaseRoute + query + "\n" +
+			"URI_LTS = " + base + UbuntuMetaReleaseLTSRoute + query + "\n" +
 			"URI_UNSTABLE_POSTFIX = -development\n" +
 			"URI_PROPOSED_POSTFIX = -proposed\n",
 	}
@@ -246,4 +264,21 @@ func MetaReleaseURIs(data []byte) (uri, lts string) {
 		}
 	}
 	return values["uri"], values["uri_lts"]
+}
+
+// MachineIDPath is systemd's machine ID, which stays the same across a
+// release upgrade.
+const MachineIDPath = "/etc/machine-id"
+
+// HostID is what doctor sends as host_id: a digest of the machine ID, so
+// hosts sharing one identity get their own release in the meta-release
+// index without the ID itself leaving the host (machine-id(5) asks that it
+// not be exposed). Empty when the file holds no ID.
+func HostID(machineID []byte) string {
+	id := strings.TrimSpace(string(machineID))
+	if id == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("bodega host_id\x00" + id))
+	return hex.EncodeToString(sum[:16])
 }
