@@ -1660,9 +1660,9 @@ console.log(JSON.stringify(JSON.parse(process.env.HARNESS_CASES).map(c => versio
 `
 
 // TestWebVersionLinksReleaseOrCommit walks every stamp form a build carries
-// against a known, an unstamped and an absent commit. A release links to its
-// tag whatever the commit; anything else links to the commit only when it is
-// a full SHA and the tree was clean.
+// against a known, an unstamped and an absent commit. Nothing links unless
+// the commit is a full SHA and the tree was clean; then a release links to its
+// tag and anything else to the commit.
 func TestWebVersionLinksReleaseOrCommit(t *testing.T) {
 	const sha = "5a1cdb7d0e4f6a8b9c2d3e4f5a6b7c8d9e0f1a2b"
 	const (
@@ -1684,10 +1684,10 @@ func TestWebVersionLinksReleaseOrCommit(t *testing.T) {
 		for _, c := range []string{sha, "none", ""} {
 			r := row{version: v.version, commit: c}
 			switch {
-			case v.version == "" || strings.HasSuffix(v.version, "-dirty"):
+			case v.version == "" || strings.HasSuffix(v.version, "-dirty") || c != sha:
 			case v.tag != "":
 				r.href, r.title = releases+v.tag, "Release notes for "+v.tag
-			case c == sha:
+			default:
 				r.href, r.title = commits+sha, "Commit 5a1cdb7d\u2026"
 			}
 			rows = append(rows, r)
@@ -1934,6 +1934,22 @@ func TestWebUIScriptLinksHaveThemeColor(t *testing.T) {
 		cn := reJSClassName.FindStringSubmatch(rest)
 		if cn == nil || !strings.HasPrefix(strings.TrimSpace(rest), name+".") || !hasColor(cn[1]) {
 			t.Errorf("link built as %s = document.createElement('a') has no class a rule colors", name)
+		}
+	}
+}
+
+func TestReviewB225ReleaseWithoutKnownCommitStaysPlain(t *testing.T) {
+	for _, version := range []string{"v0.2.0", "0.2.0", "0.2.0-rc.1", "v0.2.0-rc.1"} {
+		for _, commit := range []string{"none", "", "5a1cdb7d", strings.Repeat("z", 40)} {
+			t.Run(version+"/"+commit, func(t *testing.T) {
+				status := map[string]any{"version": version, "commit": commit}
+				first, refreshed := runVersionProbeStatus(t, status, status)
+				for _, line := range []versionLine{first, refreshed} {
+					if want := "bodega " + version; line.HTML != want {
+						t.Errorf("commit %q: header = %q, want plain text %q", commit, line.HTML, want)
+					}
+				}
+			})
 		}
 	}
 }

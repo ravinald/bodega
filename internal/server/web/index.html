@@ -1810,20 +1810,20 @@ const DESCRIBE_TAIL = /-\d+-g[0-9a-f]{4,}$/;
 const FULL_SHA = /^[0-9a-f]{40}$/;
 
 // versionHtml is empty for a status that carries no version, so the header
-// shows nothing rather than a placeholder. A release links to its tag's
-// release notes and any other build to the commit it was built from. A dirty
-// build, or one whose commit the server does not know, is plain text: no
-// published commit holds what it runs.
+// shows nothing rather than a placeholder. A dirty build, or one whose commit
+// the server does not know, is plain text whatever its stamp: no published
+// commit is known to hold what it runs, and a version stamped by hand proves
+// no tag does either. Otherwise a release links to its tag's release notes and
+// any other build to the commit it was built from.
 function versionHtml(version, commit) {
   if (!version) return '';
   var text = 'bodega ' + escapeHtml(version);
-  if (/-dirty$/.test(version)) return text;
+  if (/-dirty$/.test(version) || !FULL_SHA.test(commit || '')) return text;
   var rel = RELEASE_TAG.exec(version);
   if (rel && !DESCRIBE_TAIL.test(version)) {
     var tag = 'v' + rel[1];
     return '<a href="https://github.com/ravinald/bodega/releases/tag/' + encodeURIComponent(tag) + '" target="_blank" rel="noopener noreferrer" title="Release notes for ' + escapeHtml(tag) + '">' + text + '</a>';
   }
-  if (!FULL_SHA.test(commit || '')) return text;
   return '<a href="https://github.com/ravinald/bodega/commit/' + commit + '" target="_blank" rel="noopener noreferrer" title="Commit ' + commit.slice(0, 8) + '\u2026">' + text + '</a>';
 }
 
