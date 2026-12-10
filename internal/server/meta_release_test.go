@@ -97,16 +97,24 @@ func TestMetaReleaseRewrite(t *testing.T) {
 			unchanged: []string{"jammy"},
 		},
 		{
-			name:      "-updates mirrored from an archive the index does not name",
-			ups:       ubuntuUpstreams("https://mirror.example.net/ubuntu", "noble", "noble-updates", "resolute", "resolute-updates"),
+			name:      "-updates mirrored from a regional mirror",
+			ups:       ubuntuUpstreams("https://us.archive.ubuntu.com/ubuntu", "noble", "noble-updates", "resolute", "resolute-updates"),
 			dists:     all,
-			unchanged: []string{"jammy", "noble", "resolute"},
+			rewritten: map[string]string{"noble": base + "/apt/dists/noble-updates/", "resolute": base + "/apt/dists/resolute-updates/"},
+			unchanged: []string{"jammy"},
 		},
 		{
-			name:      "a path that only shares a prefix is not the archive",
-			ups:       ubuntuUpstreams("https://archive.ubuntu.com/ubunt", "noble", "noble-updates", "resolute", "resolute-updates"),
+			name:      "-updates mirrored from a mirror on another path",
+			ups:       ubuntuUpstreams("https://mirror.example.net/pub/ubuntu", "resolute", "resolute-updates"),
 			dists:     all,
-			unchanged: []string{"noble", "resolute"},
+			rewritten: map[string]string{"resolute": base + "/apt/dists/resolute-updates/"},
+			unchanged: []string{"jammy", "noble"},
+		},
+		{
+			name:      "URLs under neither archive are left alone",
+			ups:       ubuntuUpstreams("https://us.archive.ubuntu.com/ubuntu", "dapper", "dapper-updates"),
+			dists:     all[:1],
+			unchanged: []string{"dapper"},
 		},
 		{
 			name:      "-updates in a named archive",
@@ -167,6 +175,29 @@ func TestMetaReleaseRewrite(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// F133 R1: a URL is claimed by an archive only on a path boundary, whether
+// the archive is the configured upstream or Canonical's primary one.
+func TestMetaReleaseUnderPathBoundary(t *testing.T) {
+	cases := []struct {
+		value, archive, rest string
+		ok                   bool
+	}{
+		{"http://archive.ubuntu.com/ubuntu/dists/x/Release", ubuntuPrimaryArchive, "/dists/x/Release", true},
+		{"https://archive.ubuntu.com/ubuntu/dists/x/Release", ubuntuPrimaryArchive, "/dists/x/Release", true},
+		{"http://ports.ubuntu.com/ubuntu-ports/dists/x/Release", "https://ports.ubuntu.com/ubuntu-ports", "/dists/x/Release", true},
+		{"http://archive.ubuntu.com/ubuntu-ports/dists/x/Release", ubuntuPrimaryArchive, "", false},
+		{"http://archive.ubuntu.com/ubuntu/dists/x/Release", "https://archive.ubuntu.com/ubunt", "", false},
+		{"http://old-releases.ubuntu.com/ubuntu/dists/x/Release", ubuntuPrimaryArchive, "", false},
+		{"http://archive.ubuntu.com/ubuntu", ubuntuPrimaryArchive, "", false},
+	}
+	for _, tc := range cases {
+		rest, ok := metaReleaseUnder(tc.value, tc.archive)
+		if rest != tc.rest || ok != tc.ok {
+			t.Errorf("metaReleaseUnder(%q, %q) = %q, %v; want %q, %v", tc.value, tc.archive, rest, ok, tc.rest, tc.ok)
+		}
 	}
 }
 

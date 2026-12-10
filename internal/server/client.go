@@ -1976,12 +1976,23 @@ func aptServedRoot(base, archive string) string {
 	return root
 }
 
+// ubuntuPrimaryArchive is the archive Canonical names in every meta-release
+// URL, whichever mirror a server reads the release from.
+const ubuntuPrimaryArchive = "http://archive.ubuntu.com/ubuntu"
+
 // rewriteMetaReleaseStanza moves every field value under one of ups' archive
-// roots onto root. The scheme is not compared: Canonical writes http:// in
-// the index and apt_upstreams takes only https://, and both name one archive.
-// The match ends on a path boundary, so .../ubuntu never claims
-// .../ubuntu-ports.
+// roots, or under Canonical's primary archive, onto root. The primary archive
+// is matched whatever ups name, because the index names it for every mirror:
+// a server reading from us.archive.ubuntu.com would otherwise leave the
+// upgrader fetching from archive.ubuntu.com around bodega. The scheme is not
+// compared: Canonical writes http:// in the index and apt_upstreams takes
+// only https://, and both name one archive. The match ends on a path
+// boundary, so .../ubuntu never claims .../ubuntu-ports.
 func rewriteMetaReleaseStanza(text string, ups []config.AptUpstream, root string) string {
+	archives := []string{ubuntuPrimaryArchive}
+	for _, up := range ups {
+		archives = append(archives, up.URL)
+	}
 	var out strings.Builder
 	for line := range strings.Lines(text) {
 		k, v, ok := strings.Cut(line, ":")
@@ -1990,8 +2001,8 @@ func rewriteMetaReleaseStanza(text string, ups []config.AptUpstream, root string
 			continue
 		}
 		value := strings.TrimSpace(v)
-		for _, up := range ups {
-			if rest, ok := metaReleaseUnder(value, up.URL); ok {
+		for _, archive := range archives {
+			if rest, ok := metaReleaseUnder(value, archive); ok {
 				end := line[len(strings.TrimRight(line, " \t\r\n")):]
 				line = k + ": " + root + rest + end
 				break

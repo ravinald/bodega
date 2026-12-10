@@ -10821,8 +10821,9 @@ The upgrader reads its index of releases from bodega, fetches the upgrader tarba
 #### What the server serves
 
 `GET /ubuntu/meta-release-lts` and `GET /ubuntu/meta-release` serve Canonical's index of releases, fetched from `https://changelogs.ubuntu.com/` on a miss and kept for an hour.
-In each release whose `{dist}-updates` is a key of `apt_upstreams`, every URL under that key's upstream archive is rewritten to the server's `/apt/` root under `public_url` (or `/apt/{archive}/` for a pocket in an `apt_archives` archive).
-The scheme is not compared, because the index names `http://archive.ubuntu.com/ubuntu` and `apt_upstreams` takes `https://` only.
+In each release whose `{dist}-updates` is a key of `apt_upstreams`, every URL under `archive.ubuntu.com/ubuntu` or under that key's upstream archive is rewritten to the server's `/apt/` root under `public_url` (or `/apt/{archive}/` for a pocket in an `apt_archives` archive).
+Canonical names `archive.ubuntu.com` in the index whichever mirror a server reads from, so a server whose upstream is `us.archive.ubuntu.com` or a cloud region's mirror serves the same rewritten release as one reading from `archive.ubuntu.com`.
+The scheme is not compared, because the index names `http://` and `apt_upstreams` takes `https://` only, and a match ends on a path boundary, so `/ubuntu` never claims `/ubuntu-ports`.
 A URL under any other host, such as the release notes of an end-of-life release on `changelogs.ubuntu.com`, is left as Canonical wrote it.
 
 The upgrader takes the first newer supported release in the index, so a newer release whose `-updates` the server does not mirror is dropped: the host then reports no new release, rather than fetching the tarball from `archive.ubuntu.com` and either failing mid-fetch on a locked host or upgrading around bodega on one with egress.
