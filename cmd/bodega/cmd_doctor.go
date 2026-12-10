@@ -296,6 +296,7 @@ See docs/threat-model.md for the rationale behind each check.`,
 				return fmt.Errorf("--archive adds a vendor archive to the apt system, and apt is not among the systems named.\n" +
 					"  Add it:  bodega doctor --configure apt --archive <codename>")
 			}
+			doctorPostQuantum = outboundPostQuantum(gf)
 			if configuring {
 				return redactedErr(configureFromPlan(gf, planRequest{
 					token: token, baseURL: baseURL, systems: systems,
@@ -347,7 +348,7 @@ See docs/threat-model.md for the rationale behind each check.`,
 			for i := range findings {
 				findings[i] = aptSources.rootFinding(findings[i], base, aptServedRootsAt(base, token, allowPlaintext))
 			}
-			findings = append(findings, retiredConfigKeys(gf), pepperPosture(), aptKeyPosture(gf))
+			findings = append(findings, retiredConfigKeys(gf), pepperPosture(), aptKeyPosture(gf), upstreamKeyExchangeFinding(doctorPostQuantum))
 			if f, ok := host.KeyExchange(base, nil); ok {
 				findings = append(findings, f)
 			}
@@ -670,7 +671,7 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 	if ca != nil {
 		// This run fetches the plan from the server the CA is for, on a host
 		// that by definition does not trust it yet.
-		client.HTTP.Transport = caTransport(ca.Certs)
+		client.HTTP.Transport = caTransport(ca.Certs, doctorPostQuantum)
 	}
 	q := url.Values{"os": {runtime.GOOS}}
 	if req.abi == "" && runtime.GOOS == clientconf.OSFreeBSD {
@@ -985,13 +986,43 @@ var doctorTrustProbe = func() host.TrustProbe {
 	home, _ := os.UserHomeDir()
 	return host.TrustProbe{
 		Root: doctorOCIRoot, Home: home, GOOS: doctorCAGOOS, Getenv: os.Getenv, LookupEnv: os.LookupEnv, ConfigDir: doctorConfigDir,
-		Node: doctorNode, Pip: doctorPip,
+		Node: doctorNode, Pip: doctorPip, ClassicalKeyExchange: !doctorPostQuantum,
 	}
 }
 
+// doctorPostQuantum is upstream_tls_post_quantum for this doctor run, which
+// its CA transport and certificate probe follow. The tls-key-exchange row
+// does not: it measures what a default client of bodega gets.
+var doctorPostQuantum = true
+
+// outboundPostQuantum is upstream_tls_post_quantum from the config file, true
+// where none reads: the key is a server's, and a client host has no file.
+func outboundPostQuantum(gf *globalFlags) bool {
+	cfg, err := loadConfig(gf)
+	return err != nil || cfg.UpstreamPostQuantum()
+}
+
+// upstreamKeyExchangeFinding reports upstream_tls_post_quantum, a finding
+// when it turns the post-quantum key exchange off for this host's outbound
+// connections.
+func upstreamKeyExchangeFinding(postQuantum bool) host.Finding {
+	f := host.Finding{Check: "upstream-key-exchange", Status: host.StatusOK,
+		Detail: "outbound TLS offers the post-quantum X25519MLKEM768 key exchange"}
+	if postQuantum {
+		return f
+	}
+	f.Status = host.StatusWarn
+	f.Detail = "upstream_tls_post_quantum is false: outbound key exchange is classical (X25519, then P-256), " +
+		"so upstream traffic recorded now can be decrypted once a quantum computer breaks X25519"
+	f.Remediation = "Remove upstream_tls_post_quantum from the config file unless a TLS-inspecting proxy or firewall " +
+		"between this host and its upstreams drops the larger post-quantum ClientHello"
+	return f
+}
+
 // caTransport is net/http's default transport trusting certs beside the
-// system store.
-func caTransport(certs []*x509.Certificate) *http.Transport {
+// system store, offering the key-exchange groups upstream_tls_post_quantum
+// set to postQuantum names.
+func caTransport(certs []*x509.Certificate, postQuantum bool) *http.Transport {
 	pool, err := x509.SystemCertPool()
 	if err != nil || pool == nil {
 		pool = x509.NewCertPool()
@@ -1000,7 +1031,7 @@ func caTransport(certs []*x509.Certificate) *http.Transport {
 		pool.AddCert(cert)
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12, CurvePreferences: config.UpstreamCurvePreferences(postQuantum)}
 	return tr
 }
 

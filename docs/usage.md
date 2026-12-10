@@ -6686,10 +6686,12 @@ All fields are optional.
   "admin_permit_cidr": ["127.0.0.0/8", "::1/128"],
   "trusted_proxies": null,
   "web_session_ttl": "8h",
-  "tls_min_version": "1.3"
+  "tls_min_version": "1.3",
+  "upstream_tls_post_quantum": true
 }
 ```
 
+`upstream_tls_post_quantum` (default `true`) lets bodega's outbound TLS connections offer the post-quantum key exchange `X25519MLKEM768`; `false` makes them classical, for a server behind a middlebox that drops the larger ClientHello. See [TLS](#tls).
 `server_url` and `token` are read only on a host that pushes to a bodega server rather than running one; keep the token in `BODEGA_TOKEN` where you can, so it is never written to disk.
 The OSV keys are described under [`bodega policy osv`](#bodega-policy-osv-syncsetlistremoverescanmalware), the `revet_*` keys under [`bodega policy revet`](#bodega-policy-revet---type-type---name-name---version-version---older-than-duration), `storage_by_group` under [Named backends](#named-backends-and-per-type-placement), and `apt_signing_name` and `apt_signing_email` under [Signing the apt repository](#signing-the-apt-repository).
 
@@ -11785,6 +11787,18 @@ A client that offers only classical groups still connects, over `X25519` or a NI
 A proxy that terminates TLS in front of bodega negotiates with clients itself, so it must offer the group too: nginx built against OpenSSL 3.5 or later with `ssl_ecdh_curve X25519MLKEM768:X25519;`, or an AWS ALB on a post-quantum TLS security policy.
 `bodega doctor --url https://bodega.example.com` (or a configured `public_url`) prints a `tls-key-exchange` row naming the group that URL negotiates: `OK` for `X25519MLKEM768`, `WARN` for anything else, and `N/A` for a plain-http URL.
 
+`upstream_tls_post_quantum`, default `true`, is the opt-out for outbound connections only.
+The `X25519MLKEM768` key share makes the ClientHello about 1.2 KB larger, so it spans two TCP segments, and some TLS-inspecting proxies and older firewall firmware drop or reset it: behind one, every upstream fetch fails, and the operator of that server cannot fix the middlebox.
+Set to `false`, the upstream proxy fetches, the builder's upstream index queries, and `bodega doctor`'s CA transport and certificate probe offer `X25519` then `P-256` and no post-quantum key share.
+`bodega serve` logs one `WARN` at startup naming the key, `GET /api/v1/status` reports `"upstream_tls_post_quantum": false` to an admin caller, and `bodega doctor` prints an `upstream-key-exchange` `WARN` row saying outbound key exchange is classical.
+The listener is unaffected: a client offering only classical groups pays nothing for bodega accepting `X25519MLKEM768`.
+Neither is the `tls-key-exchange` row, which always offers Go's default list so that it judges the terminator rather than this host's setting.
+The key is a `CurvePreferences` list, not `GODEBUG=tlsmlkem=0`, because Go retires `GODEBUG` settings.
+
+In FIPS 140-3 mode (`GODEBUG=fips140=on`), Go 1.27 permits `X25519MLKEM768`, `P-256`, `P-384` and `P-521` and drops `X25519`.
+The listener and the outbound connections still negotiate `X25519MLKEM768` with a peer that offers it.
+A client offering only `X25519` cannot connect, and with `upstream_tls_post_quantum: false` the outbound connections offer `P-256` alone.
+
 #### Certificate renewal
 
 A renewed certificate takes effect without a restart.
@@ -11813,7 +11827,7 @@ The rest of a `SIGHUP` reload (manifests, signing keys, access lists) proceeds e
 A renewer that writes the two files a moment apart can be caught between them; bodega reports the mismatch once and loads the pair at the next check, when the second file's time has changed.
 A failed pair is not retried until one of the files changes again or a reload is sent.
 
-Two things still take a restart: changing the `tls_cert` or `tls_key` path, and changing `tls_min_version`.
+Three things still take a restart: changing the `tls_cert` or `tls_key` path, changing `tls_min_version`, and changing `upstream_tls_post_quantum`.
 And a server started with an expired certificate serves it: the expiry check applies to a reload, where there is a working certificate to keep.
 
 Responses include `Strict-Transport-Security` (HSTS) whenever clients reach bodega over https, which is not the same question as whether this listener terminates TLS.

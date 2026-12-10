@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -14,8 +15,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -140,9 +144,58 @@ func TestUpstreamTransportNegotiatesPostQuantumKeyExchange(t *testing.T) {
 	}
 }
 
+// configImportPath is the package whose UpstreamCurvePreferences is the one
+// CurvePreferences value allowed to be classical: upstream_tls_post_quantum
+// set false.
+const configImportPath = "github.com/ravinald/bodega/internal/config"
+
+// isUpstreamCurveCall reports whether e calls config.UpstreamCurvePreferences
+// through f's import of configImportPath, under whatever name f gives it. A
+// function of that name in any other package is not the exemption.
+func isUpstreamCurveCall(f *ast.File, e ast.Expr) bool {
+	call, ok := e.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := call.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "UpstreamCurvePreferences" {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	for _, imp := range f.Imports {
+		if strings.Trim(imp.Path.Value, "`\"") != configImportPath {
+			continue
+		}
+		name := "config"
+		if imp.Name != nil {
+			name = imp.Name.Name
+		}
+		return pkg.Name == name
+	}
+	return false
+}
+
+// goDebugSettings returns what follows a //go:debug directive in text, parsed
+// as Go 1.27.4's cmd/go/internal/load.ParseGoDebug does: the prefix, then the
+// first space or tab. ok is false for any other comment.
+func goDebugSettings(text string) (settings string, ok bool) {
+	if !strings.HasPrefix(text, "//go:debug") {
+		return "", false
+	}
+	i := strings.IndexAny(text, " \t")
+	if i < 0 {
+		return "", false
+	}
+	return strings.TrimSpace(text[i:]), true
+}
+
 // curvePreferenceViolations names each place in files that sets
-// CurvePreferences to anything but a list led by tls.X25519MLKEM768, and each
-// //go:debug directive that turns tlsmlkem off.
+// CurvePreferences to anything but a list led by tls.X25519MLKEM768 or a call
+// to config.UpstreamCurvePreferences, and each //go:debug directive that
+// turns tlsmlkem off.
 func curvePreferenceViolations(fset *token.FileSet, files []*ast.File) []string {
 	var out []string
 	pqFirst := func(e ast.Expr) bool {
@@ -169,20 +222,21 @@ func curvePreferenceViolations(fset *token.FileSet, files []*ast.File) []string 
 	for _, f := range files {
 		for _, cg := range f.Comments {
 			for _, c := range cg.List {
-				if rest, ok := strings.CutPrefix(c.Text, "//go:debug "); ok && godebugDisablesMLKEM(rest) {
+				if rest, ok := goDebugSettings(c.Text); ok && godebugDisablesMLKEM(rest) {
 					out = append(out, fmt.Sprintf("%s: %s", fset.Position(c.Pos()), c.Text))
 				}
 			}
 		}
+		allowed := func(e ast.Expr) bool { return pqFirst(e) || isUpstreamCurveCall(f, e) }
 		ast.Inspect(f, func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.KeyValueExpr:
-				if isCurvePrefs(x.Key) && !pqFirst(x.Value) {
+				if isCurvePrefs(x.Key) && !allowed(x.Value) {
 					out = append(out, fmt.Sprintf("%s: CurvePreferences without tls.X25519MLKEM768 first", fset.Position(x.Pos())))
 				}
 			case *ast.AssignStmt:
 				for i, lhs := range x.Lhs {
-					if isCurvePrefs(lhs) && (i >= len(x.Rhs) || !pqFirst(x.Rhs[i])) {
+					if isCurvePrefs(lhs) && (i >= len(x.Rhs) || !allowed(x.Rhs[i])) {
 						out = append(out, fmt.Sprintf("%s: CurvePreferences without tls.X25519MLKEM768 first", fset.Position(x.Pos())))
 					}
 				}
@@ -287,16 +341,24 @@ func TestPostQuantumGuardCatchesEachSetting(t *testing.T) {
 		src string
 		bad bool
 	}{
-		"literal without pq":    {`package p; import "crypto/tls"; var c = &tls.Config{CurvePreferences: []tls.CurveID{tls.X25519}}`, true},
-		"pq second":             {`package p; import "crypto/tls"; var c = tls.Config{CurvePreferences: []tls.CurveID{tls.X25519, tls.X25519MLKEM768}}`, true},
-		"assigned from a var":   {`package p; import "crypto/tls"; var l []tls.CurveID; func f(c *tls.Config) { c.CurvePreferences = l }`, true},
-		"empty list":            {`package p; import "crypto/tls"; func f(c *tls.Config) { c.CurvePreferences = []tls.CurveID{} }`, true},
-		"go:debug off":          {"//go:debug tlsmlkem=0\npackage main", true},
-		"go:debug among others": {"//go:debug x509sha1=1,tlsmlkem=0\npackage main", true},
-		"pq first":              {`package p; import "crypto/tls"; var c = &tls.Config{CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519}}`, false},
-		"pq first assigned":     {`package p; import "crypto/tls"; func f(c *tls.Config) { c.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768} }`, false},
-		"go:debug other":        {"//go:debug tlsmlkem=1\npackage main", false},
-		"no setting":            {`package p; import "crypto/tls"; var c = &tls.Config{MinVersion: tls.VersionTLS13}`, false},
+		"literal without pq":     {`package p; import "crypto/tls"; var c = &tls.Config{CurvePreferences: []tls.CurveID{tls.X25519}}`, true},
+		"pq second":              {`package p; import "crypto/tls"; var c = tls.Config{CurvePreferences: []tls.CurveID{tls.X25519, tls.X25519MLKEM768}}`, true},
+		"assigned from a var":    {`package p; import "crypto/tls"; var l []tls.CurveID; func f(c *tls.Config) { c.CurvePreferences = l }`, true},
+		"empty list":             {`package p; import "crypto/tls"; func f(c *tls.Config) { c.CurvePreferences = []tls.CurveID{} }`, true},
+		"go:debug off":           {"//go:debug tlsmlkem=0\npackage main", true},
+		"go:debug among others":  {"//go:debug x509sha1=1,tlsmlkem=0\npackage main", true},
+		"go:debug after a tab":   {"//go:debug\ttlsmlkem=0\npackage main", true},
+		"go:debug extra spaces":  {"//go:debug   tlsmlkem=0\npackage main", true},
+		"another config func":    {`package p; import ("crypto/tls"; "github.com/ravinald/bodega/internal/config"); var c = &tls.Config{CurvePreferences: config.ClassicalCurves()}`, true},
+		"same name elsewhere":    {`package p; import ("crypto/tls"; "example.com/other"); var c = &tls.Config{CurvePreferences: other.UpstreamCurvePreferences(false)}`, true},
+		"other pkg named config": {`package p; import ("crypto/tls"; config "example.com/other"); var c = &tls.Config{CurvePreferences: config.UpstreamCurvePreferences(false)}`, true},
+		"local func":             {`package p; import "crypto/tls"; func UpstreamCurvePreferences(bool) []tls.CurveID { return nil }; var c = &tls.Config{CurvePreferences: UpstreamCurvePreferences(false)}`, true},
+		"the opt-out":            {`package p; import ("crypto/tls"; "github.com/ravinald/bodega/internal/config"); var c = &tls.Config{CurvePreferences: config.UpstreamCurvePreferences(false)}`, false},
+		"the opt-out renamed":    {`package p; import ("crypto/tls"; cfg "github.com/ravinald/bodega/internal/config"); func f(c *tls.Config) { c.CurvePreferences = cfg.UpstreamCurvePreferences(true) }`, false},
+		"pq first":               {`package p; import "crypto/tls"; var c = &tls.Config{CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519}}`, false},
+		"pq first assigned":      {`package p; import "crypto/tls"; func f(c *tls.Config) { c.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768} }`, false},
+		"go:debug other":         {"//go:debug tlsmlkem=1\npackage main", false},
+		"no setting":             {`package p; import "crypto/tls"; var c = &tls.Config{MinVersion: tls.VersionTLS13}`, false},
 	}
 	for name, tc := range sources {
 		t.Run(name, func(t *testing.T) {
@@ -327,6 +389,226 @@ func TestPostQuantumGuardCatchesEachSetting(t *testing.T) {
 		}
 		if (len(got) > 0) != bad {
 			t.Errorf("%q: violations %q, want any=%v", mod, got, bad)
+		}
+	}
+}
+
+func TestReviewF132AdminStatusShowsOptOut(t *testing.T) {
+	cfg := &config.Config{AdminPermitCIDR: []string{"127.0.0.0/8"}, LogDir: t.TempDir()}
+	if err := json.Unmarshal([]byte(`{"upstream_tls_post_quantum":false}`), cfg); err != nil {
+		t.Fatal(err)
+	}
+	s := newGuardServer(t, cfg, "127.0.0.1:0")
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	req.RemoteAddr = "127.0.0.1:40000"
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	var got map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if raw := string(got["upstream_tls_post_quantum"]); raw != "false" {
+		t.Fatalf("admin status upstream_tls_post_quantum = %q; want false", raw)
+	}
+}
+
+func TestReviewF132FIPSListener(t *testing.T) {
+	if !strings.Contains(os.Getenv("GODEBUG"), "fips140=on") {
+		t.Skip("run with GODEBUG=fips140=on")
+	}
+	addr := startTLSListener(t, "1.3")
+	st, err := handshakeWith(addr, []tls.CurveID{tls.X25519MLKEM768}, tls.VersionTLS13, tls.VersionTLS13)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.CurveID != tls.X25519MLKEM768 {
+		t.Fatalf("FIPS listener negotiated %v; want X25519MLKEM768", st.CurveID)
+	}
+}
+
+func TestReviewF132GuardRejectsTabDirective(t *testing.T) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "main.go", "//go:debug\ttlsmlkem=0\npackage main\nfunc main() {}\n", parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := curvePreferenceViolations(fset, []*ast.File{f}); len(got) == 0 {
+		t.Fatal("guard accepted //go:debug followed by a tab and tlsmlkem=0; Go accepts this directive and disables ML-KEM")
+	}
+}
+
+// helloRecordingServer is an HTTPS server whose only key-exchange group is
+// curve, and which records the groups each ClientHello offered.
+func helloRecordingServer(t *testing.T, curve tls.CurveID) (*httptest.Server, func() []tls.CurveID) {
+	t.Helper()
+	var mu sync.Mutex
+	var offered []tls.CurveID
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	srv.TLS = &tls.Config{
+		CurvePreferences: []tls.CurveID{curve},
+		MinVersion:       tls.VersionTLS12,
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			offered = append([]tls.CurveID(nil), hello.SupportedCurves...)
+			return nil, nil
+		},
+	}
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	return srv, func() []tls.CurveID {
+		mu.Lock()
+		defer mu.Unlock()
+		return offered
+	}
+}
+
+// withUpstreamPostQuantum builds a Server with upstream_tls_post_quantum set
+// to on, which applies it process-wide, and restores the default afterward.
+func withUpstreamPostQuantum(t *testing.T, on bool) *config.Config {
+	t.Helper()
+	cfg := &config.Config{UpstreamTLSPostQuantum: &on, LogDir: t.TempDir()}
+	newGuardServer(t, cfg, "127.0.0.1:0")
+	t.Cleanup(func() { upstreamPostQuantum.Store(true) })
+	return cfg
+}
+
+func TestUpstreamCurvePreferences(t *testing.T) {
+	if got := config.UpstreamCurvePreferences(true); got != nil {
+		t.Errorf("post-quantum on: %v, want nil (Go's default list)", got)
+	}
+	want := []tls.CurveID{tls.X25519, tls.CurveP256}
+	if got := config.UpstreamCurvePreferences(false); !slices.Equal(got, want) {
+		t.Errorf("post-quantum off: %v, want %v", got, want)
+	}
+	if (&config.Config{}).UpstreamPostQuantum() != true {
+		t.Error("upstream_tls_post_quantum unset reads as false")
+	}
+}
+
+// TestUpstreamOptOutIsClassical sets upstream_tls_post_quantum false and
+// drives every upstream client in this package: each connects to a server
+// that accepts only X25519 and offers no X25519MLKEM768 key share, while the
+// listener still negotiates X25519MLKEM768.
+func TestUpstreamOptOutIsClassical(t *testing.T) {
+	cfg := withUpstreamPostQuantum(t, false)
+
+	srv, offered := helloRecordingServer(t, tls.X25519)
+	client := &http.Client{Timeout: 10 * time.Second, Transport: trusting(upstreamTLSTransport(), srv)}
+	resp, err := client.Get(srv.URL)
+	if err != nil {
+		t.Fatalf("opted-out upstream transport failed against an X25519-only server: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.TLS.CurveID != tls.X25519 {
+		t.Errorf("negotiated %v, want X25519", resp.TLS.CurveID)
+	}
+	if slices.Contains(offered(), tls.X25519MLKEM768) {
+		t.Errorf("ClientHello offered %v; the opt-out must send no X25519MLKEM768 key share", offered())
+	}
+
+	// The clients themselves verify against the system roots, so the
+	// handshake fails on the fixture's certificate; the ClientHello each one
+	// sent is what is under test.
+	for name, rt := range map[string]http.RoundTripper{
+		"upstreamClient":          upstreamClient.Transport,
+		"ociTokenClient":          ociTokenClient.Transport,
+		"distfilesUpstreamClient": distfilesUpstreamClient.Transport,
+		"index filter (publish)":  roundTripFunc(upstreamTLSTransport().RoundTrip),
+	} {
+		srv, offered := helloRecordingServer(t, tls.X25519)
+		req, _ := http.NewRequest(http.MethodGet, srv.URL, nil)
+		if resp, err := rt.RoundTrip(req); err == nil {
+			_ = resp.Body.Close()
+		}
+		got := offered()
+		if len(got) == 0 || slices.Contains(got, tls.X25519MLKEM768) {
+			t.Errorf("%s offered %v; want classical groups only", name, got)
+		}
+	}
+
+	dir := t.TempDir()
+	certPath, keyPath := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	WriteTestCertPair(t, certPath, keyPath, "pq-opt-out", time.Now().Add(time.Hour))
+	cfg.TLSCert, cfg.TLSKey = certPath, keyPath
+	addr := reservePort(t)
+	s := newGuardServer(t, cfg, addr)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Start(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	waitFor(t, func() bool { return ServedCommonName(addr) == "pq-opt-out" })
+	st, err := handshakeWith(addr, []tls.CurveID{tls.X25519MLKEM768}, tls.VersionTLS13, tls.VersionTLS13)
+	if err != nil || st.CurveID != tls.X25519MLKEM768 {
+		t.Errorf("listener with the opt-out set negotiated %v (err %v), want X25519MLKEM768", st.CurveID, err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestFIPSOutbound runs under GODEBUG=fips140=on, through TestFIPSMode. FIPS
+// 140-3 mode permits X25519MLKEM768 and not X25519, so the default transport
+// negotiates the hybrid and the classical opt-out falls to P-256.
+func TestFIPSOutbound(t *testing.T) {
+	if !strings.Contains(os.Getenv("GODEBUG"), "fips140=on") {
+		t.Skip("run with GODEBUG=fips140=on")
+	}
+	srv := newMLKEMOnlyServer(t)
+	resp, err := (&http.Client{Timeout: 10 * time.Second, Transport: trusting(upstreamTransport, srv)}).Get(srv.URL)
+	if err != nil {
+		t.Fatalf("FIPS upstream transport: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.TLS.CurveID != tls.X25519MLKEM768 {
+		t.Errorf("FIPS upstream transport negotiated %v, want X25519MLKEM768", resp.TLS.CurveID)
+	}
+
+	classical := httptest.NewUnstartedServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	classical.TLS = &tls.Config{MinVersion: tls.VersionTLS12}
+	classical.StartTLS()
+	t.Cleanup(classical.Close)
+	resp, err = (&http.Client{Timeout: 10 * time.Second, Transport: trusting(upstreamClassicalTransport, classical)}).Get(classical.URL)
+	if err != nil {
+		t.Fatalf("FIPS classical transport: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.TLS.CurveID != tls.CurveP256 {
+		t.Errorf("FIPS classical transport negotiated %v, want P-256", resp.TLS.CurveID)
+	}
+
+	addr := startTLSListener(t, "1.3")
+	if _, err := handshakeWith(addr, []tls.CurveID{tls.X25519}, tls.VersionTLS12, 0); err == nil {
+		t.Error("an X25519-only client connected to a FIPS listener; FIPS 140-3 mode does not permit X25519")
+	}
+	if st, err := handshakeWith(addr, []tls.CurveID{tls.CurveP256}, tls.VersionTLS12, 0); err != nil || st.CurveID != tls.CurveP256 {
+		t.Errorf("a P-256 client against a FIPS listener negotiated %v (err %v)", st.CurveID, err)
+	}
+}
+
+// TestFIPSMode runs the FIPS tests in a child of this test binary with
+// GODEBUG=fips140=on, which has to be set before the process starts.
+func TestFIPSMode(t *testing.T) {
+	runUnderFIPS(t, "TestReviewF132FIPSListener", "TestFIPSOutbound")
+}
+
+func runUnderFIPS(t *testing.T, tests ...string) {
+	t.Helper()
+	if strings.Contains(os.Getenv("GODEBUG"), "fips140=on") {
+		t.Skip("already the FIPS child")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^("+strings.Join(tests, "|")+")$", "-test.v", "-test.count=1", "-test.timeout=5m")
+	cmd.Env = append(os.Environ(), "GODEBUG=fips140=on")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("FIPS child failed: %v\n%s", err, out)
+	}
+	for _, name := range tests {
+		if !strings.Contains(string(out), "--- PASS: "+name+" ") {
+			t.Errorf("%s did not pass under GODEBUG=fips140=on:\n%s", name, out)
 		}
 	}
 }

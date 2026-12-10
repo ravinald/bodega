@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ravinald/bodega/internal/clientconf"
+	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/manifest"
 	"github.com/ravinald/bodega/internal/plannedfs"
 )
@@ -44,6 +45,10 @@ type TrustProbe struct {
 	// Chain returns the certificates the server at hostport presents, leaf
 	// first, without verifying them. Nil dials it.
 	Chain func(hostport string) ([]*x509.Certificate, error)
+	// ClassicalKeyExchange is upstream_tls_post_quantum set false: the dial
+	// offers only classical key-exchange groups. The zero value offers Go's
+	// default list, led by X25519MLKEM768.
+	ClassicalKeyExchange bool
 	// System verifies a chain for dnsName against the operating system's
 	// trust store. Nil uses the store this process reads.
 	System func(chain []*x509.Certificate, dnsName string) error
@@ -1282,7 +1287,9 @@ func (s *served) get() error {
 	hostport := hostPort(s.u)
 	dial, system := s.t.Chain, s.t.System
 	if dial == nil {
-		dial = dialChain
+		dial = func(hostport string) ([]*x509.Certificate, error) {
+			return dialChain(hostport, !s.t.ClassicalKeyExchange)
+		}
 	}
 	if system == nil {
 		system = VerifySystem
@@ -1507,20 +1514,31 @@ func VerifySystem(chain []*x509.Certificate, dnsName string) error {
 	return verifyChain(chain, dnsName, nil)
 }
 
-// dialChain completes a TLS handshake with hostport and returns what it
-// presented. Verification is off for the handshake because the chain is the
-// thing being measured: Apply verifies it against each store by hand, and
-// nothing is sent over the connection.
-func dialChain(hostport string) ([]*x509.Certificate, error) {
-	st, err := handshake(hostport)
+// dialChain completes a TLS handshake with hostport, offering the groups
+// upstream_tls_post_quantum names, and returns what it presented. Verification is off for the handshake because the
+// chain is the thing being measured: Apply verifies it against each store by
+// hand, and nothing is sent over the connection.
+func dialChain(hostport string, postQuantum bool) ([]*x509.Certificate, error) {
+	st, err := handshakeOffering(hostport, postQuantum)
 	return st.PeerCertificates, err
 }
 
-// handshake offers Go's default key-exchange groups, so what it negotiates is
-// what any Go client of bodega gets.
+// handshake offers Go's default key-exchange groups whatever
+// upstream_tls_post_quantum says, so what it negotiates is what any Go client
+// of bodega gets: a classical answer then blames the terminator, never this
+// host's own opt-out.
 func handshake(hostport string) (tls.ConnectionState, error) {
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", hostport,
-		&tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}) //nolint:gosec // see dialChain
+	return handshakeOffering(hostport, true)
+}
+
+// handshakeOffering is handshake offering the groups upstream_tls_post_quantum
+// set to postQuantum names.
+func handshakeOffering(hostport string, postQuantum bool) (tls.ConnectionState, error) {
+	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", hostport, &tls.Config{
+		InsecureSkipVerify: true, //nolint:gosec // see dialChain
+		MinVersion:         tls.VersionTLS12,
+		CurvePreferences:   config.UpstreamCurvePreferences(postQuantum),
+	})
 	if err != nil {
 		return tls.ConnectionState{}, err
 	}
