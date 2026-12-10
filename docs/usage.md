@@ -3282,8 +3282,12 @@ Each reads files and `systemctl is-enabled` or `is-active`, and `snapd-refresh` 
 - **`release-upgrade-check`** reports `ubuntu-release-upgrader`'s new-release check, which `update-notifier-download.timer`, `update-notifier-motd.timer` and the motd's release-upgrade fragment run against `changelogs.ubuntu.com/meta-release-lts` (or `meta-release` at `Prompt=normal`).
   Doctor reads `Prompt` from the `[DEFAULT]` section of `/etc/update-manager/release-upgrades`: anything but `never` warns, naming the file and the value, and a file with no `Prompt` line warns as `Prompt=normal`, the upgrader's default.
   `Prompt=never` reports `OK`, and a host without the file reports `N/A`.
-  The check fetches no packages, so it is not a way around bodega, but on a locked host it fails on every run and fills the drop log.
-  The remediation is `Prompt=never` in that file.
+  A host whose `/etc/update-manager/meta-release` sets both `URI` and `URI_LTS` to a host other than `changelogs.ubuntu.com` also reports `OK`, naming that host: `--configure apt` points both at bodega's [meta-release routes](#upgrading-hosts-to-the-next-ubuntu-release), so the check no longer reaches Canonical.
+  The check fetches no packages, so it is not a way around bodega, but on a locked host still pointed at Canonical it fails on every run and fills the drop log.
+  The remediation is `--configure apt --apply` against a server that mirrors a `-updates` pocket, or `Prompt=never` in that file.
+
+`Prompt=never` also stops `do-release-upgrade`, which refuses to run while it is set, and the `release-upgrade-check` row says so.
+To open an upgrade window, set `Prompt=lts` in `/etc/update-manager/release-upgrades`, or run `sudo bodega doctor --restore-os-callers` where `--quiet-os-callers` set it, which puts back the value it found.
 
 A failure to read `/etc/default/motd-news`, `/etc/update-manager/release-upgrades` or chrony's configuration reports the row `SKIPPED`, naming the error.
 
@@ -4169,6 +4173,17 @@ sudo bodega doctor --restore-apt-sources
 
 `--restore-apt-sources` runs alone.
 
+On an Ubuntu host (`ID=ubuntu` in `/etc/os-release`) of a server that mirrors at least one `-updates` pocket, the apt plan also writes the two files `do-release-upgrade` reads, so a release upgrade runs through bodega (see [Upgrading hosts to the next Ubuntu release](#upgrading-hosts-to-the-next-ubuntu-release)):
+
+- `/etc/update-manager/meta-release` gets `URI` and `URI_LTS` set to the server's `/ubuntu/meta-release` and `/ubuntu/meta-release-lts`.
+  Those two values change and no other byte of the file does; a host without the file gets `ubuntu-release-upgrader-core`'s default with the two URLs swapped.
+- `/etc/update-manager/release-upgrades.d/bodega.cfg` holds `[Sources]` and `AllowThirdParty=yes` under a comment naming bodega.
+  Without it the upgrader disables every source not on its own mirror list, `bodega.sources` included, and falls back to `archive.ubuntu.com`.
+
+Both are backed up beside themselves like the plan's other files, and each write is recorded in `/etc/bodega/doctor-apt-sources.json` with what the file held before it.
+`--restore-apt-sources` puts the earlier content back, or removes a file the plan created, provided the file still holds what doctor wrote; one edited since stops the restore with the file untouched and the record kept.
+A Debian host, which has no `ubuntu-release-upgrader`, and a host of a server mirroring no `-updates` pocket get neither file.
+
 `--configure apt` leaves the Ubuntu Pro hook alone unless asked.
 `--quiet-ubuntu-pro` adds the `ubuntu-pro-hook` remediation to the plan as two steps, each printed beside its undo before anything is written:
 
@@ -4200,6 +4215,8 @@ release-upgrade-check  set Prompt=never in /etc/update-manager/release-upgrades,
 ```
 
 The `release-upgrade-check` step edits the file itself and changes the value of the `Prompt` line and nothing else; with no `Prompt` line it adds `Prompt=never` under `[DEFAULT]`.
+`Prompt=never` stops `do-release-upgrade` as well as the check: for an upgrade window, set `Prompt=lts` by hand or run `--restore-os-callers`, and quiet the host again afterward.
+On a host whose apt plan points the check at bodega, the check no longer reaches Canonical, and the step is not needed for that.
 The record keeps the value it found, so `--restore-os-callers` puts that value back, or takes out the line it added, and leaves the file as it was byte for byte.
 
 As with `--quiet-ubuntu-pro`, a step whose end state the host already has is left out, so a timer already disabled, or a refresh hold already `forever` or later than 30 days out (read from `snap refresh --time --abs-time`), is not planned and not recorded.
@@ -10770,6 +10787,77 @@ Caching short bytes as authoritative is what made every later fetch of the real 
 The npm packument and the PyPI simple index are the two responses bodega parses rather than relays.
 A miss on either is spooled and cached like any other object, so the ceilings above still decide what upstream may send; the parse runs on the way out, on a copy read back into memory.
 For the packument that read is capped at 256 MB on every path it takes — the cache hit, the spooled miss, and the direct fetch the hidden-version filter uses — and a document over the cap is refused with a `502` rather than served with its upstream `dist.tarball` URLs intact.
+
+### Upgrading hosts to the next Ubuntu release
+
+`do-release-upgrade` can run entirely through bodega on a host `doctor --configure apt` configured.
+The upgrader reads its index of releases from bodega, fetches the upgrader tarball from bodega's mirror, and rewrites `bodega.sources` to the new codename rather than disabling it.
+
+#### What the server serves
+
+`GET /ubuntu/meta-release-lts` and `GET /ubuntu/meta-release` serve Canonical's index of releases, fetched from `https://changelogs.ubuntu.com/` on a miss and kept for an hour.
+In each release whose `{dist}-updates` is a key of `apt_upstreams`, every URL under that key's upstream archive is rewritten to the server's `/apt/` root under `public_url` (or `/apt/{archive}/` for a pocket in an `apt_archives` archive).
+The scheme is not compared, because the index names `http://archive.ubuntu.com/ubuntu` and `apt_upstreams` takes `https://` only.
+A URL under any other host, such as the release notes of an end-of-life release on `changelogs.ubuntu.com`, is left as Canonical wrote it.
+
+The upgrader takes the first newer supported release in the index, so a newer release whose `-updates` the server does not mirror is dropped: the host then reports no new release, rather than fetching the tarball from `archive.ubuntu.com` and either failing mid-fetch on a locked host or upgrading around bodega on one with egress.
+The request carries nothing naming the host's release, so the server counts every release from the oldest one it mirrors (its codename or its `-updates`) as current or newer; older releases stay in the index unchanged, because the upgrader finds its place by its own release's entry.
+
+When `changelogs.ubuntu.com` does not answer, the server keeps serving the last copy it fetched, and logs the failure.
+A server that has never fetched one answers `503`.
+With any `apt` rule in the upstream allow-list, add the host first, or the fetch is refused like any other upstream off the list:
+
+```bash
+bodega policy add apt changelogs.ubuntu.com
+```
+
+#### What the server must mirror first
+
+Mirror the new release before any host asks for it: `{new}`, `{new}-updates` and `{new}-security`, the pockets the host already reads for its current release, and every vendor archive the hosts use, under the vendor's codename for the new release.
+`{new}-updates` holds the upgrader itself (`dists/{new}-updates/main/dist-upgrader-all/current/{new}.tar.gz`), so the index offers the new release only once that pocket is mirrored.
+
+```json
+"apt_upstreams": {
+  "resolute":          [{"url": "https://archive.ubuntu.com/ubuntu"}],
+  "resolute-updates":  [{"url": "https://archive.ubuntu.com/ubuntu"}],
+  "resolute-security": [{"url": "https://security.ubuntu.com/ubuntu"}]
+}
+```
+
+`do-release-upgrade` moves one LTS at a time: a 22.04 host goes to 24.04 before 26.04, so the server mirrors `noble`, `noble-updates` and `noble-security` for it as well, and keeps them until the last host has moved past noble.
+
+#### Rehearsal
+
+Rehearse on one host before the fleet, from a snapshot you can return to:
+
+1. Snapshot the host.
+2. Configure it against the server, which writes `bodega.sources`, the meta-release file and `bodega.cfg`:
+
+   ```bash
+   sudo bodega doctor --configure apt --apply --url https://bodega.internal
+   ```
+
+3. Run the upgrade. `-f DistUpgradeViewNonInteractive` runs it without prompts:
+
+   ```bash
+   sudo do-release-upgrade -f DistUpgradeViewNonInteractive
+   ```
+
+4. After the reboot, ask doctor for the new release's plan.
+   Every file reporting `unchanged` says the upgrader left the host as bodega would configure it for `{new}`:
+
+   ```bash
+   sudo bodega doctor --configure apt --suite resolute --url https://bodega.internal
+   ```
+
+A host with `Prompt=never` in `/etc/update-manager/release-upgrades`, which `--quiet-os-callers` sets, refuses to upgrade; set `Prompt=lts` for the window, or run `sudo bodega doctor --restore-os-callers`.
+
+#### What still reaches Canonical
+
+Two things in an upgrade go around bodega whatever the sources say:
+
+- **The snap store check.** The upgrader asks `api.snapcraft.io` whether the snaps on the host can be refreshed, and a host that cannot reach it logs `No snap store connectivity` and continues; the upgrade completes without it.
+- **The Ubuntu Pro apt hook.** Every `apt-get update` the upgrader runs starts the hook that reaches `esm.ubuntu.com` on a host not attached to Ubuntu Pro; `--quiet-ubuntu-pro` turns it off (see the `ubuntu-pro-hook` row).
 
 ### Mirroring a FreeBSD pkg repository
 

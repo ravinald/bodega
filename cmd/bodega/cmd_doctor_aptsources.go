@@ -2,9 +2,12 @@ package main
 
 import (
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -47,6 +50,13 @@ func (h *aptSourcesHost) ledger() stepRecord {
 // step resolves a recorded name, which carries the whole edit, so the
 // restore needs nothing but the record.
 func (h *aptSourcesHost) step(name string) (quietStep, bool) {
+	if w, err := parseUpgraderWrite(name); err == nil {
+		return quietStep{
+			row:    "release-upgrade " + w.Path,
+			edit:   func() error { return w.apply(h.root) },
+			revert: func() error { return w.revert(h.root) },
+		}, true
+	}
 	e, err := host.ParseAptEdit(name)
 	if err != nil {
 		return quietStep{}, false
@@ -350,4 +360,94 @@ func aptServedRootsAt(base, token string, allowPlaintext bool) func() (map[strin
 		client.HTTP.Timeout = 10 * time.Second
 		return aptServedRoots(client)
 	}
+}
+
+// upgraderWrite is one of the plan's Ubuntu release-upgrade files as the
+// apt record keeps it: what the file held before the plan wrote it (Before
+// nil for a file that did not exist) and what the plan wrote. The plan's
+// backup sits beside the file under a timestamp, which a restore cannot
+// name, so the record carries the bytes itself; both files are a few lines.
+type upgraderWrite struct {
+	Path   string  `json:"upgrader_path"`
+	Before *string `json:"before"`
+	After  string  `json:"after"`
+}
+
+// upgraderPaths are the files an upgraderWrite may name, so a record edited
+// by hand cannot point a restore at any other file.
+var upgraderPaths = []string{clientconf.UbuntuMetaReleasePath, clientconf.UbuntuUpgraderConfigPath}
+
+func (w upgraderWrite) name() string {
+	b, err := json.Marshal(w)
+	if err != nil {
+		panic(err) // strings always marshal
+	}
+	return string(b)
+}
+
+func parseUpgraderWrite(s string) (upgraderWrite, error) {
+	var w upgraderWrite
+	d := json.NewDecoder(strings.NewReader(s))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&w); err != nil {
+		return upgraderWrite{}, err
+	}
+	if !slices.Contains(upgraderPaths, w.Path) {
+		return upgraderWrite{}, fmt.Errorf("%q names %s, which is not a release-upgrade file doctor writes", s, w.Path)
+	}
+	return w, nil
+}
+
+// upgraderWrites records each release-upgrade file the plan changed. root is
+// what the targets sit under, / on a host.
+func upgraderWrites(changes []clientconf.Change, root string) []string {
+	var out []string
+	for _, c := range changes {
+		if c.Unchanged() || c.Record.System != manifest.TypeApt {
+			continue
+		}
+		rel, err := filepath.Rel(root, c.Target)
+		if err != nil || !slices.Contains(upgraderPaths, "/"+rel) {
+			continue
+		}
+		w := upgraderWrite{Path: "/" + rel, After: string(c.New)}
+		if c.Existed {
+			old := string(c.Old)
+			w.Before = &old
+		}
+		out = append(out, w.name())
+	}
+	return out
+}
+
+// apply confirms the plan's write is in place; the plan wrote the file
+// itself, with its backup, before this records it.
+func (w upgraderWrite) apply(root string) error {
+	path := filepath.Join(root, w.Path)
+	got, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", path, err)
+	}
+	if string(got) != w.After {
+		return fmt.Errorf("%s does not hold what the plan wrote, so it was not recorded; re-run doctor", path)
+	}
+	return nil
+}
+
+// revert puts back what the file held before the plan, or removes a file
+// the plan created, provided the file still holds what the plan wrote.
+func (w upgraderWrite) revert(root string) error {
+	path := filepath.Join(root, w.Path)
+	got, err := os.ReadFile(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist) && w.Before == nil:
+		return nil
+	case err != nil:
+		return fmt.Errorf("read %s: %w", path, err)
+	case string(got) != w.After:
+		return fmt.Errorf("%s changed since doctor wrote it, so it was not restored. Restore it by hand (doctor's backup sits beside it), then remove its entry from the record", path)
+	case w.Before == nil:
+		return os.Remove(path)
+	}
+	return os.WriteFile(path, []byte(*w.Before), 0o644)
 }

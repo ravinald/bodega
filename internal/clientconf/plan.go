@@ -275,6 +275,9 @@ func NewChange(rec PlanRecord, content []byte, home string) (Change, error) {
 	if rec.System == manifest.TypeMaven && rec.Path == MavenSettingsPath {
 		c.New = MergeMavenSettings(c.Old, content)
 	}
+	if rec.System == manifest.TypeApt && strings.HasSuffix(rec.Path, UbuntuMetaReleasePath) {
+		c.New = MergeMetaRelease(c.Old, content)
+	}
 	if rec.System == manifest.TypeComposer {
 		if c.New, err = MergeComposerConfig(c.Old, content); err != nil {
 			return Change{}, fmt.Errorf("%s: cannot merge bodega's repository into %s: %w", rec.System, target, err)

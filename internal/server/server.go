@@ -284,6 +284,9 @@ type Server struct {
 	// adding twenty entries would refetch the base's Packages twenty times
 	// from an archive that republishes it daily.
 	aptUpstreamIdx sync.Map
+	// metaRelease holds the last good copy of each Ubuntu meta-release index,
+	// so an upgrade window keeps working while changelogs.ubuntu.com does not.
+	metaRelease metaReleaseCache
 	// aptReleaseRecorded holds, per codename, the identity of the last
 	// Release whose digests reached the audit database, so the readers
 	// sharing one Release do not rewrite its rows on every read.
@@ -1349,6 +1352,10 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /client/setup.sh", s.handleClientSetup)
 	m.HandleFunc("GET /client/osquery-ship.sh", s.handleOsqueryShip)
 	m.HandleFunc("GET /client/{system}", s.handleClientSystem)
+	// The indexes do-release-upgrade reads first, rewritten to this server's
+	// mirror: the plan points /etc/update-manager/meta-release here.
+	m.HandleFunc("GET /ubuntu/meta-release", s.handleUbuntuMetaRelease)
+	m.HandleFunc("GET /ubuntu/meta-release-lts", s.handleUbuntuMetaRelease)
 
 	// REST API
 	m.HandleFunc("GET /api/v1/packages", s.handleAPIPackages)

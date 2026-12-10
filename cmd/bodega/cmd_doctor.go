@@ -215,7 +215,11 @@ such one-line entry commented out. A source naming neither a public archive
 nor bodega is listed and left in place. --apply makes the edits only after
 apt-get update against bodega.sources alone succeeds, and records them in
 /etc/bodega/doctor-apt-sources.json. --restore-apt-sources undoes those and
-only those.
+only those. On Ubuntu, against a server mirroring a -updates pocket, the plan
+also points URI and URI_LTS in /etc/update-manager/meta-release at the
+server and writes /etc/update-manager/release-upgrades.d/bodega.cfg, so
+do-release-upgrade runs through bodega; both are recorded in the same file and
+--restore-apt-sources undoes them too.
 
   sudo bodega doctor --restore-apt-sources
 
@@ -268,7 +272,7 @@ See docs/threat-model.md for the rationale behind each check.`,
 				return osCallers.ledger().restore()
 			}
 			if restoreApt && (writeCreds || configuring) {
-				return fmt.Errorf("run one write at a time: --restore-apt-sources undoes the edits --configure apt --apply made to the distro's sources, and nothing else")
+				return fmt.Errorf("run one write at a time: --restore-apt-sources undoes the edits --configure apt --apply made to the distro's sources and the release upgrader's files, and nothing else")
 			}
 			if restoreApt {
 				return aptSources.ledger().restore()
@@ -879,6 +883,13 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 		}
 		if err != nil {
 			return err
+		}
+		if steps := upgraderWrites(changes, aptSources.root); len(steps) > 0 {
+			l := aptSources.ledger()
+			if err := l.quiet(steps); err != nil {
+				return err
+			}
+			fmt.Printf("recorded   %s (undo: bodega doctor %s)\n", l.path, l.restoreFlag)
 		}
 	}
 	// Ahead of every step that fetches from bodega: apt-get update against a
