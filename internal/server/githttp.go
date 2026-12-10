@@ -154,13 +154,14 @@ type gitTool struct {
 	backendStall   time.Duration // gitBackendStall
 }
 
-// mirrorStepsBound is the longest handleGitSmart can spend on the mirror
-// before runGitBackend takes over the response's deadline: the two local
-// inspections in gitMirrorUsable, the wait on a first clone, the refresh's
-// wait for the repository lock, and the refresh itself. The lock is shared
-// with cloneGitMirror, so its holder can be a clone as well as a refresh.
+// mirrorStepsBound is the longest handleGitSmart can spend before
+// runGitBackend takes over the response's deadline: the allow-list verdict,
+// the two local inspections in gitMirrorUsable, the wait on a first clone, the
+// refresh's wait for the repository lock, and the refresh itself. The lock is
+// shared with cloneGitMirror, so its holder can be a clone as well as a
+// refresh.
 func (g *gitTool) mirrorStepsBound() time.Duration {
-	return 2*gitConfigTimeout + g.mirrorWait + max(gitCloneTimeout, gitFetchTimeout) + gitFetchTimeout
+	return auditWriteTimeout + 2*gitConfigTimeout + g.mirrorWait + max(gitCloneTimeout, gitFetchTimeout) + gitFetchTimeout
 }
 
 // gitBackendCandidates are the fixed locations git-http-backend ships in when
@@ -311,6 +312,20 @@ func (s *Server) handleGitSmart(w http.ResponseWriter, r *http.Request, ns, rest
 	pkgName := gitPkgName(ns, repo)
 	upstream := gu.URL + repo
 
+	// Over HTTP/2 the server-wide WriteTimeout is a timer per stream, started
+	// when the stream opens, and it resets the stream with INTERNAL_ERROR when
+	// it fires whether or not anything has been written. The catalog lookup,
+	// the allow-list verdict and the mirror steps below all run before the
+	// first byte, and every one of them counts against it, so the deadline
+	// moves before the first of them rather than before the mirror alone.
+	// Without it an HTTP/2 client waiting on them gets a protocol error
+	// instead of refs or the 503. Over HTTP/1.1 it moves a connection deadline
+	// nothing writes against yet, which looks redundant and is not.
+	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(s.gitTool.mirrorStepsBound())); err != nil {
+		s.logger.Warn("could not set a write deadline for this git request's mirror steps; the server-wide write timeout bounds them instead",
+			"namespace", ns, "repo", repo, "error", err)
+	}
+
 	if gu.Mode != config.UpstreamModeOpen {
 		if !s.gitCataloged(ctx, pkgName) {
 			s.recordNoManifest(ctx, r, manifest.TypeGit, pkgName, "", upstream)
@@ -346,17 +361,6 @@ func (s *Server) handleGitSmart(w http.ResponseWriter, r *http.Request, ns, rest
 		return
 	}
 
-	// Over HTTP/2 the server-wide WriteTimeout is a timer per stream, started
-	// when the stream opens, and it resets the stream with INTERNAL_ERROR when
-	// it fires whether or not anything has been written. The mirror steps
-	// below can outlast it, so without this deadline an HTTP/2 client waiting
-	// on them gets a protocol error instead of refs or the 503. Over HTTP/1.1
-	// it moves a connection deadline nothing writes against yet, which looks
-	// redundant and is not.
-	if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(s.gitTool.mirrorStepsBound())); err != nil {
-		s.logger.Warn("could not set a write deadline for this git request's mirror steps; the server-wide write timeout bounds them instead",
-			"namespace", ns, "repo", repo, "error", err)
-	}
 	if usable, _ := s.gitMirrorUsable(ctx, dir, upstream); !usable && !s.gitNameGate(w, r, pkgName, upstream, decision) {
 		return
 	}

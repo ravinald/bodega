@@ -1232,6 +1232,62 @@ exec `+s.gitTool.git+` "$@"
 	}
 }
 
+// slowManifestBackend is a manifest backend whose reads take delay, standing
+// in for a catalog on S3 that answers slowly.
+type slowManifestBackend struct {
+	manifest.Backend
+	delay time.Duration
+}
+
+func (b slowManifestBackend) Read(ctx context.Context, name string) ([]byte, error) {
+	time.Sleep(b.delay)
+	return b.Backend.Read(ctx, name)
+}
+
+// A catalog lookup that outlasts the server-wide write timeout still gets an
+// answer. The lookup runs before the mirror steps, and the deadline used to
+// move only after it, so over HTTP/2 the stream was reset with INTERNAL_ERROR
+// before the handler wrote anything.
+func TestGitSlowCatalogLookupOutlivesTheServerWriteTimeout(t *testing.T) {
+	for _, h2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("http2=%v", h2), func(t *testing.T) {
+			t.Parallel()
+			upstream := newGitUpstream(t)
+			s := newGitServer(t, upstream)
+			dir := t.TempDir()
+			if err := manifest.NewLocalStore(dir).AddVersion(t.Context(), manifest.TypeGit, "vetted/team/tool", manifest.VersionEntry{
+				URL:               "file://" + upstream + "/" + gitTestRepo,
+				Mode:              manifest.ModeProxy,
+				VersionConstraint: manifest.ConstraintAny,
+			}); err != nil {
+				t.Fatalf("seed manifest: %v", err)
+			}
+			// A store of its own over the seeded directory, so the lookup
+			// misses the in-memory cache and reads through the slow backend.
+			s.store = manifest.NewStore(slowManifestBackend{Backend: &manifest.LocalBackend{Dir: dir}, delay: time.Second})
+			s.gitTool.backend = writeScript(t, `printf 'Content-Type: application/x-git-upload-pack-advertisement\r\n\r\nrefs\n'
+`)
+			ts := startGitTestServer(t, s, 300*time.Millisecond, h2)
+
+			resp, err := ts.Client().Get(ts.URL + "/git/vetted/" + gitTestRepo + "/info/refs?service=git-upload-pack")
+			if err != nil {
+				t.Fatalf("GET info/refs: %v", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			if h2 && resp.ProtoMajor != 2 {
+				t.Fatalf("negotiated %s, want HTTP/2", resp.Proto)
+			}
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("read body after %d bytes: %v", len(body), err)
+			}
+			if resp.StatusCode != http.StatusOK || string(body) != "refs\n" {
+				t.Errorf("status %d, body %q; want 200 and the backend's whole body", resp.StatusCode, body)
+			}
+		})
+	}
+}
+
 // Output that lands inside the window where the write deadline is not moved
 // still counts: every gap below is shorter than the stall, so the response
 // completes. "progress" arrives about halfway into the two-second coalescing
