@@ -73,6 +73,11 @@ type globalFlags struct {
 }
 
 func main() {
+	// The apt-sandbox-reach row's child runs as _apt, which has no
+	// configuration or home directory for the first-run setup below to write.
+	if len(os.Args) == 2 && os.Args[1] == aptSandboxFetchArg {
+		os.Exit(aptSandboxFetchMain(os.Stdin, os.Stderr))
+	}
 	// osqueryd runs the extension as root with no HOME of the operator's, so
 	// it skips the first-run config below rather than write one for root.
 	if args, ok := osqueryExtensionArgs(os.Args); ok {

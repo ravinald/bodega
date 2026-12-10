@@ -336,6 +336,9 @@ See docs/threat-model.md for the rationale behind each check.`,
 			if f, ok := ubuntuPro.finding(); ok {
 				findings = append(findings, f)
 			}
+			if f, ok := aptSandbox.finding(base); ok {
+				findings = append(findings, f)
+			}
 			findings = append(findings, osCallers.findings(internalTimeSources(gf, baseURL, ntpServers))...)
 			findings = append(findings, serverPostureFindings(backgroundCtx(), gf)...)
 			probe := doctorTrustProbe()

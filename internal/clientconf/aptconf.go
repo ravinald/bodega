@@ -2,6 +2,7 @@ package clientconf
 
 import (
 	"fmt"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -580,4 +581,67 @@ func (c AptConfig) HTTPSError(host, root string) error {
 		}
 	}
 	return nil
+}
+
+// Proxy is the proxy apt's http or https method connects to u through, ""
+// for a direct connection: ConnectToServer in methods/http.cc at APT 3.0.3
+// (lines 433-472). Acquire::<method>::Proxy::<host> comes first, DIRECT
+// there meaning none, then Acquire::<method>::Proxy, then http_proxy and,
+// for https, https_proxy; a host no_proxy names a suffix of goes direct
+// whichever was set. The https method also reads Acquire::http options, as
+// HTTPSOption does, and the http method reads no Acquire::https ones. An
+// https_proxy set to "", which apt reads as no proxy, reads here as unset.
+//
+// The error is a Proxy-Auto-Detect command apt would run for u, whose answer
+// is the command's to give (AutoDetectProxy, apt-pkg/contrib/proxy.cc).
+func (c AptConfig) Proxy(u *url.URL, getenv func(string) string) (string, error) {
+	host := strings.ToLower(u.Hostname())
+	if c["acquire::"+u.Scheme+"::proxy::"+host].Value == "" {
+		for _, key := range []string{"proxy-auto-detect", "proxyautodetect"} {
+			if v := c["acquire::"+u.Scheme+"::"+key]; v.Value != "" {
+				return "", fmt.Errorf("apt's Acquire::%s::Proxy-Auto-Detect (%s) has apt run %s to choose the proxy for %s", u.Scheme, v.File, v.Value, u.Host)
+			}
+		}
+	}
+	methods := []string{"http::" + host, "http"}
+	if u.Scheme == "https" {
+		methods = []string{"https::" + host, "http::" + host, "https", "http"}
+	}
+	find := func(option string) string {
+		for _, m := range methods {
+			if v := c["acquire::"+m+"::"+option]; v.Value != "" {
+				return v.Value
+			}
+		}
+		return ""
+	}
+	proxy := find("proxy::" + host)
+	switch {
+	case proxy == "DIRECT":
+		proxy = ""
+	case proxy != "":
+	case find("proxy") != "":
+		proxy = find("proxy")
+	default:
+		proxy = getenv("http_proxy")
+		if v := getenv("https_proxy"); v != "" && u.Scheme == "https" {
+			proxy = v
+		}
+	}
+	if aptDomainListHas(host, getenv("no_proxy")) {
+		proxy = ""
+	}
+	return proxy, nil
+}
+
+// aptDomainListHas is CheckDomainList (apt-pkg/contrib/strutl.cc at APT
+// 3.0.3): whether some entry of the comma-separated list ends host, compared
+// without regard to case and with no space trimmed.
+func aptDomainListHas(host, list string) bool {
+	for _, entry := range strings.Split(list, ",") {
+		if entry != "" && len(host) >= len(entry) && strings.EqualFold(host[len(host)-len(entry):], entry) {
+			return true
+		}
+	}
+	return false
 }

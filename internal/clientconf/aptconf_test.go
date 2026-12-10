@@ -1,6 +1,7 @@
 package clientconf
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -111,5 +112,46 @@ func TestAptConfigLoadsAsAPT(t *testing.T) {
 		if got := conf["acquire::https::bodega.example.com::cainfo"].Value; got != tc.host {
 			t.Errorf("%q: host CAInfo=%q; apt has %q", tc.body, got, tc.host)
 		}
+	}
+}
+
+// TestAptConfigProxy holds ConnectToServer's proxy order (methods/http.cc at
+// APT 3.0.3) for bodega.example.test over https and http.
+func TestAptConfigProxy(t *testing.T) {
+	opt := func(kv ...string) AptConfig {
+		c := AptConfig{}
+		for i := 0; i+1 < len(kv); i += 2 {
+			c[kv[i]] = AptOption{Value: kv[i+1], File: "/etc/apt/apt.conf.d/90test"}
+		}
+		return c
+	}
+	for _, tc := range []struct {
+		name, scheme string
+		conf         AptConfig
+		env          map[string]string
+		want         string
+		err          bool
+	}{
+		{"nothing set", "https", opt(), nil, "", false},
+		{"http option reaches https", "https", opt("acquire::http::proxy", "http://a:1"), nil, "http://a:1", false},
+		{"https option outranks http", "https", opt("acquire::http::proxy", "http://a:1", "acquire::https::proxy", "http://b:1"), nil, "http://b:1", false},
+		{"https option does not reach http", "http", opt("acquire::https::proxy", "http://b:1"), nil, "", false},
+		{"host-scoped proxy outranks the method's", "https", opt("acquire::https::proxy", "http://b:1", "acquire::http::proxy::bodega.example.test", "http://c:1"), nil, "http://c:1", false},
+		{"DIRECT for the host", "https", opt("acquire::https::proxy", "http://b:1", "acquire::https::proxy::bodega.example.test", "DIRECT"), nil, "", false},
+		{"https_proxy over http_proxy for https", "https", opt(), map[string]string{"http_proxy": "http://e:1", "https_proxy": "http://f:1"}, "http://f:1", false},
+		{"http_proxy for http", "http", opt(), map[string]string{"http_proxy": "http://e:1", "https_proxy": "http://f:1"}, "http://e:1", false},
+		{"configuration outranks the environment", "https", opt("acquire::http::proxy", "http://a:1"), map[string]string{"https_proxy": "http://f:1"}, "http://a:1", false},
+		{"no_proxy suffix overrides the configuration", "https", opt("acquire::https::proxy", "http://b:1"), map[string]string{"no_proxy": "other.test,example.TEST"}, "", false},
+		{"no_proxy entry not a suffix", "https", opt("acquire::https::proxy", "http://b:1"), map[string]string{"no_proxy": "bodega.example"}, "http://b:1", false},
+		{"auto-detect", "https", opt("acquire::https::proxy-auto-detect", "/usr/bin/detect"), nil, "", true},
+		{"auto-detect under a host proxy", "https", opt("acquire::https::proxyautodetect", "/usr/bin/detect", "acquire::https::proxy::bodega.example.test", "http://c:1"), nil, "http://c:1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := &url.URL{Scheme: tc.scheme, Host: "Bodega.example.test:8443"}
+			got, err := tc.conf.Proxy(u, func(k string) string { return tc.env[k] })
+			if (err != nil) != tc.err || got != tc.want {
+				t.Fatalf("got %q, %v; want %q, error %v", got, err, tc.want, tc.err)
+			}
+		})
 	}
 }
