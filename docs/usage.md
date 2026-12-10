@@ -1876,6 +1876,19 @@ Generates a cryptographically random API token.
 The raw token is displayed once and cannot be retrieved later.
 A SHA-256 hash (with a server-side pepper) is stored in the audit database.
 
+Where the token goes depends on where stdout points:
+
+- **A terminal:** the token appears on the terminal's alternate screen, the one `less` and `vim` draw on, with "Copy the token, then press Enter. It will not be shown again."
+  xterm, iTerm2, Terminal.app, GNOME Terminal, `tmux` and `screen` keep the alternate screen out of scrollback, so after Enter the main screen holds the summary (ID, label, scope, expiry, comment) and no token.
+  Ctrl-C while the token is shown still restores the screen, and the error names the stored token's ID and `bodega token revoke {id}` to run if it was not copied.
+  Without a `/dev/tty` to read Enter from, the output is the piped form below.
+- **`--output {path}`:** the token alone and a newline go to a new file created with mode `0600`, and the summary goes to stdout.
+  An existing path is refused by name and nothing is minted.
+- **`--output -`:** the token alone and a newline go to stdout and the summary to stderr, for a pipe into `pbcopy`, `wl-copy` or a secret manager.
+- **Anything else** (a pipe, a file, ssh without a terminal): the output is unchanged, with the token on the `Token:` line scripts read.
+
+A token printed before this behavior, or on a terminal that ignores the alternate screen, stays in scrollback until it is cleared: Cmd-K in Terminal.app and iTerm2, `clear && printf '\e[3J'` elsewhere.
+
 ```bash
 bodega token generate ci-pipeline --scope read,write:npm                 # expires in 365 days (default)
 bodega token generate ci-pipeline expiry 90d --scope write:pypi          # expires in 90 days
@@ -1883,6 +1896,8 @@ bodega token generate ops expiry 2027-06-01 --scope admin                # expir
 bodega token generate mirror-reader expiry never --scope read            # no expiry
 bodega token generate ci-pipeline "Jenkins deploy key" --scope write:npm # with a comment
 bodega token create web-01 --scope inventory                             # a host's inventory push credential
+bodega token generate web-01 --scope read --output web-01.token          # the token to a new 0600 file
+bodega token generate ci-pipeline --scope read --output - | pbcopy       # the token to the clipboard, the summary to stderr
 ```
 
 `create` is an alias for `generate`.
@@ -3179,6 +3194,10 @@ Without flags, `doctor` reports and changes nothing.
 It has five writes, `--write-credentials`, `--configure`, `--restore-ubuntu-pro`, `--restore-os-callers` and `--restore-apt-sources`, and they run one at a time.
 `--composer-lock {path}` writes nothing either: it adds a row reporting whether that `composer.lock` fetches its `dist.url` entries through bodega's `/composer/` route; see [Composer](clients.md#composer).
 
+`--token-file {path}` reads the token `--write-credentials` and `--configure` send from a file, such as one `bodega token generate --output` wrote, and refuses a file group or other can read, naming the path and its mode.
+`--token -` reads it as one line from stdin, with the trailing newline and spaces trimmed.
+`--token {secret}` still takes a literal value, which lands in shell history and is visible to other users through `ps`.
+
 It exits 0 when every check is clean, 2 when one or more produced a finding, and 3 when one or more could not run at all.
 A check reports `SKIPPED` rather than `N/A` when the file or store it reads would not open, and the `Could not run:` block names what it needed: an unprivileged run against the root-owned `/etc/bodega/config.json` the service unit prescribes measures no policy posture, and three `N/A` rows beside the checks that passed said nothing about that.
 
@@ -4236,9 +4255,9 @@ See [Client configuration](#client-configuration) for what lands in the file and
 With `--write-credentials` it writes one token into the file each of the eight clients reads its credential from, because a feature that costs eight hand edits does not get adopted:
 
 ```bash
-bodega token generate devbox-3 --scope read
+bodega token generate devbox-3 --scope read --output devbox-3.token
 bodega identity bind token <id> devbox-3
-bodega doctor --write-credentials --token bodega_ak_... --url https://bodega.internal
+bodega doctor --write-credentials --token-file devbox-3.token --url https://bodega.internal
 ```
 
 `--url` defaults to `public_url` from the config file.
@@ -9580,12 +9599,12 @@ A credential buys attribution.
 With one written, the `serve_fetch` row and the discovery observation name the host rather than the address it happened to hold, which is the difference between reading an audit trail and correlating one against DHCP leases.
 
 ```bash
-bodega token generate devbox-3 --scope read                             # on the server
+bodega token generate devbox-3 --scope read --output devbox-3.token     # on the server
 bodega identity bind token <id> devbox-3                                # on the server
-bodega doctor --write-credentials --token bodega_ak_... --url https://bodega-host:8080
+bodega doctor --write-credentials --token-file devbox-3.token --url https://bodega-host:8080
 ```
 
-The last line runs on the client and writes the token into the file each of its package managers reads.
+The last line runs on the client, with `devbox-3.token` copied there at mode `0600`, and writes the token into the file each of its package managers reads.
 See [`bodega doctor`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) for what lands where, and [`bodega identity`](#bodega-identity-bindunbindlist) for the CIDR binding that covers a whole subnet with no credential to distribute.
 
 **FreeBSD pkg** (`/usr/local/etc/pkg/repos/bodega.conf`).
