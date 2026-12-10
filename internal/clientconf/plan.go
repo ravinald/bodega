@@ -127,7 +127,13 @@ func (p Plan) Select(systems []string) ([]PlanRecord, error) {
 		out = append(out, r)
 	}
 	if len(blocked) > 0 {
-		return nil, &BlockedError{Records: blocked}
+		var installs []string
+		for _, r := range p.Records {
+			if r.Action == PlanInstall && r.System != SystemOsquery && !slices.Contains(installs, r.System) {
+				installs = append(installs, r.System)
+			}
+		}
+		return nil, &BlockedError{Records: blocked, Installs: installs}
 	}
 	return out, nil
 }
@@ -137,6 +143,9 @@ func (p Plan) Select(systems []string) ([]PlanRecord, error) {
 // the refusal can tell which record it answers rather than scanning the plan.
 type BlockedError struct {
 	Records []PlanRecord
+	// Installs names the systems the plan does install, so the refusal says
+	// what this host can configure instead.
+	Installs []string
 }
 
 func (e *BlockedError) Error() string {
@@ -144,7 +153,11 @@ func (e *BlockedError) Error() string {
 	for i, r := range e.Records {
 		lines[i] = fmt.Sprintf("  %s (%s): %s", r.System, r.Action, r.Reason)
 	}
-	return "the plan installs nothing for a system you named, so nothing was written:\n" + strings.Join(lines, "\n")
+	msg := "the plan installs nothing for a system you named, so nothing was written:\n" + strings.Join(lines, "\n")
+	if len(e.Installs) > 0 {
+		msg += "\n  It installs: " + strings.Join(e.Installs, ", ")
+	}
+	return msg
 }
 
 // aptSuiteChoiceLead opens the reason an apt skip carries when the server

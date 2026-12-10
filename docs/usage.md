@@ -3176,6 +3176,7 @@ A host bound by `bodega identity bind cidr` needs no token, which is the ordinar
 ### `bodega doctor [--write-credentials --token TOKEN [--url URL]] [--configure SYSTEMS [--apply] [--suite CODENAME] [--abi ABI] [--release N] [--archive ARCHIVE] [--ca-file PEM] [--quiet-ubuntu-pro] [--quiet-os-callers]] [--composer-lock PATH] [--restore-ubuntu-pro] [--restore-os-callers] [--restore-apt-sources] [--ntp-server HOST] [--write-apt-sources] [--write-pkg-repo] [--allow-plaintext]`
 
 Without flags, `doctor` reports and changes nothing.
+It runs on Linux, FreeBSD and macOS clients; `--configure` asks the server for this host's operating system's plan, so a Mac gets the per-user files that have a macOS path and none of the host package managers.
 It has five writes, `--write-credentials`, `--configure`, `--restore-ubuntu-pro`, `--restore-os-callers` and `--restore-apt-sources`, and they run one at a time.
 `--composer-lock {path}` writes nothing either: it adds a row reporting whether that `composer.lock` fetches its `dist.url` entries through bodega's `/composer/` route; see [Composer](clients.md#composer).
 
@@ -3545,7 +3546,7 @@ Either way it verifies the whole chain for the hostname the plan configures: an 
 `--configure` applies the plan [`GET /client/plan`](#client-plan-and-per-system-files) returns for this host, the plan the [setup script](#setup-script) applies, through the same steps: every file fetched and checked against the plan's SHA-256 before anything is compared, a unified diff per file, and with `--apply` a backup beside each file it replaces (`<file>.bodega-<UTC timestamp>`, then `.1`, `.2` when a run in the same second already took that name) before the write.
 Without `--apply` it writes nothing.
 
-A system the plan does not list is an error naming the ones it does, and so is a named system the plan refuses or skips, with the server's reason.
+A system the plan does not list is an error naming the ones it does, and so is a named system the plan refuses or skips, with the server's reason and the systems the plan installs.
 `osquery` is left out otherwise, and named it runs alone and does one thing: for a host whose `server`-mode source sets `origins`, it links this binary as bodega's osquery extension, lists it in the autoload file osqueryd reads, and sets `--extensions_autoload` in osqueryd's flagfile when that names none (see [Package origins](#package-origins)).
 For any other host it writes nothing and refuses.
 
@@ -3554,6 +3555,14 @@ The other flags, the enroll secret and the restart stay with the setup script, s
 ```bash
 bodega doctor --configure apt,pypi --url https://bodega.internal
 sudo bodega doctor --configure apt,pypi --url https://bodega.internal --apply
+```
+
+On macOS the plan is `os=darwin`, and it carries the systems whose files have a macOS path: `npm` (`~/.npmrc`), `pypi` (`/Library/Application Support/pip/pip.conf`), `cargo`, `rubygems` (`~/.gemrc` and Bundler's config), `gomod` (`~/Library/Application Support/go/env`), `helm` (`~/Library/Preferences/helm/repositories.yaml`), `maven` (`settings.xml` and Gradle's init script), `composer` (`~/.composer/config.json`) and `git`.
+It never carries `apt`, `rpm`, `freebsd`, `distfiles`, `oci` or `osquery`: each is a skip naming why, so `--configure apt` on a Mac is refused with that reason and the systems the plan installs.
+npm's node-gyp mirror file has no macOS path either: where a nodejs.org namespace is open, node-gyp keeps reading nodejs.org and the `npm` record's reason says so.
+
+```bash
+bodega doctor --configure npm,pypi --url https://bodega.internal
 ```
 
 `--configure` refuses plain `http` unless `--allow-plaintext` is set, for `--url` and again for every file URL the plan names, since those carry the server's `public_url` rather than `--url`.
@@ -8385,7 +8394,7 @@ Every `/client/` route answers 403 to a host no binding names, the script includ
    ```
 
 2. Check its digest.
-   This release serves SHA-256 `7169d3bca30027b6f14c986e096689de7c4f705a5bfe99143ca7616ac4f32fd8`, and the running server reports the one it serves as `client_setup_sha256` in `GET /api/v1/status`:
+   This release serves SHA-256 `f219d88ec31f42f808480174865746a6afea2529a2c1b9bbef1112bf4093ce1a`, and the running server reports the one it serves as `client_setup_sha256` in `GET /api/v1/status`:
 
    ```sh
    sha256sum setup.sh              # FreeBSD: sha256 setup.sh
@@ -9730,7 +9739,7 @@ Every route takes the same query parameters:
 
 | Parameter  | Required        | Value                                                                                                                                                                                                                                                  |
 | ---------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `os`       | yes             | `linux` or `freebsd`. It picks each file's path, and which systems apply at all                                                                                                                                                                        |
+| `os`       | yes             | `linux`, `freebsd` or `darwin`. It picks each file's path, and which systems apply at all                                                                                                                                                              |
 | `abi`      | for `freebsd`   | what `pkg config abi` prints, `FreeBSD:15:amd64`. Without it the pkg record is a skip naming it                                                                                                                                                        |
 | `codename` | when it matters | what `lsb_release -cs` prints, `noble`. Needed when the server serves more than one apt suite; a mirrored pocket counts with its base                                                                                                                  |
 | `release`  | no              | a FreeBSD major release, `1` to `99`, when it differs from the one the pkg repository is named for. Anything else is a `400`                                                                                                                           |

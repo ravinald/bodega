@@ -435,3 +435,49 @@ func TestDoctorConfigureMavenMergesSettingsAndPrintsTheWrapperNote(t *testing.T)
 		t.Errorf("init script = %q, want the planned file", init)
 	}
 }
+
+// A macOS host asks for os=darwin and gets ~/.npmrc; without --apply the
+// change is a diff. apt is not in a darwin plan's installs, so naming it is
+// refused with the systems the plan does install.
+func TestDoctorConfigureDarwinPlanDiffsNpmrc(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	prev := doctorPlanGOOS
+	doctorPlanGOOS = clientconf.OSDarwin
+	t.Cleanup(func() { doctorPlanGOOS = prev })
+
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /client/plan", func(w http.ResponseWriter, r *http.Request) {
+		goos := r.URL.Query().Get("os")
+		if goos != clientconf.OSDarwin {
+			http.Error(w, "os="+goos+" is not darwin", http.StatusBadRequest)
+			return
+		}
+		npm := clientconf.Npm(srv.URL, nil)
+		sum := sha256.Sum256([]byte(npm.Content))
+		_ = json.NewEncoder(w).Encode(clientconf.Plan{Records: []clientconf.PlanRecord{
+			{Identity: "mac", System: "npm", Action: clientconf.PlanInstall, Path: npm.Path(goos),
+				URL: srv.URL + "/client/npm?os=darwin", SHA256: hex.EncodeToString(sum[:])},
+			{Identity: "mac", System: "apt", Action: clientconf.PlanSkip, Reason: "apt runs on Debian-family Linux, not darwin"},
+		}})
+	})
+	mux.HandleFunc("GET /client/npm", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, clientconf.Npm(srv.URL, nil).Content)
+	})
+	srv = httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	out, err := runDoctor(t, "--configure", "npm", "--url", srv.URL, "--allow-plaintext")
+	if err != nil || !strings.Contains(out, filepath.Join(home, ".npmrc")) || !strings.Contains(out, "+registry="+srv.URL+"/npm/") || !strings.Contains(out, "Dry run: nothing was written") {
+		t.Fatalf("--configure npm on darwin = %v:\n%s", err, out)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".npmrc")); !os.IsNotExist(err) {
+		t.Fatalf("the dry run wrote ~/.npmrc: %v", err)
+	}
+
+	_, err = runDoctor(t, "--configure", "apt", "--url", srv.URL, "--allow-plaintext")
+	if err == nil || !strings.Contains(err.Error(), "apt (skip)") || !strings.Contains(err.Error(), "It installs: npm") {
+		t.Fatalf("--configure apt on darwin = %v, want a refusal naming apt and the systems the plan installs", err)
+	}
+}

@@ -127,7 +127,10 @@ beside the original, suffixed .bodega-<UTC timestamp>, then writes.
   bodega doctor --configure apt,pypi --url https://bodega.internal --apply
 
 A system the plan does not list is an error naming the ones it does, and so
-is a named system the plan refuses or skips, with the server's reason.
+is a named system the plan refuses or skips, with the server's reason and
+the systems the plan installs. On macOS the plan carries the per-user files
+(npm, pypi, cargo, rubygems, gomod, helm, maven, composer, git) and never
+apt, rpm, freebsd, distfiles, oci or osquery.
 
 --configure osquery runs alone and installs bodega's osquery extension, for
 a host whose server-mode osquery source sets origins: it links this binary,
@@ -624,6 +627,10 @@ func planBase(records []clientconf.PlanRecord, fallback string) string {
 	return fallback
 }
 
+// doctorPlanGOOS is the operating system --configure asks the plan for, so a
+// test can fetch another platform's plan from this host.
+var doctorPlanGOOS = runtime.GOOS
+
 // configureFromPlan applies the plan GET /client/plan returns for this host,
 // through internal/clientconf, the same way the served setup script does:
 // every file fetched and checked against the plan's digest first, then a
@@ -678,8 +685,8 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 		tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 		client.HTTP.Transport = tr
 	}
-	q := url.Values{"os": {runtime.GOOS}}
-	if req.abi == "" && runtime.GOOS == clientconf.OSFreeBSD {
+	q := url.Values{"os": {doctorPlanGOOS}}
+	if req.abi == "" && doctorPlanGOOS == clientconf.OSFreeBSD {
 		abi, err := localPkgABI()
 		if err != nil && slices.Contains(req.systems, manifest.TypeFreeBSD) {
 			return err

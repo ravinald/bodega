@@ -112,9 +112,42 @@ func TestClientPlanRefusesAMissingOrUnknownOS(t *testing.T) {
 	f := clientProfile(t, s)
 	for _, q := range []string{"", "os=windows"} {
 		code, body := clientGet(t, s, f.token, "/client/plan?"+q)
-		if code != http.StatusBadRequest || !strings.Contains(body, "linux") || !strings.Contains(body, "freebsd") {
-			t.Errorf("GET /client/plan?%s = %d %q, want 400 naming linux and freebsd", q, code, body)
+		if code != http.StatusBadRequest || !strings.Contains(body, "linux") || !strings.Contains(body, "freebsd") || !strings.Contains(body, "darwin") {
+			t.Errorf("GET /client/plan?%s = %d %q, want 400 naming linux, freebsd and darwin", q, code, body)
 		}
+	}
+}
+
+// A macOS host gets every system whose file has a darwin path, at that path,
+// and a skip for the host package managers and runtimes that do not run there.
+func TestClientPlanServesDarwin(t *testing.T) {
+	s := hostedServer(t)
+	s.cfg.PublicURL = "https://bodega.internal"
+	f := bindProfile(t, s, "mac", "mac-host", nil, nil)
+
+	records := planJSON(t, s, f.token, "os=darwin")
+	npm := planRecordFor(records, manifest.TypeNpm)
+	if len(npm) != 1 || npm[0].Action != planInstall || npm[0].Path != "~/.npmrc" {
+		t.Errorf("npm on darwin = %+v, want one install at ~/.npmrc", npm)
+	}
+	pypi := planRecordFor(records, manifest.TypePypi)
+	want := clientconf.Pip("https://bodega.internal").Path(clientconf.OSDarwin)
+	if len(pypi) != 1 || pypi[0].Action != planInstall || pypi[0].Path != want {
+		t.Errorf("pypi on darwin = %+v, want one install at %s", pypi, want)
+	}
+	for _, sys := range []string{manifest.TypeApt, manifest.TypeRpm, manifest.TypeFreeBSD, manifest.TypeDistfiles, manifest.TypeOCI, clientconf.SystemOsquery} {
+		for _, r := range planRecordFor(records, sys) {
+			if r.Action == planInstall {
+				t.Errorf("%s on darwin = %+v, want no install", sys, r)
+			}
+		}
+	}
+	if osq := planRecordFor(records, clientconf.SystemOsquery); len(osq) == 1 && strings.Contains(osq[0].Reason, "public_url") {
+		t.Errorf("osquery on darwin blames public_url: %+v", osq[0])
+	}
+	code, body := clientGet(t, s, f.token, "/client/pypi?os=darwin")
+	if code != http.StatusOK || body != clientconf.Pip("https://bodega.internal").Content {
+		t.Errorf("GET /client/pypi?os=darwin = %d %q, want the pip.conf the plan names", code, body)
 	}
 }
 

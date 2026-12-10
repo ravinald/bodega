@@ -159,7 +159,7 @@ freebsd)
 		;;
 	esac
 	;;
-*) die "this host runs $(uname -s), and bodega configures two operating systems: linux and freebsd" ;;
+*) die "this host runs $(uname -s), and this script configures linux and freebsd. On macOS, run: bodega doctor --configure <systems> --url <base>" ;;
 esac
 
 query="os=$os"
