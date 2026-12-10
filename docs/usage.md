@@ -10016,9 +10016,9 @@ A `service` naming anything other than `git-upload-pack` is a 403.
   Only a transfer that keeps moving gets the hour.
   `git` sends a progress line or keepalive at least every five seconds while it builds a pack, so a minute of silence means something is stuck.
   The `WARN git-http-backend failed` line carries a `cause` naming which bound fired.
-  Before the child starts, the mirror steps (the 30-second wait on a first clone, then a refresh that can queue behind another clone or refresh of the same repository) run under a deadline sized to the longest those steps can take, just under 21 minutes, instead of the write timeout.
+  Before the child starts, the catalog and allow-list lookups and the mirror steps (the 30-second wait on a first clone, then a refresh that can queue behind another clone or refresh of the same repository) run under a deadline sized to the longest those steps can take, 21 minutes, instead of the write timeout.
 
-  Over HTTP/2 the write timeout is a timer per stream that resets the stream with `INTERNAL_ERROR` when it fires, even if nothing has been written, so a slow refresh would otherwise reach the client as a protocol error instead of refs or the 503.
+  Over HTTP/2 the write timeout is a timer per stream that resets the stream with `INTERNAL_ERROR` when it fires, even if nothing has been written, so a slow catalog lookup or refresh would otherwise reach the client as a protocol error instead of refs or the 503.
 
 #### Legacy bundle route
 
