@@ -664,14 +664,15 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 		return fmt.Errorf("--configure needs the base URL clients reach this bodega at.\n" +
 			"  Pass --url https://bodega.internal, or set public_url in the config file")
 	}
-	client, err := NewClient(req.baseURL, req.token, req.allowPlaintext)
+	// This run fetches the plan from the server a --ca-file CA is for, on a
+	// host that by definition does not trust it yet.
+	var extraRoots []*x509.Certificate
+	if ca != nil {
+		extraRoots = ca.Certs
+	}
+	client, err := doctorClient(req.baseURL, req.token, req.allowPlaintext, extraRoots)
 	if err != nil {
 		return err
-	}
-	if ca != nil {
-		// This run fetches the plan from the server the CA is for, on a host
-		// that by definition does not trust it yet.
-		client.HTTP.Transport = caTransport(ca.Certs, doctorPostQuantum)
 	}
 	q := url.Values{"os": {runtime.GOOS}}
 	if req.abi == "" && runtime.GOOS == clientconf.OSFreeBSD {
@@ -1019,16 +1020,33 @@ func upstreamKeyExchangeFinding(postQuantum bool) host.Finding {
 	return f
 }
 
+// doctorClient is the client every doctor request to a bodega server goes
+// through, so upstream_tls_post_quantum reaches each of their handshakes and
+// not only the ones a --ca-file run makes.
+func doctorClient(base, token string, allowPlaintext bool, extraRoots []*x509.Certificate) (*Client, error) {
+	client, err := NewClient(base, token, allowPlaintext)
+	if err != nil {
+		return nil, err
+	}
+	client.HTTP.Transport = caTransport(extraRoots, doctorPostQuantum)
+	return client, nil
+}
+
 // caTransport is net/http's default transport trusting certs beside the
 // system store, offering the key-exchange groups upstream_tls_post_quantum
-// set to postQuantum names.
+// set to postQuantum names. With no certs RootCAs stays nil, so verification
+// is the platform's own, as it is for net/http's default transport.
 func caTransport(certs []*x509.Certificate, postQuantum bool) *http.Transport {
-	pool, err := x509.SystemCertPool()
-	if err != nil || pool == nil {
-		pool = x509.NewCertPool()
-	}
-	for _, cert := range certs {
-		pool.AddCert(cert)
+	var pool *x509.CertPool
+	if len(certs) > 0 {
+		var err error
+		pool, err = x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		for _, cert := range certs {
+			pool.AddCert(cert)
+		}
 	}
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12, CurvePreferences: config.UpstreamCurvePreferences(postQuantum)}
@@ -1460,7 +1478,7 @@ func doctorOCIRegistries(base, token string, allowPlaintext bool) ([]string, str
 	// The reason lands inside a one-line report row, and the client's
 	// errors carry a second line of advice.
 	oneLine := func(err error) string { return strings.ReplaceAll(err.Error(), "\n", "; ") }
-	client, err := NewClient(base, token, allowPlaintext)
+	client, err := doctorClient(base, token, allowPlaintext, nil)
 	if err != nil {
 		return nil, oneLine(err)
 	}

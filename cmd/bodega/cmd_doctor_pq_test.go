@@ -307,3 +307,52 @@ func TestFIPSMode(t *testing.T) {
 		t.Fatalf("TestFIPSDoctorCATransport under GODEBUG=fips140=on: %v\n%s", err, out)
 	}
 }
+
+func TestReviewF132DoctorPlanOptOutWithoutCAFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"upstream_tls_post_quantum":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(config.EnvConfigFile, path)
+	t.Setenv("HOME", t.TempDir())
+	prev := doctorPostQuantum
+	t.Cleanup(func() { doctorPostQuantum = prev })
+
+	srv, offered := recordingServer(t, tls.X25519)
+	cmd := newDoctorCmd(&globalFlags{})
+	cmd.SetArgs([]string{"--configure", "npm", "--url", srv.URL})
+	var err error
+	_ = capture(t, func() { err = cmd.Execute() })
+	got := offered()
+	if len(got) == 0 {
+		t.Fatalf("doctor did not reach the plan server: %v", err)
+	}
+	if slices.Contains(got, tls.X25519MLKEM768) {
+		t.Fatalf("doctor --configure without --ca-file offered %v with upstream_tls_post_quantum=false; want classical groups only", got)
+	}
+}
+
+// TestDoctorClientFollowsOptOut covers every doctor request to a bodega
+// server: the plan fetch, the OCI registry row and the apt roots row all
+// build their client through doctorClient.
+func TestDoctorClientFollowsOptOut(t *testing.T) {
+	prev := doctorPostQuantum
+	t.Cleanup(func() { doctorPostQuantum = prev })
+	for _, postQuantum := range []bool{true, false} {
+		doctorPostQuantum = postQuantum
+		srv, offered := recordingServer(t, tls.X25519)
+		client, err := doctorClient(srv.URL, "", false, []*x509.Certificate{srv.Certificate()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out any
+		_ = getJSON(client, "/", &out)
+		got := offered()
+		if len(got) == 0 {
+			t.Fatalf("postQuantum=%v: no ClientHello reached the server", postQuantum)
+		}
+		if slices.Contains(got, tls.X25519MLKEM768) != postQuantum {
+			t.Fatalf("postQuantum=%v: client offered %v", postQuantum, got)
+		}
+	}
+}
