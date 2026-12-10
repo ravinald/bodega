@@ -2177,6 +2177,8 @@ A credential that matches no token, matches an expired one, or matches a token n
 
 The address a CIDR binding matches on is the one `trusted_proxies` resolved, not the socket's peer.
 So a client behind a proxy resolves to the client, and two clients behind the same proxy resolve to different identities rather than both to the proxy.
+Network address translation is different: a NAT gateway rewrites the source address and adds no header, so every client behind one gateway arrives as the gateway's address and resolves to one identity.
+To tell those clients apart, give each its own token, or route them to bodega without translation.
 
 #### A forwarded address needs `trusted_proxies` answered
 
