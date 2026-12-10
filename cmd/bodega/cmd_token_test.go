@@ -118,6 +118,73 @@ func TestUsageDocSaysAdminDoesNotIncludeRead(t *testing.T) {
 	}
 }
 
+// docs/usage.md hands a token over without leaving it in scrollback or shell
+// history: token generate explains the alternate screen and both --output
+// forms, doctor names --token-file and --token -, and both
+// --write-credentials examples read the token from a file.
+func TestUsageDocTokenHandoff(t *testing.T) {
+	usage := readDoc(t, "usage.md")
+	section := func(startHeading, endHeading string) string {
+		t.Helper()
+		start := strings.Index(usage, startHeading)
+		if start < 0 {
+			t.Fatalf("docs/usage.md has no %q heading", startHeading)
+		}
+		end := strings.Index(usage[start+len(startHeading):], endHeading)
+		if end < 0 {
+			t.Fatalf("docs/usage.md has no %q heading after %q", endHeading, startHeading)
+		}
+		return usage[start : start+len(startHeading)+end]
+	}
+
+	generate := section("### `bodega token generate", "### `bodega token list`")
+	for _, want := range []string{
+		"alternate screen",
+		"Copy the token, then press Enter. It will not be shown again.",
+		"keep the alternate screen out of scrollback",
+		"`bodega token revoke {id}`",
+		"`/dev/tty`",
+		"**`--output {path}`:**",
+		"mode `0600`",
+		"An existing path is refused by name",
+		"**`--output -`:**",
+		"the summary to stderr",
+		"the output is unchanged, with the token on the `Token:` line",
+		"stays in scrollback until it is cleared: Cmd-K in Terminal.app and iTerm2, `clear && printf '\\e[3J'` elsewhere.",
+	} {
+		if !strings.Contains(generate, want) {
+			t.Errorf("token generate section lacks %q", want)
+		}
+	}
+
+	doctor := section("### `bodega doctor [--write-credentials --token TOKEN", "\n### ")
+	for _, want := range []string{
+		"`--token-file {path}` reads the token",
+		"refuses a file group or other can read, naming the path and its mode",
+		"`--token -` reads it as one line from stdin",
+		"lands in shell history and is visible to other users through `ps`",
+	} {
+		if !strings.Contains(doctor, want) {
+			t.Errorf("doctor section lacks %q", want)
+		}
+	}
+
+	for _, want := range []string{
+		"bodega doctor --write-credentials --token-file devbox-3.token --url https://bodega.internal",
+		"bodega doctor --write-credentials --token-file devbox-3.token --url https://bodega-host:8080",
+	} {
+		if !strings.Contains(usage, want) {
+			t.Errorf("docs/usage.md lacks the example %q", want)
+		}
+	}
+	if strings.Contains(usage, "--write-credentials --token bodega_ak_") {
+		t.Error("docs/usage.md still has a --write-credentials example with the token on the command line")
+	}
+	if n := strings.Count(usage, "--scope read --output devbox-3.token"); n < 2 {
+		t.Errorf("docs/usage.md has %d --write-credentials examples minting to devbox-3.token, want 2", n)
+	}
+}
+
 func TestTokenMintWarningNamesReadAdmin(t *testing.T) {
 	for _, verb := range []string{"generate", "create"} {
 		for _, scope := range []string{"admin", "approve", "superadmin", "approve,superadmin", "write:npm,admin"} {
