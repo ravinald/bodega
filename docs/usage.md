@@ -13621,8 +13621,10 @@ The write error is logged at `Error`, which the shipped default `log_level` prin
 
 `cache_hit`, `cache_miss` and `serve_fetch` rows are written asynchronously, in batches.
 A request hands its row to an in-process queue of 4,096 rows and returns; one writer takes whatever has queued, up to 256 rows, and writes it as one multi-row `INSERT` in one transaction.
+The `cache_origins` row a proxied fill writes, naming the upstream that supplied the cached object, goes through the same queue and the same writer, one transaction per batch, so a cold fetch does not wait for a commit before it answers.
+Until that row lands, a hit on the object names the upstream from the fill this process still holds in memory.
 Discovery observations go through their own queue, which drops on a full queue instead (see `discover_mode`).
-Every other row (denials, lifecycle, CRUD, builds) is still written before the request that caused it returns.
+Every other row (denials, lifecycle, CRUD, builds, checksum pins) is still written before the request that caused it returns.
 
 - **A full queue waits, it does not drop.** The request waits for room for up to 10 seconds, the same budget the synchronous write had.
   Only a row that times out is lost, and it is logged at `Error` as `audit write failed, proxy outcome not recorded` (cache rows) or `audit write failed, serve_fetch not recorded` (fetch rows), naming the event type and object key.
@@ -13634,6 +13636,7 @@ Every other row (denials, lifecycle, CRUD, builds) is still written before the r
   A line cut off mid-send is terminated before the next one, so the collector sees one truncated line and every line after it whole.
 - **A crash loses the rows still queued.** `SIGTERM` and `systemctl stop` drain the queue before the server exits, however many batches that takes.
   `kill -9`, an OOM kill or a power loss does not, and whatever was queued at that moment never reaches the database.
+  A lost `cache_origins` row leaves later hits on that object recording its upstream as `unrecorded`, until the next fill of it writes one.
 - **A read through the server waits for the queue.** `GET /api/v1/audit` and the other reads made by the serving process return only after every row queued before them is written, or after 10 seconds if the writer is stuck, so a fetch followed by a query sees its own row.
   `bodega audit events` and the other CLI reads open the database themselves and can run up to one batch behind.
 - **A slow batch says so.** A batch whose write takes longer than 1 second logs one `Warn` line, `audit batch write slow, something else held the audit db's write connection`, with `batch` (rows in it), `duration` (how long the write took) and `queue_depth` (rows queued when the batch started).

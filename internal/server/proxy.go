@@ -2700,6 +2700,12 @@ func (s *Server) pendingOrigin(ctx context.Context, s3Key string, obj cachedObje
 	if obj.store == nil || !obj.id.Known() || !s.fills.inFlight(s3Key) {
 		return ""
 	}
+	// A fill whose row is queued already knows the identity that row records,
+	// so the hit is matched against it as the stored row would be, without a
+	// read back that would find whatever has replaced the bytes since.
+	if origin := s.fills.queued(s3Key, obj.id); origin != "" {
+		return origin
+	}
 	id, digest, err := identifyObject(ctx, obj.store, s3Key)
 	if err != nil {
 		s.logFor(ctx).Warn("the cached object could not be read back, a fill in flight cannot be credited with it",
@@ -2713,7 +2719,7 @@ func (s *Server) pendingOrigin(ctx context.Context, s3Key string, obj cachedObje
 }
 
 // fillCache writes the fetched artifact to the store and records which
-// upstream supplied it, holding s3Key against readers for the whole of it.
+// upstream supplied it, holding s3Key against readers until the record lands.
 //
 // The order is forced from both ends. Recording first would attribute bytes
 // that may never land, and a hit on whatever is already at the key would read
@@ -2722,19 +2728,23 @@ func (s *Server) pendingOrigin(ctx context.Context, s3Key string, obj cachedObje
 // and a request arriving before the row lands sees a fill it cannot name.
 // Caching is best effort and a failed write is not the client's problem, which
 // is why nothing here is returned.
+//
+// The row itself is queued rather than committed here (#432): the hold covers
+// the hit that arrives before it lands, so the response waits on nothing but
+// the store write and the read back.
 func (s *Server) fillCache(ctx context.Context, store storage.ObjectStore, s3Key, localPath, upstreamURL, digest string, size int64) {
 	release := s.fills.hold(s3Key, upstreamURL, digest)
-	defer release()
 	if ociCollectable(s3Key) {
 		defer s.ociWriteGuard()()
 	}
 
 	if err := store.PutFile(ctx, localPath, s3Key); err != nil {
+		release()
 		s.logFor(ctx).Warn("failed to cache object", "key", s3Key, "error", err)
 		return
 	}
 	s.logFor(ctx).Debug("cached object", "key", s3Key, "bytes", size)
-	s.recordCacheOrigin(ctx, store, s3Key, upstreamURL, digest)
+	s.recordCacheOrigin(ctx, store, s3Key, upstreamURL, digest, release)
 }
 
 // recordCacheOrigin remembers which upstream supplied the bytes just written
@@ -2758,8 +2768,12 @@ func (s *Server) fillCache(ctx context.Context, store storage.ObjectStore, s3Key
 // The cost is one read of the object per fill. It sits on the caching path
 // rather than the serving one, where the alternative is an origin trail that
 // is wrong rather than incomplete.
-func (s *Server) recordCacheOrigin(ctx context.Context, store storage.ObjectStore, s3Key, upstreamURL, digest string) {
+//
+// written runs once the row is stored or will not be, which with the audit
+// queue is after this returns.
+func (s *Server) recordCacheOrigin(ctx context.Context, store storage.ObjectStore, s3Key, upstreamURL, digest string, written func()) {
 	if s.auditDB == nil || s3Key == "" || upstreamURL == "" || digest == "" {
+		written()
 		return
 	}
 	// Detached for the reason every other write on this path is: the copy to
@@ -2770,20 +2784,34 @@ func (s *Server) recordCacheOrigin(ctx context.Context, store storage.ObjectStor
 
 	id, stored, err := identifyObject(octx, store, s3Key)
 	if err != nil {
+		written()
 		s.logFor(ctx).Warn("cached object could not be identified, a later hit cannot name its upstream",
 			"key", s3Key, "error", err)
 		return
 	}
 	if stored != digest {
+		written()
 		s.logFor(ctx).Warn("the cached object is not the one this fetch wrote, origin left unrecorded",
 			"key", s3Key, "upstream", upstreamURL,
 			"fetched", shortDigest(digest), "stored", shortDigest(stored))
 		return
 	}
-	if err := s.auditDB.StoreCacheOrigin(octx, s3Key, upstreamURL, id); err != nil {
-		s.logFor(ctx).Warn("cache origin not recorded, a later hit on this key cannot name its upstream",
+	// The server's logger, as recordCacheEvent's: the queue reports a refused
+	// write after the request is done.
+	logger := s.logger
+	fail := func(err error) {
+		logger.Warn("cache origin not recorded, a later hit on this key cannot name its upstream",
 			"key", s3Key, "upstream", upstreamURL, "error", err)
 	}
+	if s.auditQueue == nil {
+		if err := s.auditDB.StoreCacheOrigin(octx, s3Key, upstreamURL, id); err != nil {
+			fail(err)
+		}
+		written()
+		return
+	}
+	s.fills.identified(s3Key, digest, id)
+	s.auditQueue.recordOrigin(audit.CacheOriginRow{ObjectKey: s3Key, UpstreamURL: upstreamURL, Object: id}, fail, written)
 }
 
 // cachedObject is the object a served response came out of: the identity the
@@ -2892,6 +2920,10 @@ type cacheFills struct {
 type cacheFill struct {
 	upstream string
 	digest   string
+	// id is what the store reported about these bytes once they were read
+	// back and found to be them, set while the origin row waits in the audit
+	// queue.
+	id audit.ObjectIdentity
 }
 
 // hold registers a fetch being published to key and returns the release, which
@@ -2929,6 +2961,35 @@ func (c *cacheFills) inFlight(key string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return len(c.held[key]) > 0
+}
+
+// identified records id against the fill of key that fetched the bytes digest
+// names: the identity its queued origin row carries.
+func (c *cacheFills) identified(key, digest string, id audit.ObjectIdentity) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	fills := c.held[key]
+	for i := len(fills) - 1; i >= 0; i-- {
+		if fills[i].digest == digest {
+			fills[i].id = id
+			return
+		}
+	}
+}
+
+// queued is the upstream of an in-flight fill of key whose origin row, still
+// in the audit queue, describes the object id names: the answer that row will
+// give once it lands, matched the way the stored row is.
+func (c *cacheFills) queued(key string, id audit.ObjectIdentity) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	fills := c.held[key]
+	for i := len(fills) - 1; i >= 0; i-- {
+		if id.Matches(fills[i].id) {
+			return fills[i].upstream
+		}
+	}
+	return ""
 }
 
 // pending is the upstream of an in-flight fill of key that fetched the bytes

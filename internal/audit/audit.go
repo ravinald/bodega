@@ -945,14 +945,14 @@ func (o ObjectIdentity) Known() bool {
 	return o.Backend != "" && (o.Size >= 0 || o.ETag != "")
 }
 
-// matches reports whether stored describes the same object as o.
+// Matches reports whether stored describes the same object as o.
 //
 // ETag decides where both sides have one: it is a content token, and the two
 // fields below are not. Size and Modified together are the fallback, which
 // costs a rewrite of identical length inside one filesystem timestamp tick —
 // narrow enough to accept, and it errs toward crediting bytes that are in fact
 // the same bytes.
-func (o ObjectIdentity) matches(stored ObjectIdentity) bool {
+func (o ObjectIdentity) Matches(stored ObjectIdentity) bool {
 	if !o.Known() || !stored.Known() || o.Backend != stored.Backend {
 		return false
 	}
@@ -971,19 +971,42 @@ func (o ObjectIdentity) matches(stored ObjectIdentity) bool {
 // reads at all. Upserted: a mutable document refetched after its TTL may come
 // from a different archive than last time, and the row has to follow the bytes.
 func (a *DB) StoreCacheOrigin(ctx context.Context, objectKey, upstreamURL string, obj ObjectIdentity) error {
-	_, err := a.writer().ExecContext(ctx,
-		`INSERT INTO cache_origins (object_key, upstream_url, backend, object_size, object_etag, object_modified)
-		 VALUES (?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(object_key) DO UPDATE SET
-		   upstream_url = excluded.upstream_url,
-		   backend = excluded.backend,
-		   object_size = excluded.object_size,
-		   object_etag = excluded.object_etag,
-		   object_modified = excluded.object_modified,
-		   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`,
-		objectKey, upstreamURL, obj.Backend, obj.Size, obj.ETag, obj.Modified,
-	)
-	return err
+	return a.StoreCacheOrigins(ctx, []CacheOriginRow{{ObjectKey: objectKey, UpstreamURL: upstreamURL, Object: obj}})
+}
+
+// CacheOriginRow is one StoreCacheOrigin, for StoreCacheOrigins.
+type CacheOriginRow struct {
+	ObjectKey   string
+	UpstreamURL string
+	Object      ObjectIdentity
+}
+
+// StoreCacheOrigins is StoreCacheOrigin for several objects in one
+// transaction, so a burst of fills costs one commit rather than one each. A
+// key listed twice ends with the later row, as two calls in that order would.
+func (a *DB) StoreCacheOrigins(ctx context.Context, rows []CacheOriginRow) error {
+	tx, err := a.writer().BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, r := range rows {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO cache_origins (object_key, upstream_url, backend, object_size, object_etag, object_modified)
+			 VALUES (?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(object_key) DO UPDATE SET
+			   upstream_url = excluded.upstream_url,
+			   backend = excluded.backend,
+			   object_size = excluded.object_size,
+			   object_etag = excluded.object_etag,
+			   object_modified = excluded.object_modified,
+			   updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`,
+			r.ObjectKey, r.UpstreamURL, r.Object.Backend, r.Object.Size, r.Object.ETag, r.Object.Modified,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // CacheOrigin returns the upstream recorded for the object obj identifies at
@@ -1012,7 +1035,7 @@ func (a *DB) CacheOrigin(ctx context.Context, objectKey string, obj ObjectIdenti
 	if err != nil {
 		return "", err
 	}
-	if !obj.matches(stored) {
+	if !obj.Matches(stored) {
 		return "", nil
 	}
 	return upstreamURL, nil
