@@ -396,7 +396,7 @@ Bodega may see the request for the outer artifact and may even cache it, but it 
 ### Anything the shipped defaults do not reach
 
 The seeded cooldown covers `npm` and `pypi` and reports rather than refuses.
-It says nothing about `gomod` or `cargo`, which can be dated and get no seed; it cannot cover `apt`, `binary`, `git` or `helm` at all, because those have no upstream publish timestamp to date a version against.
+It says nothing about `gomod`, `cargo` or the other types that can be dated and get no seed; it cannot cover `binary`, `git`, `helm`, `freebsd` or `distfiles` at all, because those have no upstream publish timestamp to date a version against.
 Every other control is off on a new install: the upstream allow-list is empty, which accepts every candidate, and the OSV gate checks no advisory until an operator adds a row.
 An install created before the seed shipped gains nothing on upgrade, by design: a new default must not change what a running fleet enforces.
 

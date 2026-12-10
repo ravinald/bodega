@@ -10,7 +10,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/policy"
 )
 
 // The rejection named four of eight types while isValidType accepted all
@@ -215,5 +217,27 @@ func TestFbsdAliasSelectsFreeBSDWhenNothingCollides(t *testing.T) {
 	types, selector, err = parseUploadArgs([]string{"fbsd", "latest"}, store)
 	if err != nil || !slices.Equal(types, []string{manifest.TypeFreeBSD}) || selector != "latest" {
 		t.Errorf("parseUploadArgs(fbsd latest) = %v, %q, %v; want [freebsd], latest", types, selector, err)
+	}
+}
+
+// The age help named four covered types and listed apt among those set
+// refuses, while set accepted apt and nine others. The help must say what
+// set does: every type the gate can date is covered, and none is refused.
+func TestPolicyAgeHelpNamesWhatSetAccepts(t *testing.T) {
+	// The command reads the config when it runs, never when its help is built;
+	// an absent file keeps it off /etc/bodega/config.json all the same.
+	t.Setenv(config.EnvConfigFile, filepath.Join(t.TempDir(), "config.json"))
+	long := strings.Join(strings.Fields(newPolicyAgeCmd(&globalFlags{}).Long), " ")
+	covered, refused, ok := strings.Cut(long, "Ecosystems without")
+	if !ok {
+		t.Fatalf("age help no longer separates covered from refused types:\n%s", long)
+	}
+	for _, typ := range policy.AgeEcosystems() {
+		if !strings.Contains(covered, typ) {
+			t.Errorf("age help never names %q as covered, but set accepts it", typ)
+		}
+		if strings.Contains(refused, typ+",") || strings.Contains(refused, typ+")") {
+			t.Errorf("age help says set refuses %q, but set accepts it", typ)
+		}
 	}
 }
