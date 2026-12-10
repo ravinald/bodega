@@ -301,6 +301,7 @@ See docs/threat-model.md for the rationale behind each check.`,
 				return fmt.Errorf("--archive adds a vendor archive to the apt system, and apt is not among the systems named.\n" +
 					"  Add it:  bodega doctor --configure apt --archive <codename>")
 			}
+			doctorPostQuantum = outboundPostQuantum(gf)
 			if configuring {
 				return redactedErr(configureFromPlan(gf, planRequest{
 					token: token, baseURL: baseURL, systems: systems,
@@ -352,7 +353,10 @@ See docs/threat-model.md for the rationale behind each check.`,
 			for i := range findings {
 				findings[i] = aptSources.rootFinding(findings[i], base, aptServedRootsAt(base, token, allowPlaintext))
 			}
-			findings = append(findings, retiredConfigKeys(gf), pepperPosture(), aptKeyPosture(gf))
+			findings = append(findings, retiredConfigKeys(gf), pepperPosture(), aptKeyPosture(gf), upstreamKeyExchangeFinding(doctorPostQuantum))
+			if f, ok := host.KeyExchange(base, nil); ok {
+				findings = append(findings, f)
+			}
 			for i := range findings {
 				findings[i].Detail = clientconf.RedactLocations(findings[i].Detail)
 				findings[i].Remediation = clientconf.RedactLocations(findings[i].Remediation)
@@ -707,23 +711,15 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 		return fmt.Errorf("--configure needs the base URL clients reach this bodega at.\n" +
 			"  Pass --url https://bodega.internal, or set public_url in the config file")
 	}
-	client, err := NewClient(req.baseURL, req.token, req.allowPlaintext)
+	// This run fetches the plan from the server a --ca-file CA is for, on a
+	// host that by definition does not trust it yet.
+	var extraRoots []*x509.Certificate
+	if ca != nil {
+		extraRoots = ca.Certs
+	}
+	client, err := doctorClient(req.baseURL, req.token, req.allowPlaintext, extraRoots)
 	if err != nil {
 		return err
-	}
-	if ca != nil {
-		// This run fetches the plan from the server the CA is for, on a host
-		// that by definition does not trust it yet.
-		pool, err := x509.SystemCertPool()
-		if err != nil || pool == nil {
-			pool = x509.NewCertPool()
-		}
-		for _, cert := range ca.Certs {
-			pool.AddCert(cert)
-		}
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
-		client.HTTP.Transport = tr
 	}
 	q := url.Values{"os": {runtime.GOOS}}
 	if req.abi == "" && runtime.GOOS == clientconf.OSFreeBSD {
@@ -1038,8 +1034,70 @@ var doctorTrustProbe = func() host.TrustProbe {
 	home, _ := os.UserHomeDir()
 	return host.TrustProbe{
 		Root: doctorOCIRoot, Home: home, GOOS: doctorCAGOOS, Getenv: os.Getenv, LookupEnv: os.LookupEnv, ConfigDir: doctorConfigDir,
-		Node: doctorNode, Pip: doctorPip,
+		Node: doctorNode, Pip: doctorPip, ClassicalKeyExchange: !doctorPostQuantum,
 	}
+}
+
+// doctorPostQuantum is upstream_tls_post_quantum for this doctor run, which
+// its CA transport and certificate probe follow. The tls-key-exchange row
+// does not: it measures what a default client of bodega gets.
+var doctorPostQuantum = true
+
+// outboundPostQuantum is upstream_tls_post_quantum from the config file, true
+// where none reads: the key is a server's, and a client host has no file.
+func outboundPostQuantum(gf *globalFlags) bool {
+	cfg, err := loadConfig(gf)
+	return err != nil || cfg.UpstreamPostQuantum()
+}
+
+// upstreamKeyExchangeFinding reports upstream_tls_post_quantum, a finding
+// when it turns the post-quantum key exchange off for this host's outbound
+// connections.
+func upstreamKeyExchangeFinding(postQuantum bool) host.Finding {
+	f := host.Finding{Check: "upstream-key-exchange", Status: host.StatusOK,
+		Detail: "outbound TLS offers the post-quantum X25519MLKEM768 key exchange"}
+	if postQuantum {
+		return f
+	}
+	f.Status = host.StatusWarn
+	f.Detail = "upstream_tls_post_quantum is false: outbound key exchange is classical (X25519, then P-256), " +
+		"so upstream traffic recorded now can be decrypted once a quantum computer breaks X25519"
+	f.Remediation = "Remove upstream_tls_post_quantum from the config file unless a TLS-inspecting proxy or firewall " +
+		"between this host and its upstreams drops the larger post-quantum ClientHello"
+	return f
+}
+
+// doctorClient is the client every doctor request to a bodega server goes
+// through, so upstream_tls_post_quantum reaches each of their handshakes and
+// not only the ones a --ca-file run makes.
+func doctorClient(base, token string, allowPlaintext bool, extraRoots []*x509.Certificate) (*Client, error) {
+	client, err := NewClient(base, token, allowPlaintext)
+	if err != nil {
+		return nil, err
+	}
+	client.HTTP.Transport = caTransport(extraRoots, doctorPostQuantum)
+	return client, nil
+}
+
+// caTransport is net/http's default transport trusting certs beside the
+// system store, offering the key-exchange groups upstream_tls_post_quantum
+// set to postQuantum names. With no certs RootCAs stays nil, so verification
+// is the platform's own, as it is for net/http's default transport.
+func caTransport(certs []*x509.Certificate, postQuantum bool) *http.Transport {
+	var pool *x509.CertPool
+	if len(certs) > 0 {
+		var err error
+		pool, err = x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		for _, cert := range certs {
+			pool.AddCert(cert)
+		}
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12, CurvePreferences: config.UpstreamCurvePreferences(postQuantum)}
+	return tr
 }
 
 // doctorConfigDir is the per-user configuration directory of the platform
@@ -1467,7 +1525,7 @@ func doctorOCIRegistries(base, token string, allowPlaintext bool) ([]string, str
 	// The reason lands inside a one-line report row, and the client's
 	// errors carry a second line of advice.
 	oneLine := func(err error) string { return strings.ReplaceAll(err.Error(), "\n", "; ") }
-	client, err := NewClient(base, token, allowPlaintext)
+	client, err := doctorClient(base, token, allowPlaintext, nil)
 	if err != nil {
 		return nil, oneLine(err)
 	}

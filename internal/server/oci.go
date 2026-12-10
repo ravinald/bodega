@@ -1502,7 +1502,7 @@ type unusableRealmError struct{ error }
 // where it goes next.
 var ociTokenClient = &http.Client{
 	Timeout:       30 * time.Second,
-	Transport:     upstreamTransport,
+	Transport:     upstreamRoundTripper{},
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 

@@ -311,6 +311,16 @@ type Config struct {
 	// is the supported way to serve a client that cannot reach the floor.
 	TLSMinVersion string `json:"tls_min_version,omitempty"`
 
+	// UpstreamTLSPostQuantum, true when unset, lets every outbound TLS client
+	// offer the hybrid X25519MLKEM768 key exchange. Its key share makes the
+	// ClientHello about 1.2 KB larger, so it spans two TCP segments, and some
+	// TLS-inspecting proxies and older firewall firmware drop or reset that:
+	// every upstream fetch from a server behind one fails, and its operator
+	// cannot fix the middlebox. False offers only classical groups outbound.
+	// The listener is never affected: a classical-only client does not offer
+	// the group and pays nothing for bodega accepting it.
+	UpstreamTLSPostQuantum *bool `json:"upstream_tls_post_quantum,omitempty"`
+
 	// StorageBackends maps a backend *name* to its parameters. The name is
 	// what an artifact records in the manifest, so it has to be stable and
 	// distinguishable from a driver — see the reserved-word check in Load.
@@ -3326,10 +3336,34 @@ func defaultConfigContent() []byte {
   "web_session_ttl": "8h",
 
   "_comment_tls_min": "tls_min_version: floor for bodega's own listener, \"1.2\" or \"1.3\" (default 1.3). Irrelevant when a proxy terminates TLS.",
-  "tls_min_version": "1.3"
+  "tls_min_version": "1.3",
+
+  "_comment_upstream_pq": "upstream_tls_post_quantum: offer the post-quantum X25519MLKEM768 key exchange on outbound TLS (default true). Set false only behind a middlebox that drops the larger ClientHello; outbound key exchange is then classical.",
+  "upstream_tls_post_quantum": true
 }
 `
 	return []byte(content)
+}
+
+// UpstreamPostQuantum is upstream_tls_post_quantum, true when unset.
+func (c *Config) UpstreamPostQuantum() bool {
+	return c.UpstreamTLSPostQuantum == nil || *c.UpstreamTLSPostQuantum
+}
+
+// UpstreamCurvePreferences is the tls.Config CurvePreferences every outbound
+// client sets for upstream_tls_post_quantum. True is nil, Go's default list,
+// which leads with X25519MLKEM768 and keeps the classical groups behind it.
+// False is X25519 then P-256.
+//
+// This is the one place a classical-only list is built, and the guard in
+// internal/server/pq_tls_test.go exempts calls to it by name. It is a
+// CurvePreferences list rather than GODEBUG=tlsmlkem=0 because Go retires
+// GODEBUG settings, and a configuration key cannot depend on one.
+func UpstreamCurvePreferences(postQuantum bool) []tls.CurveID {
+	if postQuantum {
+		return nil
+	}
+	return []tls.CurveID{tls.X25519, tls.CurveP256}
 }
 
 // ResolveTLSMinVersion maps tls_min_version onto a crypto/tls constant.
