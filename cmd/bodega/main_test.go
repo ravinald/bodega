@@ -21,6 +21,10 @@ import (
 // checksum database reads at the loopback interface, so a test that imports a
 // manifest never reaches a public registry, GitHub, Sigstore or sum.golang.org, and never depends on one.
 func TestMain(m *testing.M) {
+	// aptSandboxFetch starts os.Executable, which under test is this binary.
+	if len(os.Args) == 2 && os.Args[1] == aptSandboxFetchArg {
+		os.Exit(aptSandboxFetchMain(os.Stdin, os.Stderr))
+	}
 	// Tests point HOME at a temporary directory and expect each client's
 	// per-user files under it. A CI runner exports XDG_CONFIG_HOME, which
 	// outranks HOME for those files and would send doctor to the runner's own.

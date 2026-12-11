@@ -3220,6 +3220,10 @@ For those, doctor asks `GET /api/v1/status` where the server serves each suite t
 The detail names the file, the stanza, the suite and both roots, and the remediation is the run that rewrites bodega's sources from the plan, `bodega doctor --configure apt --suite <codename> --apply --url <url>`.
 The request is made only when a source names bodega, with `--token` when one is given; when the server does not answer, the row reports `SKIPPED` with the error instead of `OK`.
 
+**`apt-sandbox-reach`** appears on a host whose apt reads from bodega (a source under `--url`, or the server `bodega.sources` names) and that has an `_apt` user, and fails naming `_apt` when root gets an answer from bodega's `/healthz` and `_apt`, the user apt downloads as, does not, as behind a firewall that filters egress by uid.
+Doctor makes both requests by starting its own binary, once as root and once with `_apt`'s uid and gid, each through the proxy and with the `CAInfo` apt's configuration gives apt for that URL; it runs no apt program.
+It reports `SKIPPED` when doctor is not root, when root cannot reach the server either, when `_apt` cannot execute the bodega binary, or when apt's configuration picks a proxy with a `Proxy-Auto-Detect` command.
+
 On FreeBSD two checks ask `pkg` and `make` where the host fetches from, rather than reading their configuration files, and both report `N/A` on any other system, as `apt-sources` does off Linux and on a Linux host with no `/etc/apt` (Fedora, Alpine, a distroless image).
 `apt-sources` reports `SKIPPED`, naming the error, when `/etc/apt` cannot be inspected for any reason but its absence, such as a permission error or an `/etc` that is not a directory:
 

@@ -228,6 +228,22 @@ func aptRootPath(basePath, uri string) (string, bool) {
 	return rest, rest == "/apt" || strings.HasPrefix(rest, "/apt/")
 }
 
+// aptURIUnder reports whether apt connects to bodega at b for uri, by host
+// and port, under {b.Path}/apt, and the root aptRootPath names there.
+func aptURIUnder(b *url.URL, uri string) (string, bool) {
+	defaultPort := map[string]int{"https": 443, "http": 80}
+	wantPort := defaultPort[b.Scheme]
+	if p, err := strconv.Atoi(b.Port()); err == nil {
+		wantPort = p
+	}
+	access, hostname, port := clientconf.AptURIHost(uri)
+	if port == 0 {
+		port = defaultPort[access]
+	}
+	root, ok := aptRootPath(b.Path, uri)
+	return root, ok && strings.EqualFold(hostname, b.Hostname()) && port == wantPort
+}
+
 // rootFinding folds into the apt-sources row whether each source naming
 // bodega reads its suites from the root bodega serves them under. A codename
 // moved into an apt_archives archive answers 404 at /apt/dists/, so a host
@@ -254,11 +270,6 @@ func (h *aptSourcesHost) rootFinding(f host.Finding, base string, served func() 
 	if err != nil {
 		return f
 	}
-	defaultPort := map[string]int{"https": 443, "http": 80}
-	wantPort := defaultPort[b.Scheme]
-	if p, err := strconv.Atoi(b.Port()); err == nil {
-		wantPort = p
-	}
 	type bodegaSource struct {
 		entry clientconf.AptSourceEntry
 		uri   string
@@ -267,12 +278,7 @@ func (h *aptSourcesHost) rootFinding(f host.Finding, base string, served func() 
 	var ours []bodegaSource
 	for _, e := range entries {
 		for _, uri := range e.URIs {
-			access, hostname, port := clientconf.AptURIHost(uri)
-			if port == 0 {
-				port = defaultPort[access]
-			}
-			root, ok := aptRootPath(b.Path, uri)
-			if ok && strings.EqualFold(hostname, b.Hostname()) && port == wantPort {
+			if root, ok := aptURIUnder(b, uri); ok {
 				ours = append(ours, bodegaSource{entry: e, uri: uri, root: root})
 			}
 		}
