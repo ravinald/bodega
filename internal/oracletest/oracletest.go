@@ -31,7 +31,7 @@ const (
 	PipVersion    = "26.2.1"
 	PythonVersion = "3.15"
 	HelmVersion   = "v4.3.0"
-	GoVersion     = "go1.27.4"
+	GoVersion     = "go1.27.5"
 )
 
 type lookup struct {

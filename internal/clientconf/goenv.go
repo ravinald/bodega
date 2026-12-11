@@ -53,7 +53,7 @@ func (e GoEnv) env(key string) string {
 	return e.Getenv(key)
 }
 
-// Proxy resolves GOPROXY as go1.27.4's cmd/go/internal/cfg does (Getenv,
+// Proxy resolves GOPROXY as go1.27.5's cmd/go/internal/cfg does (Getenv,
 // EnvFile, initEnvCache, readEnvFile): a non-empty value in the environment,
 // else the user's go env file when it assigns the key, an empty assignment
 // included, else GOROOT/go.env. A file that is absent or does not read sets
@@ -182,7 +182,7 @@ func findGoroot(fromUserFile string, getenv func(string) string) string {
 	return ""
 }
 
-// GoProxyList is proxyList of go1.27.4's cmd/go/internal/modfetch/proxy.go
+// GoProxyList is proxyList of go1.27.5's cmd/go/internal/modfetch/proxy.go
 // (lines 60-123) with the newProxyRepo check it runs on each entry (lines
 // 196-214). Entries are separated by ',' or '|', each trimmed and empties
 // skipped; the walk ends at "off" or "direct" inclusive, since nothing after
