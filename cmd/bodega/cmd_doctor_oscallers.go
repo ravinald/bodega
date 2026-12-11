@@ -20,6 +20,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/ravinald/bodega/internal/clientconf"
 	"github.com/ravinald/bodega/internal/host"
 )
 
@@ -1074,12 +1075,19 @@ func (h *osCallersHost) releaseUpgradeStep(name string) (quietStep, bool) {
 
 // releaseUpgradeCheck reports ubuntu-release-upgrader's new-release check,
 // which the update-notifier timers and the motd's release-upgrade fragment
-// run against changelogs.ubuntu.com unless Prompt=never. It fetches no
-// packages, so it never bypasses bodega; on a locked host it fails on every
-// run and fills the drop log.
+// run against changelogs.ubuntu.com unless Prompt=never, or unless
+// /etc/update-manager/meta-release points it elsewhere, which --configure apt
+// does on a host whose bodega mirrors a -updates pocket. It fetches no
+// packages, so it never bypasses bodega; on a locked host still pointed at
+// Canonical it fails on every run and fills the drop log.
+//
+// Prompt=never also stops do-release-upgrade, so every row names the way to
+// an upgrade window as well as the way out of the check.
 func (h *osCallersHost) releaseUpgradeCheck() (host.Finding, bool) {
 	f := host.Finding{Check: "release-upgrade-check"}
 	p, err := h.readPrompt()
+	window := "do-release-upgrade refuses to run while Prompt=never; for an upgrade window set Prompt=lts in " + releaseUpgrades +
+		", or run bodega doctor --restore-os-callers when --quiet-os-callers set it"
 	switch {
 	case err != nil:
 		f.Status = host.StatusSkip
@@ -1090,16 +1098,44 @@ func (h *osCallersHost) releaseUpgradeCheck() (host.Finding, bool) {
 		f.Detail = "no " + releaseUpgrades + ", so ubuntu-release-upgrader is not installed"
 	case p.never():
 		f.Status = host.StatusOK
-		f.Detail = releaseUpgrades + " has " + p.shown() + ", so the new-release check makes no request"
+		f.Detail = releaseUpgrades + " has " + p.shown() + ", so the new-release check makes no request; " + window
+	case h.metaReleaseOffCanonical() != "":
+		f.Status = host.StatusOK
+		f.Detail = releaseUpgrades + " has " + p.shown() + ", and " + clientconf.UbuntuMetaReleasePath + " points the new-release check at " +
+			h.metaReleaseOffCanonical() + ", so it no longer reaches changelogs.ubuntu.com; setting Prompt=never would stop do-release-upgrade as well as the check"
 	default:
 		f.Status = host.StatusWarn
 		f.Detail = releaseUpgrades + " has " + p.shown() + ", so ubuntu-release-upgrader checks changelogs.ubuntu.com " +
 			"for a new release from the update-notifier timers and the motd's release-upgrade fragment; " +
 			"it fetches no packages, and on a host that cannot reach it the check fails every time and fills the drop log"
-		f.Remediation = "set Prompt=never in " + releaseUpgrades + ", or bodega doctor --configure <system> --quiet-os-callers --apply, " +
-			"which sets it and records the value it found for --restore-os-callers"
+		f.Remediation = "point the check at bodega with bodega doctor --configure apt --apply, which sets URI and URI_LTS in " + clientconf.UbuntuMetaReleasePath +
+			" when the server mirrors a -updates pocket; or set Prompt=never in " + releaseUpgrades + ", or bodega doctor --configure <system> --quiet-os-callers --apply, " +
+			"which sets it and records the value it found for --restore-os-callers. " + window
 	}
 	return f, true
+}
+
+// metaReleaseOffCanonical names the hosts /etc/update-manager/meta-release
+// sends the new-release check to, when neither URI nor URI_LTS is left on
+// changelogs.ubuntu.com, and is empty otherwise. Prompt picks which of the
+// two is read, so both have to have moved.
+func (h *osCallersHost) metaReleaseOffCanonical() string {
+	data, err := os.ReadFile(h.path(clientconf.UbuntuMetaReleasePath))
+	if err != nil {
+		return ""
+	}
+	uri, lts := clientconf.MetaReleaseURIs(data)
+	var hosts []string
+	for _, raw := range []string{uri, lts} {
+		u, err := url.Parse(raw)
+		if raw == "" || err != nil || u.Hostname() == "" || strings.EqualFold(u.Hostname(), "changelogs.ubuntu.com") {
+			return ""
+		}
+		if !slices.Contains(hosts, u.Hostname()) {
+			hosts = append(hosts, u.Hostname())
+		}
+	}
+	return strings.Join(hosts, " and ")
 }
 
 // internalTimeSources is what the chrony-nts row accepts as a time source

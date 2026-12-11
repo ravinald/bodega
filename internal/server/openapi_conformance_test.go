@@ -48,6 +48,7 @@ var specPathsNotDocumented = map[string]string{
 	"/freebsd/":         "FreeBSD pkg repository layout, consumed by pkg rather than by a generated client",
 	"/freebsd-profile/": "the same pkg repository layout, filtered for one profile",
 	"/distfiles/":       "ports DISTDIR layout, consumed by do-fetch.sh through MASTER_SITE_OVERRIDE",
+	"/ubuntu/":          "ubuntu-release-upgrader's meta-release index, consumed by do-release-upgrade",
 	"/healthz":          "liveness probe, not part of the API surface",
 	"/ui":               "web UI",
 	"/static/":          "web UI assets",
