@@ -373,6 +373,10 @@ func loadConfig(gf *globalFlags) (*config.Config, error) {
 	// not know about it. Without this, `bodega -v shell` plus one config save
 	// writes "log_level": 2 into the file as though the operator had set it.
 	cfg.MarkResolved()
+	// The builder's upstream client is shared by every command in the
+	// process, so the config that names its key exchange applies here, where
+	// every command reads its config.
+	builder.SetUpstreamPostQuantum(cfg.UpstreamPostQuantum())
 
 	return cfg, nil
 }

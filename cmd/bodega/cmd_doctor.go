@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -55,7 +56,7 @@ var doctorExit = os.Exit
 // docs/threat-model.md.
 func newDoctorCmd(gf *globalFlags) *cobra.Command {
 	var writeCreds, writeAptSources, writePkgRepo, apply, allowPlaintext, quietPro, restorePro, quietOS, restoreOS, restoreApt bool
-	var token, baseURL, pkgABI, aptSuite, composerLock, caFile string
+	var token, tokenFile, baseURL, pkgABI, aptSuite, composerLock, caFile string
 	var configure, ntpServers, aptArchives []string
 	var pkgRelease int
 	c := &cobra.Command{
@@ -108,8 +109,8 @@ no marker comment: Python's netrc module refuses a comment that follows a
 blank line, and refuses the whole file for it, so a marker there would cost
 pip every credential in the file. The machine <host> stanza is the anchor.
 
-  bodega token generate web-01 --scope read
-  bodega doctor --write-credentials --token bodega_ak_... --url https://bodega.internal
+  bodega token generate web-01 --scope read --output web-01.token
+  bodega doctor --write-credentials --token-file web-01.token --url https://bodega.internal
 
 The token names the host through bodega identity bind token <id> <name>. The
 write changes what an audit row says, never what the host may fetch. Mint it
@@ -219,7 +220,11 @@ such one-line entry commented out. A source naming neither a public archive
 nor bodega is listed and left in place. --apply makes the edits only after
 apt-get update against bodega.sources alone succeeds, and records them in
 /etc/bodega/doctor-apt-sources.json. --restore-apt-sources undoes those and
-only those.
+only those. On Ubuntu, against a server mirroring a -updates pocket, the plan
+also points URI and URI_LTS in /etc/update-manager/meta-release at the
+server and writes /etc/update-manager/release-upgrades.d/bodega.cfg, so
+do-release-upgrade runs through bodega; both are recorded in the same file and
+--restore-apt-sources undoes them too.
 
   sudo bodega doctor --restore-apt-sources
 
@@ -238,6 +243,10 @@ is the operator's to choose. --restore-os-callers undoes the recorded steps.
 See docs/threat-model.md for the rationale behind each check.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			var err error
+			if token, err = resolveDoctorToken(token, tokenFile, cmd.InOrStdin()); err != nil {
+				return err
+			}
 			// pip is the client and pypi the plan's name for it; both select
 			// the one system.
 			var systems []string
@@ -272,7 +281,7 @@ See docs/threat-model.md for the rationale behind each check.`,
 				return osCallers.ledger().restore()
 			}
 			if restoreApt && (writeCreds || configuring) {
-				return fmt.Errorf("run one write at a time: --restore-apt-sources undoes the edits --configure apt --apply made to the distro's sources, and nothing else")
+				return fmt.Errorf("run one write at a time: --restore-apt-sources undoes the edits --configure apt --apply made to the distro's sources and the release upgrader's files, and nothing else")
 			}
 			if restoreApt {
 				return aptSources.ledger().restore()
@@ -300,6 +309,7 @@ See docs/threat-model.md for the rationale behind each check.`,
 				return fmt.Errorf("--archive adds a vendor archive to the apt system, and apt is not among the systems named.\n" +
 					"  Add it:  bodega doctor --configure apt --archive <codename>")
 			}
+			doctorPostQuantum = outboundPostQuantum(gf)
 			if configuring {
 				return redactedErr(configureFromPlan(gf, planRequest{
 					token: token, baseURL: baseURL, systems: systems,
@@ -351,7 +361,10 @@ See docs/threat-model.md for the rationale behind each check.`,
 			for i := range findings {
 				findings[i] = aptSources.rootFinding(findings[i], base, aptServedRootsAt(base, token, allowPlaintext))
 			}
-			findings = append(findings, retiredConfigKeys(gf), pepperPosture(), aptKeyPosture(gf))
+			findings = append(findings, retiredConfigKeys(gf), pepperPosture(), aptKeyPosture(gf), upstreamKeyExchangeFinding(doctorPostQuantum))
+			if f, ok := host.KeyExchange(base, nil); ok {
+				findings = append(findings, f)
+			}
 			for i := range findings {
 				findings[i].Detail = clientconf.RedactLocations(findings[i].Detail)
 				findings[i].Remediation = clientconf.RedactLocations(findings[i].Remediation)
@@ -418,12 +431,54 @@ See docs/threat-model.md for the rationale behind each check.`,
 	c.Flags().IntVar(&pkgRelease, "release", 0,
 		"FreeBSD major release whose repository tags the override disables; defaults to the one the ABI names")
 	c.Flags().StringVar(&token, "token", "",
-		"The token to write (bodega token generate <label>)")
+		"The token to write (bodega token generate <label>), or - to read one line from stdin. "+
+			"A literal value is visible in shell history and to other users through ps; prefer --token-file or -")
+	c.Flags().StringVar(&tokenFile, "token-file", "",
+		"Read the token from this file, readable by its owner alone (bodega token generate <label> --output <file>)")
 	c.Flags().StringVar(&baseURL, "url", "",
 		"Base URL clients reach this bodega at; defaults to public_url from the config file")
 	c.Flags().BoolVar(&allowPlaintext, "allow-plaintext", false,
 		"Permit --url over http; refused by default because a bearer token would travel in the clear")
 	return c
+}
+
+// resolveDoctorToken returns the token doctor writes. --token - reads one line
+// from stdin and --token-file reads a file, so the secret stays out of shell
+// history and the process list that a literal --token value lands in.
+func resolveDoctorToken(token, tokenFile string, stdin io.Reader) (string, error) {
+	switch {
+	case tokenFile != "" && token != "":
+		return "", fmt.Errorf("--token and --token-file both name the token; give one")
+	case tokenFile != "":
+		f, err := os.Open(tokenFile)
+		if err != nil {
+			return "", fmt.Errorf("--token-file: %w", err)
+		}
+		defer f.Close()
+		fi, err := f.Stat()
+		if err != nil {
+			return "", fmt.Errorf("--token-file: %w", err)
+		}
+		if perm := fi.Mode().Perm(); perm&0o044 != 0 {
+			return "", fmt.Errorf("--token-file %s is mode %04o, readable by group or other; chmod 600 %s and rotate the token if others could read it", tokenFile, perm, tokenFile)
+		}
+		return readTokenLine(f, "--token-file "+tokenFile)
+	case token == "-":
+		return readTokenLine(stdin, "--token - (stdin)")
+	}
+	return token, nil
+}
+
+func readTokenLine(r io.Reader, from string) (string, error) {
+	line, err := bufio.NewReader(r).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("%s: %w", from, err)
+	}
+	line = strings.TrimRight(line, "\r\n \t")
+	if line == "" {
+		return "", fmt.Errorf("%s: no token on the first line", from)
+	}
+	return line, nil
 }
 
 // redactedErr is the boundary every --configure error crosses on its way to
@@ -516,8 +571,8 @@ func doctorSummary(w io.Writer, actionable, skipped int) int {
 // configure seven clients and name the one it could not.
 func writeClientCredentials(gf *globalFlags, token, baseURL string) error {
 	if token == "" {
-		return fmt.Errorf("--write-credentials needs a --token to write.\n" +
-			"  Mint one:  bodega token generate <label>\n" +
+		return fmt.Errorf("--write-credentials needs a token to write: --token-file <file> or --token - (stdin).\n" +
+			"  Mint one:  bodega token generate <label> --output <file>\n" +
 			"  Name the host it belongs to:  bodega identity bind token <id> <name>")
 	}
 	if baseURL == "" {
@@ -668,23 +723,15 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 		return fmt.Errorf("--configure needs the base URL clients reach this bodega at.\n" +
 			"  Pass --url https://bodega.internal, or set public_url in the config file")
 	}
-	client, err := NewClient(req.baseURL, req.token, req.allowPlaintext)
+	// This run fetches the plan from the server a --ca-file CA is for, on a
+	// host that by definition does not trust it yet.
+	var extraRoots []*x509.Certificate
+	if ca != nil {
+		extraRoots = ca.Certs
+	}
+	client, err := doctorClient(req.baseURL, req.token, req.allowPlaintext, extraRoots)
 	if err != nil {
 		return err
-	}
-	if ca != nil {
-		// This run fetches the plan from the server the CA is for, on a host
-		// that by definition does not trust it yet.
-		pool, err := x509.SystemCertPool()
-		if err != nil || pool == nil {
-			pool = x509.NewCertPool()
-		}
-		for _, cert := range ca.Certs {
-			pool.AddCert(cert)
-		}
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
-		client.HTTP.Transport = tr
 	}
 	q := url.Values{"os": {doctorPlanGOOS}}
 	if req.abi == "" && doctorPlanGOOS == clientconf.OSFreeBSD {
@@ -714,6 +761,13 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 		if clientconf.OSReleaseValueValid(id) && clientconf.OSReleaseValueValid(ver) {
 			q.Set("os_id", id)
 			q.Set("os_version_id", ver)
+			if id == "ubuntu" {
+				if mid, err := os.ReadFile(doctorMachineID); err == nil {
+					if hostID := clientconf.HostID(mid); hostID != "" {
+						q.Set("host_id", hostID)
+					}
+				}
+			}
 		}
 	}
 	var plan clientconf.Plan
@@ -888,6 +942,13 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 		if err != nil {
 			return err
 		}
+		if steps := upgraderWrites(changes, aptSources.root); len(steps) > 0 {
+			l := aptSources.ledger()
+			if err := l.quiet(steps); err != nil {
+				return err
+			}
+			fmt.Printf("recorded   %s (undo: bodega doctor %s)\n", l.path, l.restoreFlag)
+		}
 	}
 	// Ahead of every step that fetches from bodega: apt-get update against a
 	// certificate the store does not yet trust fails on the certificate.
@@ -999,8 +1060,70 @@ var doctorTrustProbe = func() host.TrustProbe {
 	home, _ := os.UserHomeDir()
 	return host.TrustProbe{
 		Root: doctorOCIRoot, Home: home, GOOS: doctorCAGOOS, Getenv: os.Getenv, LookupEnv: os.LookupEnv, ConfigDir: doctorConfigDir,
-		Node: doctorNode, Pip: doctorPip,
+		Node: doctorNode, Pip: doctorPip, ClassicalKeyExchange: !doctorPostQuantum,
 	}
+}
+
+// doctorPostQuantum is upstream_tls_post_quantum for this doctor run, which
+// its CA transport and certificate probe follow. The tls-key-exchange row
+// does not: it measures what a default client of bodega gets.
+var doctorPostQuantum = true
+
+// outboundPostQuantum is upstream_tls_post_quantum from the config file, true
+// where none reads: the key is a server's, and a client host has no file.
+func outboundPostQuantum(gf *globalFlags) bool {
+	cfg, err := loadConfig(gf)
+	return err != nil || cfg.UpstreamPostQuantum()
+}
+
+// upstreamKeyExchangeFinding reports upstream_tls_post_quantum, a finding
+// when it turns the post-quantum key exchange off for this host's outbound
+// connections.
+func upstreamKeyExchangeFinding(postQuantum bool) host.Finding {
+	f := host.Finding{Check: "upstream-key-exchange", Status: host.StatusOK,
+		Detail: "outbound TLS offers the post-quantum X25519MLKEM768 key exchange"}
+	if postQuantum {
+		return f
+	}
+	f.Status = host.StatusWarn
+	f.Detail = "upstream_tls_post_quantum is false: outbound key exchange is classical (X25519, then P-256), " +
+		"so upstream traffic recorded now can be decrypted once a quantum computer breaks X25519"
+	f.Remediation = "Remove upstream_tls_post_quantum from the config file unless a TLS-inspecting proxy or firewall " +
+		"between this host and its upstreams drops the larger post-quantum ClientHello"
+	return f
+}
+
+// doctorClient is the client every doctor request to a bodega server goes
+// through, so upstream_tls_post_quantum reaches each of their handshakes and
+// not only the ones a --ca-file run makes.
+func doctorClient(base, token string, allowPlaintext bool, extraRoots []*x509.Certificate) (*Client, error) {
+	client, err := NewClient(base, token, allowPlaintext)
+	if err != nil {
+		return nil, err
+	}
+	client.HTTP.Transport = caTransport(extraRoots, doctorPostQuantum)
+	return client, nil
+}
+
+// caTransport is net/http's default transport trusting certs beside the
+// system store, offering the key-exchange groups upstream_tls_post_quantum
+// set to postQuantum names. With no certs RootCAs stays nil, so verification
+// is the platform's own, as it is for net/http's default transport.
+func caTransport(certs []*x509.Certificate, postQuantum bool) *http.Transport {
+	var pool *x509.CertPool
+	if len(certs) > 0 {
+		var err error
+		pool, err = x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		for _, cert := range certs {
+			pool.AddCert(cert)
+		}
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12, CurvePreferences: config.UpstreamCurvePreferences(postQuantum)}
+	return tr
 }
 
 // doctorConfigDir is the per-user configuration directory of the platform
@@ -1450,7 +1573,7 @@ func doctorOCIRegistries(base, token string, allowPlaintext bool) ([]string, str
 	// The reason lands inside a one-line report row, and the client's
 	// errors carry a second line of advice.
 	oneLine := func(err error) string { return strings.ReplaceAll(err.Error(), "\n", "; ") }
-	client, err := NewClient(base, token, allowPlaintext)
+	client, err := doctorClient(base, token, allowPlaintext, nil)
 	if err != nil {
 		return nil, oneLine(err)
 	}
@@ -1488,6 +1611,9 @@ func doctorBaseURL(gf *globalFlags, baseURL string) string {
 
 // doctorOSRelease is where suiteHint reads this host's codename.
 var doctorOSRelease = osReleasePath
+
+// doctorMachineID is where an Ubuntu host's host_id comes from.
+var doctorMachineID = clientconf.MachineIDPath
 
 // suiteHint suggests --suite when the refusal Select returned holds the apt
 // skip for a server that would not choose among its suites, and this host's

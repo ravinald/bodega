@@ -3449,6 +3449,12 @@ components:
           description: >-
             SHA-256 of GET /client/osquery-ship.sh. Compare it with the script's
             own digest before running the script.
+        upstream_tls_post_quantum:
+          type: boolean
+          description: >-
+            `upstream_tls_post_quantum` in force, present only for a caller
+            inside `admin_permit_cidr`. False means outbound TLS key exchange is
+            classical (X25519, then P-256).
 
     SpoolStats:
       type: object

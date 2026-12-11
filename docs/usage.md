@@ -1876,6 +1876,19 @@ Generates a cryptographically random API token.
 The raw token is displayed once and cannot be retrieved later.
 A SHA-256 hash (with a server-side pepper) is stored in the audit database.
 
+Where the token goes depends on where stdout points:
+
+- **A terminal:** the token appears on the terminal's alternate screen, the one `less` and `vim` draw on, with "Copy the token, then press Enter. It will not be shown again."
+  xterm, iTerm2, Terminal.app, GNOME Terminal, `tmux` and `screen` keep the alternate screen out of scrollback, so after Enter the main screen holds the summary (ID, label, scope, expiry, comment) and no token.
+  Ctrl-C while the token is shown still restores the screen, and the error names the stored token's ID and `bodega token revoke {id}` to run if it was not copied.
+  Without a `/dev/tty` to read Enter from, the output is the piped form below.
+- **`--output {path}`:** the token alone and a newline go to a new file created with mode `0600`, and the summary goes to stdout.
+  An existing path is refused by name and nothing is minted.
+- **`--output -`:** the token alone and a newline go to stdout and the summary to stderr, for a pipe into `pbcopy`, `wl-copy` or a secret manager.
+- **Anything else** (a pipe, a file, ssh without a terminal): the output is unchanged, with the token on the `Token:` line scripts read.
+
+A token printed before this behavior, or on a terminal that ignores the alternate screen, stays in scrollback until it is cleared: Cmd-K in Terminal.app and iTerm2, `clear && printf '\e[3J'` elsewhere.
+
 ```bash
 bodega token generate ci-pipeline --scope read,write:npm                 # expires in 365 days (default)
 bodega token generate ci-pipeline expiry 90d --scope write:pypi          # expires in 90 days
@@ -1883,6 +1896,8 @@ bodega token generate ops expiry 2027-06-01 --scope admin                # expir
 bodega token generate mirror-reader expiry never --scope read            # no expiry
 bodega token generate ci-pipeline "Jenkins deploy key" --scope write:npm # with a comment
 bodega token create web-01 --scope inventory                             # a host's inventory push credential
+bodega token generate web-01 --scope read --output web-01.token          # the token to a new 0600 file
+bodega token generate ci-pipeline --scope read --output - | pbcopy       # the token to the clipboard, the summary to stderr
 ```
 
 `create` is an alias for `generate`.
@@ -2162,6 +2177,8 @@ A credential that matches no token, matches an expired one, or matches a token n
 
 The address a CIDR binding matches on is the one `trusted_proxies` resolved, not the socket's peer.
 So a client behind a proxy resolves to the client, and two clients behind the same proxy resolve to different identities rather than both to the proxy.
+Network address translation is different: a NAT gateway rewrites the source address and adds no header, so every client behind one gateway arrives as the gateway's address and resolves to one identity.
+To tell those clients apart, give each its own token, or route them to bodega without translation.
 
 #### A forwarded address needs `trusted_proxies` answered
 
@@ -3180,6 +3197,10 @@ It runs on Linux, FreeBSD and macOS clients; `--configure` asks the server for t
 It has five writes, `--write-credentials`, `--configure`, `--restore-ubuntu-pro`, `--restore-os-callers` and `--restore-apt-sources`, and they run one at a time.
 `--composer-lock {path}` writes nothing either: it adds a row reporting whether that `composer.lock` fetches its `dist.url` entries through bodega's `/composer/` route; see [Composer](clients.md#composer).
 
+`--token-file {path}` reads the token `--write-credentials` and `--configure` send from a file, such as one `bodega token generate --output` wrote, and refuses a file group or other can read, naming the path and its mode.
+`--token -` reads it as one line from stdin, with the trailing newline and spaces trimmed.
+`--token {secret}` still takes a literal value, which lands in shell history and is visible to other users through `ps`.
+
 It exits 0 when every check is clean, 2 when one or more produced a finding, and 3 when one or more could not run at all.
 A check reports `SKIPPED` rather than `N/A` when the file or store it reads would not open, and the `Could not run:` block names what it needed: an unprivileged run against the root-owned `/etc/bodega/config.json` the service unit prescribes measures no policy posture, and three `N/A` rows beside the checks that passed said nothing about that.
 
@@ -3283,8 +3304,12 @@ Each reads files and `systemctl is-enabled` or `is-active`, and `snapd-refresh` 
 - **`release-upgrade-check`** reports `ubuntu-release-upgrader`'s new-release check, which `update-notifier-download.timer`, `update-notifier-motd.timer` and the motd's release-upgrade fragment run against `changelogs.ubuntu.com/meta-release-lts` (or `meta-release` at `Prompt=normal`).
   Doctor reads `Prompt` from the `[DEFAULT]` section of `/etc/update-manager/release-upgrades`: anything but `never` warns, naming the file and the value, and a file with no `Prompt` line warns as `Prompt=normal`, the upgrader's default.
   `Prompt=never` reports `OK`, and a host without the file reports `N/A`.
-  The check fetches no packages, so it is not a way around bodega, but on a locked host it fails on every run and fills the drop log.
-  The remediation is `Prompt=never` in that file.
+  A host whose `/etc/update-manager/meta-release` sets both `URI` and `URI_LTS` to a host other than `changelogs.ubuntu.com` also reports `OK`, naming that host: `--configure apt` points both at bodega's [meta-release routes](#upgrading-hosts-to-the-next-ubuntu-release), so the check no longer reaches Canonical.
+  The check fetches no packages, so it is not a way around bodega, but on a locked host still pointed at Canonical it fails on every run and fills the drop log.
+  The remediation is `--configure apt --apply` against a server that mirrors a `-updates` pocket, or `Prompt=never` in that file.
+
+`Prompt=never` also stops `do-release-upgrade`, which refuses to run while it is set, and the `release-upgrade-check` row says so.
+To open an upgrade window, set `Prompt=lts` in `/etc/update-manager/release-upgrades`, or run `sudo bodega doctor --restore-os-callers` where `--quiet-os-callers` set it, which puts back the value it found.
 
 A failure to read `/etc/default/motd-news`, `/etc/update-manager/release-upgrades` or chrony's configuration reports the row `SKIPPED`, naming the error.
 
@@ -4183,6 +4208,19 @@ sudo bodega doctor --restore-apt-sources
 
 `--restore-apt-sources` runs alone.
 
+On an Ubuntu host (`ID=ubuntu` in `/etc/os-release`) of a server that mirrors at least one `-updates` pocket, the apt plan also writes the two files `do-release-upgrade` reads, so a release upgrade runs through bodega (see [Upgrading hosts to the next Ubuntu release](#upgrading-hosts-to-the-next-ubuntu-release)):
+
+- `/etc/update-manager/meta-release` gets `URI` and `URI_LTS` set to the server's `/ubuntu/meta-release` and `/ubuntu/meta-release-lts`, each with `?host={key}` naming this host to the server.
+  The URLs name no release, so the file is the same before and after an upgrade.
+  Those two values change and no other byte of the file does: each option keeps its indentation, spelling and separator, the file is read by the same rules as the upgrader's ConfigParser, and a missing option is added under `[METARELEASE]` indented like the options below it.
+  A host without the file gets `ubuntu-release-upgrader-core`'s default with the two URLs swapped.
+- `/etc/update-manager/release-upgrades.d/bodega.cfg` holds `[Sources]` and `AllowThirdParty=yes` under a comment naming bodega.
+  Without it the upgrader disables every source not on its own mirror list, `bodega.sources` included, and falls back to `archive.ubuntu.com`.
+
+Both are backed up beside themselves like the plan's other files, and each write is recorded in `/etc/bodega/doctor-apt-sources.json` with what the file held before it.
+`--restore-apt-sources` puts the earlier content back, or removes a file the plan created, provided the file still holds what doctor wrote; one edited since stops the restore with the file untouched and the record kept.
+A Debian host, which has no `ubuntu-release-upgrader`, and a host of a server mirroring no `-updates` pocket get neither file.
+
 `--configure apt` leaves the Ubuntu Pro hook alone unless asked.
 `--quiet-ubuntu-pro` adds the `ubuntu-pro-hook` remediation to the plan as two steps, each printed beside its undo before anything is written:
 
@@ -4214,6 +4252,8 @@ release-upgrade-check  set Prompt=never in /etc/update-manager/release-upgrades,
 ```
 
 The `release-upgrade-check` step edits the file itself and changes the value of the `Prompt` line and nothing else; with no `Prompt` line it adds `Prompt=never` under `[DEFAULT]`.
+`Prompt=never` stops `do-release-upgrade` as well as the check: for an upgrade window, set `Prompt=lts` by hand or run `--restore-os-callers`, and quiet the host again afterward.
+On a host whose apt plan points the check at bodega, the check no longer reaches Canonical, and the step is not needed for that.
 The record keeps the value it found, so `--restore-os-callers` puts that value back, or takes out the line it added, and leaves the file as it was byte for byte.
 
 As with `--quiet-ubuntu-pro`, a step whose end state the host already has is left out, so a timer already disabled, or a refresh hold already `forever` or later than 30 days out (read from `snap refresh --time --abs-time`), is not planned and not recorded.
@@ -4250,9 +4290,9 @@ See [Client configuration](#client-configuration) for what lands in the file and
 With `--write-credentials` it writes one token into the file each of the eight clients reads its credential from, because a feature that costs eight hand edits does not get adopted:
 
 ```bash
-bodega token generate devbox-3 --scope read
+bodega token generate devbox-3 --scope read --output devbox-3.token
 bodega identity bind token <id> devbox-3
-bodega doctor --write-credentials --token bodega_ak_... --url https://bodega.internal
+bodega doctor --write-credentials --token-file devbox-3.token --url https://bodega.internal
 ```
 
 `--url` defaults to `public_url` from the config file.
@@ -6700,10 +6740,12 @@ All fields are optional.
   "admin_permit_cidr": ["127.0.0.0/8", "::1/128"],
   "trusted_proxies": null,
   "web_session_ttl": "8h",
-  "tls_min_version": "1.3"
+  "tls_min_version": "1.3",
+  "upstream_tls_post_quantum": true
 }
 ```
 
+`upstream_tls_post_quantum` (default `true`) lets bodega's outbound TLS connections offer the post-quantum key exchange `X25519MLKEM768`; `false` makes them classical, for a server behind a middlebox that drops the larger ClientHello. See [TLS](#tls).
 `server_url` and `token` are read only on a host that pushes to a bodega server rather than running one; keep the token in `BODEGA_TOKEN` where you can, so it is never written to disk.
 The OSV keys are described under [`bodega policy osv`](#bodega-policy-osv-syncsetlistremoverescanmalware), the `revet_*` keys under [`bodega policy revet`](#bodega-policy-revet---type-type---name-name---version-version---older-than-duration), `storage_by_group` under [Named backends](#named-backends-and-per-type-placement), and `apt_signing_name` and `apt_signing_email` under [Signing the apt repository](#signing-the-apt-repository).
 
@@ -9594,12 +9636,12 @@ A credential buys attribution.
 With one written, the `serve_fetch` row and the discovery observation name the host rather than the address it happened to hold, which is the difference between reading an audit trail and correlating one against DHCP leases.
 
 ```bash
-bodega token generate devbox-3 --scope read                             # on the server
+bodega token generate devbox-3 --scope read --output devbox-3.token     # on the server
 bodega identity bind token <id> devbox-3                                # on the server
-bodega doctor --write-credentials --token bodega_ak_... --url https://bodega-host:8080
+bodega doctor --write-credentials --token-file devbox-3.token --url https://bodega-host:8080
 ```
 
-The last line runs on the client and writes the token into the file each of its package managers reads.
+The last line runs on the client, with `devbox-3.token` copied there at mode `0600`, and writes the token into the file each of its package managers reads.
 See [`bodega doctor`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) for what lands where, and [`bodega identity`](#bodega-identity-bindunbindlist) for the CIDR binding that covers a whole subnet with no credential to distribute.
 
 **FreeBSD pkg** (`/usr/local/etc/pkg/repos/bodega.conf`).
@@ -10030,9 +10072,9 @@ A `service` naming anything other than `git-upload-pack` is a 403.
   Only a transfer that keeps moving gets the hour.
   `git` sends a progress line or keepalive at least every five seconds while it builds a pack, so a minute of silence means something is stuck.
   The `WARN git-http-backend failed` line carries a `cause` naming which bound fired.
-  Before the child starts, the mirror steps (the 30-second wait on a first clone, then a refresh that can queue behind another clone or refresh of the same repository) run under a deadline sized to the longest those steps can take, just under 21 minutes, instead of the write timeout.
+  Before the child starts, the catalog and allow-list lookups and the mirror steps (the 30-second wait on a first clone, then a refresh that can queue behind another clone or refresh of the same repository) run under a deadline sized to the longest those steps can take, 21 minutes, instead of the write timeout.
 
-  Over HTTP/2 the write timeout is a timer per stream that resets the stream with `INTERNAL_ERROR` when it fires, even if nothing has been written, so a slow refresh would otherwise reach the client as a protocol error instead of refs or the 503.
+  Over HTTP/2 the write timeout is a timer per stream that resets the stream with `INTERNAL_ERROR` when it fires, even if nothing has been written, so a slow catalog lookup or refresh would otherwise reach the client as a protocol error instead of refs or the 503.
 
 #### Legacy bundle route
 
@@ -10784,6 +10826,92 @@ Caching short bytes as authoritative is what made every later fetch of the real 
 The npm packument and the PyPI simple index are the two responses bodega parses rather than relays.
 A miss on either is spooled and cached like any other object, so the ceilings above still decide what upstream may send; the parse runs on the way out, on a copy read back into memory.
 For the packument that read is capped at 256 MB on every path it takes — the cache hit, the spooled miss, and the direct fetch the hidden-version filter uses — and a document over the cap is refused with a `502` rather than served with its upstream `dist.tarball` URLs intact.
+
+### Upgrading hosts to the next Ubuntu release
+
+`do-release-upgrade` can run entirely through bodega on a host `doctor --configure apt` configured.
+The upgrader reads its index of releases from bodega, fetches the upgrader tarball from bodega's mirror, and rewrites `bodega.sources` to the new codename rather than disabling it.
+
+#### What the server serves
+
+`GET /ubuntu/meta-release-lts` and `GET /ubuntu/meta-release` serve Canonical's index of releases, fetched from `https://changelogs.ubuntu.com/` on a miss and kept for an hour.
+In each release whose `{dist}-updates` is a key of `apt_upstreams`, every URL under `archive.ubuntu.com/ubuntu` or under that key's upstream archive is rewritten to the server's `/apt/` root under `public_url` (or `/apt/{archive}/` for a pocket in an `apt_archives` archive).
+Canonical names `archive.ubuntu.com` in the index whichever mirror a server reads from, so a server whose upstream is `us.archive.ubuntu.com` or a cloud region's mirror serves the same rewritten release as one reading from `archive.ubuntu.com`.
+The scheme is not compared, because the index names `http://` and `apt_upstreams` takes `https://` only, and a match ends on a path boundary, so `/ubuntu` never claims `/ubuntu-ports`.
+A URL under any other host, such as the release notes of an end-of-life release on `changelogs.ubuntu.com`, is left as Canonical wrote it.
+
+The upgrader takes the first newer supported release in the index, so a newer release whose `-updates` the server does not mirror is dropped: the host then reports no new release, rather than fetching the tarball from `archive.ubuntu.com` and either failing mid-fetch on a locked host or upgrading around bodega on one with egress.
+
+Which releases are newer depends on the host, and the host's own entry and every older one stay in the index whether or not the server mirrors their `-updates`: the upgrader finds its place by its own release's entry and offers nothing without it.
+A server mirroring `noble` and `noble-security` but not `noble-updates` keeps `noble` for a noble host and drops it for a jammy host, which would otherwise be sent to `archive.ubuntu.com` for noble's upgrader.
+
+The upgrader's request names no release and carries no credential, so the server takes the release from the host's last apt plan, found by the `?host={key}` the plan wrote into the meta-release file: the release whose `Version` matches `VERSION_ID` in the host's `/etc/os-release`, or the plan's `--suite` or profile base when none matches.
+The key is an HMAC, under the server's pepper, of the identity the host was admitted as and the `host_id` doctor sends, a digest of `/etc/machine-id` (the machine ID itself never leaves the host).
+Neither depends on the release, so the key survives the upgrade; hosts behind one NAT address, and hosts sharing one token or one CIDR binding, each get their own.
+Hosts cloned from one image without a fresh `/etc/machine-id` share a `host_id`, and so a key when they share an identity too.
+Provision each clone with a fresh machine ID before running doctor; `systemd-machine-id-setup` initializes a missing or empty file and leaves an existing ID intact.
+
+That record lives in the server's memory.
+After an upgrade it names the old release until the host's next plan, which is harmless: the host upgraded through this server's mirror of the new release's `-updates`, so the new release's entry stays in the index either way.
+A key no Ubuntu plan has recorded since the server started, a URL without one, or a release absent from the index, counts from the oldest release the server mirrors (its codename or its `-updates`); running `doctor --configure apt` on the host before `do-release-upgrade` records it.
+A meta-release file written by hand can name the release instead, as `?dist={codename}` on either URL.
+A `dist` that is not a bare lowercase codename, or a `host` that is not 32 lowercase hex digits, gets `404`, and so does the URL `do-release-upgrade -d` or `--proposed` builds by appending `-development` or `-proposed`: bodega serves neither index.
+
+When `changelogs.ubuntu.com` does not answer, the server keeps serving the last copy it fetched, and logs the failure.
+A server that has never fetched one answers `503`.
+With any `apt` rule in the upstream allow-list, add the host first, or the fetch is refused like any other upstream off the list:
+
+```bash
+bodega policy add apt changelogs.ubuntu.com
+```
+
+#### What the server must mirror first
+
+Mirror the new release before any host asks for it: `{new}`, `{new}-updates` and `{new}-security`, the pockets the host already reads for its current release, and every vendor archive the hosts use, under the vendor's codename for the new release.
+`{new}-updates` holds the upgrader itself (`dists/{new}-updates/main/dist-upgrader-all/current/{new}.tar.gz`), so the index offers the new release only once that pocket is mirrored.
+
+```json
+"apt_upstreams": {
+  "resolute":          [{"url": "https://archive.ubuntu.com/ubuntu"}],
+  "resolute-updates":  [{"url": "https://archive.ubuntu.com/ubuntu"}],
+  "resolute-security": [{"url": "https://security.ubuntu.com/ubuntu"}]
+}
+```
+
+`do-release-upgrade` moves one LTS at a time: a 22.04 host goes to 24.04 before 26.04, so the server mirrors `noble`, `noble-updates` and `noble-security` for it as well, and keeps them until the last host has moved past noble.
+
+#### Rehearsal
+
+Rehearse on one host before the fleet, from a snapshot you can return to:
+
+1. Snapshot the host.
+2. Configure it against the server, which writes `bodega.sources`, the meta-release file and `bodega.cfg`:
+
+   ```bash
+   sudo bodega doctor --configure apt --apply --url https://bodega.internal
+   ```
+
+3. Run the upgrade. `-f DistUpgradeViewNonInteractive` runs it without prompts:
+
+   ```bash
+   sudo do-release-upgrade -f DistUpgradeViewNonInteractive
+   ```
+
+4. After the reboot, ask doctor for the new release's plan.
+   Every file reports `unchanged` when the upgrader left the host as bodega would configure it for `{new}`: `bodega.sources` on the new codename, and the meta-release file and `bodega.cfg` as the first step wrote them.
+
+   ```bash
+   sudo bodega doctor --configure apt --suite resolute --url https://bodega.internal
+   ```
+
+A host with `Prompt=never` in `/etc/update-manager/release-upgrades`, which `--quiet-os-callers` sets, refuses to upgrade; set `Prompt=lts` for the window, or run `sudo bodega doctor --restore-os-callers`.
+
+#### What still reaches Canonical
+
+Two things in an upgrade go around bodega whatever the sources say:
+
+- **The snap store check.** The upgrader asks `api.snapcraft.io` whether the snaps on the host can be refreshed, and a host that cannot reach it logs `No snap store connectivity` and continues; the upgrade completes without it.
+- **The Ubuntu Pro apt hook.** Every `apt-get update` the upgrader runs starts the hook that reaches `esm.ubuntu.com` on a host not attached to Ubuntu Pro; `--quiet-ubuntu-pro` turns it off (see the `ubuntu-pro-hook` row).
 
 ### Mirroring a FreeBSD pkg repository
 
@@ -11793,6 +11921,24 @@ A certificate from a private or self-signed CA is refused by every client until 
 [`bodega doctor --configure <systems> --ca-file <CA certificate PEM>`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) installs the CA where apt, pip, npm, git, helm, go, Docker Engine and containerd each read one, and refuses every other client type.
 Bare `bodega doctor` warns for each of those clients that is configured for bodega and cannot verify the certificate it serves.
 
+The listener and every outbound connection bodega makes (upstream fetches, the builder's index queries, `bodega doctor`) negotiate the hybrid post-quantum key exchange `X25519MLKEM768` with any peer that offers it, so traffic recorded today cannot be decrypted later by a quantum computer.
+The group exists only in TLS 1.3: a TLS 1.2 client, which `tls_min_version: "1.2"` admits, negotiates a classical group.
+A client that offers only classical groups still connects, over `X25519` or a NIST curve.
+A proxy that terminates TLS in front of bodega negotiates with clients itself, so it must offer the group too: nginx built against OpenSSL 3.5 or later with `ssl_ecdh_curve X25519MLKEM768:X25519;`, or an AWS ALB on a post-quantum TLS security policy.
+`bodega doctor --url https://bodega.example.com` (or a configured `public_url`) prints a `tls-key-exchange` row naming the group that URL negotiates: `OK` for `X25519MLKEM768`, `WARN` for anything else, and `N/A` for a plain-http URL.
+
+`upstream_tls_post_quantum`, default `true`, is the opt-out for outbound connections only.
+The `X25519MLKEM768` key share makes the ClientHello about 1.2 KB larger, so it spans two TCP segments, and some TLS-inspecting proxies and older firewall firmware drop or reset it: behind one, every upstream fetch fails, and the operator of that server cannot fix the middlebox.
+Set to `false`, the upstream proxy fetches, the builder's upstream index queries, and `bodega doctor`'s CA transport and certificate probe offer `X25519` then `P-256` and no post-quantum key share.
+`bodega serve` logs one `WARN` at startup naming the key, `GET /api/v1/status` reports `"upstream_tls_post_quantum": false` to an admin caller, and `bodega doctor` prints an `upstream-key-exchange` `WARN` row saying outbound key exchange is classical.
+The listener is unaffected: a client offering only classical groups pays nothing for bodega accepting `X25519MLKEM768`.
+Neither is the `tls-key-exchange` row, which always offers Go's default list so that it judges the terminator rather than this host's setting.
+The key is a `CurvePreferences` list, not `GODEBUG=tlsmlkem=0`, because Go retires `GODEBUG` settings.
+
+In FIPS 140-3 mode (`GODEBUG=fips140=on`), Go 1.27 permits `X25519MLKEM768`, `P-256`, `P-384` and `P-521` and drops `X25519`.
+The listener and the outbound connections still negotiate `X25519MLKEM768` with a peer that offers it.
+A client offering only `X25519` cannot connect, and with `upstream_tls_post_quantum: false` the outbound connections offer `P-256` alone.
+
 #### Certificate renewal
 
 A renewed certificate takes effect without a restart.
@@ -11821,7 +11967,7 @@ The rest of a `SIGHUP` reload (manifests, signing keys, access lists) proceeds e
 A renewer that writes the two files a moment apart can be caught between them; bodega reports the mismatch once and loads the pair at the next check, when the second file's time has changed.
 A failed pair is not retried until one of the files changes again or a reload is sent.
 
-Two things still take a restart: changing the `tls_cert` or `tls_key` path, and changing `tls_min_version`.
+Three things still take a restart: changing the `tls_cert` or `tls_key` path, changing `tls_min_version`, and changing `upstream_tls_post_quantum`.
 And a server started with an expired certificate serves it: the expiry check applies to a reload, where there is a working certificate to keep.
 
 Responses include `Strict-Transport-Security` (HSTS) whenever clients reach bodega over https, which is not the same question as whether this listener terminates TLS.

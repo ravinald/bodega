@@ -47,6 +47,9 @@ A suite bodega generates and signs itself adds `Signed-By: /etc/apt/keyrings/bod
 doctor also disables the distribution's own sources, an `Enabled: no` line in each deb822 stanza naming a public archive and `#` before each such one-line entry, so apt cannot fetch around bodega.
 `sudo bodega doctor --restore-apt-sources` puts them back.
 
+On Ubuntu, doctor also points `do-release-upgrade` at bodega: `URI` and `URI_LTS` in `/etc/update-manager/meta-release`, and `/etc/update-manager/release-upgrades.d/bodega.cfg` keeping bodega's sources through an upgrade; `--restore-apt-sources` undoes both.
+See [Upgrading hosts to the next Ubuntu release](usage.md#upgrading-hosts-to-the-next-ubuntu-release).
+
 ### Vendor repositories
 
 A vendor repository is mirrored on the server as an `apt_upstreams` codename with `signing_key_url` and `signing_key_fingerprint`, which [Vendor archives](usage.md#vendor-archives) covers.
@@ -1269,7 +1272,8 @@ An updater that downloads a release asset over HTTP is a [binary download](#bina
   `--quiet-ubuntu-pro` sets `pro config set apt_news=false` and masks `esm-cache.service`; an attached host pays for what the hook fetches and gets no row.
 - **`ubuntu-release-upgrader`.** Its new-release check fetches `changelogs.ubuntu.com/meta-release-lts` from two timers and the motd.
   It fetches no packages, but on a locked host it fails on every run and fills the drop log.
-  `--quiet-os-callers` sets `Prompt=never` in `/etc/update-manager/release-upgrades`.
+  `--configure apt` points it at bodega's `/ubuntu/meta-release-lts` on a host of a server mirroring a `-updates` pocket, after which it no longer reaches Canonical.
+  `--quiet-os-callers` sets `Prompt=never` in `/etc/update-manager/release-upgrades`, which also makes `do-release-upgrade` refuse to run: set `Prompt=lts` for an upgrade window, or undo it with `--restore-os-callers`.
 
 Each quieting step joins a `--configure` run and is recorded, so it can be undone:
 

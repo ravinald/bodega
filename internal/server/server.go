@@ -284,6 +284,12 @@ type Server struct {
 	// adding twenty entries would refetch the base's Packages twenty times
 	// from an archive that republishes it daily.
 	aptUpstreamIdx sync.Map
+	// metaRelease holds the last good copy of each Ubuntu meta-release index,
+	// so an upgrade window keeps working while changelogs.ubuntu.com does not.
+	metaRelease metaReleaseCache
+	// metaReleaseHosts is the release each Ubuntu host last reported, by
+	// host key, so its index keeps its own release.
+	metaReleaseHosts metaReleaseHosts
 	// aptReleaseRecorded holds, per codename, the identity of the last
 	// Release whose digests reached the audit database, so the readers
 	// sharing one Release do not rewrite its rows on every read.
@@ -419,6 +425,14 @@ func newServer(cfg *config.Config, store *manifest.Store, stores storage.Resolve
 	s.rpmProfileBuilds.timeout, _ = time.ParseDuration(cfg.RpmProfileBuildTimeout)
 	s.rpmProfileBuilds.coldWait, _ = time.ParseDuration(cfg.RpmProfileColdWait)
 	setPrivateUpstreamHosts(cfg.PrivateUpstreamHosts)
+	upstreamPostQuantum.Store(cfg.UpstreamPostQuantum())
+	builder.SetUpstreamPostQuantum(cfg.UpstreamPostQuantum())
+	if !cfg.UpstreamPostQuantum() {
+		logger.Warn("outbound TLS key exchange is classical: upstream_tls_post_quantum is false",
+			"key", "upstream_tls_post_quantum",
+			"reason", "it exists for a TLS-inspecting proxy or firewall that drops the larger post-quantum ClientHello; "+
+				"upstream traffic recorded now can be decrypted once a quantum computer can break X25519")
+	}
 	if d, _ := time.ParseDuration(cfg.UpstreamConnectTimeout); d > 0 {
 		upstreamConnectTimeout.Store(int64(d))
 	}
@@ -1349,6 +1363,10 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /client/setup.sh", s.handleClientSetup)
 	m.HandleFunc("GET /client/osquery-ship.sh", s.handleOsqueryShip)
 	m.HandleFunc("GET /client/{system}", s.handleClientSystem)
+	// The indexes do-release-upgrade reads first, rewritten to this server's
+	// mirror: the plan points /etc/update-manager/meta-release here.
+	m.HandleFunc("GET /ubuntu/meta-release", s.handleUbuntuMetaRelease)
+	m.HandleFunc("GET /ubuntu/meta-release-lts", s.handleUbuntuMetaRelease)
 
 	// REST API
 	m.HandleFunc("GET /api/v1/packages", s.handleAPIPackages)
@@ -1795,6 +1813,10 @@ type statusResponse struct {
 	ClientSetupSHA256 string `json:"client_setup_sha256"`
 	// OsqueryShipSHA256 is the digest of GET /client/osquery-ship.sh.
 	OsqueryShipSHA256 string `json:"osquery_ship_sha256"`
+	// UpstreamTLSPostQuantum is upstream_tls_post_quantum in force, for an
+	// admin caller only, so an opt-out to classical key exchange is visible
+	// without reading the config file.
+	UpstreamTLSPostQuantum *bool `json:"upstream_tls_post_quantum,omitempty"`
 }
 
 // backendEntryStatus is one probe row, reported against the backend that
@@ -1846,9 +1868,12 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		entryCount[typ] = len(s.store.ListPackages(typ))
 	}
 	var memory *MemoryLimit
+	var postQuantum *bool
 	if admin {
 		m := s.memory
 		memory = &m
+		pq := s.cfg.UpstreamPostQuantum()
+		postQuantum = &pq
 	}
 	resp := statusResponse{
 		Healthy:    true,
@@ -1862,6 +1887,8 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 
 		ClientSetupSHA256: clientSetupSHA256,
 		OsqueryShipSHA256: osqueryShipSHA256,
+
+		UpstreamTLSPostQuantum: postQuantum,
 	}
 
 	if s.stores == nil {

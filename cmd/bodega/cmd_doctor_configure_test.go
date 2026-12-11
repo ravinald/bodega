@@ -481,3 +481,73 @@ func TestDoctorConfigureDarwinPlanDiffsNpmrc(t *testing.T) {
 		t.Fatalf("--configure apt on darwin = %v, want a refusal naming apt and the systems the plan installs", err)
 	}
 }
+
+// bearerDoctor runs doctor --configure npm against a plan server and returns
+// the Authorization header the plan request carried.
+func bearerDoctor(t *testing.T, stdin string, args ...string) (string, error) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	var auth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth = r.Header.Get("Authorization")
+		_, _ = io.WriteString(w, `{}`)
+	}))
+	t.Cleanup(srv.Close)
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"manifest_dir":"/nonexistent/f31/manifests"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(config.EnvConfigFile, cfgPath)
+	cmd := newDoctorCmd(&globalFlags{})
+	cmd.SetArgs(append([]string{"--configure", "npm", "--url", srv.URL, "--allow-plaintext"}, args...))
+	cmd.SetIn(strings.NewReader(stdin))
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	var err error
+	capture(t, func() { err = cmd.Execute() })
+	return auth, err
+}
+
+// --token-file hands the secret to doctor without it reaching shell history,
+// and refuses a file group or other can read, naming the path and the mode.
+func TestDoctorTokenFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "web-01.token")
+	if err := os.WriteFile(path, []byte("bodega_ak_fromfile\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	auth, err := bearerDoctor(t, "", "--token-file", path)
+	if err == nil || !strings.Contains(err.Error(), path) || !strings.Contains(err.Error(), "0640") {
+		t.Fatalf("err = %v, want a refusal naming %s and mode 0640", err, path)
+	}
+	if auth != "" {
+		t.Fatalf("a refused --token-file still reached the server with %q", auth)
+	}
+	_, err = runDoctor(t, "--write-credentials", "--token-file", path, "--url", "https://bodega.internal")
+	if err == nil || !strings.Contains(err.Error(), "readable by group or other") {
+		t.Fatalf("--write-credentials: err = %v, want the same refusal", err)
+	}
+
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if auth, _ := bearerDoctor(t, "", "--token-file", path); auth != "Bearer bodega_ak_fromfile" {
+		t.Errorf("Authorization = %q, want the token from the file", auth)
+	}
+	usage := newDoctorCmd(&globalFlags{}).Flags().Lookup("token").Usage
+	if !strings.Contains(usage, "shell history") || !strings.Contains(usage, "ps") {
+		t.Errorf("--token help = %q, want the shell history and ps warning", usage)
+	}
+}
+
+// --token - reads one line from stdin, trailing newline and spaces trimmed.
+func TestDoctorTokenFromStdin(t *testing.T) {
+	if auth, _ := bearerDoctor(t, "bodega_ak_piped  \r\nsecond line\n", "--token", "-"); auth != "Bearer bodega_ak_piped" {
+		t.Errorf("Authorization = %q, want the first stdin line trimmed", auth)
+	}
+	if _, err := bearerDoctor(t, "", "--token", "-"); err == nil || !strings.Contains(err.Error(), "--token -") {
+		t.Errorf("empty stdin: err = %v, want a refusal naming --token -", err)
+	}
+}

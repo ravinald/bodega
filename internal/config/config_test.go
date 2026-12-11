@@ -153,6 +153,8 @@ func fillConfig(t *testing.T, cfg *config.Config) {
 	// and the driver has to be non-empty.
 	overrides := map[string]any{
 		"discover_mode": "observe",
+		// The non-default value, so a save that drops the pointer fails.
+		"upstream_tls_post_quantum": new(bool),
 		// Both validated by Load: the tree must be absolute and the upstream
 		// an https base ending in "/".
 		"distfiles_ports_tree": "/usr/ports",

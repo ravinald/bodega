@@ -1,6 +1,7 @@
 package builder
 
 import (
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,10 +9,48 @@ import (
 	"os/exec"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"github.com/ravinald/bodega/internal/config"
 )
 
-var upstreamClient = &http.Client{Timeout: 30 * time.Second}
+var upstreamClient = &http.Client{Timeout: 30 * time.Second, Transport: upstreamRoundTripper{}}
+
+// upstreamPostQuantum is upstream_tls_post_quantum for this process, set
+// through SetUpstreamPostQuantum. It selects a transport per request rather
+// than rewriting one transport's TLSClientConfig, which a dial in flight
+// reads without a lock.
+var upstreamPostQuantum atomic.Bool
+
+func init() { upstreamPostQuantum.Store(true) }
+
+// upstreamClassicalTransport is http.DefaultTransport offering only the
+// classical key-exchange groups.
+var upstreamClassicalTransport = func() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, CurvePreferences: config.UpstreamCurvePreferences(false)}
+	return t
+}()
+
+// SetUpstreamPostQuantum applies upstream_tls_post_quantum to the builder's
+// upstream index queries for the rest of the process.
+func SetUpstreamPostQuantum(on bool) { upstreamPostQuantum.Store(on) }
+
+// upstreamTLSTransport is the transport upstream_tls_post_quantum selects:
+// http.DefaultTransport, with Go's default groups, while it is on.
+func upstreamTLSTransport() *http.Transport {
+	if upstreamPostQuantum.Load() {
+		return http.DefaultTransport.(*http.Transport)
+	}
+	return upstreamClassicalTransport
+}
+
+type upstreamRoundTripper struct{}
+
+func (upstreamRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	return upstreamTLSTransport().RoundTrip(req)
+}
 
 // DiscoverPyPIVersions queries PyPI for all available versions of a package.
 func DiscoverPyPIVersions(name string) ([]string, error) {
