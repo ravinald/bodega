@@ -1199,9 +1199,9 @@ t_ok "restart: shares one budget between the two polls" "1|3|8" "$(wait_of 2 100
 t_ok "restart: the default budget outlasts a two-minute rewrite" "0|1|151" "$(wait_of 0 150 "" restart)"
 t_ok "wait: the default budget outlasts a two-minute rewrite" "0|1|151" "$(wait_of 0 150 "")"
 t_ok "wait and restart: a ready answer after the deadline times out" 0 \
-	"$(bash test/e2e/lib/readiness-budget_test.sh >/dev/null 2>&1 && echo 0 || echo 1)"
+	"$(cd "$E2E_DIR/../.." && bash test/e2e/lib/readiness-budget_test.sh >/dev/null 2>&1 && echo 0 || echo 1)"
 t_ok "wait and restart: one slow ssh attempt cannot outlast the budget" 0 \
-	"$(bash test/e2e/lib/ssh-budget_test.sh >/dev/null 2>&1 && echo 0 || echo 1)"
+	"$(cd "$E2E_DIR/../.." && bash test/e2e/lib/ssh-budget_test.sh >/dev/null 2>&1 && echo 0 || echo 1)"
 
 # ---- verdict ---------------------------------------------------------------
 
