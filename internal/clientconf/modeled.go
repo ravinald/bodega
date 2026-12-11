@@ -322,7 +322,7 @@ func goInsecureHost(globs, host string) bool {
 }
 
 // goMatchPrefixPatterns is module.MatchPrefixPatterns of golang.org/x/mod as
-// go1.27.4 vendors it: a comma-separated list of globs, each matched against
+// go1.27.5 vendors it: a comma-separated list of globs, each matched against
 // as many leading path elements of target as it has itself.
 func goMatchPrefixPatterns(globs, target string) bool {
 	for globs != "" {
@@ -358,7 +358,7 @@ func goMatchPrefixPatterns(globs, target string) bool {
 // The file is read as cfg.readEnvFile reads it, the last assignment of a
 // name standing.
 //
-// GOFLAGS is the go command's own arguments: base.InitGOFLAGS (go1.27.4,
+// GOFLAGS is the go command's own arguments: base.InitGOFLAGS (go1.27.5,
 // cmd/go/internal/base/goflags.go:27) exits on one it does not know before
 // any request, and the flags it does know change what a command does. Three
 // are followed, written with no quoting. GOINSECURE is refused where one of
@@ -413,7 +413,7 @@ func GoEnvUncertified(file string, data []byte, u *url.URL) string {
 }
 
 // goFlagsFields splits GOFLAGS on the four bytes quoted.Split treats as
-// separators (go1.27.4, cmd/internal/quoted/quoted.go:15-55). strings.Fields
+// separators (go1.27.5, cmd/internal/quoted/quoted.go:15-55). strings.Fields
 // also splits on Unicode spaces, so a no-break space the go command keeps
 // inside a flag, and exits on, would vanish here and admit the flag.
 func goFlagsFields(val string) []string {

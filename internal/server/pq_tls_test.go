@@ -179,7 +179,7 @@ func isUpstreamCurveCall(f *ast.File, e ast.Expr) bool {
 }
 
 // goDebugSettings returns what follows a //go:debug directive in text, parsed
-// as Go 1.27.4's cmd/go/internal/load.ParseGoDebug does: the prefix, then the
+// as Go 1.27.5's cmd/go/internal/load.ParseGoDebug does: the prefix, then the
 // first space or tab. ok is false for any other comment.
 func goDebugSettings(text string) (settings string, ok bool) {
 	if !strings.HasPrefix(text, "//go:debug") {

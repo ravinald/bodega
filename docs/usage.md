@@ -3444,7 +3444,7 @@ Go uses the system trust store.
 Go is configured for bodega when a proxy it can reach in the effective `GOPROXY` is at bodega's host: the environment's value when it is not empty, or else the one the user's go env file assigns (`GOENV`, or `go/env` in the user configuration directory), an empty assignment included, or else the one in `go.env` under `GOROOT`, the defaults a Go distribution ships.
 `GOROOT` is the one the user's go env file sets, or the environment's, or the tree around the first `go` on `PATH`, which doctor locates and never runs.
 
-The files are read as go1.27.4 reads them: a file that is absent or does not read sets nothing, `GOENV=off` and a missing user configuration directory mean no user file, and a line that does not open with an uppercase letter or has no `=` is skipped.
+The files are read as go1.27.5 reads them: a file that is absent or does not read sets nothing, `GOENV=off` and a missing user configuration directory mean no user file, and a line that does not open with an uppercase letter or has no `=` is skipped.
 An entry with no scheme is read as `https`.
 The list is walked as the go command walks it, so nothing after `off` or `direct` counts.
 A go env file naming bodega under an environment that names another proxy configures nothing.
@@ -3984,7 +3984,7 @@ Doctor detects these cases and leaves the settings unchanged:
 
 - A `GOPROXY` list the go command refuses: an entry ahead of `off` or `direct` with no scheme, a scheme other than `http`, `https` and `file`, or a `file` URL holding more than a path.
 
-- The go command checks every entry before it asks the first proxy (`proxyList` in `cmd/go/internal/modfetch/proxy.go` at go1.27.4), so one bad entry behind a working bodega entry still stops every download: the list is refused whole, and the error names the entry with any URL password redacted, and a list holding no entry at all, which the go command refuses once it has walked it (`GOPROXY list is not the empty string, but contains no entries`): an empty assignment in the `go/env` file, or separators and spaces alone.
+- The go command checks every entry before it asks the first proxy (`proxyList` in `cmd/go/internal/modfetch/proxy.go` at go1.27.5), so one bad entry behind a working bodega entry still stops every download: the list is refused whole, and the error names the entry with any URL password redacted, and a list holding no entry at all, which the go command refuses once it has walked it (`GOPROXY list is not the empty string, but contains no entries`): an empty assignment in the `go/env` file, or separators and spaces alone.
 
 - `SSL_CERT_FILE` or `SSL_CERT_DIR`, which off macOS has the go command read that file or directory in place of the system trust store this command installs into.
 
