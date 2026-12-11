@@ -29,8 +29,8 @@ const auditSlowBatch = time.Second
 const auditSlowBatchMsg = "audit batch write slow, something else held the audit db's write connection"
 
 // auditQueue writes the audit rows a served response produces, the cache_hit,
-// cache_miss and serve_fetch rows, through one goroutine, so the response is
-// not held open while SQLite commits.
+// cache_miss and serve_fetch rows and a fill's cache origin, through one
+// goroutine, so the response is not held open while SQLite commits.
 //
 // Unlike the discovery queue it never drops a row on a full queue. Discovery
 // is statistical; these rows answer which artifacts came from upstream and who
@@ -65,12 +65,16 @@ type auditQueue struct {
 	budget      time.Duration
 }
 
-// queuedAudit is one row, or a flush marker when done is non-nil.
+// queuedAudit is one row, a cache origin when origin is non-nil, or a flush
+// marker when done is non-nil.
 type queuedAudit struct {
-	ev audit.Event
+	ev     audit.Event
+	origin *audit.CacheOriginRow
 	// fail reports a row that will not be stored, in the caller's words.
 	fail func(error)
-	done chan struct{}
+	// written runs once an origin is stored or reported lost.
+	written func()
+	done    chan struct{}
 }
 
 func newAuditQueue(db *audit.DB, logger *slog.Logger, capacity int) *auditQueue {
@@ -102,6 +106,19 @@ func (q *auditQueue) record(ctx context.Context, ev audit.Event, fail func(error
 	defer cancel()
 	if err := q.put(wctx, queuedAudit{ev: ev, fail: fail}); err != nil {
 		fail(err)
+	}
+}
+
+// recordOrigin queues row for the cache_origins table, so a fill does not hold
+// its response for a commit behind every other writer. written runs once the
+// row is stored or reported lost, including when the queue has no room for it
+// within the wait; fail is called first in the second case.
+func (q *auditQueue) recordOrigin(row audit.CacheOriginRow, fail func(error), written func()) {
+	ctx, cancel := context.WithTimeout(context.Background(), q.wait)
+	defer cancel()
+	if err := q.put(ctx, queuedAudit{origin: &row, fail: fail, written: written}); err != nil {
+		fail(err)
+		written()
 	}
 }
 
@@ -174,8 +191,12 @@ func (q *auditQueue) run() {
 func (q *auditQueue) write(batch []queuedAudit, depth int) {
 	rows := make([]queuedAudit, 0, len(batch))
 	evs := make([]audit.Event, 0, len(batch))
+	var origins []queuedAudit
 	for _, it := range batch {
-		if it.done == nil {
+		switch {
+		case it.origin != nil:
+			origins = append(origins, it)
+		case it.done == nil:
 			rows = append(rows, it)
 			evs = append(evs, it.ev)
 		}
@@ -198,10 +219,33 @@ func (q *auditQueue) write(batch []queuedAudit, depth int) {
 			}
 		}
 	}
+	q.writeOrigins(origins)
 	for _, it := range batch {
 		if it.done != nil {
 			close(it.done)
 		}
+	}
+}
+
+// writeOrigins stores a batch's cache origins in one transaction, given the
+// one attempt and the budget the request path gave each of them before they
+// were queued, then runs each one's written.
+func (q *auditQueue) writeOrigins(origins []queuedAudit) {
+	if len(origins) == 0 {
+		return
+	}
+	rows := make([]audit.CacheOriginRow, len(origins))
+	for i, it := range origins {
+		rows[i] = *it.origin
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), q.budget)
+	err := q.db.StoreCacheOrigins(ctx, rows)
+	cancel()
+	for _, it := range origins {
+		if err != nil {
+			it.fail(err)
+		}
+		it.written()
 	}
 }
 

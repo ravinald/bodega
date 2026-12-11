@@ -301,7 +301,10 @@ func TestReviewB196ScopedBaseRepairsWrongVendorCache(t *testing.T) {
 	if err := s.auditDB.StoreChecksum(t.Context(), key, manifest.TypeApt, "nginx", profileNginxVersion, "sha256", sha256Of(stale), "computed"); err != nil {
 		t.Fatal(err)
 	}
-	s.recordCacheOrigin(t.Context(), store, key, vendor.URL()+"/"+profileNginxDeb, sha256Of(stale))
+	s.recordCacheOrigin(t.Context(), store, key, vendor.URL()+"/"+profileNginxDeb, sha256Of(stale), func() {})
+	if err := s.auditQueue.flush(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	code, body := clientGet(t, s, scoped.token, "/apt/"+profileNginxDeb)
 	if code != http.StatusOK || body != aptProfilePool()[profileNginxDeb] {
 		t.Fatalf("scoped host's permitted base package = %d %q, want 200 and its base's listed build after repairing the wrong vendor copy", code, body)

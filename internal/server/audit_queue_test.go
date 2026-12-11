@@ -136,6 +136,83 @@ func TestCacheHitAnswersWhileTheAuditWriterIsHeld(t *testing.T) {
 	}
 }
 
+// TestCacheMissAnswersWhileTheAuditWriterIsHeld is issue #432: a cold npm
+// packument took 2 s against 0.1 s from the registry, and twenty at once came
+// back one commit apart, because each fill committed its cache origin on the
+// one write connection before answering. The deadline is under
+// auditWriteTimeout because a fill that waits on the connection answers once
+// that budget runs out, origin unrecorded, and that is the stall.
+func TestCacheMissAnswersWhileTheAuditWriterIsHeld(t *testing.T) {
+	allowLoopbackUpstream(t)
+	up := gomodUpstreamFixture(t, auditQueueZipBytes)
+	s := newProxyAuditServer(t, up.URL, 0)
+	listPath := "/go/" + proxyAuditModule + "/@v/list"
+	key := manifest.GomodFileKey(proxyAuditModule, "list")
+
+	tx, err := s.auditDB.BeginWrite(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			_ = tx.Rollback()
+		}
+	}
+	t.Cleanup(release)
+
+	type answer struct {
+		code int
+		body string
+	}
+	got := make(chan answer, 2)
+	get := func() {
+		code, body := getProxy(t, s, listPath)
+		got <- answer{code, body}
+	}
+	go get()
+	select {
+	case a := <-got:
+		if a.code != http.StatusOK || a.body != proxyAuditVersion+"\n" {
+			t.Fatalf("miss with the writer held = %d %q; want 200 and the upstream list", a.code, a.body)
+		}
+	case <-time.After(auditWriteTimeout / 2):
+		t.Fatal("the cache miss did not answer while the audit write connection was held")
+	}
+	// A hit before the origin lands is credited from the fill still held.
+	go get()
+	select {
+	case a := <-got:
+		if a.code != http.StatusOK {
+			t.Fatalf("hit with the origin still queued = %d %q", a.code, a.body)
+		}
+	case <-time.After(auditWriteTimeout / 2):
+		t.Fatal("the cache hit did not answer while the audit write connection was held")
+	}
+	release()
+
+	if err := s.auditQueue.flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	id, _, err := identifyObject(context.Background(), s.typeStore(manifest.TypeGomod), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if origin, err := s.auditDB.CacheOrigin(context.Background(), key, id); err != nil || origin != up.URL+"/"+proxyAuditModule+"/@v/list" {
+		t.Errorf("cache origin after the queue drained = %q, %v; want the upstream list URL", origin, err)
+	}
+	var hitOrigins []string
+	for _, r := range eventsOf(t, s, audit.EventCache, 0) {
+		if r.Status == audit.CacheHit {
+			hitOrigins = append(hitOrigins, r.Details)
+		}
+	}
+	if len(hitOrigins) != 1 || !strings.Contains(hitOrigins[0], up.URL) {
+		t.Errorf("cache_hit rows = %q, want one naming the upstream the queued origin records", hitOrigins)
+	}
+}
+
 // TestConcurrentCacheHitsStoreEveryRow is B9's no-row-lost guarantee carried
 // across the queue: the parallel install that queues hardest is the one whose
 // trail must be complete.
