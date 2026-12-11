@@ -1443,6 +1443,10 @@ func CAUnsupported(rec PlanRecord) error {
 		return fmt.Errorf("%s: private-CA installation for podman, buildah and CRI-O is not supported, and this host's plan writes %s for them; under %s, --ca-file installs a CA for Docker Engine and containerd alone. "+
 			"Configure %s in a run without --ca-file, and add the CA to the certs.d directory those clients read by hand",
 			rec.System, rec.Path, rec.System, rec.System)
+	case rec.System == manifest.TypeOCI && rec.Path == DockerDesktopDaemonPath:
+		return fmt.Errorf("%s: private-CA installation for Docker Desktop is not supported, and this host's plan writes %s for it; Docker Desktop trusts the CAs in the macOS keychain. "+
+			"Configure %s in a run without --ca-file, and add the CA to the keychain by hand",
+			rec.System, rec.Path, rec.System)
 	}
 	return nil
 }

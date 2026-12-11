@@ -348,6 +348,9 @@ func (s *Server) planOsquery(h *clientHost, one func(clientconf.File) []planFile
 	case !strings.HasPrefix(h.base, "https://"):
 		return skip(fmt.Sprintf("osqueryd speaks only https to its server, and this server is reached at %s; set public_url to the https address bodega or the proxy in front of it answers on", h.base))
 	}
+	if clientconf.OsqueryFlagsPaths[h.q.OS] == "" {
+		return skip("osqueryd's flags are configured on Linux and FreeBSD, not " + h.q.OS)
+	}
 	for _, f := range clientconf.ForType(clientconf.SystemOsquery, clientconf.Inputs{Base: h.base, Osquery: &servers[0]}) {
 		if f.Path(h.q.OS) != "" {
 			return one(f)

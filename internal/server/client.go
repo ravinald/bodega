@@ -152,12 +152,12 @@ func parseClientQuery(r *http.Request) (clientQuery, error) {
 	q := clientQuery{OS: v.Get("os"), ABI: v.Get("abi"), Codename: v.Get("codename"),
 		OSID: v.Get("os_id"), OSVersionID: v.Get("os_version_id"), HostID: v.Get("host_id")}
 	switch q.OS {
-	case clientconf.OSLinux, clientconf.OSFreeBSD:
+	case clientconf.OSLinux, clientconf.OSFreeBSD, clientconf.OSDarwin:
 	case "":
 		return q, fmt.Errorf("os is required: the server cannot see which operating system this host runs.\n" +
-			"  Pass os=linux or os=freebsd, for example /client/plan?os=linux&codename=noble")
+			"  Pass os=linux, os=freebsd or os=darwin, for example /client/plan?os=linux&codename=noble")
 	default:
-		return q, fmt.Errorf("os=%q is not one this server configures. Accepted: linux, freebsd", q.OS)
+		return q, fmt.Errorf("os=%q is not one this server configures. Accepted: linux, freebsd, darwin", q.OS)
 	}
 	if q.ABI != "" && !clientABIRe.MatchString(q.ABI) {
 		return q, fmt.Errorf("abi=%q is not a pkg ABI. Pass what `pkg config abi` prints, for example FreeBSD:15:amd64", q.ABI)
@@ -620,15 +620,22 @@ func planComposer(h *clientHost, one func(clientconf.File) []planFile) []planFil
 // and the registries.conf drop-in podman, buildah and CRI-O read. The server
 // cannot see which runtimes a host runs, so the plan carries all of them and
 // the host keeps the ones it finds. Each runtime's notes ride on one record
-// of its own, so a host that drops a runtime drops its notes with it.
+// of its own, so a host that drops a runtime drops its notes with it. macOS
+// gets Docker Desktop's daemon.json alone: containerd and podman there run
+// inside a VM whose files no Mac path reaches.
 func (s *Server) planOCI(h *clientHost) []planFile {
-	if h.q.OS != clientconf.OSLinux {
+	if h.q.OS != clientconf.OSLinux && h.q.OS != clientconf.OSDarwin {
 		return []planFile{{system: manifest.TypeOCI, action: planSkip,
-			reason: "container runtimes are configured on Linux, not " + h.q.OS}}
+			reason: "container runtimes are configured on Linux and macOS, not " + h.q.OS}}
 	}
 	if len(s.cfg.OCIUpstreams) == 0 {
 		return []planFile{{system: manifest.TypeOCI, action: planSkip,
 			reason: "this server configures no oci_upstreams registry, so there is nothing to mirror"}}
+	}
+	if h.q.OS == clientconf.OSDarwin {
+		f := clientconf.DockerDesktopDaemon(h.base)
+		return []planFile{{system: manifest.TypeOCI, action: planInstall, path: f.Path(h.q.OS),
+			content: []byte(f.Content), reason: strings.Join(f.Notes, ". ")}}
 	}
 	var out []planFile
 	for _, f := range clientconf.OCIClient(h.base, s.cfg.OCIUpstreams) {

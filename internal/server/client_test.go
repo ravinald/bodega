@@ -112,9 +112,48 @@ func TestClientPlanRefusesAMissingOrUnknownOS(t *testing.T) {
 	f := clientProfile(t, s)
 	for _, q := range []string{"", "os=windows"} {
 		code, body := clientGet(t, s, f.token, "/client/plan?"+q)
-		if code != http.StatusBadRequest || !strings.Contains(body, "linux") || !strings.Contains(body, "freebsd") {
-			t.Errorf("GET /client/plan?%s = %d %q, want 400 naming linux and freebsd", q, code, body)
+		if code != http.StatusBadRequest || !strings.Contains(body, "linux") || !strings.Contains(body, "freebsd") || !strings.Contains(body, "darwin") {
+			t.Errorf("GET /client/plan?%s = %d %q, want 400 naming linux, freebsd and darwin", q, code, body)
 		}
+	}
+}
+
+// A macOS host gets every system whose file has a darwin path, at that path,
+// Docker Desktop's daemon.json alone for oci, and a skip for the host package
+// managers that do not run there.
+func TestClientPlanServesDarwin(t *testing.T) {
+	s := hostedServer(t)
+	s.cfg.PublicURL = "https://bodega.internal"
+	s.cfg.OCIUpstreams = map[string]string{"docker.io": "https://registry-1.docker.io"}
+	f := bindProfile(t, s, "mac", "mac-host", nil, nil)
+
+	records := planJSON(t, s, f.token, "os=darwin")
+	npm := planRecordFor(records, manifest.TypeNpm)
+	if len(npm) != 1 || npm[0].Action != planInstall || npm[0].Path != "~/.npmrc" {
+		t.Errorf("npm on darwin = %+v, want one install at ~/.npmrc", npm)
+	}
+	pypi := planRecordFor(records, manifest.TypePypi)
+	want := clientconf.Pip("https://bodega.internal").Path(clientconf.OSDarwin)
+	if len(pypi) != 1 || pypi[0].Action != planInstall || pypi[0].Path != want {
+		t.Errorf("pypi on darwin = %+v, want one install at %s", pypi, want)
+	}
+	oci := planRecordFor(records, manifest.TypeOCI)
+	if len(oci) != 1 || oci[0].Action != planInstall || oci[0].Path != clientconf.DockerDesktopDaemonPath {
+		t.Errorf("oci on darwin = %+v, want one install at %s and no Linux runtime file", oci, clientconf.DockerDesktopDaemonPath)
+	}
+	for _, sys := range []string{manifest.TypeApt, manifest.TypeRpm, manifest.TypeFreeBSD, manifest.TypeDistfiles, clientconf.SystemOsquery} {
+		for _, r := range planRecordFor(records, sys) {
+			if r.Action == planInstall {
+				t.Errorf("%s on darwin = %+v, want no install", sys, r)
+			}
+		}
+	}
+	if osq := planRecordFor(records, clientconf.SystemOsquery); len(osq) == 1 && strings.Contains(osq[0].Reason, "public_url") {
+		t.Errorf("osquery on darwin blames public_url: %+v", osq[0])
+	}
+	code, body := clientGet(t, s, f.token, "/client/pypi?os=darwin")
+	if code != http.StatusOK || body != clientconf.Pip("https://bodega.internal").Content {
+		t.Errorf("GET /client/pypi?os=darwin = %d %q, want the pip.conf the plan names", code, body)
 	}
 }
 
@@ -2683,5 +2722,70 @@ func TestNpmRelativePathFromSymlinkedWorkingDirectory(t *testing.T) {
 	got, err := clientconf.NpmGlobalConfig(h)
 	if clientconf.NpmAbsent(h) || err != nil || got != want {
 		t.Fatalf("PATH=%s PWD=%s: NpmAbsent=%v, NpmGlobalConfig=%q, %v; shell resolves %q", path, alias, clientconf.NpmAbsent(h), got, err, want)
+	}
+}
+
+func TestReviewB227DarwinPlanCarriesClientconfPaths(t *testing.T) {
+	s := hostedServer(t)
+	s.cfg.PublicURL = "https://bodega.internal"
+	s.cfg.OCIUpstreams = map[string]string{"docker.io": "https://registry-1.docker.io"}
+	s.cfg.GitUpstreams = map[string]config.GitUpstream{"github": {URL: "https://github.com"}}
+	f := bindProfile(t, s, "mac", "mac-host", nil, nil)
+	records := planJSON(t, s, f.token, "os=darwin")
+	in := clientconf.Inputs{Base: s.cfg.PublicURL, GitUpstreams: s.cfg.GitUpstreams}
+	for _, sys := range manifest.AllTypes {
+		for _, file := range clientconf.ForType(sys, in) {
+			want := file.Path(clientconf.OSDarwin)
+			if want == "" {
+				continue
+			}
+			found := false
+			for _, rec := range planRecordFor(records, sys) {
+				if rec.Action != planInstall || rec.Path != want {
+					continue
+				}
+				found = true
+				code, body := clientGet(t, s, f.token, strings.TrimPrefix(rec.URL, s.cfg.PublicURL))
+				sum := sha256.Sum256([]byte(body))
+				if code != http.StatusOK || hex.EncodeToString(sum[:]) != rec.SHA256 {
+					t.Errorf("%s at %s: GET = %d, digest does not match the plan", sys, want, code)
+				}
+			}
+			if !found {
+				t.Errorf("darwin plan lacks %s install at %s; got %+v", sys, want, planRecordFor(records, sys))
+			}
+		}
+	}
+	if _, err := (clientconf.Plan{Records: records}).Select([]string{manifest.TypeOCI}); err != nil {
+		t.Errorf("doctor --configure oci cannot select the darwin plan: %v", err)
+	}
+}
+
+func TestReviewB227UsageDocumentsDarwinPlan(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, after, ok := strings.Cut(string(raw), "On macOS the plan")
+	if !ok {
+		t.Fatal("doctor's --configure description lacks the macOS plan paragraph")
+	}
+	paragraph, _, _ := strings.Cut(after, "\n\n")
+	included, excluded, ok := strings.Cut(paragraph, "It never carries")
+	if !ok {
+		t.Fatal("the macOS paragraph does not name the excluded systems")
+	}
+	for _, name := range []string{"npm", "pypi", "cargo", "rubygems", "gomod", "helm", "maven", "composer", "git", "oci"} {
+		if !strings.Contains(included, "`"+name+"`") {
+			t.Errorf("the macOS supported-system list omits %s", name)
+		}
+	}
+	if !strings.Contains(included, "~/.docker/daemon.json") || strings.Contains(excluded, "`oci`") {
+		t.Error("the macOS paragraph must name Docker's darwin path and must not exclude oci")
+	}
+	for _, name := range []string{"apt", "rpm", "freebsd", "distfiles", "osquery"} {
+		if !strings.Contains(excluded, "`"+name+"`") {
+			t.Errorf("the macOS unsupported-system list omits %s", name)
+		}
 	}
 }
