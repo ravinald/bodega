@@ -1,10 +1,13 @@
 package tui
 
 import (
+	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/manifest"
 )
@@ -38,7 +41,7 @@ func childLabels(n TreeNode) []string {
 }
 
 func TestBuildTreeGroupsAptByRelease(t *testing.T) {
-	roots := BuildTree(releaseStore(t), nil, "noble")
+	roots := BuildTree(releaseStore(t), nil, "noble", nil)
 	var apt, git TreeNode
 	for _, r := range roots {
 		switch r.EntryType {
@@ -92,7 +95,7 @@ func visibleRows(m sourcesModel) []string {
 }
 
 func TestSourcesFilterByRelease(t *testing.T) {
-	m := newSourcesModel(BuildTree(releaseStore(t), nil, "noble"))
+	m := newSourcesModel(BuildTree(releaseStore(t), nil, "noble", nil))
 
 	m.SetFilter("release:jammy")
 	if got, want := visibleRows(m), []string{"apt/", "jammy (1)", "curl", "7.81", "8.6"}; !slices.Equal(got, want) {
@@ -118,7 +121,7 @@ func TestSourcesFilterByRelease(t *testing.T) {
 // A link to an apt package or version opens it under its first release by
 // name; a git link opens where it always did.
 func TestCursorToNodeOpensUnderFirstRelease(t *testing.T) {
-	m := newSourcesModel(BuildTree(releaseStore(t), nil, "noble"))
+	m := newSourcesModel(BuildTree(releaseStore(t), nil, "noble", nil))
 	cases := []struct {
 		typ, name, version string
 		release            string
@@ -146,7 +149,7 @@ func TestCursorToNodeOpensUnderFirstRelease(t *testing.T) {
 
 // Marking a version listed under two releases marks one entry.
 func TestMarkedEntriesCountsAVersionOnce(t *testing.T) {
-	m := newSourcesModel(BuildTree(releaseStore(t), nil, "noble"))
+	m := newSourcesModel(BuildTree(releaseStore(t), nil, "noble", nil))
 	m.SetFilter("curl@8.6")
 	m.SelectAll()
 	got := m.MarkedEntries()
@@ -184,5 +187,143 @@ func TestReviewF128EnterAfterNoMatchingFilter(t *testing.T) {
 				t.Fatalf("filter mode = %v, query = %q; want committed %q", m.filterMode, m.sources.filter, query)
 			}
 		})
+	}
+}
+
+// TestSourcesReleaseLevelShowsVersion reads the release versions from the
+// audit database the server's package routes read: noble, whose mirrored
+// Release carried Version: 24.04, reads "noble 24.04"; jammy, whose carried
+// none, keeps its bare name; release:noble still matches the name.
+func TestSourcesReleaseLevelShowsVersion(t *testing.T) {
+	adb, err := audit.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = adb.Close() })
+	when := time.Date(2024, 4, 25, 15, 10, 33, 0, time.UTC)
+	if err := adb.RecordAptReleaseVersion(t.Context(), "noble", when, "24.04", "Ubuntu"); err != nil {
+		t.Fatal(err)
+	}
+	if err := adb.RecordAptReleaseVersion(t.Context(), "jammy", when, "", "Ubuntu"); err != nil {
+		t.Fatal(err)
+	}
+
+	m := newSourcesModel(nil)
+	m.aptDefault = "noble"
+	m.auditDB = adb
+	m.Refresh(releaseStore(t), nil)
+	var apt TreeNode
+	for _, r := range m.tree {
+		if r.EntryType == manifest.TypeApt {
+			apt = r
+		}
+	}
+	if got, want := childLabels(apt), []string{"jammy (1)", "noble 24.04 (3)"}; !slices.Equal(got, want) {
+		t.Errorf("apt release nodes = %q, want %q", got, want)
+	}
+	if apt.Children[1].Release != "noble" {
+		t.Errorf("noble node Release = %q, want the bare name", apt.Children[1].Release)
+	}
+	m.SetFilter("release:noble")
+	if got := visibleRows(m); len(got) < 2 || got[1] != "noble 24.04 (3)" {
+		t.Errorf("release:noble rows = %q, want the noble node", got)
+	}
+
+	if got, want := childLabels(BuildTree(releaseStore(t), nil, "noble", nil)[0]), []string{"jammy (1)", "noble (3)"}; !slices.Equal(got, want) {
+		t.Errorf("without versions apt release nodes = %q, want %q", got, want)
+	}
+}
+
+// TestSourcesReleaseLevelIgnoresVendorVersion holds the release level to the
+// server's answer when a vendor archive files a versioned suite under a
+// release the default archive serves without one: jammy, mirrored without a
+// Version:, and stable, generated, both stay bare beside docker/jammy and
+// chrome/stable, while noble keeps its own 24.04.
+func TestSourcesReleaseLevelIgnoresVendorVersion(t *testing.T) {
+	adb, err := audit.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = adb.Close() })
+	when := time.Date(2024, 4, 25, 15, 10, 33, 0, time.UTC)
+	for _, r := range []struct{ key, version, label string }{
+		{"noble", "24.04", "Ubuntu"},
+		{"docker/noble", "9", "Docker CE"},
+		{"jammy", "", "Ubuntu"},
+		{"docker/jammy", "9", "Docker CE"},
+		{"chrome/stable", "1.0", "Google"},
+	} {
+		if err := adb.RecordAptReleaseVersion(t.Context(), r.key, when, r.version, r.label); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	store := releaseStore(t)
+	if err := store.AddVersion(t.Context(), manifest.TypeApt, "chrome", manifest.VersionEntry{Version: "1.0", CaptureSuite: "stable"}); err != nil {
+		t.Fatal(err)
+	}
+	m := newSourcesModel(nil)
+	m.aptDefault = "noble"
+	m.aptSuites = []string{"stable"}
+	m.auditDB = adb
+	m.Refresh(store, nil)
+	var apt TreeNode
+	for _, r := range m.tree {
+		if r.EntryType == manifest.TypeApt {
+			apt = r
+		}
+	}
+	if got, want := childLabels(apt), []string{"jammy (1)", "noble 24.04 (3)", "stable (1)"}; !slices.Equal(got, want) {
+		t.Errorf("apt release nodes = %q, want %q", got, want)
+	}
+}
+
+// TestSourcesReleaseLevelWaitsForUnreadDefaultRelease builds the release level
+// from a config whose default archive mirrors stable, not yet read, beside
+// chrome/stable, which has been: stable stays bare until its own Release is
+// recorded, then shows that Release's version.
+func TestSourcesReleaseLevelWaitsForUnreadDefaultRelease(t *testing.T) {
+	adb, err := audit.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = adb.Close() })
+	when := time.Date(2026, 12, 11, 18, 30, 51, 0, time.UTC)
+	if err := adb.RecordAptReleaseVersion(t.Context(), "chrome/stable", when, "1.0", "Google"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		AptCodename: "local",
+		AptSuites:   []string{"local"},
+		AptUpstreams: map[string][]config.AptUpstream{
+			"stable":        {{URL: "https://deb.debian.org/debian"}},
+			"chrome/stable": {{URL: "https://dl.google.com/linux/chrome/deb"}},
+		},
+	}
+	store := manifest.NewLocalStore(t.TempDir())
+	if err := store.AddVersion(t.Context(), manifest.TypeApt, "curl", manifest.VersionEntry{Version: "1.0", CaptureSuite: "stable"}); err != nil {
+		t.Fatal(err)
+	}
+	m := newSourcesModel(nil)
+	m.aptDefault = cfg.AptCodename
+	m.aptSuites = cfg.AptReleaseSuites()
+	m.auditDB = adb
+	labels := func() []string {
+		m.Refresh(store, nil)
+		for _, r := range m.tree {
+			if r.EntryType == manifest.TypeApt {
+				return childLabels(r)
+			}
+		}
+		return nil
+	}
+	if got, want := labels(), []string{"stable (1)"}; !slices.Equal(got, want) {
+		t.Errorf("before stable's Release is read: apt release nodes = %q, want %q", got, want)
+	}
+	if err := adb.RecordAptReleaseVersion(t.Context(), "stable", when, "13.2", "Debian"); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := labels(), []string{"stable 13.2 (1)"}; !slices.Equal(got, want) {
+		t.Errorf("after stable's Release is read: apt release nodes = %q, want %q", got, want)
 	}
 }

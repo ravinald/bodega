@@ -607,6 +607,20 @@ function entryReleases(type, e) {
   return e.releases && e.releases.length ? e.releases.slice().sort() : ['(none)'];
 }
 
+// releaseVersionOf is the upstream Version: and Label: the server sent for the
+// release or capture suite rel of entry e (release_versions), or null when no
+// mirrored Release carried one.
+function releaseVersionOf(e, rel) {
+  return (e && rel && e.release_versions && e.release_versions[rel]) || null;
+}
+
+// releaseText is rel as the page shows it: "noble 24.04", or the bare name
+// when there is no version.
+function releaseText(e, rel) {
+  var v = releaseVersionOf(e, rel);
+  return v && v.version ? rel + ' ' + v.version : rel;
+}
+
 // treeSections splits a type's entries into the nodes under its header: one
 // per release, sorted by name, for apt, where a version in two releases is in
 // both; one unnamed section for every other type, which has no release level.
@@ -723,9 +737,13 @@ function render() {
           const relHeader = document.createElement('div');
           relHeader.className = 'group-header release-header';
           relHeader.style.paddingLeft = '24px';
+          let rv = null;
+          for (const e of sec.entries) if ((rv = releaseVersionOf(e, sec.rel)) && rv.version) break;
+          const relText = rv && rv.version ? sec.rel + ' ' + rv.version : sec.rel;
+          const relTitle = rv && rv.version ? (rv.label ? rv.label + ' ' : '') + rv.version : sec.rel;
           relHeader.innerHTML =
             '<span class="arrow">' + (relExpanded ? '\u25BC' : '\u25B6') + '</span>' +
-            '<span class="tree-name" title="' + escapeHtml(sec.rel) + '">' + escapeHtml(sec.rel) + '</span>' +
+            '<span class="tree-name" title="' + escapeHtml(relTitle) + '">' + escapeHtml(relText) + '</span>' +
             '<span class="count">(' + order.length + ')</span>';
           relHeader.onclick = () => {
             if (expandedGroups.has(relKey)) expandedGroups.delete(relKey);
@@ -1111,7 +1129,7 @@ function showHost(h) {
   for (const x of items) {
     var v = entryVersion(x.type, x.e);
     html += '<tr><td>' + openLink(x.e.name, {type: x.type, name: x.e.name}) + '</td><td>' +
-      openLink(v, {type: x.type, name: x.e.name, version: v}) + '</td><td>' + escapeHtml(x.e.capture_suite || '') +
+      openLink(v, {type: x.type, name: x.e.name, version: v}) + '</td><td>' + escapeHtml(releaseText(x.e, x.e.capture_suite || '')) +
       '</td><td>' + (advisoryCount(x.e) || '') + '</td></tr>';
   }
   document.getElementById('detail').innerHTML = html + '</tbody></table>';
@@ -1318,7 +1336,7 @@ function versionTableHtml(type, name) {
     '<table class="advisories"><thead><tr><th>Version</th><th>Release</th>' + (captures ? '<th>Captures</th>' : '') + '<th>Advisories</th><th>State</th></tr></thead><tbody>';
   for (const e of vs) {
     var v = entryVersion(type, e), state = [e.frozen ? 'frozen' : '', e.hidden ? 'hidden' : ''].filter(Boolean).join(', ');
-    html += '<tr><td>' + openLink(v, {type: type, name: name, version: v}) + '</td><td>' + escapeHtml((e.releases || []).join(', ')) +
+    html += '<tr><td>' + openLink(v, {type: type, name: name, version: v}) + '</td><td>' + escapeHtml((e.releases || []).map(function(r) { return releaseText(e, r); }).join(', ')) +
       '</td>' + (captures ? '<td>' + entryHosts(e).length + '</td>' : '') + '<td>' + (advisoryCount(e) || '') + '</td><td>' + escapeHtml(state) + '</td></tr>';
   }
   return html + '</tbody></table>';

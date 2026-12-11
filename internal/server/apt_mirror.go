@@ -1797,6 +1797,9 @@ func (s *Server) recordAptRelease(ctx context.Context, codename string, release 
 	if err := s.auditDB.RecordAptRelease(ctx, codename, date, aptReleaseIndexes(release)); err != nil {
 		return err
 	}
+	if err := s.auditDB.RecordAptReleaseVersion(ctx, codename, date, release["Version"], release["Label"]); err != nil {
+		return err
+	}
 	s.aptReleaseRecorded.Store(codename, ident)
 	s.readPendingAptIndexes(ctx, codename)
 	return nil

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/inventory"
 	"github.com/ravinald/bodega/internal/manifest"
 )
@@ -69,6 +70,12 @@ type sourcesModel struct {
 	// aptDefault is the server's default apt suite, the release of an apt
 	// version that names neither suites nor capture_suite.
 	aptDefault string
+	// aptSuites are the suites the server serves, as config.AptReleaseSuites
+	// lists them, which only their own mirrored Release speaks for.
+	aptSuites []string
+	// auditDB holds the mirrored Releases' versions the release level shows,
+	// the record the server's package routes read. Nil shows names alone.
+	auditDB *audit.DB
 	// filter is the active search string.
 	filter string
 	// savedExpanded stores the expand/collapse state of all groups before filtering.
@@ -87,8 +94,10 @@ type flatRow struct {
 // intermediate package node so the tree has three levels: type > package >
 // version. apt has a fourth, type > release > package > version, with
 // releases from manifest.VersionEntry.AptReleases against aptDefault, the
-// server's default suite: a version in two releases is listed under both.
-func BuildTree(store *manifest.Store, statuses []inventory.EntryStatus, aptDefault string) []TreeNode {
+// server's default suite: a version in two releases is listed under both. A
+// release in releaseVersions, as manifest.AptReleaseVersionsByRelease returns
+// it, reads "{name} {version}".
+func BuildTree(store *manifest.Store, statuses []inventory.EntryStatus, aptDefault string, releaseVersions map[string]manifest.AptReleaseVersion) []TreeNode {
 	ctx := context.Background()
 
 	statusMap := make(map[string]inventory.EntryStatus, len(statuses))
@@ -239,7 +248,7 @@ func BuildTree(store *manifest.Store, statuses []inventory.EntryStatus, aptDefau
 	for _, rel := range releases {
 		pkgs := buildGroup(manifest.TypeApt, byRelease[rel]).Children
 		node := TreeNode{
-			Label:     fmt.Sprintf("%s (%d)", rel, len(pkgs)),
+			Label:     fmt.Sprintf("%s (%d)", aptReleaseLabel(rel, releaseVersions), len(pkgs)),
 			EntryType: manifest.TypeApt,
 			IsGroup:   true,
 			Children:  pkgs,
@@ -371,6 +380,29 @@ func BuildTree(store *manifest.Store, statuses []inventory.EntryStatus, aptDefau
 	return roots
 }
 
+// aptReleaseLabel is rel with its upstream version beside it, the form the web
+// dashboard shows, or rel alone when no mirrored Release gave one.
+func aptReleaseLabel(rel string, versions map[string]manifest.AptReleaseVersion) string {
+	if v, ok := versions[rel]; ok && v.Version != "" {
+		return rel + " " + v.Version
+	}
+	return rel
+}
+
+// aptReleaseVersions reads what the server's package routes read for the same
+// answer. A failed read leaves the releases named alone, as before versions
+// were recorded, rather than emptying the tree.
+func aptReleaseVersions(db *audit.DB, defaultArchive []string) map[string]manifest.AptReleaseVersion {
+	if db == nil {
+		return nil
+	}
+	byKey, err := db.AptReleaseVersions(context.Background())
+	if err != nil {
+		return nil
+	}
+	return manifest.AptReleaseVersionsByRelease(byKey, defaultArchive)
+}
+
 // noRelease names the node holding apt versions AptReleases gave no release,
 // which happens only when the default suite is empty: listing them under a
 // name beats dropping them from the tree.
@@ -408,7 +440,7 @@ func newSourcesModel(roots []TreeNode) sourcesModel {
 
 // Refresh rebuilds the tree from a fresh store and status list.
 func (m *sourcesModel) Refresh(store *manifest.Store, statuses []inventory.EntryStatus) {
-	m.tree = BuildTree(store, statuses, m.aptDefault)
+	m.tree = BuildTree(store, statuses, m.aptDefault, aptReleaseVersions(m.auditDB, m.aptSuites))
 	m.flatList = flatten(m.tree, m.filter)
 	if m.cursor >= len(m.flatList) && len(m.flatList) > 0 {
 		m.cursor = len(m.flatList) - 1

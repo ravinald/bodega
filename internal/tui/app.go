@@ -123,6 +123,8 @@ func newAppModel(cfg *config.Config, store *manifest.Store, s3client *bos3.Clien
 	}
 	m.sources = newSourcesModel(nil) // populated once the storage status arrives
 	m.sources.aptDefault = cfg.AptCodename
+	m.sources.aptSuites = cfg.AptReleaseSuites()
+	m.sources.auditDB = auditDB
 	m.sources.focused = true
 	m.details = newDetailsModel(store, cfg)
 	m.details.stores = stores

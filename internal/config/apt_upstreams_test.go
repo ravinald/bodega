@@ -587,3 +587,22 @@ func TestReviewF122DefaultArchiveAmbiguity(t *testing.T) {
 		t.Fatalf("ResolveAptSuite(noble) = %q, %v; want ambiguity refusal naming vendor/noble", got, err)
 	}
 }
+
+// Every served suite is listed, whether generated, in the default archive,
+// keyed qualified or placed in a named archive by apt_archives.
+func TestAptReleaseSuites(t *testing.T) {
+	c := &config.Config{
+		AptCodename: "local",
+		AptSuites:   []string{"local"},
+		AptUpstreams: map[string][]config.AptUpstream{
+			"stable":        {{URL: "https://deb.debian.org/debian"}},
+			"noble-updates": {{URL: "http://archive.ubuntu.com/ubuntu"}},
+			"chrome/stable": {{URL: "https://dl.google.com/linux/chrome/deb"}},
+			"trixie":        {{URL: "https://deb.debian.org/debian"}},
+		},
+		AptArchives: map[string][]string{"debian": {"trixie"}},
+	}
+	if got, want := c.AptReleaseSuites(), []string{"chrome/stable", "local", "noble-updates", "stable", "trixie"}; !slices.Equal(got, want) {
+		t.Errorf("AptReleaseSuites = %q, want %q", got, want)
+	}
+}

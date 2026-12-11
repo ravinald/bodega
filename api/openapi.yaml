@@ -3190,6 +3190,30 @@ components:
             routes on apt versions only and never stored.
           items:
             type: string
+        release_versions:
+          type: object
+          readOnly: true
+          description: >-
+            The upstream version of each release in releases, and of
+            capture_suite as written, keyed by that name: the Version: and
+            Label: of the codename's Release as bodega last mirrored it, so
+            noble maps to {"version": "24.04", "label": "Ubuntu"}. A release
+            whose mirrored Release has no Version: (a vendor archive's own
+            suite, sid, a release bodega does not mirror) has no key, nor
+            does a release the default archive serves without one, generated
+            or mirrored, whatever a vendor archive's same-named suite says; the
+            field is absent when none has one. Sent by the package read routes
+            on apt versions only and never stored.
+          additionalProperties:
+            type: object
+            required: [version]
+            properties:
+              version:
+                type: string
+                description: The Release's Version:, e.g. 24.04 or 13.2.
+              label:
+                type: string
+                description: The Release's Label:, e.g. Ubuntu or Debian.
         generated:
           type: boolean
           description: >-

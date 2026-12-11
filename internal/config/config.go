@@ -1568,6 +1568,20 @@ func (c *Config) MirroredAptCodenames() []string {
 	return out
 }
 
+// AptReleaseSuites returns every suite this instance serves, sorted: the
+// generated suites and every apt_upstreams key, whichever archive places it.
+// A mirrored one is listed whether or not its Release has been read yet, which
+// is what keeps another archive's suite of the same name from speaking for it
+// in the meantime.
+func (c *Config) AptReleaseSuites() []string {
+	out := slices.Clone(c.ServedAptSuites())
+	for key := range c.AptUpstreams {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
 // validAptArchiveName refuses an archive name the URL or the storage tree
 // already uses. The error reads after the name it is about.
 func validAptArchiveName(name string) error {

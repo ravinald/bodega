@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -270,6 +271,12 @@ type VersionEntry struct {
 	// manifest copied from the API and imported back cannot pin an answer the
 	// suites no longer give.
 	Releases []string `json:"releases,omitempty"`
+
+	// ReleaseVersions is AptReleaseVersions as the package read routes compute
+	// it: the upstream Version: and Label: of each release in Releases, and of
+	// CaptureSuite as written, that a mirrored Release carried. Derived on
+	// every read and never stored, for the reason Releases is not.
+	ReleaseVersions map[string]AptReleaseVersion `json:"release_versions,omitempty"`
 
 	// --- maven-specific fields ---
 
@@ -761,6 +768,91 @@ func (ve VersionEntry) AptReleases(def string) []string {
 		}
 	}
 	sort.Strings(out)
+	return out
+}
+
+// AptReleaseVersion is what an apt release's upstream Release says it is:
+// Version: (24.04) and Label: (Ubuntu).
+type AptReleaseVersion struct {
+	Version string `json:"version"`
+	Label   string `json:"label,omitempty"`
+}
+
+// AptReleaseVersionsByRelease folds the recorded versions of mirrored
+// codenames, keyed by apt_upstreams key ("noble", "noble-updates",
+// "docker/noble"), onto the release names AptReleases gives. served names
+// every suite the instance serves, generated or mirrored in any archive, as
+// config.AptReleaseSuites returns them; each speaks for its release with what
+// byKey recorded for it, or with nothing while its Release is unread, since a
+// generated suite has no upstream Release and a mirrored one has none until
+// it is first read. A recorded key no longer served still speaks, ranked the
+// same way. The codename named the release itself outranks its pockets, and a
+// bare key, in the default archive or placed in a named one by apt_archives,
+// outranks a vendor archive's qualified key, so "chrome/stable" never speaks
+// for a release a bare "stable" serves. The best candidate decides: one
+// without a Version: leaves the release bare rather than borrowing from a
+// lower rank, and so do candidates of the best rank that disagree. Because
+// every served suite is a candidate whether read or not, reading a Release
+// can only fill in or correct its own release, never hand it to another.
+func AptReleaseVersionsByRelease(byKey map[string]AptReleaseVersion, served []string) map[string]AptReleaseVersion {
+	type pick struct {
+		rank     int
+		v        AptReleaseVersion
+		conflict bool
+	}
+	best := map[string]*pick{}
+	offer := func(key string, v AptReleaseVersion) {
+		rank, codename := 0, key
+		if _, c, ok := strings.Cut(key, "/"); ok {
+			rank, codename = 2, c
+		}
+		rel := AptSuiteRelease(codename)
+		if rel != codename {
+			rank++
+		}
+		switch p := best[rel]; {
+		case p == nil || rank < p.rank:
+			best[rel] = &pick{rank: rank, v: v}
+		case rank == p.rank && p.v.Version != v.Version:
+			p.conflict = true
+		}
+	}
+	for _, key := range served {
+		offer(key, byKey[key])
+	}
+	for key, v := range byKey {
+		if !slices.Contains(served, key) {
+			offer(key, v)
+		}
+	}
+	out := make(map[string]AptReleaseVersion, len(best))
+	for rel, p := range best {
+		if !p.conflict && p.v.Version != "" {
+			out[rel] = p.v
+		}
+	}
+	return out
+}
+
+// AptReleaseVersions picks from byRelease, as AptReleaseVersionsByRelease
+// returns it, the version of each of ve's releases and of its capture suite,
+// keyed by the name the page shows. Nil when none has one.
+func (ve VersionEntry) AptReleaseVersions(def string, byRelease map[string]AptReleaseVersion) map[string]AptReleaseVersion {
+	var out map[string]AptReleaseVersion
+	put := func(name string) {
+		if v, ok := byRelease[AptSuiteRelease(name)]; ok {
+			if out == nil {
+				out = map[string]AptReleaseVersion{}
+			}
+			out[name] = v
+		}
+	}
+	for _, rel := range ve.AptReleases(def) {
+		put(rel)
+	}
+	if ve.CaptureSuite != "" {
+		put(ve.CaptureSuite)
+	}
 	return out
 }
 
