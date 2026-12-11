@@ -15068,7 +15068,15 @@ A version published to two releases is listed under both, and a package with ver
 
 The server computes the list and sends it as `releases` on every apt version from the package read routes (`/api/v1/packages` and the routes under it), so the page applies no rule of its own; the TUI calls the same function.
 
-The filter term `release:{name}` leaves only the release of that whole name, and combines with the other terms: `release:noble openssl` lists noble's openssl versions.
+A release shows its version beside its name, `noble 24.04` or `trixie 13.2`, on the release node of both trees, in the Release column of a package's version table and in the Release column of a capture host's table.
+The version is the `Version:` field of the release's own `Release` file as bodega last mirrored it, recorded each time the server reads a mirrored codename's `Release`, so a release only appears with a version once its codename is in `apt_upstreams` and has been read at least once; bodega keeps no table of codenames.
+
+When both the codename and its pockets are mirrored, the codename's own `Release` decides, and one in the default archive decides over a vendor archive's suite of the same name.
+A release whose mirrored `Release` has no `Version:` (a vendor archive's own suite, Debian's `sid`, a release bodega does not mirror) shows its bare name, as does a release whose candidates disagree.
+On the web dashboard, hovering the release node shows the `Release` file's `Label:` and `Version:`, `Ubuntu 24.04` for example.
+The server sends the versions as `release_versions` beside `releases`.
+
+The filter term `release:{name}` leaves only the release of that whole name, matched against the name alone and never the version, so `release:noble` works and `release:24.04` matches nothing; it combines with the other terms: `release:noble openssl` lists noble's openssl versions.
 A link or permalink to an apt package or version, `#apt/openssl/3.0.13-0ubuntu3` say, opens it under the release it belongs to, the first by name when it belongs to several.
 
 ### Keybindings

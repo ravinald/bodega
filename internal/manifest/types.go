@@ -271,6 +271,12 @@ type VersionEntry struct {
 	// suites no longer give.
 	Releases []string `json:"releases,omitempty"`
 
+	// ReleaseVersions is AptReleaseVersions as the package read routes compute
+	// it: the upstream Version: and Label: of each release in Releases, and of
+	// CaptureSuite as written, that a mirrored Release carried. Derived on
+	// every read and never stored, for the reason Releases is not.
+	ReleaseVersions map[string]AptReleaseVersion `json:"release_versions,omitempty"`
+
 	// --- maven-specific fields ---
 
 	// Classifiers names the classified files fetched beside the main
@@ -761,6 +767,77 @@ func (ve VersionEntry) AptReleases(def string) []string {
 		}
 	}
 	sort.Strings(out)
+	return out
+}
+
+// AptReleaseVersion is what an apt release's upstream Release says it is:
+// Version: (24.04) and Label: (Ubuntu).
+type AptReleaseVersion struct {
+	Version string `json:"version"`
+	Label   string `json:"label,omitempty"`
+}
+
+// AptReleaseVersionsByRelease folds the recorded versions of mirrored
+// codenames, keyed by apt_upstreams key ("noble", "noble-updates",
+// "docker/noble"), onto the release names AptReleases gives. The codename
+// named the release itself wins over its pockets, and a key in the default
+// archive over one in a named archive, so a vendor archive's own suite under
+// the release's name never speaks for the distribution. Where the keys of the
+// best rank disagree, the release gets no version rather than a guess.
+func AptReleaseVersionsByRelease(byKey map[string]AptReleaseVersion) map[string]AptReleaseVersion {
+	type pick struct {
+		rank     int
+		v        AptReleaseVersion
+		conflict bool
+	}
+	best := map[string]*pick{}
+	for key, v := range byKey {
+		if v.Version == "" {
+			continue
+		}
+		codename, rank := key, 0
+		if _, c, ok := strings.Cut(key, "/"); ok {
+			codename, rank = c, 2
+		}
+		rel := AptSuiteRelease(codename)
+		if rel != codename {
+			rank++
+		}
+		switch p := best[rel]; {
+		case p == nil || rank < p.rank:
+			best[rel] = &pick{rank: rank, v: v}
+		case rank == p.rank && p.v.Version != v.Version:
+			p.conflict = true
+		}
+	}
+	out := make(map[string]AptReleaseVersion, len(best))
+	for rel, p := range best {
+		if !p.conflict {
+			out[rel] = p.v
+		}
+	}
+	return out
+}
+
+// AptReleaseVersions picks from byRelease, as AptReleaseVersionsByRelease
+// returns it, the version of each of ve's releases and of its capture suite,
+// keyed by the name the page shows. Nil when none has one.
+func (ve VersionEntry) AptReleaseVersions(def string, byRelease map[string]AptReleaseVersion) map[string]AptReleaseVersion {
+	var out map[string]AptReleaseVersion
+	put := func(name string) {
+		if v, ok := byRelease[AptSuiteRelease(name)]; ok {
+			if out == nil {
+				out = map[string]AptReleaseVersion{}
+			}
+			out[name] = v
+		}
+	}
+	for _, rel := range ve.AptReleases(def) {
+		put(rel)
+	}
+	if ve.CaptureSuite != "" {
+		put(ve.CaptureSuite)
+	}
 	return out
 }
 

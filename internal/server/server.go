@@ -1516,16 +1516,35 @@ func (s *Server) withoutOrigin(r *http.Request, pm *manifest.PackageManifest) *m
 
 // withAptReleases sets each apt version's Releases, the releases the web UI
 // files it under, from manifest.VersionEntry.AptReleases and the default
-// suite. Every other type is returned as it came, so its response does not
+// suite, and its ReleaseVersions from versions, which aptReleaseVersions
+// returns. Every other type is returned as it came, so its response does not
 // change. pm must be a copy manifest.PackageManifest.Public made.
-func (s *Server) withAptReleases(pm *manifest.PackageManifest) *manifest.PackageManifest {
+func (s *Server) withAptReleases(pm *manifest.PackageManifest, versions map[string]manifest.AptReleaseVersion) *manifest.PackageManifest {
 	if pm == nil || pm.Type != manifest.TypeApt {
 		return pm
 	}
 	for i := range pm.Versions {
 		pm.Versions[i].Releases = pm.Versions[i].AptReleases(s.cfg.AptCodename)
+		pm.Versions[i].ReleaseVersions = pm.Versions[i].AptReleaseVersions(s.cfg.AptCodename, versions)
 	}
 	return pm
+}
+
+// aptReleaseVersions is the upstream version of each apt release, by release
+// name, from the mirrored Releases the audit database recorded, or nil for a
+// response carrying no apt type, which then costs no query. A read that fails
+// leaves every release bare, which is what the page showed before versions
+// existed, rather than failing the package listing.
+func (s *Server) aptReleaseVersions(ctx context.Context, typ string) map[string]manifest.AptReleaseVersion {
+	if s.auditDB == nil || typ != manifest.TypeApt {
+		return nil
+	}
+	byKey, err := s.auditDB.AptReleaseVersions(ctx)
+	if err != nil {
+		s.logger.Warn("could not read the recorded apt release versions, so apt releases are listed by name alone", "error", err)
+		return nil
+	}
+	return manifest.AptReleaseVersionsByRelease(byKey)
 }
 
 // isAdminRequest checks whether the request originates from an IP in
@@ -1557,10 +1576,11 @@ func (s *Server) handleAPIPackages(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	summary := r.URL.Query().Get("summary") == "true"
 	resp := make(packagesResponse, len(manifest.AllTypes))
+	versions := s.aptReleaseVersions(ctx, manifest.TypeApt)
 	for _, typ := range manifest.AllTypes {
 		pkgs := loadPublicPackages(ctx, s.store, typ, []byte(s.pepper))
 		for _, pm := range pkgs {
-			s.withAptReleases(s.withoutOrigin(r, pm))
+			s.withAptReleases(s.withoutOrigin(r, pm), versions)
 		}
 		if summary {
 			pkgs = summarizePackages(pkgs)
@@ -1595,8 +1615,9 @@ func (s *Server) handleAPIPackagesByType(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	pkgs := loadPublicPackages(ctx, s.store, t, []byte(s.pepper))
+	versions := s.aptReleaseVersions(ctx, t)
 	for _, pm := range pkgs {
-		s.withAptReleases(s.withoutOrigin(r, pm))
+		s.withAptReleases(s.withoutOrigin(r, pm), versions)
 	}
 	writeJSON(w, http.StatusOK, pkgs)
 }
@@ -1623,7 +1644,7 @@ func (s *Server) handleAPIPackage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, packageResponse{
-		PackageManifest: s.withAptReleases(s.withoutOrigin(r, pm.Public([]byte(s.pepper)))),
+		PackageManifest: s.withAptReleases(s.withoutOrigin(r, pm.Public([]byte(s.pepper))), s.aptReleaseVersions(ctx, t)),
 		ClientConfig:    s.clientFiles(r, t, pm),
 	})
 }
@@ -1772,7 +1793,7 @@ func (s *Server) handleAPIPackageVersion(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "package not found"})
 		return
 	}
-	scoped := s.withAptReleases(s.withoutOrigin(r, pm.Public([]byte(s.pepper)))).ScopeToVersion(version)
+	scoped := s.withAptReleases(s.withoutOrigin(r, pm.Public([]byte(s.pepper))), s.aptReleaseVersions(ctx, t)).ScopeToVersion(version)
 	if scoped == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{
 			"error": fmt.Sprintf("version %q not found in %s/%s", version, t, name),

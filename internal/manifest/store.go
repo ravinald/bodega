@@ -314,6 +314,7 @@ func (s *Store) SavePackage(ctx context.Context, pm *PackageManifest) error {
 	pm.ConfigVersion = CurrentConfigVersion
 	for i := range pm.Versions {
 		pm.Versions[i].Releases = nil
+		pm.Versions[i].ReleaseVersions = nil
 	}
 
 	data, err := json.MarshalIndent(pm, "", "  ")

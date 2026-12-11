@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/ravinald/bodega/internal/manifest"
 )
 
 // How an apt version's date was set; see migration 042.
@@ -126,6 +128,43 @@ func (a *DB) RecordAptRelease(ctx context.Context, codename string, releaseDate 
 		}
 	}
 	return tx.Commit()
+}
+
+// RecordAptReleaseVersion keeps the Version: and Label: of the newest Release
+// recorded for codename, an apt_upstreams key. An older Release recorded later
+// leaves the row as it was, so the answer is the archive as last mirrored
+// whatever order reads arrive in; a newer one without Version: clears it.
+func (a *DB) RecordAptReleaseVersion(ctx context.Context, codename string, releaseDate time.Time, version, label string) error {
+	if a.readOnly {
+		return errors.New("audit db is read-only")
+	}
+	_, err := a.writer().ExecContext(ctx, `INSERT INTO apt_release_versions (codename, version, label, release_date) VALUES (?, ?, ?, ?)
+		ON CONFLICT (codename) DO UPDATE SET version = excluded.version, label = excluded.label, release_date = excluded.release_date
+		WHERE excluded.release_date >= apt_release_versions.release_date`, codename, version, label, aptDate(releaseDate))
+	if err != nil {
+		return fmt.Errorf("record the version of the %s Release: %w", codename, err)
+	}
+	return nil
+}
+
+// AptReleaseVersions returns, by apt_upstreams key, the Version: and Label: of
+// each mirrored codename's newest recorded Release that carried a Version:.
+func (a *DB) AptReleaseVersions(ctx context.Context) (map[string]manifest.AptReleaseVersion, error) {
+	rows, err := a.db.QueryContext(ctx, `SELECT codename, version, label FROM apt_release_versions WHERE version <> ''`)
+	if err != nil {
+		return nil, fmt.Errorf("read the recorded apt release versions: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]manifest.AptReleaseVersion{}
+	for rows.Next() {
+		var codename string
+		var v manifest.AptReleaseVersion
+		if err := rows.Scan(&codename, &v.Version, &v.Label); err != nil {
+			return nil, fmt.Errorf("read the recorded apt release versions: %w", err)
+		}
+		out[codename] = v
+	}
+	return out, rows.Err()
 }
 
 // LookupAptIndex returns what the recorded Releases of codename say about the
