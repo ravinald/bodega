@@ -710,8 +710,11 @@ func validateUpstreams(key, route string, ups map[string]Upstream) error {
 	return nil
 }
 
-// DefaultGomodSumdbKey is sum.golang.org's verifier key, as the go command
-// carries it in src/cmd/go/internal/modfetch/key.go.
+// DefaultGomodSumdbKey is sum.golang.org's Ed25519 verifier key, as the go
+// command carries it in src/cmd/go/internal/modfetch/key.go. From go1.27.5
+// the go command also requires an ML-DSA-44 signature on every tree head,
+// which the checksum_database check does not verify: a client can still
+// refuse a record this check accepted, never the reverse.
 const DefaultGomodSumdbKey = "sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8"
 
 // validateSumdbKey refuses a gomod_sumdb_key the checksum_database check

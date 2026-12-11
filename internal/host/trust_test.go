@@ -2700,7 +2700,7 @@ func TestAudit38GoFlagsStartupIsUnchecked(t *testing.T) {
 		writeTrustFile(t, file, "GOPROXY="+srv.URL+"\nGOFLAGS="+flags+"\n")
 		cmd := exec.Command(goBin, "mod", "download", "example.com/audit@v1.0.0")
 		cmd.Dir = root
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + root, "GOENV=" + file, "GOTOOLCHAIN=go1.27.4", "GOSUMDB=off", "GOPATH=" + filepath.Join(root, "gopath"), "GOWORK=off"}
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + root, "GOENV=" + file, "GOTOOLCHAIN=go1.27.5", "GOSUMDB=off", "GOPATH=" + filepath.Join(root, "gopath"), "GOWORK=off"}
 		requests.Store(0)
 		out, err := cmd.CombinedOutput()
 		if flags == "" && requests.Load() == 0 {
@@ -2893,7 +2893,7 @@ func TestAudit39GoFlagsLexingIsUnchecked(t *testing.T) {
 		writeTrustFile(t, file, "GOPROXY="+srv.URL+"\nGOFLAGS="+flags+"\n")
 		cmd := exec.Command(goBin, "mod", "download", "example.com/audit@v1.0.0")
 		cmd.Dir = root
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + root, "GOENV=" + file, "GOTOOLCHAIN=go1.27.4", "GOSUMDB=off", "GOPATH=" + filepath.Join(root, "gopath"), "GOWORK=off"}
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + root, "GOENV=" + file, "GOTOOLCHAIN=go1.27.5", "GOSUMDB=off", "GOPATH=" + filepath.Join(root, "gopath"), "GOWORK=off"}
 		requests.Store(0)
 		out, err := cmd.CombinedOutput()
 		if flags == "" && requests.Load() == 0 {
