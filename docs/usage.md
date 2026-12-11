@@ -15071,8 +15071,10 @@ The server computes the list and sends it as `releases` on every apt version fro
 A release shows its version beside its name, `noble 24.04` or `trixie 13.2`, on the release node of both trees, in the Release column of a package's version table and in the Release column of a capture host's table.
 The version is the `Version:` field of the release's own `Release` file as bodega last mirrored it, recorded each time the server reads a mirrored codename's `Release`, so a release only appears with a version once its codename is in `apt_upstreams` and has been read at least once; bodega keeps no table of codenames.
 
-When both the codename and its pockets are mirrored, the codename's own `Release` decides, and one in the default archive decides over a vendor archive's suite of the same name.
-A vendor archive's suite speaks only for a release the default archive does not serve: a suite in `apt_suites`, which bodega generates and no upstream `Release` describes, or a default-archive codename whose `Release` has no `Version:` or has not been read yet, stays bare even when `chrome/stable` or `docker/noble` carries one, until that codename's own `Release` is read.
+When both the codename and its pockets are mirrored, the codename's own `Release` decides, and a bare `apt_upstreams` key decides over a vendor archive's suite of the same name, whether it sits in the default archive or `apt_archives` places it in a named one.
+A vendor archive's suite speaks only for a release no bare key or generated suite serves: a suite in `apt_suites`, which bodega generates and no upstream `Release` describes, or a bare codename whose `Release` has no `Version:` or has not been read yet, stays bare even when `chrome/stable` or `docker/noble` carries one, until that codename's own `Release` is read.
+
+Two vendor suites of the same name wait for each other the same way: while one has not been read, the release stays bare.
 A release whose mirrored `Release` has no `Version:` (a vendor archive's own suite, Debian's `sid`, a release bodega does not mirror) shows its bare name, as does a release whose candidates disagree.
 On the web dashboard, hovering the release node shows the `Release` file's `Label:` and `Version:`, `Ubuntu 24.04` for example.
 The server sends the versions as `release_versions` beside `releases`.

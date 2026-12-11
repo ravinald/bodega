@@ -70,8 +70,8 @@ type sourcesModel struct {
 	// aptDefault is the server's default apt suite, the release of an apt
 	// version that names neither suites nor capture_suite.
 	aptDefault string
-	// aptSuites are the suites the server's default archive serves, which
-	// only their own mirrored Release speaks for.
+	// aptSuites are the suites the server serves, as config.AptReleaseSuites
+	// lists them, which only their own mirrored Release speaks for.
 	aptSuites []string
 	// auditDB holds the mirrored Releases' versions the release level shows,
 	// the record the server's package routes read. Nil shows names alone.

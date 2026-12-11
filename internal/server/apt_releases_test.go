@@ -732,3 +732,77 @@ func TestReviewF134UnreadDefaultReleaseDoesNotBorrowVendorVersion(t *testing.T) 
 		}
 	}
 }
+
+func TestReviewF134UnreadNamedReleaseDoesNotBorrowVendorVersion(t *testing.T) {
+	vendorRelease := "Origin: Google LLC\nLabel: Google\nSuite: stable\nCodename: stable\nVersion: 1.0\nDate: Fri, 11 Dec 2026 18:30:51 UTC\nArchitectures: amd64 arm64\nComponents: main\n"
+	ownRelease := "Origin: Debian\nLabel: Debian\nSuite: stable\nCodename: trixie\nVersion: 13.2\nDate: Thu, 10 Dec 2026 18:30:51 UTC\nArchitectures: amd64\nComponents: main\n"
+	vendor := newFixtureArchive(t, map[string]string{"dists/stable/Release": vendorRelease})
+	own := newFixtureArchive(t, map[string]string{"dists/stable/Release": ownRelease})
+	s := mirrorServer(t)
+	s.cfg.AptUpstreams = map[string][]config.AptUpstream{
+		"stable":        {{URL: own.URL()}},
+		"chrome/stable": {{URL: vendor.URL()}},
+	}
+	s.cfg.AptArchives = map[string][]string{"debian": {"stable"}}
+	addVersion(t, s, manifest.TypeApt, "curl", manifest.VersionEntry{Version: "1.0", CaptureSuite: "stable"})
+	if code, body := mirrorGet(t, s, "/apt/chrome/dists/stable/Release"); code != http.StatusOK || string(body) != vendorRelease {
+		t.Fatalf("vendor Release: HTTP %d: %s", code, body)
+	}
+	if got := own.count("dists/stable/Release"); got != 0 {
+		t.Fatalf("Debian Release reads = %d, want 0", got)
+	}
+	for _, mirrored := range []bool{false, true} {
+		if mirrored {
+			if code, body := mirrorGet(t, s, "/apt/debian/dists/stable/Release"); code != http.StatusOK || string(body) != ownRelease {
+				t.Fatalf("Debian Release: HTTP %d: %s", code, body)
+			}
+		}
+		code, body := getStatusAndBody(t, s, "/api/v1/packages/apt/curl")
+		if code != http.StatusOK {
+			t.Fatalf("package read: HTTP %d: %s", code, body)
+		}
+		var got manifest.PackageManifest
+		if err := json.Unmarshal([]byte(body), &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Versions) != 1 || !slices.Equal(got.Versions[0].Releases, []string{"stable"}) {
+			t.Fatalf("unexpected package response: %s", body)
+		}
+		v, ok := got.Versions[0].ReleaseVersions["stable"]
+		if !mirrored && ok {
+			t.Errorf("before Debian Release is mirrored, stable release_versions = %+v; want absent, not chrome/stable's version", v)
+		}
+		if mirrored && (!ok || v.Version != "13.2" || v.Label != "Debian") {
+			t.Errorf("after Debian Release is mirrored, stable release_versions = %+v; want Debian 13.2", v)
+		}
+	}
+}
+
+// Every served suite speaks for its release whether its Release has been read
+// or not, in whichever archive it sits: a bare key apt_archives places in a
+// named archive (stable) waits for its own Release exactly as a default one
+// does, and a vendor suite still unread (docker/bookworm) keeps another
+// vendor's same-named suite from deciding alone until both have been read.
+func TestAptReleaseVersionsByReleaseServedSuitesWaitInEveryArchive(t *testing.T) {
+	v := func(version, label string) manifest.AptReleaseVersion {
+		return manifest.AptReleaseVersion{Version: version, Label: label}
+	}
+	served := []string{"chrome/stable", "docker/bookworm", "pgdg/bookworm", "stable"}
+	byKey := map[string]manifest.AptReleaseVersion{
+		"chrome/stable": v("1.0", "Google"),
+		"pgdg/bookworm": v("2", "PGDG"),
+	}
+	if got := manifest.AptReleaseVersionsByRelease(byKey, served); len(got) != 0 {
+		t.Errorf("before stable and docker/bookworm are read: releases = %v, want none", got)
+	}
+	byKey["stable"] = v("13.2", "Debian")
+	byKey["docker/bookworm"] = v("2", "PGDG")
+	got := manifest.AptReleaseVersionsByRelease(byKey, served)
+	want := map[string]manifest.AptReleaseVersion{
+		"stable":   v("13.2", "Debian"),
+		"bookworm": v("2", "PGDG"),
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("after both are read: releases = %v, want %v", got, want)
+	}
+}

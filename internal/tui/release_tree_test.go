@@ -306,7 +306,7 @@ func TestSourcesReleaseLevelWaitsForUnreadDefaultRelease(t *testing.T) {
 	}
 	m := newSourcesModel(nil)
 	m.aptDefault = cfg.AptCodename
-	m.aptSuites = cfg.DefaultArchiveAptSuites()
+	m.aptSuites = cfg.AptReleaseSuites()
 	m.auditDB = adb
 	labels := func() []string {
 		m.Refresh(store, nil)

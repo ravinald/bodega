@@ -588,9 +588,9 @@ func TestReviewF122DefaultArchiveAmbiguity(t *testing.T) {
 	}
 }
 
-// The default archive serves its generated suites and every mirrored codename
-// no named archive claims, whether keyed qualified or placed by apt_archives.
-func TestDefaultArchiveAptSuites(t *testing.T) {
+// Every served suite is listed, whether generated, in the default archive,
+// keyed qualified or placed in a named archive by apt_archives.
+func TestAptReleaseSuites(t *testing.T) {
 	c := &config.Config{
 		AptCodename: "local",
 		AptSuites:   []string{"local"},
@@ -602,7 +602,7 @@ func TestDefaultArchiveAptSuites(t *testing.T) {
 		},
 		AptArchives: map[string][]string{"debian": {"trixie"}},
 	}
-	if got, want := c.DefaultArchiveAptSuites(), []string{"local", "noble-updates", "stable"}; !slices.Equal(got, want) {
-		t.Errorf("DefaultArchiveAptSuites = %q, want %q", got, want)
+	if got, want := c.AptReleaseSuites(), []string{"chrome/stable", "local", "noble-updates", "stable", "trixie"}; !slices.Equal(got, want) {
+		t.Errorf("AptReleaseSuites = %q, want %q", got, want)
 	}
 }

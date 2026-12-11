@@ -1568,17 +1568,15 @@ func (c *Config) MirroredAptCodenames() []string {
 	return out
 }
 
-// DefaultArchiveAptSuites returns every suite the default archive answers
-// for, sorted: the generated suites and each mirrored codename AptArchiveOf
-// places in no named archive. A mirrored one is listed whether or not its
-// Release has been read yet, which is what keeps another archive's suite of
-// the same name from speaking for it in the meantime.
-func (c *Config) DefaultArchiveAptSuites() []string {
+// AptReleaseSuites returns every suite this instance serves, sorted: the
+// generated suites and every apt_upstreams key, whichever archive places it.
+// A mirrored one is listed whether or not its Release has been read yet, which
+// is what keeps another archive's suite of the same name from speaking for it
+// in the meantime.
+func (c *Config) AptReleaseSuites() []string {
 	out := slices.Clone(c.ServedAptSuites())
 	for key := range c.AptUpstreams {
-		if c.AptArchiveOf(key) == "" {
-			out = append(out, key)
-		}
+		out = append(out, key)
 	}
 	sort.Strings(out)
 	return slices.Compact(out)

@@ -780,25 +780,32 @@ type AptReleaseVersion struct {
 
 // AptReleaseVersionsByRelease folds the recorded versions of mirrored
 // codenames, keyed by apt_upstreams key ("noble", "noble-updates",
-// "docker/noble"), onto the release names AptReleases gives. defaultArchive
-// names every suite the default archive serves, generated or mirrored, as
-// config.DefaultArchiveAptSuites returns them; each speaks for its release
-// with what byKey recorded for it, or with nothing while its Release is
-// unread, since a generated suite has no upstream Release and a mirrored one
-// has none until it is first read. The codename named the release itself
-// outranks its pockets, and the default archive outranks a named one, so a
-// vendor archive's suite under the release's name never speaks for a release
-// the default archive serves. The best candidate decides: one without a
-// Version: leaves the release bare rather than borrowing from a lower rank,
-// and so do candidates of the best rank that disagree.
-func AptReleaseVersionsByRelease(byKey map[string]AptReleaseVersion, defaultArchive []string) map[string]AptReleaseVersion {
+// "docker/noble"), onto the release names AptReleases gives. served names
+// every suite the instance serves, generated or mirrored in any archive, as
+// config.AptReleaseSuites returns them; each speaks for its release with what
+// byKey recorded for it, or with nothing while its Release is unread, since a
+// generated suite has no upstream Release and a mirrored one has none until
+// it is first read. A recorded key no longer served still speaks, ranked the
+// same way. The codename named the release itself outranks its pockets, and a
+// bare key, in the default archive or placed in a named one by apt_archives,
+// outranks a vendor archive's qualified key, so "chrome/stable" never speaks
+// for a release a bare "stable" serves. The best candidate decides: one
+// without a Version: leaves the release bare rather than borrowing from a
+// lower rank, and so do candidates of the best rank that disagree. Because
+// every served suite is a candidate whether read or not, reading a Release
+// can only fill in or correct its own release, never hand it to another.
+func AptReleaseVersionsByRelease(byKey map[string]AptReleaseVersion, served []string) map[string]AptReleaseVersion {
 	type pick struct {
 		rank     int
 		v        AptReleaseVersion
 		conflict bool
 	}
 	best := map[string]*pick{}
-	offer := func(codename string, rank int, v AptReleaseVersion) {
+	offer := func(key string, v AptReleaseVersion) {
+		rank, codename := 0, key
+		if _, c, ok := strings.Cut(key, "/"); ok {
+			rank, codename = 2, c
+		}
 		rel := AptSuiteRelease(codename)
 		if rel != codename {
 			rank++
@@ -810,17 +817,12 @@ func AptReleaseVersionsByRelease(byKey map[string]AptReleaseVersion, defaultArch
 			p.conflict = true
 		}
 	}
-	for _, suite := range defaultArchive {
-		offer(suite, 0, byKey[suite])
+	for _, key := range served {
+		offer(key, byKey[key])
 	}
 	for key, v := range byKey {
-		if slices.Contains(defaultArchive, key) {
-			continue
-		}
-		if _, codename, ok := strings.Cut(key, "/"); ok {
-			offer(codename, 2, v)
-		} else {
-			offer(key, 0, v)
+		if !slices.Contains(served, key) {
+			offer(key, v)
 		}
 	}
 	out := make(map[string]AptReleaseVersion, len(best))
