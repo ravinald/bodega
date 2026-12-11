@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -653,6 +654,81 @@ func TestAptReleaseVersionsByReleaseKeepsTheDefaultArchiveAuthoritative(t *testi
 	for rel, w := range want {
 		if got[rel] != w {
 			t.Errorf("%s = %+v, want %+v", rel, got[rel], w)
+		}
+	}
+}
+
+// A default-archive codename whose Release has not been read leaves its
+// release bare, neither borrowing a vendor's suite of the same name (stable)
+// nor its own pocket's (noble beside noble-updates). A release only a named
+// archive carries keeps that archive's (trixie).
+func TestAptReleaseVersionsByReleaseWaitsForAnUnreadDefaultRelease(t *testing.T) {
+	v := func(version, label string) manifest.AptReleaseVersion {
+		return manifest.AptReleaseVersion{Version: version, Label: label}
+	}
+	byKey := map[string]manifest.AptReleaseVersion{
+		"chrome/stable": v("1.0", "Google"),
+		"noble-updates": v("24.04", "Ubuntu"),
+		"debian/trixie": v("13.2", "Debian"),
+	}
+	defaultArchive := []string{"local", "noble", "noble-updates", "stable"}
+	got := manifest.AptReleaseVersionsByRelease(byKey, defaultArchive)
+	if want := map[string]manifest.AptReleaseVersion{"trixie": v("13.2", "Debian")}; !maps.Equal(got, want) {
+		t.Errorf("before stable and noble are read: releases = %v, want %v", got, want)
+	}
+	byKey["stable"] = v("13.2", "Debian")
+	byKey["noble"] = v("24.04", "Ubuntu")
+	got = manifest.AptReleaseVersionsByRelease(byKey, defaultArchive)
+	want := map[string]manifest.AptReleaseVersion{
+		"stable": v("13.2", "Debian"),
+		"noble":  v("24.04", "Ubuntu"),
+		"trixie": v("13.2", "Debian"),
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("after stable and noble are read: releases = %v, want %v", got, want)
+	}
+}
+
+func TestReviewF134UnreadDefaultReleaseDoesNotBorrowVendorVersion(t *testing.T) {
+	vendorRelease := "Origin: Google LLC\nLabel: Google\nSuite: stable\nCodename: stable\nVersion: 1.0\nDate: Fri, 11 Dec 2026 18:30:51 UTC\nArchitectures: amd64 arm64\nComponents: main\n"
+	ownRelease := "Origin: Debian\nLabel: Debian\nSuite: stable\nCodename: trixie\nVersion: 13.2\nDate: Thu, 10 Dec 2026 18:30:51 UTC\nArchitectures: amd64\nComponents: main\n"
+	vendor := newFixtureArchive(t, map[string]string{"dists/stable/Release": vendorRelease})
+	own := newFixtureArchive(t, map[string]string{"dists/stable/Release": ownRelease})
+	s := mirrorServer(t)
+	s.cfg.AptUpstreams = map[string][]config.AptUpstream{
+		"stable":        {{URL: own.URL()}},
+		"chrome/stable": {{URL: vendor.URL()}},
+	}
+	addVersion(t, s, manifest.TypeApt, "curl", manifest.VersionEntry{Version: "1.0", CaptureSuite: "stable"})
+	if code, body := mirrorGet(t, s, "/apt/chrome/dists/stable/Release"); code != http.StatusOK || string(body) != vendorRelease {
+		t.Fatalf("vendor Release: HTTP %d: %s", code, body)
+	}
+	if got := own.count("dists/stable/Release"); got != 0 {
+		t.Fatalf("default Release reads = %d, want 0", got)
+	}
+	for _, mirrored := range []bool{false, true} {
+		if mirrored {
+			if code, body := mirrorGet(t, s, "/apt/dists/stable/Release"); code != http.StatusOK || string(body) != ownRelease {
+				t.Fatalf("default Release: HTTP %d: %s", code, body)
+			}
+		}
+		code, body := getStatusAndBody(t, s, "/api/v1/packages/apt/curl")
+		if code != http.StatusOK {
+			t.Fatalf("package read: HTTP %d: %s", code, body)
+		}
+		var got manifest.PackageManifest
+		if err := json.Unmarshal([]byte(body), &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Versions) != 1 || !slices.Equal(got.Versions[0].Releases, []string{"stable"}) {
+			t.Fatalf("unexpected package response: %s", body)
+		}
+		v, ok := got.Versions[0].ReleaseVersions["stable"]
+		if !mirrored && ok {
+			t.Errorf("before default Release is mirrored, stable release_versions = %+v; want absent, not chrome/stable's version", v)
+		}
+		if mirrored && (!ok || v.Version != "13.2" || v.Label != "Debian") {
+			t.Errorf("after default Release is mirrored, stable release_versions = %+v; want Debian 13.2", v)
 		}
 	}
 }

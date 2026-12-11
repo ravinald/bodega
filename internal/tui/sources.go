@@ -70,8 +70,8 @@ type sourcesModel struct {
 	// aptDefault is the server's default apt suite, the release of an apt
 	// version that names neither suites nor capture_suite.
 	aptDefault string
-	// aptSuites are the server's generated apt suites, which no mirrored
-	// Release speaks for.
+	// aptSuites are the suites the server's default archive serves, which
+	// only their own mirrored Release speaks for.
 	aptSuites []string
 	// auditDB holds the mirrored Releases' versions the release level shows,
 	// the record the server's package routes read. Nil shows names alone.
@@ -392,7 +392,7 @@ func aptReleaseLabel(rel string, versions map[string]manifest.AptReleaseVersion)
 // aptReleaseVersions reads what the server's package routes read for the same
 // answer. A failed read leaves the releases named alone, as before versions
 // were recorded, rather than emptying the tree.
-func aptReleaseVersions(db *audit.DB, generated []string) map[string]manifest.AptReleaseVersion {
+func aptReleaseVersions(db *audit.DB, defaultArchive []string) map[string]manifest.AptReleaseVersion {
 	if db == nil {
 		return nil
 	}
@@ -400,7 +400,7 @@ func aptReleaseVersions(db *audit.DB, generated []string) map[string]manifest.Ap
 	if err != nil {
 		return nil
 	}
-	return manifest.AptReleaseVersionsByRelease(byKey, generated)
+	return manifest.AptReleaseVersionsByRelease(byKey, defaultArchive)
 }
 
 // noRelease names the node holding apt versions AptReleases gave no release,

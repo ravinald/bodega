@@ -1544,7 +1544,7 @@ func (s *Server) aptReleaseVersions(ctx context.Context, typ string) map[string]
 		s.logger.Warn("could not read the recorded apt release versions, so apt releases are listed by name alone", "error", err)
 		return nil
 	}
-	return manifest.AptReleaseVersionsByRelease(byKey, s.cfg.ServedAptSuites())
+	return manifest.AptReleaseVersionsByRelease(byKey, s.cfg.DefaultArchiveAptSuites())
 }
 
 // isAdminRequest checks whether the request originates from an IP in

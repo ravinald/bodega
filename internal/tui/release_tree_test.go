@@ -277,3 +277,53 @@ func TestSourcesReleaseLevelIgnoresVendorVersion(t *testing.T) {
 		t.Errorf("apt release nodes = %q, want %q", got, want)
 	}
 }
+
+// TestSourcesReleaseLevelWaitsForUnreadDefaultRelease builds the release level
+// from a config whose default archive mirrors stable, not yet read, beside
+// chrome/stable, which has been: stable stays bare until its own Release is
+// recorded, then shows that Release's version.
+func TestSourcesReleaseLevelWaitsForUnreadDefaultRelease(t *testing.T) {
+	adb, err := audit.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = adb.Close() })
+	when := time.Date(2026, 12, 11, 18, 30, 51, 0, time.UTC)
+	if err := adb.RecordAptReleaseVersion(t.Context(), "chrome/stable", when, "1.0", "Google"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		AptCodename: "local",
+		AptSuites:   []string{"local"},
+		AptUpstreams: map[string][]config.AptUpstream{
+			"stable":        {{URL: "https://deb.debian.org/debian"}},
+			"chrome/stable": {{URL: "https://dl.google.com/linux/chrome/deb"}},
+		},
+	}
+	store := manifest.NewLocalStore(t.TempDir())
+	if err := store.AddVersion(t.Context(), manifest.TypeApt, "curl", manifest.VersionEntry{Version: "1.0", CaptureSuite: "stable"}); err != nil {
+		t.Fatal(err)
+	}
+	m := newSourcesModel(nil)
+	m.aptDefault = cfg.AptCodename
+	m.aptSuites = cfg.DefaultArchiveAptSuites()
+	m.auditDB = adb
+	labels := func() []string {
+		m.Refresh(store, nil)
+		for _, r := range m.tree {
+			if r.EntryType == manifest.TypeApt {
+				return childLabels(r)
+			}
+		}
+		return nil
+	}
+	if got, want := labels(), []string{"stable (1)"}; !slices.Equal(got, want) {
+		t.Errorf("before stable's Release is read: apt release nodes = %q, want %q", got, want)
+	}
+	if err := adb.RecordAptReleaseVersion(t.Context(), "stable", when, "13.2", "Debian"); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := labels(), []string{"stable 13.2 (1)"}; !slices.Equal(got, want) {
+		t.Errorf("after stable's Release is read: apt release nodes = %q, want %q", got, want)
+	}
+}

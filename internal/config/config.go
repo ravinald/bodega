@@ -1568,6 +1568,22 @@ func (c *Config) MirroredAptCodenames() []string {
 	return out
 }
 
+// DefaultArchiveAptSuites returns every suite the default archive answers
+// for, sorted: the generated suites and each mirrored codename AptArchiveOf
+// places in no named archive. A mirrored one is listed whether or not its
+// Release has been read yet, which is what keeps another archive's suite of
+// the same name from speaking for it in the meantime.
+func (c *Config) DefaultArchiveAptSuites() []string {
+	out := slices.Clone(c.ServedAptSuites())
+	for key := range c.AptUpstreams {
+		if c.AptArchiveOf(key) == "" {
+			out = append(out, key)
+		}
+	}
+	sort.Strings(out)
+	return slices.Compact(out)
+}
+
 // validAptArchiveName refuses an archive name the URL or the storage tree
 // already uses. The error reads after the name it is about.
 func validAptArchiveName(name string) error {

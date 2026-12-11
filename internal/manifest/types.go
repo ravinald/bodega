@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 
@@ -779,15 +780,18 @@ type AptReleaseVersion struct {
 
 // AptReleaseVersionsByRelease folds the recorded versions of mirrored
 // codenames, keyed by apt_upstreams key ("noble", "noble-updates",
-// "docker/noble"), onto the release names AptReleases gives. generated names
-// the default archive's own suites, which have no upstream Release and so no
-// version. The codename named the release itself outranks its pockets, and
-// the default archive outranks a named one, so a vendor archive's suite under
-// the release's name never speaks for a release the default archive serves.
-// The best candidate decides: one without a Version:, generated or mirrored,
-// leaves the release bare rather than borrowing from a lower rank, and so do
-// candidates of the best rank that disagree.
-func AptReleaseVersionsByRelease(byKey map[string]AptReleaseVersion, generated []string) map[string]AptReleaseVersion {
+// "docker/noble"), onto the release names AptReleases gives. defaultArchive
+// names every suite the default archive serves, generated or mirrored, as
+// config.DefaultArchiveAptSuites returns them; each speaks for its release
+// with what byKey recorded for it, or with nothing while its Release is
+// unread, since a generated suite has no upstream Release and a mirrored one
+// has none until it is first read. The codename named the release itself
+// outranks its pockets, and the default archive outranks a named one, so a
+// vendor archive's suite under the release's name never speaks for a release
+// the default archive serves. The best candidate decides: one without a
+// Version: leaves the release bare rather than borrowing from a lower rank,
+// and so do candidates of the best rank that disagree.
+func AptReleaseVersionsByRelease(byKey map[string]AptReleaseVersion, defaultArchive []string) map[string]AptReleaseVersion {
 	type pick struct {
 		rank     int
 		v        AptReleaseVersion
@@ -806,10 +810,13 @@ func AptReleaseVersionsByRelease(byKey map[string]AptReleaseVersion, generated [
 			p.conflict = true
 		}
 	}
-	for _, suite := range generated {
-		offer(suite, 0, AptReleaseVersion{})
+	for _, suite := range defaultArchive {
+		offer(suite, 0, byKey[suite])
 	}
 	for key, v := range byKey {
+		if slices.Contains(defaultArchive, key) {
+			continue
+		}
 		if _, codename, ok := strings.Cut(key, "/"); ok {
 			offer(codename, 2, v)
 		} else {
