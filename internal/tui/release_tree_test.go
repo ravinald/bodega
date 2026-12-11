@@ -233,3 +233,47 @@ func TestSourcesReleaseLevelShowsVersion(t *testing.T) {
 		t.Errorf("without versions apt release nodes = %q, want %q", got, want)
 	}
 }
+
+// TestSourcesReleaseLevelIgnoresVendorVersion holds the release level to the
+// server's answer when a vendor archive files a versioned suite under a
+// release the default archive serves without one: jammy, mirrored without a
+// Version:, and stable, generated, both stay bare beside docker/jammy and
+// chrome/stable, while noble keeps its own 24.04.
+func TestSourcesReleaseLevelIgnoresVendorVersion(t *testing.T) {
+	adb, err := audit.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = adb.Close() })
+	when := time.Date(2024, 4, 25, 15, 10, 33, 0, time.UTC)
+	for _, r := range []struct{ key, version, label string }{
+		{"noble", "24.04", "Ubuntu"},
+		{"docker/noble", "9", "Docker CE"},
+		{"jammy", "", "Ubuntu"},
+		{"docker/jammy", "9", "Docker CE"},
+		{"chrome/stable", "1.0", "Google"},
+	} {
+		if err := adb.RecordAptReleaseVersion(t.Context(), r.key, when, r.version, r.label); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	store := releaseStore(t)
+	if err := store.AddVersion(t.Context(), manifest.TypeApt, "chrome", manifest.VersionEntry{Version: "1.0", CaptureSuite: "stable"}); err != nil {
+		t.Fatal(err)
+	}
+	m := newSourcesModel(nil)
+	m.aptDefault = "noble"
+	m.aptSuites = []string{"stable"}
+	m.auditDB = adb
+	m.Refresh(store, nil)
+	var apt TreeNode
+	for _, r := range m.tree {
+		if r.EntryType == manifest.TypeApt {
+			apt = r
+		}
+	}
+	if got, want := childLabels(apt), []string{"jammy (1)", "noble 24.04 (3)", "stable (1)"}; !slices.Equal(got, want) {
+		t.Errorf("apt release nodes = %q, want %q", got, want)
+	}
+}

@@ -148,9 +148,10 @@ func (a *DB) RecordAptReleaseVersion(ctx context.Context, codename string, relea
 }
 
 // AptReleaseVersions returns, by apt_upstreams key, the Version: and Label: of
-// each mirrored codename's newest recorded Release that carried a Version:.
+// each mirrored codename's newest recorded Release, Version: empty where that
+// Release carried none, so the absence can outrank another archive's answer.
 func (a *DB) AptReleaseVersions(ctx context.Context) (map[string]manifest.AptReleaseVersion, error) {
-	rows, err := a.db.QueryContext(ctx, `SELECT codename, version, label FROM apt_release_versions WHERE version <> ''`)
+	rows, err := a.db.QueryContext(ctx, `SELECT codename, version, label FROM apt_release_versions`)
 	if err != nil {
 		return nil, fmt.Errorf("read the recorded apt release versions: %w", err)
 	}

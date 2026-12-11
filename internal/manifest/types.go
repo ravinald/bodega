@@ -779,26 +779,22 @@ type AptReleaseVersion struct {
 
 // AptReleaseVersionsByRelease folds the recorded versions of mirrored
 // codenames, keyed by apt_upstreams key ("noble", "noble-updates",
-// "docker/noble"), onto the release names AptReleases gives. The codename
-// named the release itself wins over its pockets, and a key in the default
-// archive over one in a named archive, so a vendor archive's own suite under
-// the release's name never speaks for the distribution. Where the keys of the
-// best rank disagree, the release gets no version rather than a guess.
-func AptReleaseVersionsByRelease(byKey map[string]AptReleaseVersion) map[string]AptReleaseVersion {
+// "docker/noble"), onto the release names AptReleases gives. generated names
+// the default archive's own suites, which have no upstream Release and so no
+// version. The codename named the release itself outranks its pockets, and
+// the default archive outranks a named one, so a vendor archive's suite under
+// the release's name never speaks for a release the default archive serves.
+// The best candidate decides: one without a Version:, generated or mirrored,
+// leaves the release bare rather than borrowing from a lower rank, and so do
+// candidates of the best rank that disagree.
+func AptReleaseVersionsByRelease(byKey map[string]AptReleaseVersion, generated []string) map[string]AptReleaseVersion {
 	type pick struct {
 		rank     int
 		v        AptReleaseVersion
 		conflict bool
 	}
 	best := map[string]*pick{}
-	for key, v := range byKey {
-		if v.Version == "" {
-			continue
-		}
-		codename, rank := key, 0
-		if _, c, ok := strings.Cut(key, "/"); ok {
-			codename, rank = c, 2
-		}
+	offer := func(codename string, rank int, v AptReleaseVersion) {
 		rel := AptSuiteRelease(codename)
 		if rel != codename {
 			rank++
@@ -810,9 +806,19 @@ func AptReleaseVersionsByRelease(byKey map[string]AptReleaseVersion) map[string]
 			p.conflict = true
 		}
 	}
+	for _, suite := range generated {
+		offer(suite, 0, AptReleaseVersion{})
+	}
+	for key, v := range byKey {
+		if _, codename, ok := strings.Cut(key, "/"); ok {
+			offer(codename, 2, v)
+		} else {
+			offer(key, 0, v)
+		}
+	}
 	out := make(map[string]AptReleaseVersion, len(best))
 	for rel, p := range best {
-		if !p.conflict {
+		if !p.conflict && p.v.Version != "" {
 			out[rel] = p.v
 		}
 	}

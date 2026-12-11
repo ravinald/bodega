@@ -3199,7 +3199,9 @@ components:
             Label: of the codename's Release as bodega last mirrored it, so
             noble maps to {"version": "24.04", "label": "Ubuntu"}. A release
             whose mirrored Release has no Version: (a vendor archive's own
-            suite, sid, a release bodega does not mirror) has no key, and the
+            suite, sid, a release bodega does not mirror) has no key, nor
+            does a release the default archive serves without one, generated
+            or mirrored, whatever a vendor archive's same-named suite says; the
             field is absent when none has one. Sent by the package read routes
             on apt versions only and never stored.
           additionalProperties:

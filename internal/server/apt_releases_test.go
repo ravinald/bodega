@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/manifest"
 )
 
@@ -453,7 +454,7 @@ func TestAptReleaseVersionsByReleaseRanksTheDistributionFirst(t *testing.T) {
 		"pgdg/bookworm":   v("2", "PGDG"),
 		"debian/trixie":   v("13.2", "Debian"),
 		"sid":             v("", "Debian"),
-	})
+	}, nil)
 	want := map[string]manifest.AptReleaseVersion{
 		"noble":  v("24.04", "Ubuntu"),
 		"jammy":  v("22.04", "Ubuntu"),
@@ -572,6 +573,86 @@ func TestUsageDocumentsAptReleaseVersions(t *testing.T) {
 	for _, want := range []string{"`noble 24.04`", "`Version:` field of the release's own `Release` file", "bodega keeps no table of codenames", "shows its bare name", "`Ubuntu 24.04`", "`release_versions`", "matched against the name alone and never the version"} {
 		if !strings.Contains(section, want) {
 			t.Errorf("### Apt releases does not say %q", want)
+		}
+	}
+}
+
+func TestReviewF134UnversionedReleaseDoesNotBorrowVendorVersion(t *testing.T) {
+	for _, mirrored := range []bool{false, true} {
+		name := "generated"
+		if mirrored {
+			name = "mirrored_without_version"
+		}
+		t.Run(name, func(t *testing.T) {
+			vendorRelease := "Origin: Google LLC\nLabel: Google\nSuite: stable\nCodename: stable\nVersion: 1.0\nDate: Fri, 11 Dec 2026 18:30:51 UTC\nArchitectures: amd64 arm64\nComponents: main\n"
+			vendor := newFixtureArchive(t, map[string]string{"dists/stable/Release": vendorRelease})
+			s := mirrorServer(t)
+			s.cfg.AptUpstreams = map[string][]config.AptUpstream{
+				"chrome/stable": {{URL: vendor.URL()}},
+			}
+			if mirrored {
+				ownRelease := "Origin: Local archive\nLabel: Local archive\nSuite: stable\nCodename: stable\nDate: Thu, 10 Dec 2026 18:30:51 UTC\nArchitectures: amd64\nComponents: main\n"
+				own := newFixtureArchive(t, map[string]string{"dists/stable/Release": ownRelease})
+				s.cfg.AptUpstreams["stable"] = []config.AptUpstream{{URL: own.URL()}}
+				if code, body := mirrorGet(t, s, "/apt/dists/stable/Release"); code != http.StatusOK {
+					t.Fatalf("own Release: HTTP %d: %s", code, body)
+				}
+			} else {
+				s.cfg.AptCodename = "stable"
+				s.cfg.AptSuites = []string{"stable"}
+			}
+			addVersion(t, s, manifest.TypeApt, "curl", manifest.VersionEntry{Version: "1.0", CaptureSuite: "stable"})
+			if code, body := mirrorGet(t, s, "/apt/chrome/dists/stable/Release"); code != http.StatusOK || string(body) != vendorRelease {
+				t.Fatalf("vendor Release: HTTP %d: %s", code, body)
+			}
+			code, body := getStatusAndBody(t, s, "/api/v1/packages/apt/curl")
+			if code != http.StatusOK {
+				t.Fatalf("package read: HTTP %d: %s", code, body)
+			}
+			var got manifest.PackageManifest
+			if err := json.Unmarshal([]byte(body), &got); err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Versions) != 1 || !slices.Equal(got.Versions[0].Releases, []string{"stable"}) {
+				t.Fatalf("unexpected package response: %s", body)
+			}
+			if v, ok := got.Versions[0].ReleaseVersions["stable"]; ok {
+				t.Errorf("stable release_versions = %+v; want absent: stable has no mirrored Version and chrome/stable is a different archive", v)
+			}
+		})
+	}
+}
+
+// A release the default archive serves takes its version from the default
+// archive alone: generated (stable), or mirrored without a Version: (jammy),
+// it stays bare beside a vendor's versioned suite of the same name, and an
+// unversioned codename is not overruled by its own versioned pocket (focal).
+// A release only a named archive carries (trixie) keeps that archive's.
+func TestAptReleaseVersionsByReleaseKeepsTheDefaultArchiveAuthoritative(t *testing.T) {
+	v := func(version, label string) manifest.AptReleaseVersion {
+		return manifest.AptReleaseVersion{Version: version, Label: label}
+	}
+	got := manifest.AptReleaseVersionsByRelease(map[string]manifest.AptReleaseVersion{
+		"noble":         v("24.04", "Ubuntu"),
+		"docker/noble":  v("9", "Docker CE"),
+		"jammy":         v("", "Ubuntu"),
+		"docker/jammy":  v("9", "Docker CE"),
+		"chrome/stable": v("1.0", "Google"),
+		"focal":         v("", "Ubuntu"),
+		"focal-updates": v("20.04", "Ubuntu"),
+		"debian/trixie": v("13.2", "Debian"),
+		"local-updates": v("1", "Vendor"),
+	}, []string{"stable", "local"})
+	want := map[string]manifest.AptReleaseVersion{
+		"noble":  v("24.04", "Ubuntu"),
+		"trixie": v("13.2", "Debian"),
+	}
+	if len(got) != len(want) {
+		t.Errorf("releases = %v, want %v", got, want)
+	}
+	for rel, w := range want {
+		if got[rel] != w {
+			t.Errorf("%s = %+v, want %+v", rel, got[rel], w)
 		}
 	}
 }
