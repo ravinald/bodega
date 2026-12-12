@@ -914,6 +914,30 @@ func TestStartSignalsReadyWhileTheMirroredUpstreamIsHeld(t *testing.T) {
 	}
 }
 
+// The startup pool index build waits for the first rewrite: both parse the
+// same Packages files, and docs/sizing.md's cold peak counts one at a time.
+func TestAptPoolIndexWaitsForTheFirstRewrite(t *testing.T) {
+	s, up, _ := heldMirrorRestart(t)
+	startHeld(t, s)
+	waitFor(t, func() bool { return up.held.Load() > 0 })
+	c := s.aptPoolIdx.cache(s.cfg.AptArchiveOf(hideGroupBase))
+	for end := time.Now().Add(time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if !c.build.TryLock() {
+			t.Fatal("the pool index build started while the first rewrite was still reading the upstream")
+		}
+		c.build.Unlock()
+	}
+	up.release()
+	waitFor(t, func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.idx != nil
+	})
+	if !s.aptMirrorRewritesReady() {
+		t.Error("the pool index was built before the first rewrite published")
+	}
+}
+
 // A stop during the first rewrite cancels its upstream reads rather than
 // waiting for them.
 func TestStopCancelsTheFirstMirrorRewrite(t *testing.T) {

@@ -78,9 +78,9 @@ func TestReviewB196FailedRefreshKeepsKnownDigest(t *testing.T) {
 	}
 	archive.removeObject("dists/" + mirroredCodename + "/Release")
 	s.cache.MetadataTTL = time.Nanosecond
-	s.aptPoolIdx.mu.Lock()
-	s.aptPoolIdx.idx.at = time.Time{}
-	s.aptPoolIdx.mu.Unlock()
+	s.aptPoolIdx.cache("").mu.Lock()
+	s.aptPoolIdx.cache("").idx.at = time.Time{}
+	s.aptPoolIdx.cache("").mu.Unlock()
 	code, body := mirrorGet(t, s, "/apt/"+fixtureDeb)
 	if code != http.StatusBadGateway {
 		t.Errorf("after a failed index refresh GET = %d %q, want 502 for the same known mismatch", code, body)

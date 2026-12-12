@@ -10674,7 +10674,9 @@ It keeps an index of every `Packages` paragraph the archive's mirrored codenames
 3. **No paragraph names the path.** bodega probes.
    Every upstream of the request's archive is tried in sorted order with a `HEAD`, the first that has the path wins, and the bytes are pinned on first fetch.
 
-The first pool request after bodega starts, or after a configuration change to the mirrored codenames, their archives or `apt_architectures`, waits for the index build and is answered when the build completes, however long that takes on a large mirror.
+bodega keeps one index per archive and builds each as it starts, one archive after another, once its first read of the mirrored upstreams has finished.
+A pool request waits only when it arrives before its own archive's index is built, and then only for that archive's codenames: a slow or failing read of another archive's suite does not hold it up.
+Such a request is answered when the build completes, however long that takes on a large mirror.
 
 A rebuild that cannot read a codename's `Release` or `Packages` keeps every paragraph the last successful read of that codename found, and every paragraph of a `Packages` file bodega served a client for it, logs a `WARN` naming what it could not read, and retries within a minute.
 A `404` for a `Packages` the `Release` still lists, and that bodega read before, counts as a failed read; a `404` for one it has never read is an architecture that root does not serve.

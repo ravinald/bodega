@@ -33,7 +33,7 @@ func TestReviewF122FailedBareSuiteDoesNotCarryQualifiedSuite(t *testing.T) {
 				"stable": {{URL: bare.URL()}},
 				suite:    {{URL: vendor.URL()}},
 			}
-			first := s.aptPoolIndexNow(t.Context())
+			first := s.aptPoolIndexNow(t.Context(), "")
 			if len(first.failed) != 0 {
 				t.Fatalf("initial index: %v", first.failed)
 			}

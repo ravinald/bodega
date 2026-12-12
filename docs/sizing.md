@@ -8,14 +8,16 @@ A server that serves no mirrored apt codenames (no `apt_upstreams`) builds no po
 
 ## When memory is used
 
-The pool index is built the first time a client asks for a `.deb` from a mirrored codename, and rebuilt once `metadata_ttl` (default `1h`) has passed.
+The pool index, one per apt archive, is built when bodega starts, once its first read of the mirrored upstreams for the `dists/` rewrite has finished, and rebuilt once `metadata_ttl` (default `1h`) has passed.
+The startup build waits for that read because both parse the same `Packages` files, so the cold peak below is one of them at a time.
 Everything else bodega keeps in memory (manifests, the policy, the served `dists/` documents) is small beside it.
 
 ### Cold build
 
 The first build fetches the Release and every Packages file of each mirrored codename, for each architecture in `apt_architectures` (default `amd64` and `arm64`).
 Each Packages file is decompressed and parsed as it streams, so no whole file is held in memory; what the build keeps is a few fields per paragraph: the source package, the version, the size, the SHA256 and the codename.
-The pool requests that arrive during a cold build wait for it.
+The startup build reads one archive after another, and a pool request that arrives during its own archive's cold build waits for it.
+Two archives build at once only when a request reaches an archive before the startup build does; the cold peak is then the two archives' together, which is one base (about 100 MB) more than the formula below gives for all their paragraphs.
 
 ### Hourly rebuild
 

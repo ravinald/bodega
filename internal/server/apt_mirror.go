@@ -237,7 +237,7 @@ func (s *Server) handleAptMirrorPool(w http.ResponseWriter, r *http.Request, arc
 
 	// Ahead of the cache read, so a build cached before the index could tell
 	// the two apart is not served out of the cache either.
-	idx, built := s.aptPoolIndexWaited(r.Context())
+	idx, built := s.aptPoolIndexWaited(r.Context(), archive)
 	if built {
 		s.restartWriteDeadline(w, r)
 	}
@@ -1070,17 +1070,42 @@ func (idx *aptPoolIndex) add(key string, st aptPoolStanza) {
 	}
 }
 
-// aptPoolIndexCache holds the one pool index. Every build, a first one, one
-// for a new configuration or a rebuild of one that has only aged, holds build,
-// so two never read the archive at once; mu guards idx and rebuilding alone
-// and is never held across a build, so lookups answered from a held index
-// never wait on one. rebuilding is set while a background rebuild is queued or
-// running.
+// aptPoolIndexCache holds the pool index of one apt archive. Every build of
+// it, a first one, one for a new configuration or a rebuild of one that has
+// only aged, holds build, so two never read that archive's codenames at once;
+// mu guards idx and rebuilding alone and is never held across a build, so
+// lookups answered from a held index never wait on one. rebuilding is set
+// while a background rebuild is queued or running.
 type aptPoolIndexCache struct {
 	build      sync.Mutex
 	mu         sync.Mutex
 	idx        *aptPoolIndex
 	rebuilding chan struct{}
+}
+
+// aptPoolIndexes holds one aptPoolIndexCache per apt archive. A .deb waits
+// only on its own archive's build: one index across archives made a Debian
+// .deb wait while every Ubuntu suite was read, and one Ubuntu suite failing
+// its digest check held up both (#430). Two archives can build at once; the
+// codenames of one never do.
+type aptPoolIndexes struct {
+	mu        sync.Mutex
+	byArchive map[string]*aptPoolIndexCache
+}
+
+// cache is archive's index cache, created empty on first use.
+func (p *aptPoolIndexes) cache(archive string) *aptPoolIndexCache {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.byArchive == nil {
+		p.byArchive = map[string]*aptPoolIndexCache{}
+	}
+	c := p.byArchive[archive]
+	if c == nil {
+		c = &aptPoolIndexCache{}
+		p.byArchive[archive] = c
+	}
+	return c
 }
 
 // aptPoolIndexIdent names the configuration an index was built for: which
@@ -1102,26 +1127,29 @@ func (s *Server) aptIndexesArch(arch string) bool {
 	return arch == "all" || slices.Contains(s.cfg.AptIndexArchitectures(), arch)
 }
 
-// aptPoolIndexNow is the current pool index. One built for another
-// configuration, or none, is built first and the request waits for it. One
-// that has only passed its TTL keeps answering while one rebuild replaces it
-// in the background.
-func (s *Server) aptPoolIndexNow(ctx context.Context) *aptPoolIndex {
-	idx, _ := s.aptPoolIndexWaited(ctx)
+// aptPoolIndexNow is archive's current pool index. One built for another
+// configuration, or none, is built first and the request waits for it, which
+// warmAptPoolIndexes leaves only to a request arriving while bodega starts.
+// One that has only passed its TTL keeps answering while one rebuild replaces
+// it in the background.
+func (s *Server) aptPoolIndexNow(ctx context.Context, archive string) *aptPoolIndex {
+	idx, _ := s.aptPoolIndexWaited(ctx, archive)
 	return idx
 }
 
 // aptPoolIndexWaited is aptPoolIndexNow, and whether the caller waited on a
 // build to get it.
-func (s *Server) aptPoolIndexWaited(ctx context.Context) (*aptPoolIndex, bool) {
-	codenames := s.cfg.MirroredAptCodenames()
+func (s *Server) aptPoolIndexWaited(ctx context.Context, archive string) (*aptPoolIndex, bool) {
+	codenames := s.aptArchiveCodenames(archive)
 	ident := s.aptPoolIndexIdent(codenames)
-	c := &s.aptPoolIdx
+	c := s.aptPoolIdx.cache(archive)
 	c.mu.Lock()
 	idx := c.idx
 	if idx == nil || idx.ident != ident {
 		c.mu.Unlock()
-		return s.buildAptPoolIndexFor(ctx, codenames, ident), true
+		// Detached from the request: a client hanging up mid-build would
+		// otherwise leave a failed index every other fetch is answered from.
+		return s.buildAptPoolIndexFor(context.WithoutCancel(ctx), archive, codenames, ident), true
 	}
 	if time.Since(idx.at) < idx.ttl || c.rebuilding != nil {
 		c.mu.Unlock()
@@ -1169,12 +1197,14 @@ func (s *Server) restartWriteDeadline(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// buildAptPoolIndexFor builds the index for ident once any build in flight
-// has finished, and returns it. A burst of requests arriving with no index
-// for ident queues on the build lock and takes the index the first of them
-// built rather than reading the archive again.
-func (s *Server) buildAptPoolIndexFor(ctx context.Context, codenames []string, ident string) *aptPoolIndex {
-	c := &s.aptPoolIdx
+// buildAptPoolIndexFor builds archive's index for ident once any build of it
+// in flight has finished, and returns it. A burst of requests arriving with no
+// index for ident queues on the build lock and takes the index the first of
+// them, or warmAptPoolIndexes, built rather than reading the archive again.
+// An index built under a context canceled meanwhile, a server stopping, is
+// returned and not kept.
+func (s *Server) buildAptPoolIndexFor(ctx context.Context, archive string, codenames []string, ident string) *aptPoolIndex {
+	c := s.aptPoolIdx.cache(archive)
 	c.build.Lock()
 	defer c.build.Unlock()
 	c.mu.Lock()
@@ -1183,13 +1213,41 @@ func (s *Server) buildAptPoolIndexFor(ctx context.Context, codenames []string, i
 	if prev != nil && prev.ident == ident {
 		return prev
 	}
-	// Detached from the request: a client hanging up mid-build would
-	// otherwise leave a failed index every other fetch is answered from.
-	idx := s.buildAptPoolIndexFrom(context.WithoutCancel(ctx), codenames, prev)
-	c.mu.Lock()
-	c.idx = idx
-	c.mu.Unlock()
+	idx := s.buildAptPoolIndexFrom(ctx, codenames, prev)
+	if ctx.Err() == nil {
+		c.mu.Lock()
+		c.idx = idx
+		c.mu.Unlock()
+	}
 	return idx
+}
+
+// warmAptPoolIndexes builds each apt archive's pool index once bodega's first
+// rebuild has read the mirrored upstreams, one archive after another, so a
+// pool request waits only when it arrives during its own archive's build
+// rather than for the first .deb to start one (#430). A running server never
+// rereads its configuration, so this is the only cold build a server makes;
+// an archive a request reaches first is built by that request and skipped
+// here.
+func (s *Server) warmAptPoolIndexes(ctx context.Context) {
+	var archives []string
+	for _, c := range s.cfg.MirroredAptCodenames() {
+		archives = append(archives, s.cfg.AptArchiveOf(c))
+	}
+	slices.Sort(archives)
+	for _, archive := range slices.Compact(archives) {
+		if ctx.Err() != nil {
+			return
+		}
+		start := time.Now()
+		codenames := s.aptArchiveCodenames(archive)
+		idx := s.buildAptPoolIndexFor(ctx, archive, codenames, s.aptPoolIndexIdent(codenames))
+		if ctx.Err() != nil {
+			return
+		}
+		s.logger.Info("apt pool index ready", "archive", aptArchiveLabel(archive), "codenames", strings.Join(codenames, " "),
+			"paragraphs", len(idx.byKey), "elapsed", time.Since(start).Round(time.Millisecond))
+	}
 }
 
 // aptMirrorStanzas is every mirrored paragraph of key's archive naming its
@@ -1199,7 +1257,8 @@ func (s *Server) buildAptPoolIndexFor(ctx context.Context, codenames []string, i
 // Paragraphs listing another digest are a conflict, which the pool refuses
 // before any gate asks.
 func (s *Server) aptMirrorStanzas(ctx context.Context, key string) ([]aptPoolStanza, string) {
-	idx := s.aptPoolIndexNow(ctx)
+	archive, poolPath, _ := manifest.SplitAptKey(key)
+	idx := s.aptPoolIndexNow(ctx, archive)
 	if st, ok := idx.byKey[key]; ok {
 		out := []aptPoolStanza{st}
 		for _, other := range idx.shadow[key] {
@@ -1209,7 +1268,6 @@ func (s *Server) aptMirrorStanzas(ctx context.Context, key string) ([]aptPoolSta
 		}
 		return out, ""
 	}
-	archive, poolPath, _ := manifest.SplitAptKey(key)
 	why := fmt.Sprintf("no Packages paragraph of mirrored %s, as read at %s, has Filename %s, and the filename's version carries no epoch to compare",
 		strings.Join(s.aptArchiveCodenames(archive), " "), idx.at.UTC().Format(time.RFC3339), poolPath)
 	if len(idx.failed) > 0 {
@@ -1220,7 +1278,8 @@ func (s *Server) aptMirrorStanzas(ctx context.Context, key string) ([]aptPoolSta
 
 // aptPoolParagraph is paragraph in the current pool index.
 func (s *Server) aptPoolParagraph(ctx context.Context, key string) (*aptPoolStanza, *aptPoolConflict) {
-	return s.aptPoolIndexNow(ctx).paragraph(key)
+	archive, _, _ := manifest.SplitAptKey(key)
+	return s.aptPoolIndexNow(ctx, archive).paragraph(key)
 }
 
 // paragraph is what the index says about one pool object: the paragraph
