@@ -1744,7 +1744,7 @@ func TestAuditB201CacheRevalidationKeepsNamedPoolAuthority(t *testing.T) {
 	if len(after.failed) != 0 {
 		t.Fatal(after.failed)
 	}
-	s.aptPoolIdx.idx = after
+	s.aptPoolIdx.cache("").idx = after
 	code, body := mirrorGet(t, s, "/apt/"+fixtureDeb)
 	if code != http.StatusOK || string(body) != fixtureDebBody {
 		t.Errorf("GET restored named path = %d %q, want 200 and %q from its declaring root", code, body, fixtureDebBody)
