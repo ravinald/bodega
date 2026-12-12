@@ -26,6 +26,7 @@ const (
 	popupInitPending            // I key — waiting on a backend's dial
 	popupQueue                  // Q key — the refusal review queue
 	popupInventory              // i key — host inventory and each host's report
+	popupStats                  // u key — what bodega served, by type and host
 )
 
 // choicePurpose names what a choice popup is choosing.
@@ -120,6 +121,9 @@ type popupModel struct {
 
 	// --- host inventory ---
 	inventory *inventoryView
+
+	// --- traffic stats ---
+	stats *statsView
 
 	// --- audit results table ---
 	auditTable table.Model
@@ -240,6 +244,7 @@ Audit:
   L          Query audit log (with filters)
   Q          Refusal queue: a=approve  x=dismiss
   i          Host inventory: Enter=host report  Esc=back
+  u          Traffic: w=window  Enter=host  /=search
 
 Integrations:
   G          Pick an external check type and configure it
@@ -410,6 +415,9 @@ func (p *popupModel) View(screenWidth, screenHeight int) string {
 
 	case popupInventory:
 		content = p.inventory.render(screenHeight)
+
+	case popupStats:
+		content = p.stats.render(screenHeight)
 	}
 
 	box := popupStyle.Render(content)

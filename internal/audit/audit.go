@@ -241,6 +241,39 @@ type Event struct {
 	// NULL when empty.
 	ObjectKey string
 	Digest    string
+	// Bytes is what a serve_fetch wrote to the client. Nil is "not
+	// measured": every other event type, and every serve_fetch written before
+	// the column existed. Stored as NULL, never 0, so a sum can say how much
+	// it could not count.
+	Bytes *int64
+	// ServedFrom is ServedCacheHit or ServedCacheMiss for a serve_fetch the
+	// proxy cache answered or filled, and empty for one served from the
+	// catalog or for any other event. Stored as NULL when empty.
+	ServedFrom string
+}
+
+// Values of Event.ServedFrom. They are the cache event's own status strings,
+// so a serve_fetch and the cache row beside it agree on what happened.
+const (
+	ServedCacheHit  = CacheHit
+	ServedCacheMiss = CacheMiss
+)
+
+// nullInt64 binds a nil pointer as NULL.
+func nullInt64(p *int64) any {
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+// int64Ptr reads a nullable column back into the form Event carries.
+func int64Ptr(n sql.NullInt64) *int64 {
+	if !n.Valid {
+		return nil
+	}
+	v := n.Int64
+	return &v
 }
 
 // ServedArtifact is one distinct artifact bodega served to an identity.

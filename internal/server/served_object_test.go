@@ -215,3 +215,40 @@ func TestNormalizeSHA256(t *testing.T) {
 		}
 	}
 }
+
+// Every serve_fetch records what it wrote to the client and where the bytes
+// came from: a mirrored .deb's first fetch is a cache miss, its second a hit,
+// and a hosted object, which the proxy cache never touched, neither.
+func TestServeFetchRecordsBytesAndSource(t *testing.T) {
+	kr, err := aptsign.Generate("fixture archive", "archive@fixture.invalid", aptsign.KeyEd25519)
+	if err != nil {
+		t.Fatalf("generate fixture key: %v", err)
+	}
+	objects := fixtureDists(t, kr, fixturePackages(fixtureDeb, fixtureDebBody))
+	objects[fixtureDeb] = fixtureDebBody
+	s := mirrorServer(t, newFixtureArchive(t, objects))
+	for i := 1; i <= 2; i++ {
+		if code, _ := mirrorGet(t, s, "/apt/"+fixtureDeb); code != http.StatusOK {
+			t.Fatalf("pool fetch %d = %d, want 200", i, code)
+		}
+		waitForServeFetch(t, s, i)
+	}
+	events := waitForServeFetch(t, s, 2)
+	for _, from := range []string{audit.ServedCacheMiss, audit.ServedCacheHit} {
+		ev := oneServeFetch(t, events, from, func(ev audit.StoredEvent) bool { return ev.ServedFrom == from })
+		if ev.Bytes == nil || *ev.Bytes != int64(len(fixtureDebBody)) {
+			t.Errorf("%s row bytes = %v, want %d", from, ev.Bytes, len(fixtureDebBody))
+		}
+	}
+
+	hosted := newDiscoveryServer(t)
+	const pool = "pool/main/h/hello/hello_2.10_amd64.deb"
+	seed(t, hosted, manifest.TypeApt, map[string]string{manifest.AptKey(pool): "hosted deb"})
+	if status, body := getStatusAndBody(t, hosted, "/apt/"+pool); status != http.StatusOK {
+		t.Fatalf("GET hosted pool = %d: %s", status, body)
+	}
+	ev := waitForServeFetch(t, hosted, 1)[0]
+	if ev.ServedFrom != "" || ev.Bytes == nil || *ev.Bytes != int64(len("hosted deb")) {
+		t.Errorf("catalog row = served_from %q, bytes %v; want empty and %d", ev.ServedFrom, ev.Bytes, len("hosted deb"))
+	}
+}

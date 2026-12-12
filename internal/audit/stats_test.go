@@ -1,0 +1,307 @@
+package audit
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// statsSeedRow is one events row with the timestamp the test chooses, which
+// Record cannot set.
+type statsSeedRow struct {
+	at         time.Time
+	eventType  EventType
+	pkgType    string
+	pkgName    string
+	objectKey  string
+	identity   string
+	clientIP   string
+	status     string
+	bytes      *int64
+	servedFrom string
+}
+
+func n64(v int64) *int64 { return &v }
+
+var statsNow = time.Date(2026, 12, 11, 12, 30, 0, 0, time.UTC)
+
+const statsAptKey = "packages/apt/pool/main/h/hello/hello_2.10-3_amd64.deb"
+
+// statsRows covers a miss then a hit, an index read, a catalog pull, a row
+// whose bytes predate the column, an unbound address, both refusal kinds, a
+// cache row that is not a refusal, and the window edges: since is in, a
+// millisecond before it is out, and a millisecond after now is out.
+func statsRows() []statsSeedRow {
+	since := statsNow.Add(-24 * time.Hour)
+	return []statsSeedRow{
+		{at: statsNow.Add(-time.Hour), eventType: EventServeFetch, pkgType: "apt", pkgName: "pool/main/h/hello/hello_2.10-3_amd64.deb", objectKey: statsAptKey, identity: "web-01", clientIP: "10.0.0.1", bytes: n64(1000), servedFrom: ServedCacheMiss},
+		{at: statsNow.Add(-30 * time.Minute), eventType: EventServeFetch, pkgType: "apt", pkgName: "pool/main/h/hello/hello_2.10-3_amd64.deb", objectKey: statsAptKey, identity: "web-01", clientIP: "10.0.0.1", bytes: n64(1000), servedFrom: ServedCacheHit},
+		{at: statsNow.Add(-45 * time.Minute), eventType: EventServeFetch, pkgType: "apt", pkgName: "dists/noble/InRelease", identity: "web-01", clientIP: "10.0.0.1", bytes: n64(200)},
+		{at: statsNow.Add(-2 * time.Hour), eventType: EventServeFetch, pkgType: "pypi", pkgName: "requests", objectKey: "pypi/wheels/requests-2.32.3-py3-none-any.whl", clientIP: "10.0.0.5", bytes: n64(500)},
+		{at: statsNow.Add(-3 * time.Hour), eventType: EventServeFetch, pkgType: "pypi", pkgName: "requests", objectKey: "pypi/wheels/requests-2.32.3-py3-none-any.whl", clientIP: "10.0.0.6"},
+		{at: statsNow.Add(-time.Hour), eventType: EventDenied, pkgType: "apt", identity: "web-02", clientIP: "10.0.0.2", status: DenialDenyList},
+		{at: statsNow.Add(-time.Hour), eventType: EventCache, pkgType: "npm", pkgName: "evil", status: CachePolicyViolation},
+		{at: statsNow.Add(-time.Hour), eventType: EventCache, pkgType: "apt", pkgName: "hello", status: CacheHit},
+		{at: since, eventType: EventServeFetch, pkgType: "npm", pkgName: "left-pad", objectKey: "npm/left-pad/-/left-pad-1.3.0.tgz", identity: "db-01", clientIP: "10.0.0.3", bytes: n64(7)},
+		{at: since.Add(-time.Millisecond), eventType: EventServeFetch, pkgType: "npm", pkgName: "left-pad", objectKey: "npm/left-pad/-/left-pad-1.3.0.tgz", identity: "db-01", clientIP: "10.0.0.3", bytes: n64(9999)},
+		{at: statsNow.Add(time.Millisecond), eventType: EventServeFetch, pkgType: "npm", pkgName: "left-pad", objectKey: "npm/left-pad/-/left-pad-1.3.0.tgz", identity: "db-01", clientIP: "10.0.0.3", bytes: n64(9999)},
+	}
+}
+
+// statsStore is a queryable sink plus a way to write rows at chosen times.
+type statsStore struct {
+	reader EventReader
+	insert func(t *testing.T, r statsSeedRow)
+}
+
+func sqliteStatsStore(t *testing.T) statsStore {
+	t.Helper()
+	db, err := Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	s := db.sink.(*sqliteSink)
+	return statsStore{reader: s, insert: func(t *testing.T, r statsSeedRow) {
+		t.Helper()
+		if _, err := s.writer().Exec(`INSERT INTO events (timestamp, event_type, pkg_type, pkg_name, object_key, identity, client_ip, status, bytes, served_from)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, r.at.UTC().Format(sqliteEventTime), string(r.eventType), r.pkgType, r.pkgName,
+			nullIfEmpty(r.objectKey), r.identity, r.clientIP, r.status, nullInt64(r.bytes), nullIfEmpty(r.servedFrom)); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}}
+}
+
+func postgresStatsStore(t *testing.T) statsStore {
+	t.Helper()
+	dsn := os.Getenv("BODEGA_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("set BODEGA_TEST_POSTGRES_DSN to run the postgres sink against a live server")
+	}
+	sink, err := newPostgresSink(dsn)
+	if err != nil {
+		t.Fatalf("newPostgresSink: %v", err)
+	}
+	t.Cleanup(func() { _ = sink.Close() })
+	pg := sink.(*postgresSink)
+	if _, err := pg.db.Exec("DELETE FROM events"); err != nil {
+		t.Fatal(err)
+	}
+	return statsStore{reader: pg, insert: func(t *testing.T, r statsSeedRow) {
+		t.Helper()
+		if _, err := pg.db.Exec(`INSERT INTO events (timestamp, event_type, pkg_type, pkg_name, object_key, identity, client_ip, status, bytes, served_from)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, r.at.UTC(), string(r.eventType), r.pkgType, r.pkgName,
+			nullIfEmpty(r.objectKey), r.identity, r.clientIP, r.status, nullInt64(r.bytes), nullIfEmpty(r.servedFrom)); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}}
+}
+
+func TestServeStatsBothSinks(t *testing.T) {
+	for name, mk := range map[string]func(*testing.T) statsStore{"sqlite": sqliteStatsStore, "postgres": postgresStatsStore} {
+		t.Run(name, func(t *testing.T) {
+			st := mk(t)
+			for _, r := range statsRows() {
+				st.insert(t, r)
+			}
+			ctx := context.Background()
+			w, err := ParseStatsWindow("24h", statsNow)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := st.reader.QueryServeStats(ctx, w)
+			if err != nil {
+				t.Fatalf("QueryServeStats: %v", err)
+			}
+			want := ServeCounts{Pulls: 5, IndexReads: 1, CacheHits: 1, CacheMisses: 1, BytesServed: 2707, BytesFromCache: 1000,
+				BytesUnrecorded: 1, Refusals: 2, Identities: 2, UnboundClients: 2}
+			if got.Totals != want {
+				t.Errorf("totals = %+v\nwant     %+v", got.Totals, want)
+			}
+			byType := map[string]ServeCounts{}
+			for _, tc := range got.ByType {
+				byType[tc.Type] = tc.ServeCounts
+			}
+			wantByType := map[string]ServeCounts{
+				"apt":  {Pulls: 2, IndexReads: 1, CacheHits: 1, CacheMisses: 1, BytesServed: 2200, BytesFromCache: 1000, Refusals: 1, Identities: 1},
+				"npm":  {Pulls: 1, BytesServed: 7, Refusals: 1, Identities: 1},
+				"pypi": {Pulls: 2, BytesServed: 500, BytesUnrecorded: 1, UnboundClients: 2},
+			}
+			for typ, w := range wantByType {
+				if byType[typ] != w {
+					t.Errorf("by_type[%s] = %+v\nwant          %+v", typ, byType[typ], w)
+				}
+			}
+			if len(got.ByType) != len(wantByType) {
+				t.Errorf("by_type has %d types, want %d: %+v", len(got.ByType), len(wantByType), got.ByType)
+			}
+
+			if len(got.Series) != 25 {
+				t.Fatalf("24h series has %d points, want 25 hourly buckets", len(got.Series))
+			}
+			points := map[time.Time]SeriesPoint{}
+			for _, p := range got.Series {
+				points[p.Start] = p
+			}
+			hour := func(h int) time.Time { return time.Date(2026, 12, 11, h, 0, 0, 0, time.UTC) }
+			for at, want := range map[time.Time]SeriesPoint{
+				time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC): {Pulls: 1, Bytes: 7},
+				hour(9):  {Pulls: 1, Bytes: 0},
+				hour(10): {Pulls: 1, Bytes: 500},
+				hour(11): {Pulls: 1, Bytes: 1200},
+				hour(12): {Pulls: 1, Bytes: 1000},
+				hour(3):  {},
+			} {
+				want.Start = at
+				if points[at] != want {
+					t.Errorf("series at %s = %+v, want %+v", at, points[at], want)
+				}
+			}
+
+			// The 7d window reaches the row a millisecond before the 24h edge.
+			w7, _ := ParseStatsWindow("7d", statsNow)
+			wide, err := st.reader.QueryServeStats(ctx, w7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if wide.Totals.Pulls != 6 || wide.Totals.BytesServed != 2707+9999 {
+				t.Errorf("7d totals = %+v, want the row before the 24h edge counted and the one after now not", wide.Totals)
+			}
+			if len(wide.Series) != 8 {
+				t.Errorf("7d series has %d daily points, want 8", len(wide.Series))
+			}
+		})
+	}
+}
+
+func TestServeHostsBothSinks(t *testing.T) {
+	for name, mk := range map[string]func(*testing.T) statsStore{"sqlite": sqliteStatsStore, "postgres": postgresStatsStore} {
+		t.Run(name, func(t *testing.T) {
+			st := mk(t)
+			for _, r := range statsRows() {
+				st.insert(t, r)
+			}
+			ctx := context.Background()
+			w, _ := ParseStatsWindow("24h", statsNow)
+			hosts, err := st.reader.QueryServeHosts(ctx, w, HostFilter{})
+			if err != nil {
+				t.Fatalf("QueryServeHosts: %v", err)
+			}
+			type row struct {
+				id, ip       string
+				pulls, bytes int64
+			}
+			var got []row
+			for _, h := range hosts {
+				got = append(got, row{h.Identity, h.ClientIP, h.Pulls, h.Bytes})
+			}
+			want := []row{{"web-01", "", 2, 2200}, {"", "10.0.0.5", 1, 500}, {"", "10.0.0.6", 1, 0}, {"db-01", "", 1, 7}}
+			if len(got) != len(want) {
+				t.Fatalf("hosts = %+v, want %+v", got, want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Errorf("host %d = %+v, want %+v", i, got[i], want[i])
+				}
+			}
+			if !hosts[0].LastSeen.Equal(statsNow.Add(-30*time.Minute)) || len(hosts[0].ByType) != 1 || hosts[0].ByType[0].Type != "apt" {
+				t.Errorf("web-01 = %+v, want last seen at the hit and one apt row", hosts[0])
+			}
+
+			for _, tc := range []struct {
+				name string
+				f    HostFilter
+				want []string
+			}{
+				{"identity", HostFilter{Identity: "web-01"}, []string{"web-01"}},
+				{"unbound address", HostFilter{ClientIP: "10.0.0.5"}, []string{"10.0.0.5"}},
+				{"apt package by key", HostFilter{PkgType: "apt", PkgName: "hello"}, []string{"web-01"}},
+				{"pypi package by name", HostFilter{PkgType: "pypi", PkgName: "requests"}, []string{"10.0.0.5", "10.0.0.6"}},
+				{"package nobody pulled", HostFilter{PkgType: "apt", PkgName: "curl"}, nil},
+			} {
+				hs, err := st.reader.QueryServeHosts(ctx, w, tc.f)
+				if err != nil {
+					t.Fatalf("%s: %v", tc.name, err)
+				}
+				var names []string
+				for _, h := range hs {
+					names = append(names, h.Identity+h.ClientIP)
+				}
+				if len(names) != len(tc.want) {
+					t.Errorf("%s: hosts %v, want %v", tc.name, names, tc.want)
+					continue
+				}
+				for i := range names {
+					if names[i] != tc.want[i] {
+						t.Errorf("%s: hosts %v, want %v", tc.name, names, tc.want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestServeStatsRefusedByWriteOnlySink(t *testing.T) {
+	db, err := OpenWithSink(filepath.Join(t.TempDir(), "audit.db"), SinkConfig{Kind: SinkJSONL, DSN: filepath.Join(t.TempDir(), "events.jsonl")})
+	if err != nil {
+		t.Fatalf("OpenWithSink: %v", err)
+	}
+	defer db.Close()
+	w, _ := ParseStatsWindow("", statsNow)
+	if _, err := db.ServeStats(context.Background(), w); !IsUnqueryable(err) {
+		t.Errorf("ServeStats under jsonl = %v, want UnqueryableSinkError", err)
+	}
+	if _, err := db.ServeHosts(context.Background(), w, HostFilter{}); !IsUnqueryable(err) {
+		t.Errorf("ServeHosts under jsonl = %v, want UnqueryableSinkError", err)
+	}
+	if _, err := ParseStatsWindow("1y", statsNow); err == nil {
+		t.Error("an unknown window parsed")
+	}
+}
+
+const serveBytesVersion = 47
+
+// A serve_fetch written before the columns existed reads back with unknown
+// bytes, never 0, and one written after carries what Record was given.
+func TestServeBytesMigrationLeavesOldRowsUnknown(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := migrator(t, raw)
+	if err := m.Migrate(serveBytesVersion - 1); err != nil {
+		t.Fatalf("migrate to %d: %v", serveBytesVersion-1, err)
+	}
+	if _, err := raw.Exec(`INSERT INTO events (event_type, pkg_type, pkg_name, object_key) VALUES ('serve_fetch', 'apt', 'old', 'k')`); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.Close()
+
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	if err := db.Record(ctx, Event{EventType: EventServeFetch, PkgType: "apt", PkgName: "new", ObjectKey: "k2", Bytes: n64(42), ServedFrom: ServedCacheHit}); err != nil {
+		t.Fatal(err)
+	}
+	evs, err := db.Query(ctx, Filter{EventType: EventServeFetch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]StoredEvent{}
+	for _, e := range evs {
+		byName[e.PkgName] = e
+	}
+	if b := byName["old"].Bytes; b != nil {
+		t.Errorf("pre-migration row reads bytes %d, want NULL", *b)
+	}
+	if b := byName["new"].Bytes; b == nil || *b != 42 || byName["new"].ServedFrom != ServedCacheHit {
+		t.Errorf("new row = %+v, want 42 bytes from cache_hit", byName["new"])
+	}
+}

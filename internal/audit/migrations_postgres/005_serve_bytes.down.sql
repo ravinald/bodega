@@ -1,0 +1,2 @@
+ALTER TABLE events DROP COLUMN IF EXISTS served_from;
+ALTER TABLE events DROP COLUMN IF EXISTS bytes;

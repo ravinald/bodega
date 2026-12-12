@@ -1953,3 +1953,257 @@ func TestReviewB225ReleaseWithoutKnownCommitStaysPlain(t *testing.T) {
 		}
 	}
 }
+
+// statsProbe loads the page at STATS_PATH and STATS_SEARCH, answers each
+// request from STATS_ROUTES (the longest matching prefix wins, with its
+// status), runs STATS_STEPS, and reports what the detail pane holds, every
+// URL the page requested and the URL the stats view put in the address bar.
+const statsProbe = `
+const __routes = JSON.parse(process.env.STATS_ROUTES || '{}');
+const __prefixes = Object.keys(__routes).sort((a, b) => b.length - a.length);
+const __asked = [];
+globalThis.fetch = async function(url) {
+  __asked.push(url);
+  for (const p of __prefixes) {
+    if (url.startsWith(p)) {
+      const r = __routes[p];
+      return {ok: r.status < 400, status: r.status, json: async () => r.body, text: async () => JSON.stringify(r.body)};
+    }
+  }
+  return {ok: false, status: 404, json: async () => null, text: async () => ''};
+};
+(async () => {
+  location.pathname = process.env.STATS_PATH || '/';
+  location.search = process.env.STATS_SEARCH || '';
+  await init();
+  for (const st of JSON.parse(process.env.STATS_STEPS || 'null') || []) {
+    if (st.search !== undefined) await statsSearch(st.search);
+    if (st.show) await showStats(st.show);
+  }
+  await new Promise(setImmediate);
+  const d = document.getElementById('detail');
+  console.log(JSON.stringify({html: d._html, text: d.textContent, asked: __asked, url: statsLocation}));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+type statsRoute struct {
+	Status int `json:"status"`
+	Body   any `json:"body"`
+}
+
+type statsPage struct {
+	HTML  string   `json:"html"`
+	Text  string   `json:"text"`
+	Asked []string `json:"asked"`
+	URL   string   `json:"url"`
+}
+
+func runStatsPage(t *testing.T, path, search string, routes map[string]statsRoute, steps ...map[string]any) statsPage {
+	t.Helper()
+	r, _ := json.Marshal(routes)
+	st, _ := json.Marshal(steps)
+	out := runScript(t, statsProbe, "STATS_PATH="+path, "STATS_SEARCH="+search, "STATS_ROUTES="+string(r), "STATS_STEPS="+string(st))
+	var got statsPage
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode probe output %q: %v", out, err)
+	}
+	return got
+}
+
+func (p statsPage) asked(prefix string) []string {
+	var out []string
+	for _, u := range p.Asked {
+		if strings.HasPrefix(u, prefix) {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// statsRoutes answers as a server holding one apt package that web-01 pulled
+// twice and an unbound address pulled once.
+func statsRoutes(signedIn bool) map[string]statsRoute {
+	held := int64(5 << 20)
+	routes := map[string]statsRoute{
+		"/api/v1/packages": {200, map[string]any{"apt": []map[string]any{{"name": "hello", "type": "apt", "versions": []map[string]any{{"version": "2.10"}}}}}},
+		"/api/v1/status":   {200, map[string]any{"entry_count": map[string]int{"apt": 1}}},
+		"/api/v1/metrics":  {200, map[string]any{"global": map[string]any{"packages": 1, "versions": 1, "storage_bytes": 2048}, "by_type": map[string]any{"apt": map[string]any{"packages": 1}}}},
+		"/api/v1/stats": {200, map[string]any{
+			"window": "24h", "since": "2026-12-10T12:30:00Z", "generated_at": "2026-12-11T12:30:00Z",
+			"totals":  map[string]any{"pulls": 3, "index_reads": 4, "cache_hits": 1, "cache_misses": 1, "bytes_served": 3 << 20, "bytes_from_cache": 1 << 20, "refusals": 2, "identities": 1, "unbound_clients": 1},
+			"by_type": []map[string]any{{"type": "apt", "pulls": 3, "cache_hits": 1, "cache_misses": 1, "refusals": 2, "bytes_served": 3 << 20}},
+			"series":  []map[string]any{{"start": "2026-12-11T11:00:00Z", "pulls": 1, "bytes": 10}, {"start": "2026-12-11T12:00:00Z", "pulls": 2, "bytes": 20}},
+			"storage": map[string]any{"computed_at": "2026-12-11T12:20:00Z", "by_type": []map[string]any{{"type": "apt", "objects": 2, "bytes": held}}, "total": map[string]any{"type": "", "objects": 2, "bytes": held}},
+		}},
+		"/api/v1/stats/hosts": {200, map[string]any{"window": "24h", "hosts": []map[string]any{
+			{"identity": "web-01", "pulls": 2, "bytes": 2 << 20, "last_seen": "2026-12-11T12:00:00Z", "by_type": []map[string]any{{"type": "apt", "pulls": 2, "bytes": 2 << 20}}},
+			{"client_ip": "10.0.0.5", "pulls": 1, "bytes": 1 << 20, "last_seen": "2026-12-11T11:00:00Z", "by_type": []map[string]any{{"type": "apt", "pulls": 1, "bytes": 1 << 20}}},
+		}}},
+		"/api/v1/audit": {200, []map[string]any{
+			{"Timestamp": "2026-12-11T12:00:00Z", "PkgType": "apt", "PkgName": "pool/main/h/hello/hello_2.10_amd64.deb", "Bytes": 1 << 20, "ServedFrom": "cache_hit", "ObjectKey": "k"},
+			{"Timestamp": "2026-12-11T11:00:00Z", "PkgType": "apt", "PkgName": "dists/noble/InRelease", "Bytes": nil, "ServedFrom": ""},
+		}},
+		"/api/v1/inventory/web-01": {200, map[string]any{"identity": "web-01"}},
+	}
+	if signedIn {
+		routes["/api/v1/auth/session"] = statsRoute{200, adminSession}
+	}
+	return routes
+}
+
+// /stats opens the stats view from what the API answered: the cards, a bar
+// per series point, the per-type table with the bytes storage holds, and for
+// an admin session the hosts table, each host linking its drill-down.
+func TestWebStatsView(t *testing.T) {
+	got := runStatsPage(t, "/stats", "?window=24h", statsRoutes(true))
+	for _, want := range []string{
+		`<div class="value">3</div><div class="label">Pulls</div>`,
+		`<div class="value">3.0 MiB</div><div class="label">Bytes served</div>`,
+		`<div class="value">50%</div><div class="label">Cache hit ratio</div>`,
+		`<div class="value">2</div><div class="label">Active hosts</div>`,
+		`<div class="value">1</div><div class="label">Unbound clients</div>`,
+		`<th>Bytes held</th>`, `<td>5.0 MiB</td>`,
+		`data-stats-host="web-01"`, `data-stats-client="10.0.0.5"`,
+		`Hosts (2)`, `id="stats-search"`,
+	} {
+		if !strings.Contains(got.HTML, want) {
+			t.Errorf("stats view lacks %s:\n%s", want, got.HTML)
+		}
+	}
+	if n := strings.Count(got.HTML, `class="stats-bar"`); n != 2 {
+		t.Errorf("stats view draws %d bars, want one per series point (2)", n)
+	}
+	if got.URL != "/stats?window=24h" {
+		t.Errorf("address bar = %q, want /stats?window=24h", got.URL)
+	}
+	if len(got.asked("/api/v1/stats/hosts?window=24h")) != 1 {
+		t.Errorf("hosts table not read from /api/v1/stats/hosts: %v", got.Asked)
+	}
+
+	week := runStatsPage(t, "/stats", "?window=7d", statsRoutes(true))
+	if len(week.asked("/api/v1/stats?window=7d")) != 1 || week.URL != "/stats?window=7d" {
+		t.Errorf("?window=7d asked %v and kept %q", week.Asked, week.URL)
+	}
+}
+
+// Signed out, the overview still shows the traffic, and the hosts table is
+// the sign-in note: the page never asks for the per-host route.
+func TestWebStatsSignedOutHidesHosts(t *testing.T) {
+	got := runStatsPage(t, "/stats", "", statsRoutes(false))
+	if !strings.Contains(got.HTML, "Sign in with a token holding admin to see which hosts pulled what") {
+		t.Errorf("signed-out stats view has no sign-in note:\n%s", got.HTML)
+	}
+	if strings.Contains(got.HTML, "web-01") || len(got.asked("/api/v1/stats/hosts")) != 0 {
+		t.Errorf("signed-out page asked for or showed hosts: %v", got.Asked)
+	}
+	if !strings.Contains(got.HTML, `<div class="label">Pulls</div>`) {
+		t.Error("signed-out page dropped the traffic it may see")
+	}
+}
+
+// ?host= opens a host's drill-down: its cards and per-type table from the
+// hosts route, its last 100 fetches from the audit route under the same
+// filter, and its inventory link when it has reports. ?client= takes an
+// unbound address the same way.
+func TestWebStatsDrillDown(t *testing.T) {
+	got := runStatsPage(t, "/stats", "?window=7d&host=web-01", statsRoutes(true))
+	if len(got.asked("/api/v1/stats/hosts?window=7d&identity=web-01")) != 1 {
+		t.Errorf("drill-down did not read the host's stats: %v", got.Asked)
+	}
+	if len(got.asked("/api/v1/audit?type=serve_fetch&limit=100&identity=web-01")) != 1 {
+		t.Errorf("drill-down did not read the host's last 100 fetches: %v", got.Asked)
+	}
+	for _, want := range []string{"Last 100 fetches", "hello_2.10_amd64.deb", "cache_hit", "unrecorded", `data-inventory="web-01"`, `<div class="label">Last seen</div>`} {
+		if !strings.Contains(got.HTML, want) {
+			t.Errorf("drill-down lacks %q:\n%s", want, got.HTML)
+		}
+	}
+	if got.URL != "/stats?window=7d&host=web-01" {
+		t.Errorf("address bar = %q", got.URL)
+	}
+
+	client := runStatsPage(t, "/stats", "?client=10.0.0.5", statsRoutes(true))
+	if len(client.asked("/api/v1/stats/hosts?window=24h&client=10.0.0.5")) != 1 || len(client.asked("/api/v1/audit?type=serve_fetch&limit=100&client=10.0.0.5")) != 1 {
+		t.Errorf("client drill-down asked %v", client.Asked)
+	}
+	if len(client.asked("/api/v1/inventory")) != 0 {
+		t.Error("an unbound address has no inventory, and the page asked for one")
+	}
+}
+
+// The search box takes host:, ip: and pkg:, each matched exactly; a package
+// opens the hosts that pulled it and links its catalog entry.
+func TestWebStatsSearchTerms(t *testing.T) {
+	for _, tc := range []struct {
+		term, url, asked string
+	}{
+		{"host:web-01", "/stats?window=24h&host=web-01", "/api/v1/stats/hosts?window=24h&identity=web-01"},
+		{"ip:10.0.0.5", "/stats?window=24h&client=10.0.0.5", "/api/v1/stats/hosts?window=24h&client=10.0.0.5"},
+		{"pkg:apt/hello", "/stats?window=24h&pkg=apt%2Fhello", "/api/v1/stats/hosts?window=24h&pkg_type=apt&name=hello"},
+	} {
+		got := runStatsPage(t, "/stats", "", statsRoutes(true), map[string]any{"search": tc.term})
+		if got.URL != tc.url || len(got.asked(tc.asked)) != 1 {
+			t.Errorf("%s: address %q, asked %v; want %q and %q", tc.term, got.URL, got.Asked, tc.url, tc.asked)
+		}
+		if tc.term == "pkg:apt/hello" {
+			for _, want := range []string{"Hosts that pulled it (2)", `data-type="apt" data-name="hello"`, `data-stats-host="web-01"`} {
+				if !strings.Contains(got.HTML, want) {
+					t.Errorf("package view lacks %s:\n%s", want, got.HTML)
+				}
+			}
+		}
+	}
+	got := runStatsPage(t, "/stats", "", statsRoutes(true), map[string]any{"search": "requests"})
+	if !strings.Contains(got.HTML, "Search takes host:{identity}, ip:{addr} or pkg:{type}/{name}") {
+		t.Errorf("a bare term was not refused with the forms named:\n%s", got.HTML)
+	}
+}
+
+// Under a write-only sink the page says the sink keeps no table and shows no
+// zeros, and still shows what storage holds.
+func TestWebStatsWriteOnlySinkShowsNoZeros(t *testing.T) {
+	routes := statsRoutes(true)
+	routes["/api/v1/stats"] = statsRoute{501, map[string]any{
+		"window": "24h", "sink": "jsonl", "error": "audit_sink \"jsonl\" is write-only",
+		"storage": map[string]any{"computed_at": "2026-12-11T12:20:00Z", "by_type": []map[string]any{{"type": "apt", "objects": 2, "bytes": 2048}}, "total": map[string]any{"objects": 2, "bytes": 2048}},
+	}}
+	got := runStatsPage(t, "/stats", "", routes)
+	if !strings.Contains(got.HTML, "The configured audit sink (jsonl) keeps no table") {
+		t.Errorf("501 page does not name the sink:\n%s", got.HTML)
+	}
+	if strings.Contains(got.HTML, "dash-card") || strings.Contains(got.HTML, "stats-bar") {
+		t.Errorf("501 page draws cards or bars, which would read as zeros:\n%s", got.HTML)
+	}
+	if !strings.Contains(got.HTML, "Storage held") || !strings.Contains(got.HTML, "2.0 KiB") {
+		t.Errorf("501 page dropped the storage table:\n%s", got.HTML)
+	}
+
+	dash := runStatsPage(t, "/", "", routes)
+	if !strings.Contains(dash.HTML, "keeps no table") || strings.Contains(dash.HTML, `<div class="label">Bytes served</div>`) {
+		t.Errorf("dashboard traffic row under a write-only sink:\n%s", dash.HTML)
+	}
+}
+
+// The index dashboard carries the last 24h above the catalog cards, linking
+// /stats, and a Cache card beside Storage from the storage measurement; the
+// header links /stats on every view.
+func TestWebDashboardTrafficRow(t *testing.T) {
+	got := runStatsPage(t, "/", "", statsRoutes(false))
+	row := strings.Index(got.HTML, "Traffic, last 24h")
+	cards := strings.Index(got.HTML, `<div class="label">Packages</div>`)
+	if row < 0 || cards < 0 || row > cards {
+		t.Fatalf("traffic row missing or below the catalog cards:\n%s", got.HTML)
+	}
+	for _, want := range []string{`href="/stats"`, `<div class="label">Pulls</div>`, `<div class="label">Bytes served</div>`,
+		`<div class="label">Cache hit ratio</div>`, `<div class="label">Active hosts</div>`, `<div class="value">5.0 MiB</div><div class="label">Cache</div>`} {
+		if !strings.Contains(got.HTML, want) {
+			t.Errorf("dashboard lacks %s", want)
+		}
+	}
+	if len(got.asked("/api/v1/stats?window=24h")) != 1 {
+		t.Errorf("dashboard did not read /api/v1/stats: %v", got.Asked)
+	}
+	if !strings.Contains(webIndex(t), `<a href="/stats" id="stats-link"`) {
+		t.Error("the header carries no link to /stats")
+	}
+}

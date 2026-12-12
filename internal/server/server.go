@@ -86,7 +86,10 @@ type Server struct {
 	// auditQueue writes the cache and serve_fetch rows off the response
 	// path. newServer sets it whenever it opens auditDB.
 	auditQueue *auditQueue
-	policy     *policy.Checker
+	// stats holds the storage measurement and the per-window reports the
+	// /api/v1/stats route serves from.
+	stats  statsState
+	policy *policy.Checker
 	// indexFilter decides which versions a proxied index withholds; nil with
 	// no audit database, which holds its switch. publishTimes caches the
 	// upstream publish times it decides by.
@@ -985,6 +988,10 @@ func (s *Server) Start(ctx context.Context) error {
 	// that answers slowly must not hold READY.
 	go s.oidc.Discover(ctx)
 
+	// The storage walk behind /api/v1/stats, on a timer and never on a
+	// request: a listing per type prefix per backend.
+	go s.storageUsageLoop(ctx)
+
 	// The store opened with an empty cache. Filled in the background, so the
 	// first page load after a restart does not read the catalog one manifest
 	// at a time; requests meanwhile read through as before.
@@ -1379,6 +1386,8 @@ func (s *Server) registerRoutes() {
 	m.HandleFunc("GET /api/v1/status", s.handleAPIStatus)
 	m.HandleFunc("GET /api/v1/config", s.handleAPIConfig)
 	m.HandleFunc("GET /api/v1/metrics", s.handleAPIMetrics)
+	m.HandleFunc("GET /api/v1/stats", s.handleAPIStats)
+	m.HandleFunc("GET /api/v1/stats/hosts", s.handleAPIStatsHosts)
 
 	// Mutation API
 	m.HandleFunc("POST /api/v1/packages/import", s.handleBulkImport)

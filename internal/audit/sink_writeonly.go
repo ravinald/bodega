@@ -83,6 +83,8 @@ type wireEvent struct {
 	Identity   string `json:"identity"`
 	ObjectKey  string `json:"object_key,omitempty"`
 	Digest     string `json:"digest,omitempty"`
+	Bytes      *int64 `json:"bytes,omitempty"`
+	ServedFrom string `json:"served_from,omitempty"`
 }
 
 type wireDiscovery struct {
@@ -119,6 +121,8 @@ func encodeEvent(ev Event) ([]byte, error) {
 			Identity:   ev.Identity,
 			ObjectKey:  ev.ObjectKey,
 			Digest:     ev.Digest,
+			Bytes:      ev.Bytes,
+			ServedFrom: ev.ServedFrom,
 		},
 	})
 }

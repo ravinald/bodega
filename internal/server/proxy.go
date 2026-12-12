@@ -2615,6 +2615,7 @@ func (s *Server) recordPolicyViolation(r *http.Request, regType, policyCandidate
 // host, and an operator reading a cache_miss row needs to know which registry
 // answered before anything else in the row is actionable.
 func (s *Server) recordCacheEvent(r *http.Request, status, regType, upstreamURL, policyCandidate, discoveryPkgName, s3Key string) {
+	noteCacheOutcome(r, status)
 	if s.auditDB == nil || !s.auditDB.ShouldRecord(audit.EventCache) || isOwnRead(r) {
 		return
 	}
@@ -2687,6 +2688,7 @@ const cacheOriginUnrecorded = "unrecorded"
 // back is a primary-key lookup in the embedded store, so the hit still
 // contacts no network.
 func (s *Server) recordCacheServed(r *http.Request, regType, policyCandidate, discoveryPkgName, s3Key string, obj cachedObject) {
+	noteCacheOutcome(r, audit.CacheHit)
 	if s.auditDB == nil || !s.auditDB.ShouldRecord(audit.EventCache) {
 		return
 	}

@@ -122,6 +122,15 @@ func (s *S3) List(ctx context.Context, prefix string) ([]string, error) {
 	return s.client.ListPrefix(ctx, prefix)
 }
 
+// Usage sums the sizes ListObjectsV2 returns beside each key.
+func (s *S3) Usage(ctx context.Context, prefix string) (Usage, error) {
+	if err := ValidateKey(prefix); err != nil {
+		return Usage{}, err
+	}
+	objects, bytes, err := s.client.PrefixUsage(ctx, prefix)
+	return Usage{Objects: objects, Bytes: bytes}, err
+}
+
 func (s *S3) Put(ctx context.Context, key string, data []byte) error {
 	if err := ValidateKey(key); err != nil {
 		return err
