@@ -2204,6 +2204,31 @@ func TestReviewF112ByHashDatesTheIndexActuallyServed(t *testing.T) {
 	}
 }
 
+// The pool index build reads an index as Packages.gz while apt fetches its
+// Packages.xz by hash. The Release publishes both side by side, so the age
+// gate records the second from the first rather than decompressing and
+// parsing it again on the client's fetch (#431): even an .xz no parse gets
+// past is recorded with the versions the .gz listed.
+func TestAptSecondCompressionIsRecordedFromTheFirst(t *testing.T) {
+	s, _ := ageMirrorServer(t)
+	date := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	objects := mirrorOSVDists(mirroredCodename, ageDeb(ageDebSeed, "8.5.3-0ubuntu1"))
+	xz := []byte{0xfd, '7', 'z', 'X', 'Z', 0x00, 't', 'r', 'u', 'n', 'c'}
+	xzSum := sha256.Sum256(xz)
+	release := strings.Replace(objects["dists/"+mirroredCodename+"/Release"], "Codename: ", "Date: "+date.Format(time.RFC1123)+"\nCodename: ", 1)
+	release += fmt.Sprintf(" %x %d universe/binary-amd64/Packages.xz\n", xzSum, len(xz))
+	s.observeAptMirrorDists(t.Context(), mirroredCodename, "Release", []byte(release))
+	s.observeAptMirrorDists(t.Context(), mirroredCodename, "universe/binary-amd64/Packages.gz",
+		[]byte(objects["dists/"+mirroredCodename+"/universe/binary-amd64/Packages.gz"]))
+	s.observeAptMirrorDists(t.Context(), mirroredCodename, fmt.Sprintf("universe/binary-amd64/by-hash/SHA256/%x", xzSum), xz)
+	if seen, err := s.auditDB.AptIndexObserved(t.Context(), mirroredCodename, hex.EncodeToString(xzSum[:])); err != nil || !seen {
+		t.Fatalf("by-hash Packages.xz beside an observed Packages.gz: observed=%v err=%v; want recorded from the .gz", seen, err)
+	}
+	if d := aptDateOf(t, s, "8.5.3-0ubuntu1"); d.DatedBy != audit.AptDatedByPredates {
+		t.Errorf("version both compressions list = %+v; want predating", d)
+	}
+}
+
 func TestReviewF112LaterArchitectureCannotGrandfatherNewSource(t *testing.T) {
 	s, archive := ageMirrorServer(t)
 	setAptAge(t, s, policy.ActionBlock)

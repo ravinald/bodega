@@ -294,6 +294,11 @@ type Server struct {
 	// Release whose digests reached the audit database, so the readers
 	// sharing one Release do not rewrite its rows on every read.
 	aptReleaseRecorded sync.Map
+	// aptReleaseSiblings holds, per codename, what the last Release recorded
+	// for it publishes side by side: for each Packages digest, the digests of
+	// the same index's other compressions. They list the same paragraphs, so
+	// the age gate records a second one from the first rather than parsing it.
+	aptReleaseSiblings sync.Map
 
 	// aptRoutes remembers which configured archive answered for each pool
 	// path, because a pool request carries no codename to resolve it by.

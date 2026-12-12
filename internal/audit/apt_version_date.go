@@ -320,6 +320,63 @@ func (a *DB) RecordAptIndexMembers(ctx context.Context, archive, codename, sum s
 			return fmt.Errorf("record %s %s as listed by the %s index %s: %w", e.Source, e.Version, codename, sum, err)
 		}
 	}
+	if err := applyAptIndexDate(ctx, tx, codename, sum); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CopyAptIndexMembers records the Packages file of codename whose SHA256 is
+// sum as listing what the observed file from of codename lists, and dates its
+// versions as RecordAptIndexMembers would. The caller vouches that the two are
+// compressions of one index a Release publishes side by side, so they hold the
+// same paragraphs and this needs neither file's bytes. ok is false, with
+// nothing written, while from is not recorded; sum recorded already is ok.
+//
+// One statement copies the membership: recording a second compression by
+// parsing it again cost a client's cold by-hash fetch most of its wait (#431).
+// apt_pool_paths needs nothing, because from's record wrote the same Filenames.
+func (a *DB) CopyAptIndexMembers(ctx context.Context, codename, from, sum string) (bool, error) {
+	if a.readOnly {
+		return false, errors.New("audit db is read-only")
+	}
+	tx, err := a.writer().BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var fromID int64
+	err = tx.QueryRowContext(ctx, `SELECT id FROM apt_observed_indexes WHERE codename = ? AND sha256 = ?`, codename, from).Scan(&fromID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("check whether the %s Packages index %s was read: %w", codename, from, err)
+	}
+	res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO apt_observed_indexes (codename, sha256) VALUES (?, ?)`, codename, sum)
+	if err != nil {
+		return false, fmt.Errorf("record the %s Packages index %s as read: %w", codename, sum, err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return true, nil
+	}
+	var indexID int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM apt_observed_indexes WHERE codename = ? AND sha256 = ?`, codename, sum).Scan(&indexID); err != nil {
+		return false, fmt.Errorf("read back the %s Packages index %s: %w", codename, sum, err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO apt_index_members (index_id, version_id)
+		SELECT ?, version_id FROM apt_index_members WHERE index_id = ?`, indexID, fromID); err != nil {
+		return false, fmt.Errorf("record the %s index %s as listing what %s lists: %w", codename, sum, from, err)
+	}
+	if err := applyAptIndexDate(ctx, tx, codename, sum); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// applyAptIndexDate dates the versions the observed Packages file sum of
+// codename lists by the earliest recorded Release publishing it, if any.
+func applyAptIndexDate(ctx context.Context, tx *sql.Tx, codename, sum string) error {
 	var date sql.NullString
 	if err := tx.QueryRowContext(ctx, `SELECT MIN(release_date) FROM apt_release_indexes WHERE codename = ? AND sha256 = ?`, codename, sum).Scan(&date); err != nil {
 		return fmt.Errorf("read the Release date of the %s index %s: %w", codename, sum, err)
@@ -329,7 +386,7 @@ func (a *DB) RecordAptIndexMembers(ctx context.Context, archive, codename, sum s
 			return fmt.Errorf("date the versions the %s index %s listed: %w", codename, sum, err)
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 // GetAptPoolPath returns the source package version an index of archive

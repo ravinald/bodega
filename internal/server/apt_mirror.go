@@ -1794,12 +1794,14 @@ func (s *Server) recordAptRelease(ctx context.Context, codename string, release 
 		s.aptReleaseRecorded.Store(codename, ident)
 		return errAptReleaseUndated
 	}
-	if err := s.auditDB.RecordAptRelease(ctx, codename, date, aptReleaseIndexes(release)); err != nil {
+	indexes := aptReleaseIndexes(release)
+	if err := s.auditDB.RecordAptRelease(ctx, codename, date, indexes); err != nil {
 		return err
 	}
 	if err := s.auditDB.RecordAptReleaseVersion(ctx, codename, date, release["Version"], release["Label"]); err != nil {
 		return err
 	}
+	s.aptReleaseSiblings.Store(codename, aptIndexSiblings(indexes))
 	s.aptReleaseRecorded.Store(codename, ident)
 	s.readPendingAptIndexes(ctx, codename)
 	return nil
@@ -1817,6 +1819,52 @@ func aptReleaseIndexes(release map[string]string) []audit.AptReleaseIndex {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out
+}
+
+// aptIndexSiblings maps each Packages digest one Release publishes to the
+// digests it publishes for the same index's other compressions.
+func aptIndexSiblings(indexes []audit.AptReleaseIndex) map[string][]string {
+	byIndex := map[string][]string{}
+	for _, ix := range indexes {
+		byIndex[ix.Index] = append(byIndex[ix.Index], ix.SHA256)
+	}
+	out := map[string][]string{}
+	for _, sums := range byIndex {
+		for _, sum := range sums {
+			for _, other := range sums {
+				if other != sum {
+					out[sum] = append(out[sum], other)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// observeAptSibling records the Packages file digest of codename from another
+// compression of the same index that the last recorded Release publishes
+// beside it and bodega has already parsed, and reports whether it did. The
+// pool index build reads Packages.gz while apt fetches Packages.xz by hash, so
+// without this one index is decompressed, parsed and recorded twice, and the
+// client's fetch waits on the second (#431). A digest that Release does not
+// publish, or whose siblings bodega has not read, is parsed as before.
+func (s *Server) observeAptSibling(ctx context.Context, codename, digest string) bool {
+	v, ok := s.aptReleaseSiblings.Load(codename)
+	if !ok {
+		return false
+	}
+	for _, sibling := range v.(map[string][]string)[digest] {
+		copied, err := s.auditDB.CopyAptIndexMembers(ctx, codename, sibling, digest)
+		if err != nil {
+			s.logger.Warn("could not record a mirrored apt index from another compression of it bodega already read, so bodega parses this one instead",
+				"codename", codename, "sha256", digest, "error", err)
+			return false
+		}
+		if copied {
+			return true
+		}
+	}
+	return false
 }
 
 // observeAptMirrorDists is the one place a completely read object from a
@@ -1855,6 +1903,9 @@ func (s *Server) observeAptMirrorDists(ctx context.Context, codename, rest strin
 	sum := sha256.Sum256(raw)
 	digest := hex.EncodeToString(sum[:])
 	if seen, err := s.auditDB.AptIndexObserved(ctx, codename, digest); err == nil && seen {
+		return
+	}
+	if s.observeAptSibling(ctx, codename, digest) {
 		return
 	}
 	_, listed, err := s.auditDB.LookupAptIndex(ctx, codename, digest)
