@@ -40,6 +40,33 @@ type Report struct {
 	Sink        string                  `json:"sink,omitempty"`
 }
 
+// MarshalJSON keeps by_type present, as [] when nothing was served, on every
+// report that carries totals, and absent on one that carries a refusal instead.
+// The field's omitempty alone would drop an empty table from a fresh install's
+// answer, and without it the 501 body would gain a by_type: null.
+func (r Report) MarshalJSON() ([]byte, error) {
+	type wire struct {
+		Window      string                   `json:"window"`
+		Since       time.Time                `json:"since"`
+		GeneratedAt time.Time                `json:"generated_at"`
+		Totals      *audit.ServeCounts       `json:"totals,omitempty"`
+		ByType      *[]audit.TypeServeCounts `json:"by_type,omitempty"`
+		Series      []audit.SeriesPoint      `json:"series,omitempty"`
+		Storage     *storage.UsageReport     `json:"storage"`
+		Error       string                   `json:"error,omitempty"`
+		Sink        string                   `json:"sink,omitempty"`
+	}
+	w := wire{Window: r.Window, Since: r.Since, GeneratedAt: r.GeneratedAt, Totals: r.Totals, Series: r.Series, Storage: r.Storage, Error: r.Error, Sink: r.Sink}
+	if r.Totals != nil {
+		byType := r.ByType
+		if byType == nil {
+			byType = []audit.TypeServeCounts{}
+		}
+		w.ByType = &byType
+	}
+	return json.Marshal(w)
+}
+
 // HostsReport is GET /api/v1/stats/hosts and `bodega stats --host|--client|--pkg --json`.
 type HostsReport struct {
 	Window      string            `json:"window"`
@@ -194,4 +221,24 @@ func StorageBytes(u *storage.UsageReport, typ string) string {
 		}
 	}
 	return "-"
+}
+
+// HeldWithoutTraffic names the types storage holds objects for, or cannot
+// measure, that served nothing in the window, so a per-type table shows bytes
+// already held without waiting for a fetch to list the type.
+func HeldWithoutTraffic(byType []audit.TypeServeCounts, u *storage.UsageReport) []string {
+	if u == nil {
+		return nil
+	}
+	served := map[string]bool{}
+	for _, tc := range byType {
+		served[tc.Type] = true
+	}
+	var out []string
+	for _, tu := range u.ByType {
+		if !served[tu.Type] && (tu.Objects == nil || *tu.Objects > 0) {
+			out = append(out, tu.Type)
+		}
+	}
+	return out
 }

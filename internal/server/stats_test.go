@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/ravinald/bodega/internal/audit"
+	"github.com/ravinald/bodega/internal/manifest"
 	"github.com/ravinald/bodega/internal/stats"
 )
 
@@ -112,5 +113,42 @@ func TestStatsAPIScopeGate(t *testing.T) {
 
 	if code, body := statsGet(t, s, "/stats", ""); code != http.StatusOK || !strings.Contains(string(body), "showStats") {
 		t.Errorf("GET /stats = %d, want the page", code)
+	}
+}
+
+func TestReviewF135StatsFindsCanonicalPypiPackage(t *testing.T) {
+	s := newDiscoveryServer(t)
+	const wheel = "typing_extensions-4.12.2-py3-none-any.whl"
+	seed(t, s, manifest.TypePypi, map[string]string{manifest.PypiWheelKey(wheel): "wheel bytes"})
+	if code, body := getStatusAndBody(t, s, "/pypi/wheels/"+wheel); code != http.StatusOK {
+		t.Fatalf("GET wheel = %d: %s", code, body)
+	}
+	waitForServeFetch(t, s, 1)
+	win, err := stats.Window("24h")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hosts, err := s.auditDB.ServeHosts(t.Context(), win, audit.HostFilter{PkgType: manifest.TypePypi, PkgName: "typing-extensions"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hosts) != 1 || hosts[0].Pulls != 1 {
+		t.Fatalf("pkg:pypi/typing-extensions after serving its wheel: hosts=%+v, want one host with one pull", hosts)
+	}
+}
+
+func TestReviewF135StatsEmptyWindowKeepsByType(t *testing.T) {
+	s := newSinkServer(t, audit.SinkSQLite, "")
+	code, body := statsGet(t, s, "/api/v1/stats?window=24h", "")
+	if code != http.StatusOK {
+		t.Fatalf("stats = %d: %s", code, body)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	raw, present := doc["by_type"]
+	if !present || string(raw) != "[]" {
+		t.Fatalf("empty stats window: by_type present=%t, JSON=%s; want []", present, raw)
 	}
 }

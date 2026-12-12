@@ -102,3 +102,21 @@ func TestStatsPopupWindowsHostsSearchAndBack(t *testing.T) {
 		t.Error("the help text does not list the u key")
 	}
 }
+
+func TestReviewF135TUIShowsHeldTypesWithoutRecentTraffic(t *testing.T) {
+	db, err := audit.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	mem := storage.NewMemory()
+	if err := mem.Put(t.Context(), manifest.AptKey("pool/main/h/hello/hello_2.10_amd64.deb"), []byte("cached deb")); err != nil {
+		t.Fatal(err)
+	}
+	m := newAppModel(&config.Config{}, nil, nil, storage.NewSingle(mem), db)
+	m = statsKey(t, m, runeKey('u'))
+	view := m.popup.View(160, 50)
+	if !strings.Contains(view, "apt") || !strings.Contains(view, "10 B") {
+		t.Fatalf("u hides a stored type with no traffic in this window:\n%s", view)
+	}
+}

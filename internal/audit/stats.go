@@ -346,16 +346,27 @@ func queryServeHosts(ctx context.Context, db *sql.DB, d statsDialect, w StatsWin
 	return out, rows.Err()
 }
 
+// pulledPackage reports whether a row handed over the named package. Both
+// sides compare under the type's canonical name, because a PyPI wheel path and
+// the audit row written from it carry the distribution's underscore spelling
+// while operators and the serving path name it per PEP 503.
+func pulledPackage(r hostServeRow, name string) bool {
+	want := manifest.CanonicalName(r.PkgType, name)
+	if manifest.CanonicalName(r.PkgType, r.PkgName) == want {
+		return true
+	}
+	_, keyName, _ := manifest.ParseKey(r.ObjectKey)
+	return keyName != "" && manifest.CanonicalName(r.PkgType, keyName) == want
+}
+
 // aggregateHosts folds sink rows into one HostStats per host, busiest first.
 func aggregateHosts(rows []hostServeRow, f HostFilter) []HostStats {
 	type hostKey struct{ identity, addr string }
 	at := map[hostKey]*HostStats{}
 	var order []hostKey
 	for _, r := range rows {
-		if f.PkgName != "" && r.PkgName != f.PkgName {
-			if _, keyName, _ := manifest.ParseKey(r.ObjectKey); keyName != f.PkgName {
-				continue
-			}
+		if f.PkgName != "" && !pulledPackage(r, f.PkgName) {
+			continue
 		}
 		k := hostKey{r.Identity, r.ClientIP}
 		h, ok := at[k]

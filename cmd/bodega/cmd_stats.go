@@ -226,9 +226,7 @@ func printStatsReport(out io.Writer, rep stats.Report) {
 	fmt.Fprintf(out, "  Active hosts:     %d (%d unbound)\n\n", t.Identities+t.UnboundClients, t.UnboundClients)
 
 	fmt.Fprintf(out, "%-12s %8s %8s %8s %9s %12s %14s\n", "TYPE", "PULLS", "HITS", "MISSES", "REFUSALS", "SERVED", "HELD")
-	seen := map[string]bool{}
 	for _, tc := range rep.ByType {
-		seen[tc.Type] = true
 		typ, held := tc.Type, ""
 		if typ == "" {
 			typ = "(no type)"
@@ -237,12 +235,10 @@ func printStatsReport(out io.Writer, rep stats.Report) {
 		}
 		fmt.Fprintf(out, "%-12s %8d %8d %8d %9d %12s %14s\n", typ, tc.Pulls, tc.CacheHits, tc.CacheMisses, tc.Refusals, stats.HumanBytes(tc.BytesServed), held)
 	}
+	for _, typ := range stats.HeldWithoutTraffic(rep.ByType, rep.Storage) {
+		fmt.Fprintf(out, "%-12s %8d %8d %8d %9d %12s %14s\n", typ, 0, 0, 0, 0, stats.HumanBytes(0), stats.StorageBytes(rep.Storage, typ))
+	}
 	if rep.Storage != nil {
-		for _, tu := range rep.Storage.ByType {
-			if !seen[tu.Type] && (tu.Objects == nil || *tu.Objects > 0) {
-				fmt.Fprintf(out, "%-12s %8d %8d %8d %9d %12s %14s\n", tu.Type, 0, 0, 0, 0, stats.HumanBytes(0), stats.StorageBytes(rep.Storage, tu.Type))
-			}
-		}
 		fmt.Fprintf(out, "\nStorage measured %s.\n", rep.Storage.ComputedAt.Format("2006-01-02 15:04 MST"))
 	}
 }

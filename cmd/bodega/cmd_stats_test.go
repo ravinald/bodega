@@ -222,3 +222,15 @@ func TestUsageDocStats(t *testing.T) {
 		t.Error("the bodega status section does not name bodega stats")
 	}
 }
+
+func TestReviewF135StatsHostsDocumentsClientParameter(t *testing.T) {
+	for _, line := range strings.Split(readDoc(t, "usage.md"), "\n") {
+		if strings.Contains(line, "| `/api/v1/stats/hosts`") {
+			if !strings.Contains(line, "`client`") || strings.Contains(line, "`client_ip`") {
+				t.Fatalf("stats hosts API row must name its actual client query parameter:\n%s", line)
+			}
+			return
+		}
+	}
+	t.Fatal("stats hosts API row missing")
+}

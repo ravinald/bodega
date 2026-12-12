@@ -2284,6 +2284,13 @@ async function authSignIn(ev) {
   }
   if (field) field.value = '';
   renderAuthState(errorText);
+  // The stats view on screen was drawn for the session before this one, so
+  // it is drawn again with the window and selector its URL keeps.
+  if (isStatsPath()) {
+    if (authState) await reloadCatalog();
+    showStats(statsParams());
+    return;
+  }
   if (authState) reloadCatalog();
   if (isAdminSession()) openHostLink();
 }

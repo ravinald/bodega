@@ -248,6 +248,11 @@ func (v *statsView) renderOverview(sb *strings.Builder) int {
 			padRight(fmt.Sprint(tc.CacheMisses), 8), padRight(fmt.Sprint(tc.Refusals), 10), padRight(stats.HumanBytes(tc.BytesServed), 13), held)
 		lines++
 	}
+	for _, typ := range stats.HeldWithoutTraffic(v.report.ByType, v.usage) {
+		fmt.Fprintf(sb, "  %s%s%s%s%s%s%s\n", padRight(typ, 12), padRight("0", 9), padRight("0", 8),
+			padRight("0", 8), padRight("0", 10), padRight(stats.HumanBytes(0), 13), stats.StorageBytes(v.usage, typ))
+		lines++
+	}
 	if len(v.report.ByType) == 0 {
 		sb.WriteString("  Nothing served in this window.\n")
 		lines++
