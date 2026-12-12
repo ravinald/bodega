@@ -1655,7 +1655,8 @@ It reads the manifests and changes nothing.
 
 ### `bodega status [TYPE]`
 
-Prints the repository dashboard: package and version counts, how many versions the storage backends hold, storage used, frozen and hidden counts, dependency edges and orphans, a per-type and a per-backend table, and the last 24 hours of fetch, build and create activity from the audit database.
+Prints the repository dashboard: package and version counts, how many versions the storage backends hold, storage used, frozen and hidden counts, dependency edges and orphans, a per-type and a per-backend table, and the last 24 hours of activity from the audit database: pulls, builds and creates.
+A pull is a `serve_fetch` row naming a stored object, counted by the same query [`bodega stats`](#bodega-stats) runs, so the two never disagree; a row under it names `bodega stats` for the per-type and per-host breakdown.
 With a type, it prints that type's figures alone.
 
 ```bash
@@ -1666,6 +1667,41 @@ bodega status apt      # apt alone
 Every configured backend is probed, `local` and `s3` alike.
 Under an `audit_sink` that keeps no table (`syslog`, `jsonl`) the activity line cannot be counted, and a note on stderr says so rather than printing zeros.
 `bodega build status` is the per-entry table this summarizes.
+
+### `bodega stats`
+
+Prints what this install served over a window and what its storage holds: pulls, index reads, cache hits and misses, bytes served and bytes served from the cache, refusals, and the hosts behind them, overall and per type.
+It calls the same functions `GET /api/v1/stats` and `GET /api/v1/stats/hosts` answer with, so `--json` prints the document the route returns, byte for byte.
+
+| Flag       | Default | Purpose                                                                          |
+| ---------- | ------- | -------------------------------------------------------------------------------- |
+| `--window` | `24h`   | `24h` (hourly series), `7d` or `30d` (daily series)                              |
+| `--host`   | none    | One identity: its pulls and bytes per type, and its last 20 fetches              |
+| `--client` | none    | The same for one client address, for a host no identity binding names            |
+| `--pkg`    | none    | One package as `{type}/{name}`: the hosts that pulled it                         |
+| `--json`   | off     | Print the API's JSON (`/api/v1/stats`, or `/api/v1/stats/hosts` with a selector) |
+
+`--host`, `--client` and `--pkg` each select one view, so give at most one.
+
+```bash
+bodega stats                      # totals, per type, and every host, last 24h
+bodega stats --window 7d          # the same over 7 days
+bodega stats --host web-01        # one host's per-type pulls and its last 20 fetches
+bodega stats --pkg apt/hello      # the hosts that pulled a package
+bodega stats --json               # GET /api/v1/stats
+```
+
+The window covers both ends: a row stamped at the window's start or at the moment the command runs is counted.
+A pull is a `serve_fetch` row naming a stored object (`object_key`); an index read is one that does not, such as an apt `Packages` file or an npm packument.
+Bytes count what the response wrote to the client, from the row's `bytes` column, and `bytes_unrecorded` counts the rows written before bodega recorded bytes, so a total built from older rows says how much it is missing instead of reading low.
+The package view matches the row's name, and for apt, whose `serve_fetch` name is the pool path, the package name parsed from the object key.
+The hosts list is sorted by pulls, and a host with no identity binding is listed by client address.
+
+Storage is measured on each run by listing every type's prefix on every distinct backend and summing object sizes.
+A backend that cannot be listed (one with no listing support, or one that refuses the request) is named under the table, and its type's figures print as unknown rather than as zero.
+The server measures the same way on start and every 15min, so the API's `storage.computed_at` can be up to 15min old.
+
+Under an `audit_sink` that keeps no table (`syslog`, `jsonl`) the traffic half cannot be counted: the command prints a note naming the sink and then the storage table alone, and `--json` prints the report with `error` and `sink` set and no traffic fields.
 
 ### `bodega reset`
 
@@ -12801,6 +12837,8 @@ It reads the whole catalog from storage in the background at start and again aft
 | GET    | `/api/v1/status`                                       | Health check with entry counts, one storage probe row per backend, and the apt client state                                                                                             |
 | GET    | `/api/v1/config`                                       | Non-sensitive config (bucket, region, manifest_dir)                                                                                                                                     |
 | GET    | `/api/v1/metrics`                                      | Package, version, frozen, hidden, dependency-edge and orphan counts, overall and per type, from the stored metrics or computed on demand                                                |
+| GET    | `/api/v1/stats`                                        | Served traffic over `?window=` (`24h`, `7d`, `30d`): totals, per type, a series, storage. Read scope, cached 60s; 501 under a write-only sink. See [`bodega stats`](#bodega-stats)      |
+| GET    | `/api/v1/stats/hosts`                                  | Pulls and bytes per host over `?window=`, narrowed by `identity`, `client`, or `pkg_type` and `name`. Admin-gated. See [`bodega stats`](#bodega-stats)                                  |
 | GET    | `/api/v1/packages/{type}/{name}/{version}/attestation` | The newest attestation bodega signed for the version, else the `attestation_uri` passthrough; `?source=upstream` forces the passthrough. See [Attestations](#fetching)                  |
 | GET    | `/api/v1/attestation/keys`                             | Every published attestation signing key, unauthenticated. See [Attestation signing key](#attestation-signing-key)                                                                       |
 | GET    | `/api/v1/audit`                                        | Query audit events (supports filters)                                                                                                                                                   |
@@ -13874,7 +13912,7 @@ Batched, the drain stops being what limits either store: on `postgres`, observat
 
 | Type                                                              | Trigger                                                                                                                                                      |
 | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `serve_fetch`                                                     | Client downloaded a package over HTTP                                                                                                                        |
+| `serve_fetch`                                                     | Client downloaded a package over HTTP, with the bytes sent and whether the proxy cache served it (see [What a fetch served](#audit-trail))                   |
 | `fetch`, `build`, `package`, `upload`, `sync`                     | Build pipeline stage completed for an entry                                                                                                                  |
 | `create`, `delete`, `hide`, `freeze`, `edit`, `refresh`, `repair` | Manifest mutation (CLI, TUI or API)                                                                                                                          |
 | `init`, `reset`, `status`, `show`                                 | Operator command                                                                                                                                             |
@@ -13999,6 +14037,15 @@ It is written after the change is saved, so a request that fails or is refused r
 | `digest`     | Lowercase hex SHA-256 of that object as bodega recorded it: the digest computed while a proxy miss was spooled, the version entry's `artifact_digest` when that entry has the object as its only artifact, or else the `checksums` row for the key | `object_key` is empty, or nothing recorded a SHA-256 for the key: a hosted object never pinned, or a checksum row under another algorithm or cleared by an operator. The request never reads the object to compute one                                                                                             |
 
 `syslog` and `jsonl` emit both as `object_key` and `digest` on the event record, omitted where empty.
+
+Two more fields say how much it served and where from:
+
+| Field         | Holds                                                                                                     | Empty (NULL) when                                                                                                  |
+| ------------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `bytes`       | The bytes the response body wrote to the client                                                           | The row was written before this field existed; [`bodega stats`](#bodega-stats) counts those rows apart, never as 0 |
+| `served_from` | `cache_hit` when the proxy answered from its cache, `cache_miss` when it fetched from upstream on the way | The object came from the catalog bodega hosts, or the response was not a proxied artifact                          |
+
+`syslog` and `jsonl` emit them as `bytes` and `served_from`, omitted where empty; the `/api/v1/audit` response carries them as `Bytes` and `ServedFrom`.
 `bodega audit served --identity <name>` reads them back as the distinct set of artifacts one host was handed; see [`bodega audit served`](#bodega-audit-served---identity-name).
 
 **Not recorded**, deliberately:
@@ -15118,6 +15165,7 @@ With the Sources pane focused:
 | `L`                     | Query the audit log                                                                                                                                                                                                                         |
 | `Q`                     | Open the refusal queue: `a` approves and `x` dismisses the row under the cursor, each after prompting for a reason, and `r` reloads it; see [`bodega queue`](#bodega-queue-listapprovedismiss)                                              |
 | `i`                     | Open the host inventory; see [Inventory popup](#inventory-popup)                                                                                                                                                                            |
+| `u`                     | Open the traffic popup, as [`bodega stats`](#bodega-stats) prints it: `w` cycles 24h, 7d and 30d, `Enter` opens a host, `/` takes a `host:`, `ip:` or `pkg:` term, `Esc` goes back                                                          |
 | `G`                     | Configure an [integration](#integrations-view): pick a type, then fill in the form generated from its descriptor                                                                                                                            |
 | `T`                     | Open the token manager                                                                                                                                                                                                                      |
 | `Ctrl+R`                | Reload the manifests (any pane)                                                                                                                                                                                                             |
@@ -15361,6 +15409,28 @@ Its Sources blocks are the mirrored pockets of the release it was captured on (`
 
 The page changes no package, policy or queue state, signed in or not: signing in and out are its only writes.
 Mutations are made through the CLI, the TUI or the REST API.
+
+### Stats page
+
+`/stats`, linked as **Stats** in the header, shows what bodega served, from `GET /api/v1/stats` and `GET /api/v1/stats/hosts`.
+The dashboard carries a short form of it: a **Traffic, last 24h** row of pulls, bytes served, cache hit ratio and active hosts above the catalog tiles, and a **Cache** tile beside Storage with the bytes storage holds.
+
+The page opens on the last 24 hours; the buttons above it switch to 7 or 30 days, and the window travels in the URL (`/stats?window=7d`).
+Below them sit cards for pulls, bytes served, the cache hit ratio, active hosts and unbound clients, then a bar per hour (or per day) of pulls, then a table per type of pulls, cache hits and misses, refusals, bytes served and bytes held in storage.
+Active hosts counts distinct identities plus the client addresses that sent pulls with no identity.
+
+The **Hosts** table needs an admin sign-in, because `/api/v1/stats/hosts` is admin-gated; signed out, the page says so in place of the table.
+A host's name opens its drill-down, `/stats?host={identity}` (or `?client={addr}` for an address no binding names): its pulls and bytes per type, its last 100 fetches from `GET /api/v1/audit`, and a link to its inventory page.
+
+The search box takes one term, matched exactly:
+
+| Term                | Opens                                            |
+| ------------------- | ------------------------------------------------ |
+| `host:{identity}`   | That host's drill-down                           |
+| `ip:{addr}`         | That client address's drill-down                 |
+| `pkg:{type}/{name}` | The hosts that pulled that package in the window |
+
+Under an `audit_sink` that keeps no table (`syslog`, `jsonl`) the API answers 501, and the page names the sink and shows the storage table alone rather than a page of zeros.
 
 ---
 

@@ -45,11 +45,11 @@ func (s *sqliteSink) Record(ctx context.Context, ev Event) error {
 		return nil
 	}
 	_, err := s.writer().ExecContext(ctx,
-		`INSERT INTO events (event_type, pkg_type, pkg_name, pkg_version, client_ip, user_agent, status, duration_ms, details, actor, identity, object_key, digest)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO events (event_type, pkg_type, pkg_name, pkg_version, client_ip, user_agent, status, duration_ms, details, actor, identity, object_key, digest, bytes, served_from)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		string(ev.EventType), ev.PkgType, ev.PkgName, ev.PkgVersion,
 		ev.ClientIP, ev.UserAgent, ev.Status, ev.DurationMs, ev.Details, ev.Actor, ev.Identity,
-		nullIfEmpty(ev.ObjectKey), nullIfEmpty(ev.Digest),
+		nullIfEmpty(ev.ObjectKey), nullIfEmpty(ev.Digest), nullInt64(ev.Bytes), nullIfEmpty(ev.ServedFrom),
 	)
 	return err
 }
@@ -57,7 +57,7 @@ func (s *sqliteSink) Record(ctx context.Context, ev Event) error {
 // eventInsertCols is the column count each row of a batched events INSERT
 // binds; eventBatchRows x this stays under SQLite's 32,766 variable ceiling.
 const (
-	eventInsertCols = 13
+	eventInsertCols = 15
 	eventBatchRows  = 500
 )
 
@@ -76,17 +76,17 @@ func (s *sqliteSink) recordEvents(ctx context.Context, evs []Event) error {
 	for start := 0; start < len(evs); start += eventBatchRows {
 		chunk := evs[start:min(start+eventBatchRows, len(evs))]
 		var q strings.Builder
-		q.WriteString(`INSERT INTO events (event_type, pkg_type, pkg_name, pkg_version, client_ip, user_agent, status, duration_ms, details, actor, identity, object_key, digest) VALUES `)
+		q.WriteString(`INSERT INTO events (event_type, pkg_type, pkg_name, pkg_version, client_ip, user_agent, status, duration_ms, details, actor, identity, object_key, digest, bytes, served_from) VALUES `)
 		args := make([]any, 0, len(chunk)*eventInsertCols)
 		for i, ev := range chunk {
 			if i > 0 {
 				q.WriteString(", ")
 			}
-			q.WriteString("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+			q.WriteString("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
 			args = append(args,
 				string(ev.EventType), ev.PkgType, ev.PkgName, ev.PkgVersion,
 				ev.ClientIP, ev.UserAgent, ev.Status, ev.DurationMs, ev.Details, ev.Actor, ev.Identity,
-				nullIfEmpty(ev.ObjectKey), nullIfEmpty(ev.Digest))
+				nullIfEmpty(ev.ObjectKey), nullIfEmpty(ev.Digest), nullInt64(ev.Bytes), nullIfEmpty(ev.ServedFrom))
 		}
 		if _, err := tx.ExecContext(ctx, q.String(), args...); err != nil {
 			return err
@@ -154,7 +154,7 @@ func (s *sqliteSink) QueryEvents(ctx context.Context, f Filter) ([]StoredEvent, 
 		args = append(args, f.Until.UTC().Format(time.RFC3339Nano))
 	}
 
-	query := "SELECT id, timestamp, event_type, pkg_type, pkg_name, pkg_version, client_ip, user_agent, status, duration_ms, details, actor, identity, COALESCE(object_key, ''), COALESCE(digest, '') FROM events"
+	query := "SELECT id, timestamp, event_type, pkg_type, pkg_name, pkg_version, client_ip, user_agent, status, duration_ms, details, actor, identity, COALESCE(object_key, ''), COALESCE(digest, ''), bytes, COALESCE(served_from, '') FROM events"
 	if len(where) > 0 {
 		//nolint:gosec // G202: WHERE clause assembled from a fixed slice of internal predicates; values are bound via ? parameters in `args`.
 		query += " WHERE " + strings.Join(where, " AND ")
@@ -174,15 +174,17 @@ func (s *sqliteSink) QueryEvents(ctx context.Context, f Filter) ([]StoredEvent, 
 		var se StoredEvent
 		var ts string
 		var et string
+		var bytes sql.NullInt64
 		err := rows.Scan(&se.ID, &ts, &et,
 			&se.PkgType, &se.PkgName, &se.PkgVersion,
 			&se.ClientIP, &se.UserAgent, &se.Status,
 			&se.DurationMs, &se.Details, &se.Actor, &se.Identity,
-			&se.ObjectKey, &se.Digest)
+			&se.ObjectKey, &se.Digest, &bytes, &se.ServedFrom)
 		if err != nil {
 			return nil, err
 		}
 		se.EventType = EventType(et)
+		se.Bytes = int64Ptr(bytes)
 		se.Timestamp, _ = time.Parse(time.RFC3339Nano, ts)
 		events = append(events, se)
 	}

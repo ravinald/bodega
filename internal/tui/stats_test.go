@@ -1,0 +1,122 @@
+package tui
+
+import (
+	"context"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/ravinald/bodega/internal/audit"
+	"github.com/ravinald/bodega/internal/config"
+	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/storage"
+)
+
+func statsKey(t *testing.T, m appModel, msg tea.KeyMsg) appModel {
+	t.Helper()
+	next, _ := m.handleKey(msg)
+	return next.(appModel)
+}
+
+func runeKey(r rune) tea.KeyMsg { return tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}} }
+
+// u opens the traffic popup from the same aggregates `bodega stats` reads: w
+// cycles the window, Enter opens the host under the cursor, / takes the web
+// page's search terms, and Esc backs out one level, then closes.
+func TestStatsPopupWindowsHostsSearchAndBack(t *testing.T) {
+	ctx := context.Background()
+	adb, err := audit.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = adb.Close() })
+	debKey := manifest.AptKey("pool/main/h/hello/hello_2.10_amd64.deb")
+	n := func(v int64) *int64 { return &v }
+	for _, ev := range []audit.Event{
+		{EventType: audit.EventServeFetch, PkgType: "apt", PkgName: "pool/main/h/hello/hello_2.10_amd64.deb", ObjectKey: debKey, Identity: "web-01", Bytes: n(2048), ServedFrom: audit.ServedCacheMiss},
+		{EventType: audit.EventServeFetch, PkgType: "apt", PkgName: "pool/main/h/hello/hello_2.10_amd64.deb", ObjectKey: debKey, Identity: "web-01", Bytes: n(2048), ServedFrom: audit.ServedCacheHit},
+		{EventType: audit.EventServeFetch, PkgType: "pypi", PkgName: "requests", ObjectKey: "pypi/wheels/requests-2.32.3-py3-none-any.whl", ClientIP: "10.0.0.5", Bytes: n(100)},
+	} {
+		if err := adb.Record(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mem := storage.NewMemory()
+	if err := mem.Put(ctx, debKey, []byte("0123456789")); err != nil {
+		t.Fatal(err)
+	}
+
+	m := newAppModel(&config.Config{}, nil, nil, storage.NewSingle(mem), adb)
+	m = statsKey(t, m, runeKey('u'))
+	if m.popup.kind != popupStats || m.popup.stats == nil {
+		t.Fatalf("u opened popup kind %d", m.popup.kind)
+	}
+	view := m.popup.View(160, 50)
+	for _, want := range []string{"Traffic, 24h", "Pulls 3", "Cache hit ratio 50%", "Active hosts 2 (1 unbound)", "apt", "4.0 KiB", "10 B", "web-01", "10.0.0.5 (unbound)"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("overview lacks %q:\n%s", want, view)
+		}
+	}
+
+	m = statsKey(t, m, runeKey('w'))
+	if view := m.popup.View(160, 50); !strings.Contains(view, "Traffic, 7d") || !strings.Contains(view, "Pulls 3") {
+		t.Errorf("w did not move to 7d:\n%s", view)
+	}
+
+	// web-01 pulled the most, so it is first under the cursor.
+	m = statsKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	view = m.popup.View(160, 50)
+	for _, want := range []string{"Traffic, 7d: host web-01", "2 pulls, 4.0 KiB served", "Last 20 fetches", "cache_hit", "cache_miss"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("host view lacks %q:\n%s", want, view)
+		}
+	}
+	m = statsKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	if view := m.popup.View(160, 50); !strings.Contains(view, "Pulls 3") || strings.Contains(view, "host web-01") {
+		t.Errorf("Esc on a host did not return to the overview:\n%s", view)
+	}
+
+	m = statsKey(t, m, runeKey('/'))
+	for _, r := range "pkg:apt/hello" {
+		m = statsKey(t, m, runeKey(r))
+	}
+	if view := m.popup.View(160, 50); !strings.Contains(view, "Search (host:{identity}  ip:{addr}  pkg:{type}/{name}): pkg:apt/hello_") {
+		t.Errorf("search prompt not shown:\n%s", view)
+	}
+	m = statsKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+	view = m.popup.View(160, 50)
+	if !strings.Contains(view, "hosts that pulled apt/hello") || !strings.Contains(view, "web-01") || strings.Contains(view, "10.0.0.5") {
+		t.Errorf("pkg:apt/hello did not list exactly web-01:\n%s", view)
+	}
+	m = statsKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	if !strings.Contains(m.popup.View(160, 50), "Pulls 3") {
+		t.Error("Esc on the package view did not return to the overview")
+	}
+	m = statsKey(t, m, tea.KeyMsg{Type: tea.KeyEsc})
+	if m.popup.kind != popupNone {
+		t.Error("Esc on the overview did not close the popup")
+	}
+	if !strings.Contains(helpText, "\n  u ") || !strings.Contains(helpText, "Traffic") {
+		t.Error("the help text does not list the u key")
+	}
+}
+
+func TestReviewF135TUIShowsHeldTypesWithoutRecentTraffic(t *testing.T) {
+	db, err := audit.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	mem := storage.NewMemory()
+	if err := mem.Put(t.Context(), manifest.AptKey("pool/main/h/hello/hello_2.10_amd64.deb"), []byte("cached deb")); err != nil {
+		t.Fatal(err)
+	}
+	m := newAppModel(&config.Config{}, nil, nil, storage.NewSingle(mem), db)
+	m = statsKey(t, m, runeKey('u'))
+	view := m.popup.View(160, 50)
+	if !strings.Contains(view, "apt") || !strings.Contains(view, "10 B") {
+		t.Fatalf("u hides a stored type with no traffic in this window:\n%s", view)
+	}
+}

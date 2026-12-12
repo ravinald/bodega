@@ -14,6 +14,7 @@ import (
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/inventory"
 	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/stats"
 	"github.com/ravinald/bodega/internal/storage"
 )
 
@@ -79,7 +80,9 @@ how much of it the storage backend holds, storage usage, and recent activity.
 				statuses, _ = inventory.CheckStatus(ctx, stores, store, manifest.AllTypes)
 			}
 
-			// Collect audit activity.
+			// Collect audit activity. Pulls come from the same aggregate
+			// `bodega stats` and GET /api/v1/stats report, so the two never
+			// disagree about what "served in the last 24h" means.
 			var fetches24h, builds24h, creates24h int
 			if cfg.AuditDB != "" {
 				db, err := audit.OpenWithSink(cfg.AuditDB, audit.SinkConfig{Kind: cfg.AuditSink, DSN: cfg.AuditSinkDSN})
@@ -87,16 +90,19 @@ how much of it the storage backend holds, storage usage, and recent activity.
 					// Counting from the local tables under a write-only sink
 					// would print zeros for a fleet that is busy, which reads
 					// as "nothing happened" rather than "ask somewhere else".
-					fmt.Fprintf(os.Stderr, "note: audit_sink %q keeps no table, so 24h activity counts are unavailable\n", db.SinkName())
+					fmt.Fprint(os.Stderr, unqueryableSinkNote(db.SinkName(), "24h activity counts"))
 					_ = db.Close()
 				} else if err == nil {
 					defer db.Close()
 					since := time.Now().Add(-24 * time.Hour)
-					f1, _ := db.Count(ctx, audit.Filter{EventType: audit.EventFetch, Since: since})
-					f2, _ := db.Count(ctx, audit.Filter{EventType: audit.EventServeFetch, Since: since})
+					if win, err := stats.Window("24h"); err == nil {
+						if st, err := db.ServeStats(ctx, win); err == nil {
+							fetches24h = int(st.Totals.Pulls)
+						}
+					}
 					b, _ := db.Count(ctx, audit.Filter{EventType: audit.EventBuild, Since: since})
 					c, _ := db.Count(ctx, audit.Filter{EventType: audit.EventCreate, Since: since})
-					fetches24h, builds24h, creates24h = int(f1)+int(f2), int(b), int(c)
+					builds24h, creates24h = int(b), int(c)
 				}
 			}
 
@@ -240,7 +246,8 @@ func printGlobalDashboard(m globalMetrics) {
 		fmt.Println(boxEmpty(w))
 	}
 
-	fmt.Println(boxRow(w, fmt.Sprintf("  Activity (24h): %d fetch, %d build, %d create", m.Fetches24h, m.Builds24h, m.Creates24h)))
+	fmt.Println(boxRow(w, fmt.Sprintf("  Activity (24h): %d pulls, %d build, %d create", m.Fetches24h, m.Builds24h, m.Creates24h)))
+	fmt.Println(boxRow(w, "  Traffic by type and host: bodega stats"))
 	fmt.Println(boxEmpty(w))
 	fmt.Println(boxBottom(w))
 }

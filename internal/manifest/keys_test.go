@@ -456,3 +456,41 @@ func TestAptArchiveKeysReadLikeTheirDefaultForm(t *testing.T) {
 		t.Error("SplitAptKey accepted a key outside the apt tree")
 	}
 }
+
+// Every prefix a type's objects live under is in StoragePrefixes, and every
+// StoragePrefixes entry but the two that belong to no type is some type's.
+func TestStoragePrefixesByTypeCoversStoragePrefixes(t *testing.T) {
+	union := map[string]string{}
+	for typ, prefixes := range StoragePrefixesByType() {
+		if !IsKnownType(typ) {
+			t.Errorf("StoragePrefixesByType names %q, which is not a type", typ)
+		}
+		for _, p := range prefixes {
+			if prev, dup := union[p]; dup {
+				t.Errorf("%s is claimed by both %s and %s", p, prev, typ)
+			}
+			union[p] = typ
+		}
+	}
+	want := map[string]bool{}
+	for _, p := range StoragePrefixes() {
+		if p != ManifestsPrefix && p != AttestationPrefix {
+			want[p] = true
+		}
+	}
+	for p := range want {
+		if _, ok := union[p]; !ok {
+			t.Errorf("%s is in StoragePrefixes and no type's", p)
+		}
+	}
+	for p := range union {
+		if !want[p] {
+			t.Errorf("%s is a type's prefix and not in StoragePrefixes (or is manifests/attestations)", p)
+		}
+	}
+	for _, typ := range AllTypes {
+		if len(StoragePrefixesByType()[typ]) == 0 {
+			t.Errorf("type %s has no storage prefix", typ)
+		}
+	}
+}
