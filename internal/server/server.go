@@ -310,8 +310,9 @@ type Server struct {
 	aptOSVUnchecked sync.Map
 	// aptPoolIdx maps each mirrored pool object to its Packages paragraph,
 	// which is where the OSV gate reads the epoch the pool filename drops and
-	// where a pool fetch learns the root, size and SHA256 it must have.
-	aptPoolIdx aptPoolIndexCache
+	// where a pool fetch learns the root, size and SHA256 it must have. It
+	// holds one index per apt archive.
+	aptPoolIdx aptPoolIndexes
 	// aptServed holds the paragraphs of every listed Packages file a client
 	// was served, so a pool index build that cannot read an index still knows
 	// what apt was told to expect.
@@ -979,6 +980,8 @@ func (s *Server) Start(ctx context.Context) error {
 	// serves an expired Release and every client fails apt update at once.
 	// Its first rebuild reads the mirrored upstreams newServer left out, under
 	// ctx, so a stop cancels it.
+	// It also builds the apt pool indexes once that rebuild publishes; see
+	// aptRefreshLoopClock.
 	go s.aptRefreshLoop(ctx)
 
 	// OIDC discovery left out of newServer for the same reason: an issuer
