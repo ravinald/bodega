@@ -1707,6 +1707,32 @@ func TestSetupScriptCodenameReachesThePlan(t *testing.T) {
 	}
 }
 
+// Once a vendor archive mirrors the host's codename too, the server refuses the
+// bare codename and asks for {archive}/{codename} or /{codename}; the script
+// passes either spelling through to the plan.
+func TestSetupScriptNamesASuiteSeveralArchivesMirror(t *testing.T) {
+	for _, tool := range []string{"sh", "awk", "diff", "cmp"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not on PATH", tool)
+		}
+	}
+	s, f := pocketServer(t)
+	s.cfg.AptUpstreams["tailscale/noble"] = []config.AptUpstream{{URL: "https://pkgs.tailscale.com/stable/ubuntu", Components: []string{"main"}}}
+	if _, err := s.cfg.ResolveAptSuite("noble"); err == nil {
+		t.Fatal("bare noble resolves with tailscale/noble mirrored too; the test needs it refused")
+	}
+	out, plans, err := setupScriptAgainst(t, s, f.token, nil, "--codename", "/noble", "--systems", "apt")
+	if err != nil {
+		t.Fatalf("sh setup.sh --codename /noble: %v\n%s", err, out)
+	}
+	if len(plans) != 1 || plans[0].Get("codename") != "/noble" {
+		t.Fatalf("plan requests = %v, want one carrying codename=/noble", plans)
+	}
+	if !strings.Contains(out, "Suites: noble") {
+		t.Errorf("the dry run does not configure the default archive's noble:\n%s", out)
+	}
+}
+
 // B147 R1, R4: a value that is no apt suite name stops the script before it
 // asks the server anything.
 func TestSetupScriptRefusesABadCodename(t *testing.T) {
@@ -1720,6 +1746,11 @@ func TestSetupScriptRefusesABadCodename(t *testing.T) {
 	}{
 		{nil, []string{"--codename", "Noble"}, "Noble"},
 		{[]string{"BODEGA_CODENAME=noble;id"}, nil, "noble;id"},
+		{nil, []string{"--codename", "ubuntu/noble/x"}, "ubuntu/noble/x"},
+		{nil, []string{"--codename", "9a/noble"}, "9a/noble"},
+		{nil, []string{"--codename", "ubuntu/"}, "ubuntu/"},
+		{nil, []string{"--codename", "/"}, "/"},
+		{nil, []string{"--codename", "ubuntu/Noble"}, "ubuntu/Noble"},
 	} {
 		s, f := pocketServer(t)
 		out, plans, err := setupScriptAgainst(t, s, f.token, c.env, c.args...)

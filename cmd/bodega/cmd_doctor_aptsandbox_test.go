@@ -92,10 +92,15 @@ func TestAptSandboxReach(t *testing.T) {
 		}
 	})
 
-	t.Run("root does not reach either: SKIPPED", func(t *testing.T) {
-		h, _ := stubAptSandbox(t, "/etc/apt/sources.list.d/bodega.sources", bodegaSourcesFixture, false, map[string]error{"root": refused, "_apt": refused})
+	t.Run("root does not reach either: SKIPPED without fetching as _apt", func(t *testing.T) {
+		h, fetched := stubAptSandbox(t, "/etc/apt/sources.list.d/bodega.sources", bodegaSourcesFixture, false, map[string]error{"root": refused, "_apt": refused})
 		if f, ok := h.finding(""); !ok || f.Status != host.StatusSkip {
 			t.Fatalf("got %v %+v, want a SKIPPED row", ok, f)
+		}
+		// A second fetch can only time out too, adding up to its timeout
+		// to doctor for a verdict root's failure already settles.
+		if want := []string{"root https://bodega.example.test:8443/healthz"}; strings.Join(*fetched, "\n") != strings.Join(want, "\n") {
+			t.Errorf("fetched %q, want %q", *fetched, want)
 		}
 	})
 

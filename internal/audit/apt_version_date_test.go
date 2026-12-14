@@ -89,6 +89,48 @@ func TestAptMembershipReconcilesWithReleasesInAnyOrder(t *testing.T) {
 	})
 }
 
+// A second compression of an observed index, recorded from the first's
+// membership, dates its versions as a parse of it would: a Release that
+// publishes only the second, recorded later and dated earlier, still moves
+// them (#431). One whose first compression bodega never read is not recorded.
+func TestAptIndexMembersCopyDatesLikeARead(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	base := time.Date(2026, 11, 1, 6, 0, 0, 0, time.UTC)
+	earlier, later := base.Add(24*time.Hour), base.Add(48*time.Hour)
+	gz := AptReleaseIndex{Path: "main/binary-amd64/Packages.gz", Index: "main/binary-amd64", SHA256: "aaa"}
+	xz := AptReleaseIndex{Path: "main/binary-amd64/Packages.xz", Index: "main/binary-amd64", SHA256: "bbb"}
+	entries := []AptIndexEntry{{Filename: "pool/main/c/curl/curl_8.5.0-2_amd64.deb", Source: "curl", Version: "8.5.0-2"}}
+	if err := db.RecordAptRelease(ctx, "noble", base, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordAptRelease(ctx, "noble", later, []AptReleaseIndex{gz, xz}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordAptIndexMembers(ctx, "", "noble", "aaa", entries); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.CopyAptIndexMembers(ctx, "noble", "aaa", "bbb"); err != nil || !ok {
+		t.Fatalf("copy from an observed index: ok=%v err=%v; want recorded", ok, err)
+	}
+	if err := db.RecordAptRelease(ctx, "noble", earlier, []AptReleaseIndex{xz}); err != nil {
+		t.Fatal(err)
+	}
+	if d, ok, err := db.GetAptVersionDate(ctx, []string{"noble"}, "curl", "8.5.0-2"); err != nil || !ok || d.DatedBy != AptDatedByRelease || !d.PublishedAt.Equal(earlier) {
+		t.Errorf("version of the copied index = %+v ok=%v err=%v; want the earlier Release publishing it, %s", d, ok, err, earlier)
+	}
+	if ok, err := db.CopyAptIndexMembers(ctx, "noble", "zzz", "ccc"); err != nil || ok {
+		t.Errorf("copy from an index never read: ok=%v err=%v; want nothing recorded", ok, err)
+	}
+	if seen, err := db.AptIndexObserved(ctx, "noble", "ccc"); err != nil || seen {
+		t.Errorf("index copied from nothing: observed=%v err=%v; want false", seen, err)
+	}
+}
+
 // A Packages file read before any Release publishing it is recorded is kept,
 // and is told apart from one bodega never read.
 func TestAptMembersWithNoReleaseAreKeptUndated(t *testing.T) {

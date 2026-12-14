@@ -8481,7 +8481,7 @@ Every `/client/` route answers 403 to a host no binding names, the script includ
    ```
 
 2. Check its digest.
-   This release serves SHA-256 `f219d88ec31f42f808480174865746a6afea2529a2c1b9bbef1112bf4093ce1a`, and the running server reports the one it serves as `client_setup_sha256` in `GET /api/v1/status`:
+   This release serves SHA-256 `fe84a2e620c5b96f64b3a5cbd722d42cda8ae63e562e0e93fae93801216c3699`, and the running server reports the one it serves as `client_setup_sha256` in `GET /api/v1/status`:
 
    ```sh
    sha256sum setup.sh              # FreeBSD: sha256 setup.sh
@@ -8572,7 +8572,7 @@ The files themselves are written unredacted, and a backup of a file that held a 
 What the script states about the host: `os` from `uname -s`, which must be `linux` or `freebsd`; `abi` from `pkg config abi` on FreeBSD; and `codename` on Linux, from `VERSION_CODENAME` in `/etc/os-release` since `lsb_release` is absent from minimal images.
 On an instance serving no apt suite by that codename, or serving several when the host states none, the plan skips apt and names the suites it does serve.
 
-`--codename <suite>` names the apt suite in place of `VERSION_CODENAME`, and so does `BODEGA_CODENAME`; the flag wins when both are set.
+`--codename <suite>` names the apt suite in place of `VERSION_CODENAME`, and so does `BODEGA_CODENAME`; the flag wins when both are set. A codename several archives mirror takes the spelling the server asks for, `{archive}/{codename}` or `/{codename}` ([One codename in two archives](#one-codename-in-two-archives)): `--codename ubuntu/noble`.
 It is the way through on a host whose `/etc/os-release` carries no usable `VERSION_CODENAME`, and on a host that should read a suite other than its own.
 The value is held to the rule `VERSION_CODENAME` is, lowercase letters, digits, `.`, `+` and `-`, and anything else stops the script before it asks the server for a plan.
 A pocket such as `noble-updates` is refused by the server, which names its base.
@@ -10710,7 +10710,9 @@ It keeps an index of every `Packages` paragraph the archive's mirrored codenames
 3. **No paragraph names the path.** bodega probes.
    Every upstream of the request's archive is tried in sorted order with a `HEAD`, the first that has the path wins, and the bytes are pinned on first fetch.
 
-The first pool request after bodega starts, or after a configuration change to the mirrored codenames, their archives or `apt_architectures`, waits for the index build and is answered when the build completes, however long that takes on a large mirror.
+bodega keeps one index per archive and builds each as it starts, one archive after another, once its first read of the mirrored upstreams has finished.
+A pool request waits only when it arrives before its own archive's index is built, and then only for that archive's codenames: a slow or failing read of another archive's suite does not hold it up.
+Such a request is answered when the build completes, however long that takes on a large mirror.
 
 A rebuild that cannot read a codename's `Release` or `Packages` keeps every paragraph the last successful read of that codename found, and every paragraph of a `Packages` file bodega served a client for it, logs a `WARN` naming what it could not read, and retries within a minute.
 A `404` for a `Packages` the `Release` still lists, and that bodega read before, counts as a failed read; a `404` for one it has never read is an architecture that root does not serve.

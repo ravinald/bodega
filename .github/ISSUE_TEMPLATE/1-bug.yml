@@ -1,0 +1,92 @@
+name: Bug report
+description: bodega served, stored or configured something wrong.
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: bodega version
+      description: The output of `bodega --version` on the server.
+      placeholder: bodega v0.4.0 (commit 1a2b3c4, built 2026-12-01T00:00:00Z)
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: The part of bodega this is about.
+      options:
+        - Serving packages to a client
+        - API, tokens or ACLs
+        - Login and identity provider
+        - Policy and admission (age, OSV, malware, overrides, queue, profiles)
+        - Audit trail, inventory or pins
+        - Stats or the web status page
+        - TUI (bodega shell)
+        - Other CLI command
+        - doctor or client configuration
+        - Storage (local, S3, GCS) or repair
+        - Build pipeline, signing or attestation
+        - Integrations (osquery, external checks)
+        - Installing or upgrading bodega
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: package-type
+    attributes:
+      label: Package type
+      description: The package type involved, if any. Leave empty when none is.
+      options:
+        - apt
+        - dnf / yum
+        - FreeBSD pkg or ports distfiles
+        - pip
+        - npm
+        - Go modules
+        - Cargo
+        - Maven / Gradle
+        - RubyGems / Bundler
+        - Composer
+        - Helm
+        - Container images (Docker, containerd, podman)
+        - git
+        - Binary downloads
+  - type: input
+    id: os
+    attributes:
+      label: OS
+      description: The client's OS and version for a package manager problem; the server's for anything else.
+      placeholder: Ubuntu 26.04
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: The command you ran and what it printed.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Leave empty if it does not reproduce on demand.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or doctor output
+      description: Server log lines or `bodega doctor` output around the failure. Redact tokens, credentials and bucket names.
+      render: text
+  - type: checkboxes
+    id: not-security
+    attributes:
+      label: Security
+      options:
+        - label: This is not a security vulnerability. Those go to the private advisory form.
+          required: true

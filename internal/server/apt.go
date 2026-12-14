@@ -652,6 +652,19 @@ func (s *Server) aptRefreshLoopClock(ctx context.Context, after func(time.Durati
 	if !s.aptMirrorRewritesReady() {
 		s.rebuildAptSnapshot(ctx)
 	}
+	// The pool indexes are built here rather than by the first .deb request,
+	// which would otherwise wait out the whole build (#430), and only once a
+	// rebuild has read the mirrored upstreams: both parse the same Packages
+	// files, and docs/sizing.md's cold peak counts one at a time. Run in line,
+	// so no rebuild overlaps it either.
+	warmed := false
+	warm := func() {
+		if !warmed && s.aptMirrorRewritesReady() {
+			warmed = true
+			s.warmAptPoolIndexes(ctx)
+		}
+	}
+	warm()
 	interval := s.aptNextInterval(0)
 	for {
 		select {
@@ -661,6 +674,7 @@ func (s *Server) aptRefreshLoopClock(ctx context.Context, after func(time.Durati
 			s.reloadManifests(ctx)
 			_ = s.refreshAptPoolHides(ctx)
 			s.rebuildAptSnapshot(ctx)
+			warm()
 			if want := s.aptNextInterval(interval); want != interval {
 				interval = want
 				s.logger.Info("apt index refresh interval changed", "interval", interval.String())
@@ -1122,9 +1136,11 @@ func newAptIndexBody(plain []byte) aptIndexBody {
 	gw := gzip.NewWriter(&gz)
 	_, _ = gw.Write(plain)
 	_ = gw.Close()
-	plainSum, gzSum := sha256.Sum256(plain), sha256.Sum256(gz.Bytes())
+	// Cloned to its length, for the reason filterAptParagraphs gives.
+	gzBytes := bytes.Clone(gz.Bytes())
+	plainSum, gzSum := sha256.Sum256(plain), sha256.Sum256(gzBytes)
 	return aptIndexBody{
-		plain: plain, gz: gz.Bytes(),
+		plain: plain, gz: gzBytes,
 		plainSum: hex.EncodeToString(plainSum[:]), gzSum: hex.EncodeToString(gzSum[:]),
 	}
 }

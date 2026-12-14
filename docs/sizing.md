@@ -8,14 +8,17 @@ A server that serves no mirrored apt codenames (no `apt_upstreams`) builds no po
 
 ## When memory is used
 
-The pool index is built the first time a client asks for a `.deb` from a mirrored codename, and rebuilt once `metadata_ttl` (default `1h`) has passed.
+The pool index, one per apt archive, is built when bodega starts, once its first read of the mirrored upstreams for the `dists/` rewrite has finished, and rebuilt once `metadata_ttl` (default `1h`) has passed.
+The startup build waits for that read because both parse the same `Packages` files, so the cold peak below is one of them at a time.
+A server that hides a mirrored version peaks higher during that read than during the build; see [Hiding a mirrored version](#hiding-a-mirrored-version).
 Everything else bodega keeps in memory (manifests, the policy, the served `dists/` documents) is small beside it.
 
 ### Cold build
 
 The first build fetches the Release and every Packages file of each mirrored codename, for each architecture in `apt_architectures` (default `amd64` and `arm64`).
 Each Packages file is decompressed and parsed as it streams, so no whole file is held in memory; what the build keeps is a few fields per paragraph: the source package, the version, the size, the SHA256 and the codename.
-The pool requests that arrive during a cold build wait for it.
+The startup build reads one archive after another, and a pool request that arrives during its own archive's cold build waits for it.
+Two archives build at once only when a request reaches an archive before the startup build does; the cold peak is then the two archives' together, which is one base (about 100 MB) more than the formula below gives for all their paragraphs.
 
 ### Hourly rebuild
 
@@ -87,6 +90,26 @@ The following sizes use the rebuild bound, so they hold through a rebuild after 
 The 4 GB figure leaves about 230 MB between the measured rebuild peak and an 85% limit (3,651 MB), which is why the limit exists: a rebuild that reaches it slows down rather than restarting the server.
 Give that server 6 GB when the host also runs other services.
 Adding an architecture to `apt_architectures` adds its paragraphs to every suite that publishes it, so recount before sizing.
+
+## Hiding a mirrored version
+
+A server that hides a version of a mirrored apt package rewrites and re-signs that codename's group at startup, and that first rewrite raises the cold peak well above the figures above.
+The startup build waits for the rewrite, so the peak is the rewrite's own.
+
+These figures were measured on December 12, 2026, on bodega commit `e256db2`, on a 16-core, 32 GB Linux host, with the default `apt_architectures` and one hidden version (`hello 2.10-3build1` in noble).
+The no-hide column also counts runs on `2943de1` and `a977f49`, which differ from it only in when the pool index is built.
+Each figure averages two or more cold runs, and the peak is the process's `VmHWM` once the rewrite has published and one `.deb` has been served.
+The last column is the same server on `a977f49`, which started the build alongside the rewrite.
+The paragraph counts are lower than in the table above, because these runs took every suite from `archive.ubuntu.com` and `security.ubuntu.com`, which serve no arm64 Packages files, so only amd64 was indexed.
+
+| Case                                  | Paragraphs | No hide | Hide     | Hide, build alongside the rewrite |
+| ------------------------------------- | ---------- | ------- | -------- | --------------------------------- |
+| One Ubuntu release (noble, 3 pockets) | 104,008    | 291 MB  | 1,296 MB | 1,340 MB                          |
+| Three Ubuntu releases, 4 pockets each | 366,142    | 974 MB  | 4,074 MB | 4,363 MB                          |
+
+The rewrite multiplies the cold peak by about four.
+Running the build alongside it would add 3% for one release and 7% for three.
+Size a server that hides a mirrored version from the hide column, not from the formula above.
 
 ## Memory limit
 
@@ -169,3 +192,4 @@ On a host that small, lower `memory_limit` by the sync's peak.
   The capped runs measured the cold build only.
 - Servers whose `apt_architectures` names more than two architectures.
 - An OSV sync whose apt set names more than one release, or a Debian release.
+- The rewrite for a hidden mirrored version under a memory limit, with more than one hidden version, or with Debian or vendor repos mirrored.

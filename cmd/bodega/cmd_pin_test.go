@@ -493,3 +493,39 @@ func TestPinAptSuiteFlagNarrowsTheMatch(t *testing.T) {
 		t.Errorf("counts under --suite jammy:\n%s", stderr)
 	}
 }
+
+// TestPinAptReadsASuiteBelowItsArchive: with apt_archives a mirrored codename
+// is served at /apt/<archive>/dists/<suite>/ and answers 404 at
+// /apt/dists/<suite>/, and the status endpoint names the archive on each
+// source. The command has to read the tree where the server serves it, with
+// and without --suite.
+func TestPinAptReadsASuiteBelowItsArchive(t *testing.T) {
+	flat, _ := pinFixtureServer(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/status":
+			_, _ = w.Write([]byte(`{"healthy":true,"apt":{"suites":["local"],"mirrored":["jammy"],` +
+				`"sources":[{"suite":"local","uri":"http://x/apt/"},{"suite":"jammy","archive":"ubuntu","uri":"http://x/apt/ubuntu/"}]}}`))
+			return
+		case strings.HasPrefix(r.URL.Path, "/apt/dists/jammy/"):
+			http.NotFound(w, r)
+			return
+		}
+		if rest, ok := strings.CutPrefix(r.URL.Path, "/apt/ubuntu/dists/jammy/"); ok {
+			r = r.Clone(r.Context())
+			r.URL.Path = "/apt/dists/jammy/" + rest
+		}
+		flat.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	for _, args := range [][]string{nil, {"--suite", "jammy"}} {
+		stdout, stderr, err := runPinApt(t, append([]string{"--server", srv.URL, "--allow-plaintext"}, args...)...)
+		if err != nil {
+			t.Fatalf("pin apt %v: %v\n%s", args, err, stderr)
+		}
+		if !strings.Contains(stdout, "Package: apparmor\nPin: version 3.0.4-2ubuntu2.5\n") {
+			t.Errorf("pin apt %v did not pin a package the archive's jammy publishes:\n%s", args, stdout)
+		}
+	}
+}

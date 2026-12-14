@@ -1,0 +1,66 @@
+name: Feature request
+description: Something bodega does not do yet.
+labels: [feature]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: The part of bodega this is about.
+      options:
+        - Serving packages to a client
+        - API, tokens or ACLs
+        - Login and identity provider
+        - Policy and admission (age, OSV, malware, overrides, queue, profiles)
+        - Audit trail, inventory or pins
+        - Stats or the web status page
+        - TUI (bodega shell)
+        - Other CLI command
+        - doctor or client configuration
+        - Storage (local, S3, GCS) or repair
+        - Build pipeline, signing or attestation
+        - Integrations (osquery, external checks)
+        - Installing or upgrading bodega
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do, and what stops you today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: What bodega should do instead. A command, flag or config key is enough.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds
+      description: What you do now, or other approaches you considered.
+  - type: dropdown
+    id: package-type
+    attributes:
+      label: Package type
+      description: The package type involved, if any. Leave empty when none is.
+      options:
+        - apt
+        - dnf / yum
+        - FreeBSD pkg or ports distfiles
+        - pip
+        - npm
+        - Go modules
+        - Cargo
+        - Maven / Gradle
+        - RubyGems / Bundler
+        - Composer
+        - Helm
+        - Container images (Docker, containerd, podman)
+        - git
+        - Binary downloads

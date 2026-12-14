@@ -283,8 +283,13 @@ func (h *aptSandboxHost) finding(base string) (host.Finding, bool) {
 		f.Remediation = "run `apt-config dump` to see the configuration apt reads, then re-run `bodega doctor`"
 		return f, true
 	}
+	// When root's fetch fails the row is SKIPPED whatever _apt gets, so
+	// fetching as _apt would only add up to its timeout to doctor.
 	rootErr := h.fetch(req, "root")
-	sandboxErr := h.fetch(req, aptSandboxUser)
+	var sandboxErr error
+	if rootErr == nil {
+		sandboxErr = h.fetch(req, aptSandboxUser)
+	}
 	switch {
 	case errors.Is(rootErr, errAptSandboxUnstarted), errors.Is(sandboxErr, errAptSandboxUnstarted):
 		f.Status = host.StatusSkip

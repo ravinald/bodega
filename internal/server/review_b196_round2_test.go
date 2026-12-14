@@ -102,9 +102,9 @@ func TestReviewB196MissingPackagesKeepsKnownDigest(t *testing.T) {
 	}
 	archive.removeObject("dists/" + mirroredCodename + "/" + packagesPath + ".gz")
 	s.aptUpstreamIdx.Clear()
-	s.aptPoolIdx.mu.Lock()
-	s.aptPoolIdx.idx.at = time.Time{}
-	s.aptPoolIdx.mu.Unlock()
+	s.aptPoolIdx.cache("").mu.Lock()
+	s.aptPoolIdx.cache("").idx.at = time.Time{}
+	s.aptPoolIdx.cache("").mu.Unlock()
 	code, body := mirrorGet(t, s, "/apt/"+fixtureDeb)
 	if code != http.StatusBadGateway {
 		t.Errorf("after Packages 404 GET = %d %q, want 502 for the known mismatch", code, body)

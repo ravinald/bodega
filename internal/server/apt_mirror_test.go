@@ -1869,9 +1869,9 @@ func publishAptIndex(t *testing.T, s *Server, archive *fixtureArchive, generated
 		archive.setObject(rel, body)
 	}
 	s.aptUpstreamIdx.Clear()
-	s.aptPoolIdx.mu.Lock()
-	s.aptPoolIdx.idx = nil
-	s.aptPoolIdx.mu.Unlock()
+	s.aptPoolIdx.cache("").mu.Lock()
+	s.aptPoolIdx.cache("").idx = nil
+	s.aptPoolIdx.cache("").mu.Unlock()
 	if idx := s.buildAptPoolIndex(t.Context(), s.cfg.MirroredAptCodenames()); len(idx.failed) > 0 {
 		t.Fatalf("read the fixture index: %v", idx.failed)
 	}
@@ -2030,9 +2030,9 @@ func TestAptMirrorAgeCachedDebTakesItsFillsVerdict(t *testing.T) {
 
 	setAptAge(t, s, policy.ActionBlock)
 	s.aptUpstreamIdx.Clear()
-	s.aptPoolIdx.mu.Lock()
-	s.aptPoolIdx.idx = nil
-	s.aptPoolIdx.mu.Unlock()
+	s.aptPoolIdx.cache("").mu.Lock()
+	s.aptPoolIdx.cache("").idx = nil
+	s.aptPoolIdx.cache("").mu.Unlock()
 	checks := len(ageChecksFor(t, s, "8.5.4-0ubuntu2"))
 
 	if code, body := mirrorOSVGet(t, s, ageDebNew); code != http.StatusOK || body != "deb 8.5.4-0ubuntu2" {
@@ -2201,6 +2201,31 @@ func TestReviewF112ByHashDatesTheIndexActuallyServed(t *testing.T) {
 	}
 	if d := aptDateOf(t, s, "8.5.4-0ubuntu2"); d.DatedBy != audit.AptDatedByRelease {
 		t.Errorf("later index's version = %+v; want Release dated", d)
+	}
+}
+
+// The pool index build reads an index as Packages.gz while apt fetches its
+// Packages.xz by hash. The Release publishes both side by side, so the age
+// gate records the second from the first rather than decompressing and
+// parsing it again on the client's fetch (#431): even an .xz no parse gets
+// past is recorded with the versions the .gz listed.
+func TestAptSecondCompressionIsRecordedFromTheFirst(t *testing.T) {
+	s, _ := ageMirrorServer(t)
+	date := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+	objects := mirrorOSVDists(mirroredCodename, ageDeb(ageDebSeed, "8.5.3-0ubuntu1"))
+	xz := []byte{0xfd, '7', 'z', 'X', 'Z', 0x00, 't', 'r', 'u', 'n', 'c'}
+	xzSum := sha256.Sum256(xz)
+	release := strings.Replace(objects["dists/"+mirroredCodename+"/Release"], "Codename: ", "Date: "+date.Format(time.RFC1123)+"\nCodename: ", 1)
+	release += fmt.Sprintf(" %x %d universe/binary-amd64/Packages.xz\n", xzSum, len(xz))
+	s.observeAptMirrorDists(t.Context(), mirroredCodename, "Release", []byte(release))
+	s.observeAptMirrorDists(t.Context(), mirroredCodename, "universe/binary-amd64/Packages.gz",
+		[]byte(objects["dists/"+mirroredCodename+"/universe/binary-amd64/Packages.gz"]))
+	s.observeAptMirrorDists(t.Context(), mirroredCodename, fmt.Sprintf("universe/binary-amd64/by-hash/SHA256/%x", xzSum), xz)
+	if seen, err := s.auditDB.AptIndexObserved(t.Context(), mirroredCodename, hex.EncodeToString(xzSum[:])); err != nil || !seen {
+		t.Fatalf("by-hash Packages.xz beside an observed Packages.gz: observed=%v err=%v; want recorded from the .gz", seen, err)
+	}
+	if d := aptDateOf(t, s, "8.5.3-0ubuntu1"); d.DatedBy != audit.AptDatedByPredates {
+		t.Errorf("version both compressions list = %+v; want predating", d)
 	}
 }
 
@@ -2485,6 +2510,33 @@ func TestReviewF112CompletedReadsSurviveResponseChoice(t *testing.T) {
 	}
 }
 
+// bodega reads the apt pool index as it starts, so the first .deb request
+// finds it built rather than waiting out the build for every mirrored suite
+// (#430).
+func TestAptPoolIndexIsBuiltAtStart(t *testing.T) {
+	archive := newFixtureArchive(t, mirrorOSVDists(mirroredCodename, ageDeb(ageDebSeed, "8.5.3-0ubuntu1")))
+	s := mirrorServer(t, archive)
+	s.SetQuiet(true)
+	startHeld(t, s)
+	c := s.aptPoolIdx.cache("")
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		c.mu.Lock()
+		idx := c.idx
+		c.mu.Unlock()
+		if idx != nil {
+			if _, ok := idx.byKey[manifest.AptKey(ageDebSeed)]; !ok {
+				t.Errorf("pool index built at start lacks %s: failed=%v", ageDebSeed, idx.failed)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no apt pool index 15s after start with no .deb requested: the first request would build it and wait")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 // TestAptVersionDatesDoNotDependOnRecordingOrder is F112 requirement 1: two
 // successive snapshots of one codename, recorded in either order, give the
 // same dates. A version both list predates bodega, one new in the second takes
@@ -2716,9 +2768,9 @@ func TestReviewF112PoolReleaseReconcilesWithoutPackagesRefetch(t *testing.T) {
 	publishAptIndex(t, s, archive, now, ageDeb(ageDebLatest, "8.5.4-0ubuntu3"))
 	archive.setObject("dists/fixture/Release", olderRelease)
 	s.aptUpstreamIdx.Clear()
-	s.aptPoolIdx.mu.Lock()
-	s.aptPoolIdx.idx = nil
-	s.aptPoolIdx.mu.Unlock()
+	s.aptPoolIdx.cache("").mu.Lock()
+	s.aptPoolIdx.cache("").idx = nil
+	s.aptPoolIdx.cache("").mu.Unlock()
 	before := archive.count("dists/fixture/Release")
 	if code, body := mirrorOSVGet(t, s, ageDebNew); code != http.StatusOK {
 		t.Errorf("version listed eight days ago under 7d block = %d %q; want 200", code, body)
@@ -3847,7 +3899,7 @@ func TestPoolServesAnArchitectureTheIndexSkips(t *testing.T) {
 	if code, body := mirrorGet(t, s, "/apt/"+armDeb); code != http.StatusOK || string(body) != armBody {
 		t.Fatalf("GET the arm64 .deb = %d %q, want 200 and its bytes", code, body)
 	}
-	idx := s.aptPoolIndexNow(t.Context())
+	idx := s.aptPoolIndexNow(t.Context(), "")
 	if _, named := idx.byKey[manifest.AptKey(armDeb)]; named {
 		t.Errorf("the index names %s, which only the arm64 Packages lists", armDeb)
 	}
@@ -3856,9 +3908,9 @@ func TestPoolServesAnArchitectureTheIndexSkips(t *testing.T) {
 	}
 
 	// A second build, as metadata_ttl expiring would start.
-	s.aptPoolIdx.mu.Lock()
-	s.aptPoolIdx.idx = nil
-	s.aptPoolIdx.mu.Unlock()
+	s.aptPoolIdx.cache("").mu.Lock()
+	s.aptPoolIdx.cache("").idx = nil
+	s.aptPoolIdx.cache("").mu.Unlock()
 	if code, body := mirrorGet(t, s, "/apt/"+armDeb); code != http.StatusOK || string(body) != armBody {
 		t.Fatalf("GET the arm64 .deb from the cache = %d %q, want 200 and its bytes", code, body)
 	}
@@ -3963,9 +4015,9 @@ func twoPocketServer(t *testing.T) (*Server, *fixtureArchive, func(paragraphs st
 // upstream documents behind it.
 func expireAptPoolIndex(s *Server) {
 	ageAptUpstreamCache(s, 2*s.cache.MetadataTTL)
-	s.aptPoolIdx.mu.Lock()
-	s.aptPoolIdx.idx.at = time.Time{}
-	s.aptPoolIdx.mu.Unlock()
+	s.aptPoolIdx.cache("").mu.Lock()
+	s.aptPoolIdx.cache("").idx.at = time.Time{}
+	s.aptPoolIdx.cache("").mu.Unlock()
 }
 
 // rebuildAptPoolIndexOnNextLookup makes the next lookup rebuild the pool
@@ -3974,10 +4026,10 @@ func expireAptPoolIndex(s *Server) {
 // the background, so a test asserting what the rebuilt index says on its next
 // request marks the held one as built for no configuration instead.
 func rebuildAptPoolIndexOnNextLookup(s *Server) {
-	s.aptPoolIdx.mu.Lock()
-	defer s.aptPoolIdx.mu.Unlock()
-	if s.aptPoolIdx.idx != nil {
-		s.aptPoolIdx.idx.ident = ""
+	s.aptPoolIdx.cache("").mu.Lock()
+	defer s.aptPoolIdx.cache("").mu.Unlock()
+	if s.aptPoolIdx.cache("").idx != nil {
+		s.aptPoolIdx.cache("").idx.ident = ""
 	}
 }
 
@@ -3987,18 +4039,18 @@ func rebuiltAptPoolIndex(t *testing.T, s *Server, old *aptPoolIndex) *aptPoolInd
 	t.Helper()
 	var idx *aptPoolIndex
 	waitFor(t, func() bool {
-		s.aptPoolIdx.mu.Lock()
-		defer s.aptPoolIdx.mu.Unlock()
-		idx = s.aptPoolIdx.idx
-		return s.aptPoolIdx.rebuilding == nil && idx != old
+		s.aptPoolIdx.cache("").mu.Lock()
+		defer s.aptPoolIdx.cache("").mu.Unlock()
+		idx = s.aptPoolIdx.cache("").idx
+		return s.aptPoolIdx.cache("").rebuilding == nil && idx != old
 	})
 	return idx
 }
 
 func currentAptPoolIndex(s *Server) *aptPoolIndex {
-	s.aptPoolIdx.mu.Lock()
-	defer s.aptPoolIdx.mu.Unlock()
-	return s.aptPoolIdx.idx
+	s.aptPoolIdx.cache("").mu.Lock()
+	defer s.aptPoolIdx.cache("").mu.Unlock()
+	return s.aptPoolIdx.cache("").idx
 }
 
 // F123 requirement 6: a rebuild whose Release lists the digests the last
@@ -4021,7 +4073,7 @@ func TestPoolRebuildSkipsUnchangedPackages(t *testing.T) {
 
 	expireAptPoolIndex(s)
 	releases := archive.count("dists/" + mirroredCodename + "/Release")
-	s.aptPoolIndexNow(t.Context())
+	s.aptPoolIndexNow(t.Context(), "")
 	second := rebuiltAptPoolIndex(t, s, first)
 	if archive.count("dists/"+mirroredCodename+"/Release") == releases {
 		t.Fatal("the rebuild read no Release, so nothing here shows it checked the digests")
@@ -4045,7 +4097,7 @@ func TestPoolRebuildSkipsUnchangedPackages(t *testing.T) {
 
 	publish(fixturePackages(updatesDeb, updatesDebBody) + fixturePackages(laterDeb, laterDebBody))
 	expireAptPoolIndex(s)
-	s.aptPoolIndexNow(t.Context())
+	s.aptPoolIndexNow(t.Context(), "")
 	third := rebuiltAptPoolIndex(t, s, second)
 	if got := archive.count(mainPackages); got != 1 {
 		t.Errorf("the unchanged pocket's Packages was read %d times, want once", got)
@@ -4374,7 +4426,7 @@ func TestReviewF123PoolReuseRetriesAgeEvidence(t *testing.T) {
 		s.aptUpstreamIdx.Clear()
 	}
 	publish(hideStanza("htop", "1.0-1", "amd64"), now.Add(-30*24*time.Hour))
-	first := s.aptPoolIndexNow(t.Context())
+	first := s.aptPoolIndexNow(t.Context(), "")
 	if len(first.failed) != 0 {
 		t.Fatal(first.failed)
 	}
@@ -4403,9 +4455,9 @@ func TestReviewF123PoolReuseRetriesAgeEvidence(t *testing.T) {
 	if len(third.failed) != 0 {
 		t.Fatal(third.failed)
 	}
-	s.aptPoolIdx.mu.Lock()
-	s.aptPoolIdx.idx = third
-	s.aptPoolIdx.mu.Unlock()
+	s.aptPoolIdx.cache("").mu.Lock()
+	s.aptPoolIdx.cache("").idx = third
+	s.aptPoolIdx.cache("").mu.Unlock()
 	key := manifest.AptKey("pool/main/n/nginx/nginx_1.24-1_amd64.deb")
 	if result, ran := s.aptMirrorAge(t.Context(), key); !ran || result.Action != policy.ActionBlock {
 		t.Errorf("age gate after database recovery and unchanged pool rebuild: ran=%v action=%s reason=%s; want block for a one-hour-old version under the seven-day policy", ran, result.Action, result.Reason)
@@ -4414,9 +4466,9 @@ func TestReviewF123PoolReuseRetriesAgeEvidence(t *testing.T) {
 
 func TestReviewF123StaleLookupReturnsHeldIndex(t *testing.T) {
 	s, _, _ := twoPocketServer(t)
-	old := s.aptPoolIndexNow(t.Context())
+	old := s.aptPoolIndexNow(t.Context(), "")
 	expireAptPoolIndex(s)
-	got := s.aptPoolIndexNow(t.Context())
+	got := s.aptPoolIndexNow(t.Context(), "")
 	rebuiltAptPoolIndex(t, s, old)
 	if got != old {
 		t.Fatal("TTL-expired lookup waited for and returned its replacement; R7 requires it to return the held index and rebuild in the background")
@@ -4426,23 +4478,23 @@ func TestReviewF123StaleLookupReturnsHeldIndex(t *testing.T) {
 func TestReviewF123IdentChangeDoesNotOverlapRebuild(t *testing.T) {
 	archive := archesArchive(t, mirroredCodename, []string{"amd64"}, map[string]string{packagesPath: fixturePackages(fixtureDeb, fixtureDebBody)}, nil)
 	s := mirrorServer(t, archive)
-	s.aptPoolIndexNow(t.Context())
+	s.aptPoolIndexNow(t.Context(), "")
 	expireAptPoolIndex(s)
 	rel := "dists/" + mirroredCodename + "/Release"
 	before := archive.count(rel)
 	release := archive.hold(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	s.aptPoolIndexNow(ctx)
+	s.aptPoolIndexNow(ctx, "")
 	waitFor(t, func() bool { return archive.count(rel) == before+1 })
-	s.aptPoolIdx.mu.Lock()
-	firstDone := s.aptPoolIdx.rebuilding
-	s.aptPoolIdx.mu.Unlock()
+	s.aptPoolIdx.cache("").mu.Lock()
+	firstDone := s.aptPoolIdx.cache("").rebuilding
+	s.aptPoolIdx.cache("").mu.Unlock()
 	s.cfg.AptArchitectures = []string{"amd64"}
 	secondDone := make(chan struct{})
 	go func() {
 		defer close(secondDone)
-		s.aptPoolIndexNow(t.Context())
+		s.aptPoolIndexNow(t.Context(), "")
 	}()
 	defer func() { release(); <-secondDone; <-firstDone }()
 	deadline := time.Now().Add(250 * time.Millisecond)
@@ -4734,7 +4786,7 @@ func TestAptPoolRequestOutlivesWriteTimeoutOnColdIndexBuild(t *testing.T) {
 	t.Run("answered from an existing index", func(t *testing.T) {
 		archive := newArchive()
 		s := mirrorServer(t, archive)
-		s.aptPoolIndexNow(t.Context())
+		s.aptPoolIndexNow(t.Context(), "")
 		ts := poolWriteTimeoutServer(t, s, writeTimeout)
 		release := archive.hold(t)
 
@@ -4784,16 +4836,17 @@ func TestServerWriteTimeoutCommentNamesPoolIndexWait(t *testing.T) {
 	}
 }
 
-func TestUsageSaysFirstPoolRequestWaitsForIndexBuild(t *testing.T) {
+func TestUsageSaysAPoolRequestWaitsOnlyForItsArchivesBuild(t *testing.T) {
 	raw, err := os.ReadFile("../../docs/usage.md")
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, section, _ := strings.Cut(string(raw), "#### Resolving a pool path")
 	section, _, _ = strings.Cut(section, "\n#### ")
-	if !strings.Contains(section, "The first pool request after bodega starts, or after a configuration change") ||
-		!strings.Contains(section, "waits for the index build and is answered when the build completes") {
-		t.Error("docs/usage.md, Resolving a pool path, does not say the first pool request after a start or a configuration change waits for the index build and is answered when it completes")
+	if !strings.Contains(section, "builds each as it starts") ||
+		!strings.Contains(section, "A pool request waits only when it arrives before its own archive's index is built") ||
+		!strings.Contains(section, "answered when the build completes") {
+		t.Error("docs/usage.md, Resolving a pool path, does not say each archive's index is built at start and a pool request waits only for its own archive's build, answered when it completes")
 	}
 }
 

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -984,6 +985,74 @@ func BenchmarkAptMirrorRewrite(b *testing.B) {
 	})
 }
 
+// TestMirrorRewriteHoldsOnlyWhatItServes bounds the live heap of a group's
+// rewrite by the Packages it serves. A rewrite has to hold every filtered
+// index of the group until it signs them as one, but nothing more: not the
+// decompressed upstream bodies of the indexes it already filtered, and not
+// the spare capacity a growing buffer leaves behind each filtered body. The
+// heap is sampled as each filter starts, when the previous indexes are held
+// and the current upstream body is decompressed, and once more after the
+// rewrite returns.
+func TestMirrorRewriteHoldsOnlyWhatItServes(t *testing.T) {
+	const stanzas = 25_000
+	indexes := map[string]map[string]string{}
+	plain := 0
+	for _, codename := range []string{hideGroupBase, hideGroupUpdates} {
+		indexes[codename] = map[string]string{}
+		for _, arch := range []string{"amd64", "arm64"} {
+			var body strings.Builder
+			for i := range stanzas {
+				body.WriteString(hideStanza(fmt.Sprintf("%s-pkg%05d", codename, i), "1.0-1", arch))
+			}
+			indexes[codename][arch] = body.String()
+			plain += body.Len()
+		}
+	}
+	s, _ := hideGroupServer(t, indexes)
+	// The audit trail records every paragraph it reads into SQLite, which is
+	// its own cost and not the rewrite's.
+	db := s.auditDB
+	s.auditDB = nil
+	defer func() { s.auditDB = db }()
+	hidden := aptHidesByArchive{"": {hideGroupBase + "-pkg00042": {"1.0-1": true}}}
+	now := time.Now().UTC()
+
+	var base uint64
+	peak := 0.0
+	sample := func() {
+		var ms runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&ms)
+		peak = max(peak, float64(ms.HeapAlloc)-float64(base))
+	}
+	saved := aptMirrorFilter
+	aptMirrorFilter = func(index []byte, keep func(map[string]string) bool) ([]byte, int, int, error) {
+		sample()
+		return saved(index, keep)
+	}
+	t.Cleanup(func() { aptMirrorFilter = saved })
+
+	var ms runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&ms)
+	base = ms.HeapAlloc
+	out, reusable, _ := s.aptMirrorRewrites(t.Context(), hidden, now, now.Add(aptValidity))
+	sample()
+	if out[hideGroupBase] == nil || out[hideGroupUpdates] == nil {
+		t.Fatal("the group was not rewritten")
+	}
+
+	plainMB := float64(plain) / (1 << 20)
+	peakMB := peak / (1 << 20)
+	t.Logf("live heap peaked %.1f MB above the start for a group serving %.1f MB of plain Packages", peakMB, plainMB)
+	if peakMB > 1.4*plainMB {
+		t.Errorf("live heap peaked %.1f MB above the start, want at most %.1f MB (1.4 times the %.1f MB of plain Packages the group serves)",
+			peakMB, 1.4*plainMB, plainMB)
+	}
+	runtime.KeepAlive(out)
+	runtime.KeepAlive(reusable)
+}
+
 func TestReviewE30WarmRebuildRetriesAgeEvidence(t *testing.T) {
 	s, archive := hideGroupServer(t, map[string]map[string]string{
 		hideGroupBase: {"amd64": hideStanza("htop", "1.0-1", "amd64")},
@@ -1744,7 +1813,7 @@ func TestAuditB201CacheRevalidationKeepsNamedPoolAuthority(t *testing.T) {
 	if len(after.failed) != 0 {
 		t.Fatal(after.failed)
 	}
-	s.aptPoolIdx.idx = after
+	s.aptPoolIdx.cache("").idx = after
 	code, body := mirrorGet(t, s, "/apt/"+fixtureDeb)
 	if code != http.StatusOK || string(body) != fixtureDebBody {
 		t.Errorf("GET restored named path = %d %q, want 200 and %q from its declaring root", code, body, fixtureDebBody)
