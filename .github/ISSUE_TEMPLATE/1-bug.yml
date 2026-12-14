@@ -11,9 +11,33 @@ body:
     validations:
       required: true
   - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: The part of bodega this is about.
+      options:
+        - Serving packages to a client
+        - API, tokens or ACLs
+        - Login and identity provider
+        - Policy and admission (age, OSV, malware, overrides, queue, profiles)
+        - Audit trail, inventory or pins
+        - Stats or the web status page
+        - TUI (bodega shell)
+        - Other CLI command
+        - doctor or client configuration
+        - Storage (local, S3, GCS) or repair
+        - Build pipeline, signing or attestation
+        - Integrations (osquery, external checks)
+        - Installing or upgrading bodega
+        - Documentation
+        - Other
+    validations:
+      required: true
+  - type: dropdown
     id: package-type
     attributes:
       label: Package type
+      description: The package type involved, if any. Leave empty when none is.
       options:
         - apt
         - dnf / yum
@@ -29,17 +53,12 @@ body:
         - Container images (Docker, containerd, podman)
         - git
         - Binary downloads
-        - Server, storage or TUI (no single package type)
-    validations:
-      required: true
   - type: input
-    id: client-os
+    id: os
     attributes:
-      label: Client OS
-      description: The OS and version of the machine running the package manager.
+      label: OS
+      description: The client's OS and version for a package manager problem; the server's for anything else.
       placeholder: Ubuntu 26.04
-    validations:
-      required: true
   - type: textarea
     id: actual
     attributes:

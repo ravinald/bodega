@@ -2,6 +2,29 @@ name: Feature request
 description: Something bodega does not do yet.
 labels: [feature]
 body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      description: The part of bodega this is about.
+      options:
+        - Serving packages to a client
+        - API, tokens or ACLs
+        - Login and identity provider
+        - Policy and admission (age, OSV, malware, overrides, queue, profiles)
+        - Audit trail, inventory or pins
+        - Stats or the web status page
+        - TUI (bodega shell)
+        - Other CLI command
+        - doctor or client configuration
+        - Storage (local, S3, GCS) or repair
+        - Build pipeline, signing or attestation
+        - Integrations (osquery, external checks)
+        - Installing or upgrading bodega
+        - Documentation
+        - Other
+    validations:
+      required: true
   - type: textarea
     id: problem
     attributes:
@@ -25,7 +48,7 @@ body:
     id: package-type
     attributes:
       label: Package type
-      description: Leave empty if it is not about one package type.
+      description: The package type involved, if any. Leave empty when none is.
       options:
         - apt
         - dnf / yum
@@ -41,4 +64,3 @@ body:
         - Container images (Docker, containerd, podman)
         - git
         - Binary downloads
-        - Server, storage or TUI (no single package type)

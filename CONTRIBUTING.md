@@ -95,7 +95,8 @@ There is no contributor license agreement and no sign-off to add.
 ## Reporting a bug or requesting a feature
 
 Open an issue with the [bug report or feature request form](https://github.com/ravinald/bodega/issues/new/choose).
-The bug form wants the output of `bodega --version`, the package type and the client OS, because no bug gets triaged without them.
+Both forms ask which area of bodega the issue is about: serving packages, the API, login, policy, stats, the TUI and so on.
+The bug form also wants the output of `bodega --version`, because no bug gets triaged without it, and takes a package type and OS where they apply.
 
 Filing from the command line skips the form, so write the body with the form's headings in the same order.
 A bug report:
@@ -105,10 +106,13 @@ gh issue create --label bug --title "apt: InRelease served stale after a mirror 
 ### bodega version
 bodega v0.4.0 (commit 1a2b3c4, built 2026-12-01T00:00:00Z)
 
+### Area
+Serving packages to a client
+
 ### Package type
 apt
 
-### Client OS
+### OS
 Ubuntu 26.04
 
 ### What happened
@@ -126,7 +130,8 @@ EOF
 )"
 ```
 
-A feature request takes `--label feature` and the headings `### Problem`, `### Proposed change`, `### Alternatives or workarounds` and `### Package type`.
+A feature request takes `--label feature` and the headings `### Area`, `### Problem`, `### Proposed change`, `### Alternatives or workarounds` and `### Package type`.
+`### Area` takes one of the form's options word for word, so a filed issue sorts the same way as one from the form.
 Leave out an optional heading you have nothing for, and redact tokens, credentials and bucket names from anything you paste.
 
 ## Reporting a vulnerability
