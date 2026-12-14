@@ -28,7 +28,8 @@ usage: sh setup.sh --url <bodega base URL> [--apply] [--systems a,b] [--codename
   --systems a,b       only these systems; the plan lists the rest
   --codename <suite>  the apt suite this host reads, in place of
                       VERSION_CODENAME from /etc/os-release
-                      (or set BODEGA_CODENAME)
+                      (or set BODEGA_CODENAME). A suite several archives
+                      mirror is {archive}/{suite}, e.g. ubuntu/noble
   --allow-plaintext   permit an http:// URL. Without TLS the plan and the
                       files could be rewritten in transit, digests included.
 
@@ -99,9 +100,24 @@ base=${base%/}
 case $token in
 *[!A-Za-z0-9_.-]*) die "BODEGA_TOKEN holds characters no bodega token has; check what was pasted into it" ;;
 esac
-case $codename_set in
-*[!a-z0-9.+-]*) die "codename $codename_set is not an apt suite name, which is lowercase letters, digits, '.', '+' and '-' ([a-z0-9.+-]); pass the suite as the server lists it, e.g. --codename noble" ;;
-esac
+# A suite name, or the spellings the server takes for a suite several archives
+# mirror: {archive}/{suite}, and /{suite} for the default archive's.
+codename_ok() {
+	case $1 in
+	*/*/*) return 1 ;;
+	/*) set -- "${1#/}" ;;
+	*/*)
+		case ${1%%/*} in
+		'' | [!A-Za-z]* | *[!A-Za-z0-9_-]*) return 1 ;;
+		esac
+		set -- "${1#*/}"
+		;;
+	esac
+	case $1 in
+	'' | *[!a-z0-9.+-]*) return 1 ;;
+	esac
+}
+[ -z "$codename_set" ] || codename_ok "$codename_set" || die "codename $codename_set is not an apt suite name, which is lowercase letters, digits, '.', '+' and '-' ([a-z0-9.+-]), optionally after an archive name and '/' as the server spells a suite several archives mirror; pass the suite as the server lists it, e.g. --codename noble or --codename ubuntu/noble"
 case $osq_secret in
 *[!A-Za-z0-9_.-]*) die "BODEGA_OSQUERY_SECRET holds characters no bodega enroll secret has; check what was pasted into it" ;;
 esac
@@ -140,13 +156,13 @@ linux)
 		codename=$codename_set
 	elif [ -r /etc/os-release ]; then
 		codename=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release | tr -d "\"'" | sed -n 1p)
+		case $codename in
+		*[!a-z0-9.+-]*)
+			printf '%s: ignoring VERSION_CODENAME=%s from /etc/os-release, which is not an apt suite name\n' "$prog" "$codename" >&2
+			codename=
+			;;
+		esac
 	fi
-	case $codename in
-	*[!a-z0-9.+-]*)
-		printf '%s: ignoring VERSION_CODENAME=%s from /etc/os-release, which is not an apt suite name\n' "$prog" "$codename" >&2
-		codename=
-		;;
-	esac
 	;;
 freebsd)
 	# stdin closed: on a host where pkg is not bootstrapped yet, the stub asks

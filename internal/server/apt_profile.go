@@ -497,7 +497,9 @@ func filterAptParagraphs(index []byte, keep func(fields map[string]string) bool)
 		return nil, kept, dropped, fmt.Errorf("paragraph %d does not parse, and everything after it would be missing from an index bodega signs: %w",
 			kept+dropped+1, err)
 	}
-	return buf.Bytes(), kept, dropped, nil
+	// The buffer grew by doubling, so its slice can hold up to twice what it
+	// wrote. The caller keeps the result for as long as it serves it.
+	return bytes.Clone(buf.Bytes()), kept, dropped, nil
 }
 
 // aptUpstreamComponent is one component a filtered codename carries, the

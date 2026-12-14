@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ravinald/bodega/internal/aptsign"
 	"github.com/ravinald/bodega/internal/audit"
@@ -734,4 +736,52 @@ func TestAptPocketRelease(t *testing.T) {
 			t.Errorf("aptPocketRelease(%q) = %q, want %q", suite, got, want)
 		}
 	}
+}
+
+// A .deb waits only on its own archive's pool index (#430). With one index
+// across archives, a vendor .deb queued behind the build reading Ubuntu's
+// suites, and an Ubuntu upstream that stopped answering held up both.
+func TestAptPoolWaitsOnlyForItsOwnArchive(t *testing.T) {
+	s, ubuntu, vendor := noblePairServer(t)
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(ts.Close)
+	get := func(path string) (int, string, error) {
+		resp, err := http.Get(ts.URL + path) //nolint:gosec,noctx // test-owned loopback URL
+		if err != nil {
+			return 0, "", err
+		}
+		defer resp.Body.Close()
+		var body strings.Builder
+		_, err = io.Copy(&body, resp.Body)
+		return resp.StatusCode, body.String(), err
+	}
+	release := ubuntu.hold(t)
+	ubuntuDone := make(chan struct{})
+	go func() {
+		defer close(ubuntuDone)
+		_, _, _ = get("/apt/" + fixtureDeb)
+	}()
+	type answer struct {
+		code int
+		body string
+		err  error
+	}
+	vendorDone := make(chan answer, 1)
+	go func() {
+		code, body, err := get("/apt/vendor/" + fixtureDeb)
+		vendorDone <- answer{code, body, err}
+	}()
+	select {
+	case got := <-vendorDone:
+		want, _ := vendor.object(fixtureDeb)
+		if got.err != nil || got.code != http.StatusOK || got.body != want {
+			t.Errorf("vendor .deb while Ubuntu's upstream is held = %d %q %v; want 200 and the vendor's bytes", got.code, got.body, got.err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Error("the vendor .deb waited on the pool index build reading Ubuntu's suites")
+		release()
+		<-vendorDone
+	}
+	release()
+	<-ubuntuDone
 }

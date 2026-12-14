@@ -253,13 +253,12 @@ func (s *Server) retryAptMirrorEvidence(ctx context.Context, indexes map[aptMirr
 // A variable so a test can count the calls.
 var aptMirrorFilter = filterAptParagraphs
 
-// aptMirrorPass is what one rebuild's rewrites share: the hide set, the
-// indexes the previous snapshot served, and the upstream reads made so far.
+// aptMirrorPass is what one rebuild's rewrites share: the hide set and the
+// indexes the previous snapshot served.
 type aptMirrorPass struct {
 	hidden  aptMirrorHides
 	hideSet string
 	prev    map[aptMirrorIndexKey]aptMirrorIndex
-	reads   map[string]aptIndexRead
 
 	// upstreamDate is the Date: of the upstream Release the rewrite read,
 	// zero when it carries none, lastServed the Date: on record for the
@@ -418,7 +417,6 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 			"hidden", hidden.count())
 	}
 	prev := s.aptSnap.Load()
-	reads := map[string]aptIndexRead{}
 	var prevIndexes map[aptMirrorIndexKey]aptMirrorIndex
 	if prev != nil {
 		prevIndexes = prev.mirrorIndexes
@@ -479,7 +477,7 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 			// rewritten and signed as one below, since one client stanza
 			// names every member under a single Signed-By:.
 			memberHidden := hidden.in(s.cfg.AptArchiveOf(codename))
-			pass := &aptMirrorPass{hidden: memberHidden, hideSet: memberHidden.digest(), reads: reads, prev: prevIndexes, lastServed: served[codename]}
+			pass := &aptMirrorPass{hidden: memberHidden, hideSet: memberHidden.digest(), prev: prevIndexes, lastServed: served[codename]}
 			idx, d, n, err := s.aptMirrorRewrite(ctx, codename, pass, built, date, validUntil)
 			if err != nil {
 				failed = fmt.Errorf("%s: %w", codename, err)
@@ -754,7 +752,10 @@ func (s *Server) aptMirrorRewrite(ctx context.Context, codename string, pass *ap
 			}
 			idx, ok := pass.reuse(key)
 			if !ok {
-				read, err := s.aptUpstreamRead(ctx, codename, comp, arch, release, pass.reads)
+				// No other index of the rebuild reads this one, so the read is
+				// not cached: a cache shared across the rebuild would keep
+				// every decompressed upstream Packages alive until it ends.
+				read, err := s.aptUpstreamRead(ctx, codename, comp, arch, release, map[string]aptIndexRead{})
 				if err != nil {
 					return nil, 0, 0, err
 				}

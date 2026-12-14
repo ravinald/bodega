@@ -152,18 +152,24 @@ Examples:
 			}
 			fmt.Fprintf(errw, "pin apt: resolving against %s (%s)\n", target.base, target.source)
 
+			// A suite mirrored under apt_archives is served below its
+			// archive (/apt/debian/dists/trixie/), not /apt/dists/, and only
+			// the status endpoint says which archive holds it. With --suite
+			// the lookup is best effort: a suite it cannot place is read at
+			// /apt/dists/ as before.
+			served, dists, err := pinServedSuites(client)
 			if len(suites) == 0 {
-				suites, err = pinServedSuites(client)
 				if err != nil {
 					return err
 				}
+				suites = served
 			}
 			if len(suites) == 0 {
 				return fmt.Errorf("%s serves no apt suite, so nothing can be pinned against it: "+
 					"add apt_upstreams for the host's own archive, or apt_suites for a repository bodega generates", target.base)
 			}
 
-			idx, err := pinReadIndices(client, suites, inv.Rows, errw, cfg.Verbose)
+			idx, err := pinReadIndices(client, suites, dists, inv.Rows, errw, cfg.Verbose)
 			if err != nil {
 				return err
 			}
@@ -251,31 +257,46 @@ func pinFinishTarget(base, source string) (pinTarget, bool, error) {
 }
 
 // pinServedSuites asks the server which apt suites it answers for, generated
-// and mirrored alike. A client learns this from its own sources.list; this
-// command has no sources.list to read, and guessing would silently pin against
-// a subset.
-func pinServedSuites(client *Client) ([]string, error) {
+// and mirrored alike, and where each one's dists/ tree is served. A client
+// learns this from its own sources.list; this command has no sources.list to
+// read, and guessing would silently pin against a subset.
+//
+// The second result maps a suite to its dists/ path, from the sources the
+// status endpoint publishes: a codename apt_archives places under an archive
+// is served at /apt/<archive>/dists/<suite>/ and answers 404 at
+// /apt/dists/<suite>/. A suite it does not name is at /apt/dists/.
+func pinServedSuites(client *Client) ([]string, map[string]string, error) {
 	resp, err := client.Get("/api/v1/status")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
-		return nil, fmt.Errorf("read /api/v1/status: %w", err)
+		return nil, nil, fmt.Errorf("read /api/v1/status: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET %s/api/v1/status: %s\n%s\nName the suites with --suite to skip this lookup",
+		return nil, nil, fmt.Errorf("GET %s/api/v1/status: %s\n%s\nName the suites with --suite to skip this lookup",
 			client.BaseURL, resp.Status, serverError(payload))
 	}
 	var status struct {
 		Apt struct {
 			Suites   []string `json:"suites"`
 			Mirrored []string `json:"mirrored"`
+			Sources  []struct {
+				Suite   string `json:"suite"`
+				Archive string `json:"archive"`
+			} `json:"sources"`
 		} `json:"apt"`
 	}
 	if err := json.Unmarshal(payload, &status); err != nil {
-		return nil, fmt.Errorf("parse /api/v1/status: %w", err)
+		return nil, nil, fmt.Errorf("parse /api/v1/status: %w", err)
+	}
+	dists := make(map[string]string)
+	for _, src := range status.Apt.Sources {
+		if src.Suite != "" && src.Archive != "" {
+			dists[src.Suite] = "/apt/" + src.Archive + "/dists/" + src.Suite
+		}
 	}
 
 	seen := make(map[string]bool)
@@ -288,7 +309,15 @@ func pinServedSuites(client *Client) ([]string, error) {
 		out = append(out, s)
 	}
 	sort.Strings(out)
-	return out, nil
+	return out, dists, nil
+}
+
+// pinDistsPath is the path a suite's dists/ tree is served at.
+func pinDistsPath(dists map[string]string, suite string) string {
+	if p := dists[suite]; p != "" {
+		return p
+	}
+	return "/apt/dists/" + suite
 }
 
 // pinReadIndices reads every served suite's Packages indices and keeps the
@@ -298,7 +327,7 @@ func pinServedSuites(client *Client) ([]string, error) {
 // thousands of paragraphs and a host has a few hundred packages, so holding
 // the whole index to answer a few hundred questions is memory spent for
 // nothing.
-func pinReadIndices(client *Client, suites []string, rows []hostpkg.AptRow, errw io.Writer, verbose bool) (servedIndex, error) {
+func pinReadIndices(client *Client, suites []string, dists map[string]string, rows []hostpkg.AptRow, errw io.Writer, verbose bool) (servedIndex, error) {
 	want := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		want[row.Name] = true
@@ -306,14 +335,15 @@ func pinReadIndices(client *Client, suites []string, rows []hostpkg.AptRow, errw
 	idx := make(servedIndex)
 
 	for _, suite := range suites {
-		release, err := pinReadRelease(client, suite)
+		dir := pinDistsPath(dists, suite)
+		release, err := pinReadRelease(client, suite, dir)
 		if err != nil {
 			return nil, err
 		}
 		digests := pinReleaseDigests(release)
 		for _, component := range pinComponents(release) {
 			for _, arch := range pinArches(release, rows) {
-				n, err := pinReadPackages(client, idx, want, component, arch, suite, digests)
+				n, err := pinReadPackages(client, idx, want, component, arch, suite, dir, digests)
 				if err != nil {
 					return nil, err
 				}
@@ -356,19 +386,19 @@ func pinArches(release map[string]string, rows []hostpkg.AptRow) []string {
 // empty suite: the Release is what names the components, architectures and
 // index files to read, and a suite the server reported but cannot describe
 // would otherwise leave every package it serves unresolved with no word why.
-func pinReadRelease(client *Client, suite string) (map[string]string, error) {
-	resp, err := client.Get("/apt/dists/" + suite + "/Release")
+func pinReadRelease(client *Client, suite, dir string) (map[string]string, error) {
+	resp, err := client.Get(dir + "/Release")
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusNotFound {
-		return nil, fmt.Errorf("the server reports suite %s but answers 404 for %s/apt/dists/%s/Release, so there is no list of components, architectures or Packages files to read for it\n"+
-			"Leave the suite out with --suite, or check the server's apt_suites and apt_upstreams for it", suite, client.BaseURL, suite)
+		return nil, fmt.Errorf("the server reports suite %s but answers 404 for %s%s/Release, so there is no list of components, architectures or Packages files to read for it\n"+
+			"Leave the suite out with --suite, or check the server's apt_suites and apt_upstreams for it", suite, client.BaseURL, dir)
 	}
 	if resp.StatusCode != http.StatusOK {
 		payload, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		return nil, fmt.Errorf("GET %s/apt/dists/%s/Release: %s\n%s", client.BaseURL, suite, resp.Status, serverError(payload))
+		return nil, fmt.Errorf("GET %s%s/Release: %s\n%s", client.BaseURL, dir, resp.Status, serverError(payload))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if err != nil {
@@ -383,8 +413,8 @@ func pinReadRelease(client *Client, suite string) (map[string]string, error) {
 
 // pinReadPackages folds one component and architecture's index into idx,
 // returning how many installed packages it accounted for.
-func pinReadPackages(client *Client, idx servedIndex, want map[string]bool, component, arch, suite string, digests map[string]string) (int, error) {
-	body, err := pinOpenPackages(client, suite, component, arch, digests)
+func pinReadPackages(client *Client, idx servedIndex, want map[string]bool, component, arch, suite, dir string, digests map[string]string) (int, error) {
+	body, err := pinOpenPackages(client, suite, dir, component, arch, digests)
 	if err != nil {
 		return 0, err
 	}
@@ -414,7 +444,7 @@ func pinReadPackages(client *Client, idx servedIndex, want map[string]bool, comp
 		return nil
 	})
 	if err != nil {
-		return 0, fmt.Errorf("parse %s/apt/dists/%s/%s/binary-%s: %w", client.BaseURL, suite, component, arch, err)
+		return 0, fmt.Errorf("parse %s%s/%s/binary-%s: %w", client.BaseURL, dir, component, arch, err)
 	}
 	return matched, nil
 }
@@ -477,7 +507,7 @@ func pinComponents(release map[string]string) []string {
 // into an unresolved one. A digested index the server answers 404 for is
 // empty: Ubuntu's Release digests every architecture it names while the
 // archive serves two of them.
-func pinOpenPackages(client *Client, suite, component, arch string, digests map[string]string) (io.Reader, error) {
+func pinOpenPackages(client *Client, suite, dir, component, arch string, digests map[string]string) (io.Reader, error) {
 	base := component + "/binary-" + arch + "/Packages"
 	var path, want string
 	for _, ext := range pinPackagesCompressions {
@@ -487,10 +517,10 @@ func pinOpenPackages(client *Client, suite, component, arch string, digests map[
 		}
 	}
 	if path == "" {
-		return nil, pinNoIndexError(client, suite, component, arch, digests)
+		return nil, pinNoIndexError(client, suite, dir, component, arch, digests)
 	}
 
-	loc := "/apt/dists/" + suite + "/" + path
+	loc := dir + "/" + path
 	resp, err := client.Get(loc)
 	if err != nil {
 		return nil, err
@@ -538,7 +568,7 @@ func pinOpenPackages(client *Client, suite, component, arch string, digests map[
 // pinNoIndexError names what the Release does digest, narrowed to its
 // Packages indices: a full SHA256 block runs to thousands of Contents and
 // translation lines that say nothing about why this pair is missing.
-func pinNoIndexError(client *Client, suite, component, arch string, digests map[string]string) error {
+func pinNoIndexError(client *Client, suite, dir, component, arch string, digests map[string]string) error {
 	var listed []string
 	for p := range digests {
 		if strings.Contains(p, "/Packages") {
@@ -552,9 +582,9 @@ func pinNoIndexError(client *Client, suite, component, arch string, digests map[
 	} else if len(listed) > 0 {
 		what = "the Packages indices it digests are:\n  " + strings.Join(listed, "\n  ")
 	}
-	return fmt.Errorf("the %s Release at %s/apt/dists/%s/Release digests no %s/binary-%s/Packages{.gz,.xz,}, so component %s on %s cannot be read; %s\n"+
+	return fmt.Errorf("the %s Release at %s%s/Release digests no %s/binary-%s/Packages{.gz,.xz,}, so component %s on %s cannot be read; %s\n"+
 		"Leave the suite out with --suite if the server is not meant to answer for it",
-		suite, client.BaseURL, suite, component, arch, component, arch, what)
+		suite, client.BaseURL, dir, component, arch, component, arch, what)
 }
 
 // pinEmit writes both artifacts and the coverage counts.

@@ -1174,8 +1174,9 @@ func ParseKey(key string) (typ, name, version string) {
 	switch {
 	case strings.HasPrefix(key, AptPrefix):
 		// dists/ is generated per request; only pool/ holds uploaded bytes,
-		// in the default archive and in each named one.
-		if _, rel, _ := SplitAptKey(key); !strings.HasPrefix(rel, "pool/") {
+		// in the default archive and in each named one, apart from a .deb a
+		// mirrored Packages lists under dists/ (Docker's archive does).
+		if _, rel, _ := SplitAptKey(key); !strings.HasPrefix(rel, "pool/") && !strings.HasPrefix(rel, "dists/") {
 			return TypeApt, "", ""
 		}
 		n, v := AptDebIdentity(lastSegment(key))

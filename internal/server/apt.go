@@ -74,7 +74,14 @@ func (s *Server) serveAptPool(w http.ResponseWriter, r *http.Request, archive, p
 		http.Error(w, "invalid path", http.StatusBadRequest)
 		return
 	}
-	poolPath := "pool/" + p
+	s.serveAptPoolPath(w, r, archive, "pool/"+p)
+}
+
+// serveAptPoolPath is serveAptPool for a pool object's archive-relative path,
+// which is whatever Filename a Packages paragraph gives it: usually under
+// pool/, but Docker's archive lists its .debs under dists/<codename>/pool/.
+func (s *Server) serveAptPoolPath(w http.ResponseWriter, r *http.Request, archive, poolPath string) {
+	p := strings.TrimPrefix(poolPath, "pool/")
 	if s.aptPoolHidden(w, r, archive, poolPath) {
 		return
 	}
@@ -212,6 +219,23 @@ func (s *Server) serveAptDists(w http.ResponseWriter, r *http.Request, archive, 
 			}
 			http.Error(w, msg, http.StatusServiceUnavailable)
 			return
+		}
+	}
+
+	// A Filename may be any path under the archive root, and a .deb a mirrored
+	// Packages lists under dists/ is a pool object like any under pool/: held
+	// to its paragraph, pinned and gated. Only a path shaped like a package
+	// file consults the pool index, so an index request never waits on it.
+	if len(parts) >= 2 && mirrored {
+		if name, _ := manifest.AptDebIdentity(path.Base(distpath)); name != "" {
+			idx, built := s.aptPoolIndexWaited(r.Context(), archive)
+			if built {
+				s.restartWriteDeadline(w, r)
+			}
+			if _, listed := idx.byKey[manifest.AptArchiveKey(archive, "dists/"+distpath)]; listed {
+				s.serveAptPoolPath(w, r, archive, "dists/"+distpath)
+				return
+			}
 		}
 	}
 
@@ -628,6 +652,19 @@ func (s *Server) aptRefreshLoopClock(ctx context.Context, after func(time.Durati
 	if !s.aptMirrorRewritesReady() {
 		s.rebuildAptSnapshot(ctx)
 	}
+	// The pool indexes are built here rather than by the first .deb request,
+	// which would otherwise wait out the whole build (#430), and only once a
+	// rebuild has read the mirrored upstreams: both parse the same Packages
+	// files, and docs/sizing.md's cold peak counts one at a time. Run in line,
+	// so no rebuild overlaps it either.
+	warmed := false
+	warm := func() {
+		if !warmed && s.aptMirrorRewritesReady() {
+			warmed = true
+			s.warmAptPoolIndexes(ctx)
+		}
+	}
+	warm()
 	interval := s.aptNextInterval(0)
 	for {
 		select {
@@ -637,6 +674,7 @@ func (s *Server) aptRefreshLoopClock(ctx context.Context, after func(time.Durati
 			s.reloadManifests(ctx)
 			_ = s.refreshAptPoolHides(ctx)
 			s.rebuildAptSnapshot(ctx)
+			warm()
 			if want := s.aptNextInterval(interval); want != interval {
 				interval = want
 				s.logger.Info("apt index refresh interval changed", "interval", interval.String())
@@ -1098,9 +1136,11 @@ func newAptIndexBody(plain []byte) aptIndexBody {
 	gw := gzip.NewWriter(&gz)
 	_, _ = gw.Write(plain)
 	_ = gw.Close()
-	plainSum, gzSum := sha256.Sum256(plain), sha256.Sum256(gz.Bytes())
+	// Cloned to its length, for the reason filterAptParagraphs gives.
+	gzBytes := bytes.Clone(gz.Bytes())
+	plainSum, gzSum := sha256.Sum256(plain), sha256.Sum256(gzBytes)
 	return aptIndexBody{
-		plain: plain, gz: gz.Bytes(),
+		plain: plain, gz: gzBytes,
 		plainSum: hex.EncodeToString(plainSum[:]), gzSum: hex.EncodeToString(gzSum[:]),
 	}
 }

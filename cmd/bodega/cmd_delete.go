@@ -25,7 +25,7 @@ func newDeleteCmd(gf *globalFlags) *cobra.Command {
 
 Use --remove-artifacts to also delete the entry's artifact bytes from the
 storage backend each version's record names.
-Frozen entries cannot be deleted; unfreeze them first with 'bodega freeze'.`,
+Frozen entries cannot be deleted; unfreeze them first with 'bodega pkg freeze'.`,
 		Example: `  bodega pkg delete git widget
   bodega pkg delete binary example-tool-v2 --remove-artifacts`,
 		Args: cobra.ExactArgs(2),
@@ -54,7 +54,7 @@ Frozen entries cannot be deleted; unfreeze them first with 'bodega freeze'.`,
 			if frozen, err := isFrozen(store, ctx, t, name); err != nil {
 				return err
 			} else if frozen {
-				return fmt.Errorf("entry %s/%s is frozen — unfreeze it first with 'bodega freeze %s %s'", t, name, t, name)
+				return fmt.Errorf("entry %s/%s is frozen — unfreeze it first with 'bodega pkg freeze %s %s'", t, name, t, name)
 			}
 
 			// Remove the objects before the manifest entry. A failure here

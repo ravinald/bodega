@@ -87,6 +87,23 @@ func deniedWithheld(t *testing.T, s *Server, typ, name, version string) bool {
 	return false
 }
 
+// queuedRefusal returns the open queue row for one refused version and
+// check, or nil. A refusal the operator cannot see in the queue is one
+// nothing alerts on and nobody resolves.
+func queuedRefusal(t *testing.T, s *Server, typ, name, version, check string) *audit.QueueRow {
+	t.Helper()
+	rows, err := s.auditDB.ListQueue(t.Context(), audit.QueueFilter{PkgType: typ, Check: check})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range rows {
+		if rows[i].PkgName == name && rows[i].PkgVersion == version {
+			return &rows[i]
+		}
+	}
+	return nil
+}
+
 // newestMatching is the resolver half of the test: the highest release with
 // the given major at or above floor, which is what ^floor picks.
 func newestMatching(versions []string, floor string) string {
@@ -196,6 +213,9 @@ func TestIndexFilterNpm(t *testing.T) {
 		}
 		if !deniedWithheld(t, s, manifest.TypeNpm, "widget", "4.3.0") {
 			t.Error("no withheld_version denial row for 4.3.0")
+		}
+		if queuedRefusal(t, s, manifest.TypeNpm, "widget", "4.3.0", admit.QueueAge) == nil {
+			t.Error("the withheld tarball's refusal left no age row in the queue")
 		}
 		if rec := get(t, s, "/npm/widget/-/widget-4.2.0.tgz"); rec.Code != http.StatusOK {
 			t.Errorf("compliant tarball status = %d, want 200 (body %s)", rec.Code, rec.Body)
@@ -853,5 +873,8 @@ func TestIndexFilterKeepsAnOverriddenVersion(t *testing.T) {
 	}
 	if rec := get(t, s, "/npm/widget/-/widget-4.3.0.tgz"); rec.Code != http.StatusForbidden {
 		t.Errorf("malicious tarball status = %d, want 403 (body %s)", rec.Code, rec.Body)
+	}
+	if row := queuedRefusal(t, s, manifest.TypeNpm, "widget", "4.3.0", admit.QueueMalware); row == nil || row.Unwaivable == "" {
+		t.Errorf("the malicious tarball's refusal is not queued as an unwaivable malware row: %+v", row)
 	}
 }
