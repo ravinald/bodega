@@ -80,7 +80,7 @@ SHELLCHECK := scripts/shellcheck.sh
 E2E_SHELL = $(filter-out test/e2e/results/%,$(shell $(SHFMT) -f test/e2e 2>/dev/null))
 SETUP_SHELL := internal/server/client_setup.sh internal/server/osquery_ship.sh
 RELEASE_SHELL := scripts/verify-release.sh scripts/verify-release_test.sh
-CI_SHELL := scripts/freebsd-timeout-check.sh scripts/freebsd-timeout-check_test.sh scripts/shellcheck.sh scripts/shellcheck_test.sh
+CI_SHELL := scripts/freebsd-timeout-check.sh scripts/freebsd-timeout-check_test.sh scripts/shellcheck.sh scripts/shellcheck_test.sh scripts/ci-gate.sh scripts/ci-gate_test.sh
 
 # ---- Install paths ---------------------------------------------------------
 # `make install` writes to $(DESTDIR)$(BINDIR). Defaults are auto-detected
@@ -290,6 +290,7 @@ harness:
 	$(SHFMT) -d $(CI_SHELL)
 	scripts/shellcheck_test.sh
 	scripts/freebsd-timeout-check_test.sh
+	scripts/ci-gate_test.sh
 	scripts/freebsd-timeout-check.sh $(GO_TEST_TIMEOUT)
 
 ## e2e: Drive the full end-to-end suite against the two dev guests
@@ -386,7 +387,9 @@ ci-drift:
 			   exit 1;; \
 		esac; \
 	done
-	@ci=$$(sed -n 's/^ *needs: *\[\(.*\)\].*$$/\1/p' .github/workflows/ci.yml | tr -d ' ' | tr ',' '\n' | sort | tr '\n' ' '); \
+	@# gate's needs: alone, minus changes: every other job needs changes to
+	@# learn its scope, and changes decides which jobs run rather than gating.
+	@ci=$$(sed -n '/^  gate:/,$$p' .github/workflows/ci.yml | sed -n 's/^ *needs: *\[\(.*\)\].*$$/\1/p' | tr -d ' ' | tr ',' '\n' | grep -vx changes | sort | tr '\n' ' '); \
 	mine=$$(printf '%s\n' $(CI_GATE_JOBS) $(CI_ONLY_GATE_JOBS) | sort | tr '\n' ' '); \
 	if [ "$$ci" != "$$mine" ]; then \
 		echo ".github/workflows/ci.yml gates on:         $$ci"; \
