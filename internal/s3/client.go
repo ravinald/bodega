@@ -430,6 +430,26 @@ func (c *Client) ListPrefix(ctx context.Context, prefix string) ([]string, error
 	return keys, nil
 }
 
+// PrefixUsage returns the object count and total bytes under prefix, from the
+// sizes each listing page carries, so it reads no object.
+func (c *Client) PrefixUsage(ctx context.Context, prefix string) (objects, bytes int64, err error) {
+	paginator := awss3.NewListObjectsV2Paginator(c.s3, &awss3.ListObjectsV2Input{
+		Bucket: aws.String(c.bucket),
+		Prefix: aws.String(prefix),
+	})
+	for paginator.HasMorePages() {
+		page, err := paginator.NextPage(ctx)
+		if err != nil {
+			return 0, 0, fmt.Errorf("list objects s3://%s/%s: %w", c.bucket, prefix, err)
+		}
+		for _, obj := range page.Contents {
+			objects++
+			bytes += aws.ToInt64(obj.Size)
+		}
+	}
+	return objects, bytes, nil
+}
+
 // SyncDir uploads every file under localDir to S3 under the given keyPrefix.
 // Files are uploaded unconditionally (no ETag comparison); use for build
 // outputs where correctness trumps incremental cost.

@@ -21,6 +21,8 @@ import (
 	"github.com/ravinald/bodega/internal/manifest"
 	"github.com/ravinald/bodega/internal/pins"
 	"github.com/ravinald/bodega/internal/pkgrepos"
+	"github.com/ravinald/bodega/internal/stats"
+	"github.com/ravinald/bodega/internal/storage"
 )
 
 // specPathsNotDocumented lists routes the OpenAPI document deliberately does
@@ -274,6 +276,18 @@ var schemaStructs = map[string]any{
 	"InventorySourceState":        reconcile.SourceState{},
 	"InventoryComponent":          reconcile.Component{},
 	"InventorySourceDisagreement": audit.SourceDisagreement{},
+
+	"StatsReport":       stats.Report{},
+	"StatsHostsReport":  stats.HostsReport{},
+	"StatsHostFilter":   audit.HostFilter{},
+	"ServeCounts":       audit.ServeCounts{},
+	"TypeServeCounts":   audit.TypeServeCounts{},
+	"SeriesPoint":       audit.SeriesPoint{},
+	"HostStats":         audit.HostStats{},
+	"HostTypeCounts":    audit.HostTypeCounts{},
+	"StorageUsage":      storage.UsageReport{},
+	"TypeUsage":         storage.TypeUsage{},
+	"UnmeasuredBackend": storage.UnmeasuredBackend{},
 }
 
 var schemasWithoutStruct = map[string]string{

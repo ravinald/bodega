@@ -170,11 +170,45 @@ func (l *Local) Head(_ context.Context, key string) (*ObjectInfo, error) {
 }
 
 func (l *Local) List(_ context.Context, prefix string) ([]string, error) {
-	dir, err := l.path(prefix)
-	if err != nil {
+	var keys []string
+	if err := l.walk(prefix, func(key string, _ fs.DirEntry) error {
+		keys = append(keys, key)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	var keys []string
+	// WalkDir orders per directory, which is not key order: it descends into
+	// "x/b/" before reaching the sibling file "x/b". The fan-out merges these
+	// lists and a merge needs each input sorted.
+	sort.Strings(keys)
+	return keys, nil
+}
+
+// Usage counts the objects under prefix and their bytes, from the same walk
+// List takes, so a staging file is in neither.
+func (l *Local) Usage(_ context.Context, prefix string) (Usage, error) {
+	var u Usage
+	err := l.walk(prefix, func(_ string, d fs.DirEntry) error {
+		info, err := d.Info()
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // replaced or removed since the directory was read
+		}
+		if err != nil {
+			return err
+		}
+		u.Objects++
+		u.Bytes += info.Size()
+		return nil
+	})
+	return u, err
+}
+
+// walk calls fn for every object whose key begins with prefix, in walk order.
+func (l *Local) walk(prefix string, fn func(key string, d fs.DirEntry) error) error {
+	dir, err := l.path(prefix)
+	if err != nil {
+		return err
+	}
 
 	// A prefix that does not end in a separator is a string prefix, not a
 	// directory: "packages/ap" has to match "packages/apt/..." even when
@@ -189,10 +223,10 @@ func (l *Local) List(_ context.Context, prefix string) ([]string, error) {
 		dir = filepath.Dir(dir)
 	}
 	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return nil
 	}
 
-	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+	return filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -215,18 +249,10 @@ func (l *Local) List(_ context.Context, prefix string) ([]string, error) {
 		}
 		key := filepath.ToSlash(rel)
 		if strings.HasPrefix(key, prefix) {
-			keys = append(keys, key)
+			return fn(key, d)
 		}
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	// WalkDir orders per directory, which is not key order: it descends into
-	// "x/b/" before reaching the sibling file "x/b". The fan-out merges these
-	// lists and a merge needs each input sorted.
-	sort.Strings(keys)
-	return keys, nil
 }
 
 // tmpPrefix marks a staging file that is not yet an object. It leads with a

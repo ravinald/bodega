@@ -73,6 +73,8 @@ type EventReader interface {
 	QueryServed(ctx context.Context, identity string, since time.Time) ([]ServedArtifact, error)
 	QueryServedObjects(ctx context.Context, identity string) ([]ServedObject, error)
 	QueryServeHistory(ctx context.Context) (ServeHistory, error)
+	QueryServeStats(ctx context.Context, w StatsWindow) (ServeStats, error)
+	QueryServeHosts(ctx context.Context, w StatsWindow, f HostFilter) ([]HostStats, error)
 	ListDiscovery(ctx context.Context, f DiscoveryFilter) ([]DiscoveryRow, error)
 	AggregateDiscovery(ctx context.Context, registryType string) ([]DiscoveryAggregate, error)
 	ClearDiscovery(ctx context.Context, registryType string) (int64, error)

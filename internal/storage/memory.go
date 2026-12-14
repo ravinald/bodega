@@ -136,6 +136,23 @@ func (m *Memory) Head(_ context.Context, key string) (*ObjectInfo, error) {
 	}, nil
 }
 
+// Usage counts the objects under prefix and their bytes.
+func (m *Memory) Usage(_ context.Context, prefix string) (Usage, error) {
+	if err := ValidateKey(prefix); err != nil {
+		return Usage{}, err
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var u Usage
+	for k, o := range m.objects {
+		if strings.HasPrefix(k, prefix) {
+			u.Objects++
+			u.Bytes += int64(len(o.data))
+		}
+	}
+	return u, nil
+}
+
 func (m *Memory) List(_ context.Context, prefix string) ([]string, error) {
 	if err := ValidateKey(prefix); err != nil {
 		return nil, err

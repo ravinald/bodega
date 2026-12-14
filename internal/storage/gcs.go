@@ -202,6 +202,30 @@ func (g *GCS) List(ctx context.Context, prefix string) ([]string, error) {
 	}
 }
 
+// Usage sums the sizes the listing already carries, so it reads no object.
+func (g *GCS) Usage(ctx context.Context, prefix string) (Usage, error) {
+	if err := ValidateKey(prefix); err != nil {
+		return Usage{}, err
+	}
+	q := &gstorage.Query{Prefix: prefix}
+	if err := q.SetAttrSelection([]string{"Name", "Size"}); err != nil {
+		return Usage{}, err
+	}
+	var u Usage
+	it := g.bucket.Objects(ctx, q)
+	for {
+		attrs, err := it.Next()
+		if errors.Is(err, iterator.Done) {
+			return u, nil
+		}
+		if err != nil {
+			return Usage{}, fmt.Errorf("list objects gs://%s/%s: %w", g.name, prefix, err)
+		}
+		u.Objects++
+		u.Bytes += attrs.Size
+	}
+}
+
 func (g *GCS) Put(ctx context.Context, key string, data []byte) error {
 	if err := ValidateKey(key); err != nil {
 		return err

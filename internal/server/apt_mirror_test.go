@@ -4205,6 +4205,22 @@ func TestPoolBuildWarnsOfALimitBelowTheLiveHeap(t *testing.T) {
 	}
 }
 
+// assertPeakStreamed fails when a pool index build's peak heap, over what the
+// finished index keeps, reached three quarters of the decompressed Packages
+// body. A build that buffers the body holds all of it at once, so it lands at
+// or past the whole body; one that streams measured 238-240 MB of a 437 MB
+// body on the FreeBSD CI runner, where a bound at half failed it about one run
+// in two.
+func assertPeakStreamed(t *testing.T, peak, retained uint64, size int) {
+	t.Helper()
+	const mb = 1 << 20
+	over := (float64(peak) - float64(retained)) / mb
+	t.Logf("decompressed Packages %d MB; peak HeapInuse %d MB, %.0f MB over the retained index", size/mb, peak/mb, over)
+	if limit := float64(size) * 3 / 4 / mb; over >= limit {
+		t.Errorf("peak HeapInuse ran %.0f MB over the retained index, want under %.0f MB, three quarters of the %d MB decompressed body", over, limit, size/mb)
+	}
+}
+
 // F123 requirement 5: the build parses each Packages as it decompresses, so
 // its peak heap over what the finished index keeps is a fraction of the
 // decompressed body rather than the body itself.
@@ -4268,12 +4284,7 @@ func TestPoolIndexStreamsThePackagesBody(t *testing.T) {
 	if got := len(idx.byKey); got != paragraphs {
 		t.Fatalf("index holds %d paths, want %d", got, paragraphs)
 	}
-	const mb = 1 << 20
-	over := (float64(peak.Load()) - float64(after.HeapInuse)) / mb
-	t.Logf("decompressed Packages %d MB; peak HeapInuse %d MB, %.0f MB over the retained index", size/mb, peak.Load()/mb, over)
-	if over >= float64(size)/2/mb {
-		t.Errorf("peak HeapInuse ran %.0f MB over the retained index, want under half the %d MB decompressed body", over, size/mb)
-	}
+	assertPeakStreamed(t, peak.Load(), after.HeapInuse, size)
 	runtime.KeepAlive(idx)
 }
 
@@ -4356,12 +4367,7 @@ func TestReviewF123PoolStreamsWithAudit(t *testing.T) {
 	if got := len(idx.byKey); got != paragraphs {
 		t.Fatalf("index holds %d paths, want %d", got, paragraphs)
 	}
-	const mb = 1 << 20
-	over := (float64(peak.Load()) - float64(after.HeapInuse)) / mb
-	t.Logf("decompressed Packages %d MB; peak HeapInuse %d MB, %.0f MB over the retained index", size/mb, peak.Load()/mb, over)
-	if over >= float64(size)/2/mb {
-		t.Errorf("peak HeapInuse ran %.0f MB over the retained index, want under half the %d MB decompressed body", over, size/mb)
-	}
+	assertPeakStreamed(t, peak.Load(), after.HeapInuse, size)
 	runtime.KeepAlive(idx)
 }
 

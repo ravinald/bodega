@@ -303,6 +303,7 @@ Configuration priority: flags > env vars (REPO_BUCKET, AWS_REGION) > config.json
 		noReloadSignal(newPinCmd(gf)),
 		noReloadSignal(newShowCmd(gf)),
 		noReloadSignal(newDashboardCmd(gf)),
+		noReloadSignal(newStatsCmd(gf)),
 		noReloadSignal(newInitCmd(gf)),
 		noReloadSignal(newShellCmd(gf)),
 		noReloadSignal(newServeCmd(gf)),

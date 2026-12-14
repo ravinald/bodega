@@ -2430,6 +2430,108 @@ paths:
               schema:
                 type: object
 
+  /api/v1/stats:
+    get:
+      summary: Traffic and storage
+      description: |
+        What this server served over a window and what its storage holds, per package type and in total, with a series of pulls and bytes per hour (24h) or per day (7d, 30d).
+        A pull is a `serve_fetch` that handed over a stored object; an index read is one that did not.
+        It names no host, so it needs read; `GET /api/v1/stats/hosts` is the per-host view.
+        The answer for a window is reused for 60s, and `storage` is the server's last measurement, taken at start and every 15min, never on a request; it is null until the first lands.
+        `bodega stats --json` prints the same document.
+      operationId: getStats
+      tags: [metrics]
+      parameters:
+        - name: window
+          in: query
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d"]
+            default: "24h"
+      responses:
+        "200":
+          description: The window's traffic and the storage measurement
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatsReport"
+        "400":
+          description: The window is not one of 24h, 7d or 30d
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "501":
+          description: >-
+            The configured audit_sink is write-only and keeps no table to count
+            from. The body carries no traffic fields, names the sink in `error`
+            and `sink`, and still carries `storage`.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatsReport"
+
+  /api/v1/stats/hosts:
+    get:
+      summary: Traffic per host
+      description: |
+        Per identity, and per client address for requests no identity binding resolved, the pulls, bytes, per-type breakdown and last-seen time over a window, busiest first.
+        Every filter matches exactly. `pkg_type` and `name` together give the hosts that pulled that package; an apt name matches the package the pool file holds as well as the recorded path.
+        It names hosts, so it is an admin read behind `admin_permit_cidr`.
+      operationId: getStatsHosts
+      tags: [metrics]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: window
+          in: query
+          schema:
+            type: string
+            enum: ["24h", "7d", "30d"]
+            default: "24h"
+        - name: identity
+          in: query
+          schema:
+            type: string
+          description: Host identity
+        - name: client
+          in: query
+          schema:
+            type: string
+          description: Client address
+        - name: pkg_type
+          in: query
+          schema:
+            type: string
+        - name: name
+          in: query
+          schema:
+            type: string
+          description: Package name; needs pkg_type
+      responses:
+        "200":
+          description: Hosts and what each pulled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatsHostsReport"
+        "400":
+          description: An unknown window, or a name without pkg_type
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "501":
+          description: The configured audit_sink is write-only and keeps no table to count from
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
 components:
   securitySchemes:
     bearerAuth:
@@ -4016,6 +4118,247 @@ components:
           description: >-
             Lowercase hex SHA-256 bodega recorded for ObjectKey. Empty when
             ObjectKey is, or when nothing recorded a SHA-256 for the key.
+        Bytes:
+          type: integer
+          format: int64
+          nullable: true
+          description: >-
+            Bytes a serve_fetch wrote to the client. Null on every other event
+            and on a serve_fetch recorded before bodega measured it.
+        ServedFrom:
+          type: string
+          description: >-
+            cache_hit or cache_miss when the proxy cache answered or filled a
+            serve_fetch; empty for an object served from the catalog and on
+            every other event.
+
+    StatsReport:
+      type: object
+      properties:
+        window:
+          type: string
+        since:
+          type: string
+          format: date-time
+        generated_at:
+          type: string
+          format: date-time
+        totals:
+          $ref: "#/components/schemas/ServeCounts"
+        by_type:
+          type: array
+          items:
+            $ref: "#/components/schemas/TypeServeCounts"
+        series:
+          type: array
+          description: One point per hour (24h) or per day (7d, 30d), zeros included, starting at the bucket holding since.
+          items:
+            $ref: "#/components/schemas/SeriesPoint"
+        storage:
+          $ref: "#/components/schemas/StorageUsage"
+        error:
+          type: string
+          description: Why the traffic fields are absent; set only on a 501 or 503
+        sink:
+          type: string
+          description: The write-only audit_sink, on a 501
+
+    ServeCounts:
+      type: object
+      properties:
+        pulls:
+          type: integer
+          format: int64
+          description: serve_fetch rows that handed over a stored object
+        index_reads:
+          type: integer
+          format: int64
+          description: serve_fetch rows that served metadata
+        cache_hits:
+          type: integer
+          format: int64
+        cache_misses:
+          type: integer
+          format: int64
+        bytes_served:
+          type: integer
+          format: int64
+        bytes_from_cache:
+          type: integer
+          format: int64
+        bytes_unrecorded:
+          type: integer
+          format: int64
+          description: serve_fetch rows recorded before bodega measured bytes, left out of both byte sums
+        refusals:
+          type: integer
+          format: int64
+          description: denied rows, and cache rows whose status refused the client
+        identities:
+          type: integer
+          format: int64
+          description: Distinct identities that fetched
+        unbound_clients:
+          type: integer
+          format: int64
+          description: Distinct client addresses that fetched with no identity binding
+
+    TypeServeCounts:
+      type: object
+      description: ServeCounts for one package type, the type's name beside the counts. type is empty for refusals on a route naming no type.
+      properties:
+        type:
+          type: string
+        pulls:
+          type: integer
+          format: int64
+        index_reads:
+          type: integer
+          format: int64
+        cache_hits:
+          type: integer
+          format: int64
+        cache_misses:
+          type: integer
+          format: int64
+        bytes_served:
+          type: integer
+          format: int64
+        bytes_from_cache:
+          type: integer
+          format: int64
+        bytes_unrecorded:
+          type: integer
+          format: int64
+        refusals:
+          type: integer
+          format: int64
+        identities:
+          type: integer
+          format: int64
+        unbound_clients:
+          type: integer
+          format: int64
+
+    SeriesPoint:
+      type: object
+      properties:
+        start:
+          type: string
+          format: date-time
+        pulls:
+          type: integer
+          format: int64
+        bytes:
+          type: integer
+          format: int64
+
+    StorageUsage:
+      type: object
+      nullable: true
+      description: What every distinct storage backend holds per type, null until the server's first measurement.
+      properties:
+        computed_at:
+          type: string
+          format: date-time
+        by_type:
+          type: array
+          items:
+            $ref: "#/components/schemas/TypeUsage"
+        total:
+          $ref: "#/components/schemas/TypeUsage"
+        unmeasured:
+          type: array
+          description: Backends that could not be measured, which leave every type they could hold unknown
+          items:
+            $ref: "#/components/schemas/UnmeasuredBackend"
+
+    TypeUsage:
+      type: object
+      properties:
+        type:
+          type: string
+        objects:
+          type: integer
+          format: int64
+          nullable: true
+          description: Null when a backend could not be measured; never a partial sum
+        bytes:
+          type: integer
+          format: int64
+          nullable: true
+
+    UnmeasuredBackend:
+      type: object
+      properties:
+        backend:
+          type: string
+        reason:
+          type: string
+
+    StatsHostsReport:
+      type: object
+      properties:
+        window:
+          type: string
+        since:
+          type: string
+          format: date-time
+        generated_at:
+          type: string
+          format: date-time
+        filter:
+          $ref: "#/components/schemas/StatsHostFilter"
+        hosts:
+          type: array
+          items:
+            $ref: "#/components/schemas/HostStats"
+
+    StatsHostFilter:
+      type: object
+      properties:
+        identity:
+          type: string
+        client:
+          type: string
+        pkg_type:
+          type: string
+        name:
+          type: string
+
+    HostStats:
+      type: object
+      description: One host. Exactly one of identity and client_ip is set.
+      properties:
+        identity:
+          type: string
+        client_ip:
+          type: string
+        pulls:
+          type: integer
+          format: int64
+        bytes:
+          type: integer
+          format: int64
+        last_seen:
+          type: string
+          format: date-time
+        by_type:
+          type: array
+          items:
+            $ref: "#/components/schemas/HostTypeCounts"
+
+    HostTypeCounts:
+      type: object
+      properties:
+        type:
+          type: string
+        pulls:
+          type: integer
+          format: int64
+        bytes:
+          type: integer
+          format: int64
 
     ClientPlan:
       type: object
