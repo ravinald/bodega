@@ -228,7 +228,7 @@ func (s *Server) serveAptDists(w http.ResponseWriter, r *http.Request, archive, 
 	// file consults the pool index, so an index request never waits on it.
 	if len(parts) >= 2 && mirrored {
 		if name, _ := manifest.AptDebIdentity(path.Base(distpath)); name != "" {
-			idx, built := s.aptPoolIndexWaited(r.Context())
+			idx, built := s.aptPoolIndexWaited(r.Context(), archive)
 			if built {
 				s.restartWriteDeadline(w, r)
 			}
