@@ -458,15 +458,27 @@ func (s *Server) refuseWithheld(w http.ResponseWriter, r *http.Request, eco, nam
 		return false
 	}
 	var reason, next string
+	check, unwaivable := admit.QueueAge, ""
 	if why == policy.WithheldAge {
 		reason = fmt.Sprintf("%s %s@%s is newer than the %s minimum publish age the %s age gate blocks on",
 			eco, name, version, policy.ShortDuration(iw.gate.MinAge), eco)
 		next = "resolve against the index or wait out the window"
 	} else {
-		reason, next = withheldOSVReason(r.Context(), iw.gate, eco, name, version)
+		var malware bool
+		reason, next, malware = withheldOSVReason(r.Context(), iw.gate, eco, name, version)
+		check = admit.QueueOSV
+		if malware {
+			check, unwaivable = admit.QueueMalware, "known malware is never overridden"
+		}
 	}
 	recordDenialFor(s.auditDB, r, eco, name, version, audit.DenialWithheldVersion,
 		map[string]string{"check": why, "reason": reason})
+	// A refusal here is the age or OSV gate's, made at the artifact the
+	// filtered index left out, so it is queued like the same gate's refusal
+	// on a proxy fill: the queue is where every refused client request is
+	// read and resolved.
+	s.queueRefusal(r, audit.QueueRefusal{PkgType: eco, PkgName: name, PkgVersion: version,
+		Check: check, Unwaivable: unwaivable, Detail: reason})
 	http.Error(w, reason+"; bodega's index for this package omits it, so "+next, http.StatusForbidden)
 	return true
 }
@@ -474,19 +486,19 @@ func (s *Server) refuseWithheld(w http.ResponseWriter, r *http.Request, eco, nam
 // withheldOSVReason words an OSV withhold with the records behind it. The
 // age gate's advice does not apply: waiting admits nothing an advisory
 // blocks.
-func withheldOSVReason(ctx context.Context, gate *policy.IndexGate, eco, name, version string) (reason, next string) {
+func withheldOSVReason(ctx context.Context, gate *policy.IndexGate, eco, name, version string) (reason, next string, isMalware bool) {
 	malware, advisories := gate.OSVRecords(ctx, name, version)
 	switch {
 	case len(malware) > 0:
 		return fmt.Sprintf("%s %s@%s is known malware: %s", eco, name, version, strings.Join(malware, ", ")),
-			"pick another release and remove this one from any lockfile that names it"
+			"pick another release and remove this one from any lockfile that names it", true
 	case len(advisories) > 0:
 		return fmt.Sprintf("%s %s@%s has OSV records the %s OSV gate blocks: %s",
 				eco, name, version, eco, strings.Join(advisories, ", ")),
-			"resolve against the index or pick a version without those records"
+			"resolve against the index or pick a version without those records", false
 	}
 	return fmt.Sprintf("%s %s@%s has an OSV record and the %s OSV gate blocks it", eco, name, version, eco),
-		"resolve against the index or pick a version without that record"
+		"resolve against the index or pick a version without that record", false
 }
 
 // publishTimesFor dates versions of one package, from the cache where it can
