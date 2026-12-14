@@ -4860,3 +4860,72 @@ func TestReviewB224BannerWhenUnhiddenUpstreamHasAdvanced(t *testing.T) {
 		}
 	}
 }
+
+// A Packages Filename may be any path under the archive root, and Docker's
+// archive puts its .debs under dists/<codename>/pool/. Such a path is held to
+// its paragraph the way one under pool/ is: stored under its archive's key,
+// pinned, and refused when the bytes are another build.
+func TestPoolObjectUnderDistsIsHeldToItsParagraph(t *testing.T) {
+	const (
+		filename = "dists/noble/pool/stable/amd64/docker-compose-plugin_5.8.1-1~ubuntu.24.04~noble_amd64.deb"
+		listed   = "\x21<arch>\ndocker-compose-plugin as the index lists it"
+		other    = "\x21<arch>\ndocker-compose-plugin from another build"
+	)
+	packages := strings.Join([]string{
+		"Package: docker-compose-plugin",
+		"Version: 5.8.1-1~ubuntu.24.04~noble",
+		"Architecture: amd64",
+		"Filename: " + filename,
+		fmt.Sprintf("Size: %d", len(listed)),
+		"SHA256: " + sha256Of(listed),
+		"Description: fixture compose plugin",
+		"",
+		"",
+	}, "\n")
+	for _, tc := range []struct{ name, key, archive, root string }{
+		{"default archive", "noble", "", "/apt/"},
+		{"named archive", "docker/noble", "docker", "/apt/docker/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, served := range []string{listed, other} {
+				kr, err := aptsign.Generate("fixture archive", "archive@fixture.invalid", aptsign.KeyEd25519)
+				if err != nil {
+					t.Fatalf("generate fixture key: %v", err)
+				}
+				objects := fixtureDistsFor(t, kr, "noble", packages, "amd64")
+				objects[filename] = served
+				archive := newFixtureArchive(t, objects)
+				s := mirrorServer(t)
+				s.cfg.AptUpstreams = map[string][]config.AptUpstream{tc.key: {{URL: archive.URL()}}}
+				key := manifest.AptArchiveKey(tc.archive, filename)
+
+				code, body := mirrorGet(t, s, tc.root+filename)
+				pin, err := s.auditDB.GetChecksum(t.Context(), key)
+				if err != nil {
+					t.Fatalf("read the pin on %s: %v", key, err)
+				}
+				if served == other {
+					if code != http.StatusBadGateway || !strings.Contains(string(body), sha256Of(listed)) {
+						t.Errorf("GET %s serving another build = %d %q, want 502 naming the listed sha256", filename, code, body)
+					}
+					if info, err := s.typeStore(manifest.TypeApt).Head(t.Context(), key); err != nil || (info != nil && info.Exists) {
+						t.Errorf("the refused bytes were stored: %+v %v", info, err)
+					}
+					if pin != nil && pin.Value != "" {
+						t.Errorf("the refused bytes were pinned: %+v", pin)
+					}
+					continue
+				}
+				if code != http.StatusOK || string(body) != listed {
+					t.Fatalf("GET %s = %d %q, want 200 and the listed bytes", filename, code, body)
+				}
+				if pin == nil || pin.Value != sha256Of(listed) || pin.Source != "computed" {
+					t.Errorf("pin on %s = %+v, want the paragraph's sha256 %s, source computed", key, pin, sha256Of(listed))
+				}
+				if pin != nil && (pin.PkgName != "docker-compose-plugin" || pin.PkgVersion != "5.8.1-1~ubuntu.24.04~noble") {
+					t.Errorf("pin identity = %q/%q, want docker-compose-plugin/5.8.1-1~ubuntu.24.04~noble", pin.PkgName, pin.PkgVersion)
+				}
+			}
+		})
+	}
+}

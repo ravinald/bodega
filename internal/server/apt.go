@@ -74,7 +74,14 @@ func (s *Server) serveAptPool(w http.ResponseWriter, r *http.Request, archive, p
 		http.Error(w, "invalid path", http.StatusBadRequest)
 		return
 	}
-	poolPath := "pool/" + p
+	s.serveAptPoolPath(w, r, archive, "pool/"+p)
+}
+
+// serveAptPoolPath is serveAptPool for a pool object's archive-relative path,
+// which is whatever Filename a Packages paragraph gives it: usually under
+// pool/, but Docker's archive lists its .debs under dists/<codename>/pool/.
+func (s *Server) serveAptPoolPath(w http.ResponseWriter, r *http.Request, archive, poolPath string) {
+	p := strings.TrimPrefix(poolPath, "pool/")
 	if s.aptPoolHidden(w, r, archive, poolPath) {
 		return
 	}
@@ -212,6 +219,23 @@ func (s *Server) serveAptDists(w http.ResponseWriter, r *http.Request, archive, 
 			}
 			http.Error(w, msg, http.StatusServiceUnavailable)
 			return
+		}
+	}
+
+	// A Filename may be any path under the archive root, and a .deb a mirrored
+	// Packages lists under dists/ is a pool object like any under pool/: held
+	// to its paragraph, pinned and gated. Only a path shaped like a package
+	// file consults the pool index, so an index request never waits on it.
+	if len(parts) >= 2 && mirrored {
+		if name, _ := manifest.AptDebIdentity(path.Base(distpath)); name != "" {
+			idx, built := s.aptPoolIndexWaited(r.Context())
+			if built {
+				s.restartWriteDeadline(w, r)
+			}
+			if _, listed := idx.byKey[manifest.AptArchiveKey(archive, "dists/"+distpath)]; listed {
+				s.serveAptPoolPath(w, r, archive, "dists/"+distpath)
+				return
+			}
 		}
 	}
 
