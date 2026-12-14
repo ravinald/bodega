@@ -128,6 +128,30 @@ func StoragePrefixes() []string {
 	}
 }
 
+// StoragePrefixesByType maps each package type to the StoragePrefixes its
+// objects live under, as a fresh map callers may modify. The manifests and
+// attestations prefixes belong to no type and are left out; a test holds the
+// union of the rest equal to StoragePrefixes.
+func StoragePrefixesByType() map[string][]string {
+	return map[string][]string{
+		TypeApt:       {AptPrefix},
+		TypeBinary:    {BinaryPrefix},
+		TypeCargo:     {cargoCratePrefix, cargoIndexPrefix},
+		TypeComposer:  {composerDistPrefix, composerMetaPrefix},
+		TypeDistfiles: {DistfilesPrefix},
+		TypeFreeBSD:   {FreeBSDPrefix},
+		TypeGit:       {GitPrefix},
+		TypeGomod:     {gomodPrefix},
+		TypeHelm:      {helmPrefix},
+		TypeMaven:     {mavenPrefix},
+		TypeNpm:       {npmPrefix},
+		TypeOCI:       {ociBlobPrefix, ociManifestPrefix, ociTagPrefix},
+		TypePypi:      {PypiWheelPrefix},
+		TypeRpm:       {RpmPrefix},
+		TypeRubygems:  {rubygemsGemPrefix, rubygemsIndexPrefix, rubygemsSpecPrefix},
+	}
+}
+
 // ErrPypiNoObjectKey reports that a pypi entry has no per-version object.
 // Callers that delete or move an artifact must surface this rather than treat
 // it as "nothing to do": the wheels exist, they just are not addressable one

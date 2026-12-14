@@ -2615,6 +2615,7 @@ func (s *Server) recordPolicyViolation(r *http.Request, regType, policyCandidate
 // host, and an operator reading a cache_miss row needs to know which registry
 // answered before anything else in the row is actionable.
 func (s *Server) recordCacheEvent(r *http.Request, status, regType, upstreamURL, policyCandidate, discoveryPkgName, s3Key string) {
+	noteCacheOutcome(r, status)
 	if s.auditDB == nil || !s.auditDB.ShouldRecord(audit.EventCache) || isOwnRead(r) {
 		return
 	}
@@ -2687,6 +2688,7 @@ const cacheOriginUnrecorded = "unrecorded"
 // back is a primary-key lookup in the embedded store, so the hit still
 // contacts no network.
 func (s *Server) recordCacheServed(r *http.Request, regType, policyCandidate, discoveryPkgName, s3Key string, obj cachedObject) {
+	noteCacheOutcome(r, audit.CacheHit)
 	if s.auditDB == nil || !s.auditDB.ShouldRecord(audit.EventCache) {
 		return
 	}
@@ -2702,9 +2704,18 @@ func (s *Server) recordCacheServed(r *http.Request, regType, policyCandidate, di
 // it is reading the result of as unrecorded would be wrong about a fetch this
 // process is in the middle of making. Reading the pending attribution is a map
 // lookup, so no request waits for another's store write.
+//
+// The fill is consulted before the row, never after. A fill holds the key from
+// before its bytes are readable until after its row commits, so a hit that
+// finds no matching fill is guaranteed to find the row. Reading the row first
+// leaves a gap: the row is not there yet, the queue commits it and releases the
+// hold, and the fallback then finds neither.
 func (s *Server) cachedOrigin(r *http.Request, s3Key string, obj cachedObject) string {
 	ctx, cancel := auditContext(r)
 	defer cancel()
+	if origin := s.pendingOrigin(ctx, s3Key, obj); origin != "" {
+		return origin
+	}
 	origin, err := admit.CacheOrigin(ctx, s.auditDB, s.stores, obj.store, s3Key, obj.id)
 	if err != nil {
 		// Unknown, not guessed. The row says the origin is unrecorded, which
@@ -2712,9 +2723,6 @@ func (s *Server) cachedOrigin(r *http.Request, s3Key string, obj cachedObject) s
 		s.logFor(r.Context()).Warn("cache origin lookup failed, the hit row cannot name its upstream",
 			"key", s3Key, "error", err)
 		return ""
-	}
-	if origin == "" {
-		origin = s.pendingOrigin(ctx, s3Key, obj)
 	}
 	return origin
 }

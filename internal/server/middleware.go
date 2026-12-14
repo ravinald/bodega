@@ -699,6 +699,10 @@ func AuditMiddleware(q *auditQueue) func(http.Handler) http.Handler {
 				pkgName, pkgVersion = parseOCIPackagePath(path, r.URL.Query().Get("ns"))
 			}
 
+			// What reached the client's connection, headers excluded: a
+			// client that hangs up mid-body is recorded with what it got.
+			written := int64(rec.size)
+
 			// 404s on package routes are deliberately not recorded: the
 			// guard above has already discarded them, and apt probes several
 			// optional index paths on every update, so recording them would
@@ -715,6 +719,8 @@ func AuditMiddleware(q *auditQueue) func(http.Handler) http.Handler {
 				DurationMs: duration.Milliseconds(),
 				ObjectKey:  served.key,
 				Digest:     servedDigest(r.Context(), db, served),
+				Bytes:      &written,
+				ServedFrom: served.from,
 			}, func(err error) {
 				q.logger.Error("audit write failed, serve_fetch not recorded — still serving",
 					"event_type", audit.EventServeFetch, "key", served.key, "path", path, "error", err)
@@ -735,6 +741,9 @@ type servedObject struct {
 	// records a key: apt's by-hash index files are immutable and cached like
 	// a .deb, and are still an index.
 	index bool
+	// from is audit.ServedCacheHit or audit.ServedCacheMiss when the proxy
+	// cache answered or filled this request, and "" for a catalog object.
+	from string
 }
 
 type servedObjectCtxKey struct{}
@@ -745,6 +754,20 @@ type servedObjectCtxKey struct{}
 func noteServed(r *http.Request, key, digest string) {
 	if so, ok := r.Context().Value(servedObjectCtxKey{}).(*servedObject); ok && !so.index {
 		so.key, so.digest = key, digest
+	}
+}
+
+// noteCacheOutcome records whether the proxy cache answered this request
+// (audit.CacheHit) or fetched it from upstream (audit.CacheMiss), for the
+// serve_fetch row's served_from. It is set wherever the cache row for the
+// same outcome is written, whether or not that row is recorded. A no-op
+// outside AuditMiddleware.
+func noteCacheOutcome(r *http.Request, status string) {
+	if status != audit.CacheHit && status != audit.CacheMiss {
+		return
+	}
+	if so, ok := r.Context().Value(servedObjectCtxKey{}).(*servedObject); ok {
+		so.from = status
 	}
 }
 
@@ -1273,8 +1296,8 @@ func bearerOf(r *http.Request) (string, bool) {
 }
 
 // adminPrefixes are the routes the admin scope reaches: policies, the audit
-// trail, the resolved configuration, the per-host inventory and profile
-// views, and anything under the override and queue paths that is neither a
+// trail, the resolved configuration, the per-host inventory, traffic and
+// profile views, and anything under the override and queue paths that is neither a
 // vote nor a list. Every route here, and every superadmin and approve route,
 // is also behind admin_permit_cidr.
 //
@@ -1283,6 +1306,7 @@ func bearerOf(r *http.Request) (string, bool) {
 var adminPrefixes = []string{
 	"/api/v1/policies", "/api/v1/audit", "/api/v1/config",
 	"/api/v1/inventory", "/api/v1/profiles/", "/api/v1/overrides/", "/api/v1/queue",
+	"/api/v1/stats/hosts",
 }
 
 // superadminPrefixes are token minting, listing and revocation. Whoever can
@@ -1367,14 +1391,15 @@ func routeScope(r *http.Request) (scopes []string, pkgType string) {
 	return []string{audit.ScopeWrite}, t
 }
 
-// isWebShell reports whether r reads the web page or its favicon. Both are
+// isWebShell reports whether r reads the web page or its favicon. /stats is
+// the same page under a path its script opens the stats view for. All are
 // the same embedded bytes for every caller, anonymous included, and carry no
 // package or host data; the page fetches that through the API, where scope
 // applies. Holding them to read would leave a signed-in admin-only token with
 // no page and so no sign-out control.
 func isWebShell(r *http.Request) bool {
 	return (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
-		(r.URL.Path == "/" || r.URL.Path == "/favicon.ico")
+		(r.URL.Path == "/" || r.URL.Path == "/favicon.ico" || r.URL.Path == "/stats")
 }
 
 func isApproveVote(p string) bool {

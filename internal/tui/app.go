@@ -557,6 +557,12 @@ func (m appModel) handlePopupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case popupStats:
+		if m.popup.stats.handleKey(msg) {
+			m.popup.dismiss()
+		}
+		return m, nil
+
 	case popupTokenManager:
 		dismissed := m.popup.HandleTokenManagerKey(key)
 		if dismissed {
@@ -727,6 +733,10 @@ func (m appModel) handleSourcesKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "i":
 		m.popup = popupModel{kind: popupInventory, inventory: newInventoryView(m.auditDB, m.cfg, m.store)}
+		return m, nil
+
+	case "u":
+		m.popup = popupModel{kind: popupStats, stats: newStatsView(m.auditDB, m.stores)}
 		return m, nil
 
 	case "T":
