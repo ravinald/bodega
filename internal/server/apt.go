@@ -1098,9 +1098,11 @@ func newAptIndexBody(plain []byte) aptIndexBody {
 	gw := gzip.NewWriter(&gz)
 	_, _ = gw.Write(plain)
 	_ = gw.Close()
-	plainSum, gzSum := sha256.Sum256(plain), sha256.Sum256(gz.Bytes())
+	// Cloned to its length, for the reason filterAptParagraphs gives.
+	gzBytes := bytes.Clone(gz.Bytes())
+	plainSum, gzSum := sha256.Sum256(plain), sha256.Sum256(gzBytes)
 	return aptIndexBody{
-		plain: plain, gz: gz.Bytes(),
+		plain: plain, gz: gzBytes,
 		plainSum: hex.EncodeToString(plainSum[:]), gzSum: hex.EncodeToString(gzSum[:]),
 	}
 }
