@@ -1,0 +1,44 @@
+name: Feature request
+description: Something bodega does not do yet.
+labels: [feature]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What you are trying to do, and what stops you today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: What bodega should do instead. A command, flag or config key is enough.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds
+      description: What you do now, or other approaches you considered.
+  - type: dropdown
+    id: package-type
+    attributes:
+      label: Package type
+      description: Leave empty if it is not about one package type.
+      options:
+        - apt
+        - dnf / yum
+        - FreeBSD pkg or ports distfiles
+        - pip
+        - npm
+        - Go modules
+        - Cargo
+        - Maven / Gradle
+        - RubyGems / Bundler
+        - Composer
+        - Helm
+        - Container images (Docker, containerd, podman)
+        - git
+        - Binary downloads
+        - Server, storage or TUI (no single package type)

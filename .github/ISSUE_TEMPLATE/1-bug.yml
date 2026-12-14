@@ -1,0 +1,73 @@
+name: Bug report
+description: bodega served, stored or configured something wrong.
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: bodega version
+      description: The output of `bodega --version` on the server.
+      placeholder: bodega v0.4.0 (commit 1a2b3c4, built 2026-12-01T00:00:00Z)
+    validations:
+      required: true
+  - type: dropdown
+    id: package-type
+    attributes:
+      label: Package type
+      options:
+        - apt
+        - dnf / yum
+        - FreeBSD pkg or ports distfiles
+        - pip
+        - npm
+        - Go modules
+        - Cargo
+        - Maven / Gradle
+        - RubyGems / Bundler
+        - Composer
+        - Helm
+        - Container images (Docker, containerd, podman)
+        - git
+        - Binary downloads
+        - Server, storage or TUI (no single package type)
+    validations:
+      required: true
+  - type: input
+    id: client-os
+    attributes:
+      label: Client OS
+      description: The OS and version of the machine running the package manager.
+      placeholder: Ubuntu 26.04
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: The command you ran and what it printed.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Leave empty if it does not reproduce on demand.
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or doctor output
+      description: Server log lines or `bodega doctor` output around the failure. Redact tokens, credentials and bucket names.
+      render: text
+  - type: checkboxes
+    id: not-security
+    attributes:
+      label: Security
+      options:
+        - label: This is not a security vulnerability. Those go to the private advisory form.
+          required: true

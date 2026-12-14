@@ -92,6 +92,43 @@ bodega is licensed under the terms in [`LICENSE`](LICENSE), which cover every fi
 A contribution is licensed under those same terms, as [GitHub's terms of service](https://docs.github.com/en/site-policy/github-terms/github-terms-of-service#6-contributions-under-repository-license) provide for any repository carrying a license, and you keep the copyright in what you wrote.
 There is no contributor license agreement and no sign-off to add.
 
+## Reporting a bug or requesting a feature
+
+Open an issue with the [bug report or feature request form](https://github.com/ravinald/bodega/issues/new/choose).
+The bug form wants the output of `bodega --version`, the package type and the client OS, because no bug gets triaged without them.
+
+Filing from the command line skips the form, so write the body with the form's headings in the same order.
+A bug report:
+
+```bash
+gh issue create --label bug --title "apt: InRelease served stale after a mirror sync" --body "$(cat <<'EOF'
+### bodega version
+bodega v0.4.0 (commit 1a2b3c4, built 2026-12-01T00:00:00Z)
+
+### Package type
+apt
+
+### Client OS
+Ubuntu 26.04
+
+### What happened
+...
+
+### What you expected
+...
+
+### Steps to reproduce
+...
+
+### Logs or doctor output
+...
+EOF
+)"
+```
+
+A feature request takes `--label feature` and the headings `### Problem`, `### Proposed change`, `### Alternatives or workarounds` and `### Package type`.
+Leave out an optional heading you have nothing for, and redact tokens, credentials and bucket names from anything you paste.
+
 ## Reporting a vulnerability
 
 Do not open an issue.
