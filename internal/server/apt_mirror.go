@@ -414,11 +414,18 @@ func (s *Server) serveAptPoolListed(w http.ResponseWriter, r *http.Request, stor
 // aptPinned is the SHA256 pinned for key, or "" when none is pinned or the
 // pin cannot be read; either sends the caller to aptSettleListedCache, which
 // reads it again and refuses on an error.
+//
+// The read outlives the request's context, as the settle's and
+// aptOpenedDigest's do. A client that hangs up while its request waits on the
+// key's lock cancels that context, and a pin read on it fails: the object
+// then looked unpinned to both admits around a settle that had just verified
+// it, and a cached build whose bytes are the listed ones was refused as one
+// that changed while it was opened.
 func (s *Server) aptPinned(ctx context.Context, key string) string {
 	if s.auditDB == nil {
 		return ""
 	}
-	pin, err := s.auditDB.GetChecksum(ctx, key)
+	pin, err := s.auditDB.GetChecksum(context.WithoutCancel(ctx), key)
 	if err != nil || pin == nil {
 		return ""
 	}

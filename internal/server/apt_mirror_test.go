@@ -4866,3 +4866,56 @@ func TestReviewB224BannerWhenUnhiddenUpstreamHasAdvanced(t *testing.T) {
 		}
 	}
 }
+
+// A cached .deb that is the listed build is served to every request for it,
+// including one whose client hung up while it waited on the key's lock. That
+// request's context is cancelled, and a pin read on it used to fail: both
+// admits around the settle saw no pin, and the build the settle had just
+// verified was refused as one that changed while it was opened, with an
+// ERROR line and an incident for an object nobody touched.
+func TestPoolServesTheListedBuildToEveryConcurrentRequest(t *testing.T) {
+	archive := indexedArchive(t, mirroredCodename, map[string]string{fixtureDeb: fixtureDebBody}, map[string]string{fixtureDeb: fixtureDebBody})
+	s := mirrorServer(t, archive)
+	var logged syncBuffer
+	s.logger = slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	ctx := t.Context()
+	key := manifest.AptKey(fixtureDeb)
+	if err := s.typeStore(manifest.TypeApt).Put(ctx, key, []byte(fixtureDebBody)); err != nil {
+		t.Fatalf("seed the listed build: %v", err)
+	}
+	if err := s.auditDB.StoreChecksum(ctx, key, manifest.TypeApt, "nginx", "1.24.0-2ubuntu7.1", "sha256", sha256Of(fixtureDebBody), "computed"); err != nil {
+		t.Fatalf("seed its pin: %v", err)
+	}
+	gone, hangUp := context.WithCancel(ctx)
+	hangUp()
+
+	h := s.Handler()
+	recs := make([]*httptest.ResponseRecorder, 16)
+	var wg sync.WaitGroup
+	for i := range recs {
+		reqCtx := ctx
+		if i%2 == 1 {
+			reqCtx = gone
+		}
+		recs[i] = httptest.NewRecorder()
+		wg.Go(func() {
+			h.ServeHTTP(recs[i], httptest.NewRequestWithContext(reqCtx, http.MethodGet, "/apt/"+fixtureDeb, nil))
+		})
+	}
+	wg.Wait()
+
+	for i, rec := range recs {
+		if rec.Code != http.StatusOK || rec.Body.String() != fixtureDebBody {
+			t.Errorf("request %d (client gone: %t) = %d %.160q, want 200 and the listed build", i, i%2 == 1, rec.Code, rec.Body.String())
+		}
+	}
+	if got := archive.count(fixtureDeb); got != 0 {
+		t.Errorf("upstream GETs = %d, want 0: the cached build is the listed one", got)
+	}
+	for line := range strings.Lines(logged.String()) {
+		if strings.Contains(line, "level=ERROR") {
+			t.Errorf("ERROR for a cached build that is the listed one: %s", line)
+		}
+	}
+}
