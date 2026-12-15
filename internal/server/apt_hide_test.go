@@ -597,6 +597,54 @@ func TestMirroredHeldGroupAnswers503WhenItsRewriteFailsAfterARestart(t *testing.
 	}
 }
 
+// A held group answering 503 because its first rewrite since a restart failed
+// is retried on the short backoff, not at the hourly refresh: the first
+// snapshot is published either way, and a transient read timeout should not
+// cost every host an hour of failed apt updates.
+func TestHeldGroupRetriesSoonAfterItsFirstRewriteFails(t *testing.T) {
+	s, archive, rel := datedHideGroupServer(t, time.Now().UTC().Add(-time.Hour))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	s.rebuildAptSnapshot(ctx)
+	servedRewriteDate(t, s, "after the hide")
+
+	dated, _ := archive.object(rel)
+	archive.removeObject(rel)
+	restarted := restartMirrorServer(t, s)
+
+	// A virtual clock: the upstream recovers during the first wait, and the
+	// loop stops once the group is served again or an hour has passed.
+	var elapsed time.Duration
+	after := func(d time.Duration) <-chan time.Time {
+		if restarted.aptMirrorRewritten(hideGroupBase) || elapsed+d > aptRefreshInterval {
+			cancel()
+			return make(chan time.Time)
+		}
+		if elapsed == 0 {
+			if code, body := mirrorGet(t, restarted, "/apt/dists/"+hideGroupBase+"/InRelease"); code != http.StatusServiceUnavailable {
+				t.Errorf("InRelease after the failed first rewrite = %d, want 503:\n%s", code, body)
+			}
+			archive.setObject(rel, dated)
+		}
+		elapsed += d
+		ch := make(chan time.Time, 1)
+		ch <- time.Now()
+		return ch
+	}
+	restarted.aptRefreshLoopClock(ctx, after)
+
+	if !restarted.aptMirrorRewritten(hideGroupBase) {
+		t.Fatalf("the held group was not rewritten within %v of the upstream recovering", elapsed)
+	}
+	if elapsed >= aptRefreshInterval {
+		t.Errorf("the held group answered 503 for %v after its upstream recovered, want a retry well inside %v", elapsed, aptRefreshInterval)
+	}
+	if got := restarted.aptNextInterval(aptRetryInterval); got != aptRefreshInterval {
+		t.Errorf("interval once the group is served = %v, want %v", got, aptRefreshInterval)
+	}
+}
+
 // A group no host can hold a rewrite of has nothing to strand, so a failed
 // rewrite leaves it proxied with only the pool refusing the hidden version.
 func TestMirroredGroupWithNoRecordedDateIsProxiedWhenItsRewriteFails(t *testing.T) {
