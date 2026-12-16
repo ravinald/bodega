@@ -14308,22 +14308,27 @@ A host belongs to one: a `server` instance accepts no shipped results, and a `sh
 | `interval`       | `"1h"`              | How often the schedule's snapshot queries run, in whole seconds. Minimum `"1m"`. In `shipper` mode it is advisory: the plan states it, and the config owner decides                                                                                      |
 | `max_body_bytes` | `16777216` (16 MiB) | Cap on a `log` or `results` post; a larger body is refused with `413`. `enroll` and `config` are capped at 64 KiB                                                                                                                                        |
 | `origins`        | `false`             | Join bodega's osquery extension tables and pkg's repository annotation into the schedule, so components carry the origin their package manager recorded. Every host the instance serves must load the extension; see [Package origins](#package-origins) |
+| `apps`           | `false`             | Add a macOS host's application bundles (`apps`: bundle name, short version and path) to the darwin query. Off by default: the list is long and mostly vendor software                                                                                    |
 
 ##### Tables and ecosystems
 
 bodega's schedule is one snapshot query per platform, unioning every table that platform has, so one run yields one report holding the host's whole installed set:
 
-| osquery table         | Platform       | Ecosystem recorded                            | Scanned                                    |
-| --------------------- | -------------- | --------------------------------------------- | ------------------------------------------ |
-| `deb_packages`        | Linux          | `apt`                                         | only `status = 'install ok installed'`     |
-| `rpm_packages`        | Linux          | `other`, with purl `pkg:rpm/<name>@<version>` | always                                     |
-| `bodega_pkg_packages` | FreeBSD        | `freebsd`                                     | always                                     |
-| `python_packages`     | Linux, FreeBSD | `pypi`, with the package's path               | only `directory IN (...)` the python trees |
-| `npm_packages`        | Linux, FreeBSD | `npm`, with the package's path                | only `directory IN (...)` the npm trees    |
+| osquery table         | Platform              | Ecosystem recorded                            | Scanned                                    |
+| --------------------- | --------------------- | --------------------------------------------- | ------------------------------------------ |
+| `deb_packages`        | Linux                 | `apt`                                         | only `status = 'install ok installed'`     |
+| `rpm_packages`        | Linux                 | `other`, with purl `pkg:rpm/<name>@<version>` | always                                     |
+| `bodega_pkg_packages` | FreeBSD               | `freebsd`                                     | always                                     |
+| `homebrew_packages`   | macOS                 | `other`, with the package's path              | always                                     |
+| `apps`                | macOS                 | `other`, with the bundle's path               | only when `apps` is `true`                 |
+| `python_packages`     | Linux, FreeBSD, macOS | `pypi`, with the package's path               | only `directory IN (...)` the python trees |
+| `npm_packages`        | Linux, FreeBSD, macOS | `npm`, with the package's path                | only `directory IN (...)` the npm trees    |
 
-The queries are named `bodega_packages_linux` and `bodega_packages_freebsd`.
+The queries are named `bodega_packages_linux`, `bodega_packages_freebsd` and `bodega_packages_darwin`.
 The normalizer reads only snapshot events of a query whose name contains `bodega_packages`, which still matches when a fleet manager prefixes it (osquery packs write `pack_<pack>_<query>`), and skips every other line.
-Nothing here covers gomod, cargo, helm, git, binaries or distfiles, and a macOS host is scheduled no query.
+Nothing here covers gomod, cargo, helm, git, binaries or distfiles.
+bodega serves no Homebrew or macOS applications, so a Mac's Homebrew packages and bundles class `unknown` until a baseline covers them; its pip and npm trees reconcile as a Linux host's do.
+The darwin query never joins the origin tables, even under `origins`, because bodega's extension is built for Linux and FreeBSD only.
 
 `osquery_scan_dirs` declares the language trees.
 `default` applies to a host with no profile or a profile with no entry; a profile's entry replaces the default rather than adding to it.
