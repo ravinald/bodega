@@ -2485,28 +2485,50 @@ func (s *Server) aptProbe(ctx context.Context, rawURL string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, aptProbeTimeout)
 	defer cancel()
 
-	//nolint:gosec // G704: rawURL cleared upstreamGuard immediately above.
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
+	status, err := aptProbeStatus(ctx, http.MethodHead, rawURL)
 	if err != nil {
 		return false, err
 	}
-	req.Header.Set("User-Agent", policy.UserAgent)
-	//nolint:gosec // G704: see the guard above; the URL is validated.
-	resp, err := upstreamClient.Do(req)
-	if err != nil {
-		return false, err
+	// repo.powerdns.com answers HEAD with 403 and serves the same path to a
+	// GET, so a 403 to HEAD says nothing about the path. A one-byte GET asks
+	// the question again in the form every archive serves.
+	if status == http.StatusForbidden {
+		if status, err = aptProbeStatus(ctx, http.MethodGet, rawURL); err != nil {
+			return false, err
+		}
 	}
-	defer resp.Body.Close()
 
 	switch {
-	case resp.StatusCode == http.StatusMethodNotAllowed, resp.StatusCode == http.StatusNotImplemented:
+	case status == http.StatusMethodNotAllowed, status == http.StatusNotImplemented:
 		return true, nil
-	case resp.StatusCode == http.StatusNotFound, resp.StatusCode == http.StatusGone:
+	case status == http.StatusNotFound, status == http.StatusGone:
 		return false, nil
-	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+	case status >= 200 && status < 300:
 		return true, nil
 	}
-	return false, fmt.Errorf("probe returned %d", resp.StatusCode)
+	return false, fmt.Errorf("probe returned %d", status)
+}
+
+// aptProbeStatus sends one probe request and returns the archive's status. A
+// GET asks for the first byte alone, so a probe never downloads the package it
+// is only locating.
+func aptProbeStatus(ctx context.Context, method, rawURL string) (int, error) {
+	//nolint:gosec // G704: aptProbe cleared rawURL with upstreamGuard.
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("User-Agent", policy.UserAgent)
+	if method == http.MethodGet {
+		req.Header.Set("Range", "bytes=0-0")
+	}
+	//nolint:gosec // G704: see aptProbe; the URL is validated.
+	resp, err := upstreamClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode, nil
 }
 
 // aptCached reports whether the object is in storage and still good to serve.
