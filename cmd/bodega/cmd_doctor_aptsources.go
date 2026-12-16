@@ -594,32 +594,48 @@ var releaseCodename = regexp.MustCompile(`^[a-z]+$`)
 // suite on the release the host runs, replaces: the same archive's files
 // doctor wrote for another release. A host runs one release, so after a
 // release upgrade the archive's suite for the old one is the source c
-// replaces, and leaving it in place keeps apt fetching it. A file is retired
-// only when its name is the archive's for a release codename
-// (bodega-{archive}_{codename}.sources) and every stanza in it reads that
-// codename from the URIs c reads: an archive at another root, a suite that is
-// not a release, or a stanza the host added stays.
+// replaces, and leaving it in place keeps apt fetching it.
+//
+// The file name is bodega-{key}.sources with the key's slash written as an
+// underscore, and the key is either {archive}/{codename} or a bare codename
+// the server assigns to an archive. An archive name may itself hold an
+// underscore, so the name cannot be split back into archive and codename:
+// the stem is the planned one with its codename swapped for another release
+// codename, and the URIs decide whether the file is the same archive's. A
+// file is retired only when every stanza in it reads that other codename from
+// the URIs c reads: an archive at another root, a suite that is not a
+// release, or a stanza the host added stays.
 func aptRetiredArchives(c clientconf.Change, suite string) ([]*aptSwap, error) {
 	dir, name := filepath.Split(c.Target)
 	stem, ok := strings.CutPrefix(strings.TrimSuffix(name, ".sources"), "bodega-")
-	archive, codename, cut := strings.Cut(stem, "_")
-	if !ok || !cut || codename != suite || filepath.Ext(name) != ".sources" ||
-		!strings.HasSuffix(c.Record.Path, clientconf.AptArchiveSourcesPath(archive+"/"+codename)) {
+	if !ok || filepath.Ext(name) != ".sources" || !strings.HasSuffix(c.Record.Path, "/"+name) {
+		return nil, nil
+	}
+	var prefix string
+	switch {
+	case stem == suite:
+	case strings.HasSuffix(stem, "_"+suite):
+		prefix = strings.TrimSuffix(stem, suite)
+	default:
 		return nil, nil
 	}
 	planned, err := clientconf.AptStanzaEntries(string(c.New))
-	if err != nil || len(planned) == 0 {
+	if err != nil || len(planned) == 0 || !slices.Equal(planned[0].Suites, []string{suite}) {
 		return nil, nil
 	}
 	uris := planned[0].URIs
-	siblings, err := filepath.Glob(filepath.Join(dir, "bodega-"+archive+"_*.sources"))
+	owner := strings.TrimSuffix(prefix, "_")
+	if owner == "" {
+		owner = strings.Join(uris, " ")
+	}
+	siblings, err := filepath.Glob(filepath.Join(dir, "bodega-"+prefix+"*.sources"))
 	if err != nil {
 		return nil, err
 	}
 	var out []*aptSwap
 	for _, target := range siblings {
-		other := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(target), "bodega-"+archive+"_"), ".sources")
-		if other == codename || !releaseCodename.MatchString(other) {
+		other := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(target), "bodega-"+prefix), ".sources")
+		if other == suite || !releaseCodename.MatchString(other) {
 			continue
 		}
 		before, err := os.ReadFile(target)
@@ -627,14 +643,22 @@ func aptRetiredArchives(c clientconf.Change, suite string) ([]*aptSwap, error) {
 			return nil, fmt.Errorf("apt: read %s: %w; nothing was written. Run doctor as root, then re-run", target, err)
 		}
 		entries, err := clientconf.AptStanzaEntries(string(before))
-		if err != nil || len(entries) == 0 || slices.ContainsFunc(entries, func(e clientconf.AptSourceEntry) bool {
-			return !slices.Equal(e.URIs, uris) || !slices.Equal(e.Suites, []string{other})
-		}) {
-			fmt.Printf("keep       %-10s %s  holds more than %s's %s suite; remove it by hand once %s serves this host\n",
-				manifest.TypeApt, target, archive, other, filepath.Base(c.Target))
+		sameRoot := func(e clientconf.AptSourceEntry) bool { return slices.Equal(e.URIs, uris) }
+		if prefix == "" && (err != nil || !slices.ContainsFunc(entries, sameRoot)) {
 			continue
 		}
-		out = append(out, &aptSwap{write: c, remove: clientconf.AptArchiveSourcesPath(archive + "/" + other), target: target, before: before})
+		if err != nil || len(entries) == 0 || slices.ContainsFunc(entries, func(e clientconf.AptSourceEntry) bool {
+			return !sameRoot(e) || !slices.Equal(e.Suites, []string{other})
+		}) {
+			fmt.Printf("keep       %-10s %s  holds more than %s's %s suite; remove it by hand once %s serves this host\n",
+				manifest.TypeApt, target, owner, other, filepath.Base(c.Target))
+			continue
+		}
+		key := other
+		if prefix != "" {
+			key = owner + "/" + other
+		}
+		out = append(out, &aptSwap{write: c, remove: clientconf.AptArchiveSourcesPath(key), target: target, before: before})
 	}
 	return out, nil
 }

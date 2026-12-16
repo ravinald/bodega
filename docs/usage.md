@@ -10887,8 +10887,8 @@ Run `doctor --configure apt --apply` again after the upgrade and it writes `bode
 A vendor archive's `bodega-{key}.sources` is deb822 on every release, so the 22.04 upgrader leaves it alone: it keeps the old codename through the upgrade.
 Re-point it once the host runs the new release with `bodega doctor --configure apt --suite {new codename} --archive {key} --apply`, naming the archive's `apt_upstreams` key for the new codename.
 That apply writes the archive's file for the new codename and removes the one for the old, backed up and recorded so `--restore-apt-sources` puts it back.
-It removes a file only when its name is that archive's for a release codename (`bodega-{archive}_{codename}.sources`) and every stanza in it reads that codename from the archive's own URI; a file holding a stanza you added is kept and printed, and another archive's file is never touched.
-The old release's key, `bodega-{archive}_{codename}.asc`, stays in `/etc/apt/keyrings`; no source names it once its file is gone.
+It removes a file only when its name is the new file's with another release codename in place of the new one (`bodega-{archive}_{codename}.sources` for a qualified key, `bodega-{codename}.sources` for a bare `apt_upstreams` key, and an archive name holding an underscore is read whole) and every stanza in it reads that codename from the archive's own URI; a file holding a stanza you added is kept and printed, and another archive's file is never touched.
+The old release's key, `bodega-{key}.asc` with the key's `/` written as `_`, stays in `/etc/apt/keyrings`; no source names it once its file is gone.
 
 #### What the server serves
 
