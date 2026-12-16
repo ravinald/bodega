@@ -879,11 +879,11 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 		fmt.Printf("\nrun        %-10s %s\n", clientconf.SystemCA, strings.Join(caStep, " "))
 		fmt.Println("           (rebuilds the system trust store with the CA above in it)")
 	}
-	swap, err := plannedAptSwap(changes)
+	swaps, err := plannedAptSwap(changes, req.suite)
 	if err != nil {
 		return err
 	}
-	if swap != nil {
+	for _, swap := range swaps {
 		fmt.Printf("\nremove     %-10s %s  %s replaces it\n", manifest.TypeApt, swap.target, filepath.Base(swap.write.Target))
 	}
 	bodegaSources, aptWritten := bodegaAptSources(changes)
@@ -911,15 +911,15 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 		osPlan = steps
 	}
 	switch {
-	case changed == 0 && len(proPlan) == 0 && len(osPlan) == 0 && len(aptPlan) == 0 && dnfStep == nil && caStep == nil && swap == nil:
+	case changed == 0 && len(proPlan) == 0 && len(osPlan) == 0 && len(aptPlan) == 0 && dnfStep == nil && caStep == nil && len(swaps) == 0:
 		fmt.Println("\nNothing to change: every file already matches the plan.")
 		if ca != nil && req.apply {
 			return unreadCA(caOwed, caOSStore, planBase(records, client.BaseURL))
 		}
 		return nil
-	case !req.apply && len(proPlan)+len(osPlan)+len(aptPlan) > 0 || !req.apply && dnfStep != nil || !req.apply && caStep != nil || !req.apply && swap != nil:
+	case !req.apply && len(proPlan)+len(osPlan)+len(aptPlan) > 0 || !req.apply && dnfStep != nil || !req.apply && caStep != nil || !req.apply && len(swaps) > 0:
 		var runs []string
-		if swap != nil {
+		for _, swap := range swaps {
 			runs = append(runs, "removal of "+filepath.Base(swap.target))
 		}
 		if caStep != nil {
@@ -963,7 +963,7 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 			fmt.Printf("recorded   %s (undo: bodega doctor %s)\n", l.path, l.restoreFlag)
 		}
 	}
-	if swap != nil {
+	for _, swap := range swaps {
 		if err := swap.apply(clientconf.BackupSuffix(time.Now())); err != nil {
 			return err
 		}

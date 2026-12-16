@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -390,8 +391,16 @@ type upgraderWrite struct {
 var upgraderPaths = []string{clientconf.UbuntuMetaReleasePath, clientconf.UbuntuUpgraderConfigPath}
 
 // recordedWritePaths are the files an upgraderWrite may name, so a record
-// edited by hand cannot point a restore at any other file.
+// edited by hand cannot point a restore at any other file: these, and a
+// vendor archive's sources file (recordedArchivePath).
 var recordedWritePaths = append(slices.Clone(upgraderPaths), clientconf.AptSourcesPath, clientconf.AptSourcesListPath)
+
+// recordedArchivePath reports whether path is a vendor archive's sources
+// file, the name aptRetiredArchives removes.
+func recordedArchivePath(path string) bool {
+	ok, err := filepath.Match(clientconf.AptArchiveSourcesPath("*"), path)
+	return ok && err == nil
+}
 
 func (w upgraderWrite) name() string {
 	b, err := json.Marshal(w)
@@ -408,7 +417,7 @@ func parseUpgraderWrite(s string) (upgraderWrite, error) {
 	if err := d.Decode(&w); err != nil {
 		return upgraderWrite{}, err
 	}
-	if !slices.Contains(recordedWritePaths, w.Path) {
+	if !slices.Contains(recordedWritePaths, w.Path) && !(w.Removed && recordedArchivePath(w.Path)) {
 		return upgraderWrite{}, fmt.Errorf("%q names %s, which is not a release-upgrade file doctor writes", s, w.Path)
 	}
 	if w.Backup != "" && filepath.Dir(w.Backup) != filepath.Dir(w.Path) {
@@ -505,13 +514,16 @@ func (w upgraderWrite) unremove(root, path string, statErr error) error {
 	return nil
 }
 
-// aptSwap is the plan's bodega sources file replacing the one in the other
-// format: bodega.list on an Ubuntu release whose upgrader reads no deb822
-// file, bodega.sources everywhere else. Both name the same suites, so the old
-// one goes in the apply that writes the new.
+// aptSwap is a file of bodega's the plan's write replaces, removed in the
+// apply that writes it. One is bodega's own sources file in the other format:
+// bodega.list on an Ubuntu release whose upgrader reads no deb822 file,
+// bodega.sources everywhere else, both naming the same suites. The other is a
+// vendor archive's file for another release, once the plan writes that
+// archive's file for the release the host runs (aptRetiredArchives).
 type aptSwap struct {
 	// write is the plan's change to keep; remove is the path, rooted like
-	// keep, and target the file, of the one it replaces.
+	// keep, and target the file, of the one it replaces. keep is "" when the
+	// write is not recorded with the removal.
 	write  clientconf.Change
 	keep   string
 	remove string
@@ -519,13 +531,23 @@ type aptSwap struct {
 	before []byte
 }
 
-// plannedAptSwap finds the other format's file beside the bodega sources file
-// the plan writes, or nil when there is none.
-func plannedAptSwap(changes []clientconf.Change) (*aptSwap, error) {
+// plannedAptSwap finds every file of bodega's the plan's apt writes replace:
+// the other format's file beside the bodega sources file, and the vendor
+// archive files aptRetiredArchives names for the host's codename. suite is
+// --suite, which names that codename when the plan carries no distribution
+// file to read it from.
+func plannedAptSwap(changes []clientconf.Change, suite string) ([]*aptSwap, error) {
+	codename := planCodename(changes, suite)
+	var out []*aptSwap
 	for _, c := range changes {
 		if c.Record.System != manifest.TypeApt {
 			continue
 		}
+		retired, err := aptRetiredArchives(c, codename)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, retired...)
 		keep, other := clientconf.AptSourcesPath, clientconf.AptSourcesListPath
 		if strings.HasSuffix(c.Record.Path, clientconf.AptSourcesListPath) {
 			keep, other = other, keep
@@ -536,13 +558,85 @@ func plannedAptSwap(changes []clientconf.Change) (*aptSwap, error) {
 		before, err := os.ReadFile(target)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
-			return nil, nil
+			continue
 		case err != nil:
 			return nil, fmt.Errorf("apt: read %s: %w; nothing was written. Run doctor as root, then re-run", target, err)
 		}
-		return &aptSwap{write: c, keep: keep, remove: other, target: target, before: before}, nil
+		out = append(out, &aptSwap{write: c, keep: keep, remove: other, target: target, before: before})
 	}
-	return nil, nil
+	return out, nil
+}
+
+// planCodename is the codename the plan configures the host for: the first
+// suite of its distribution file, which the server chose when --suite named
+// none, and otherwise the codename --suite names.
+func planCodename(changes []clientconf.Change, suite string) string {
+	for _, c := range changes {
+		switch {
+		case c.Record.System != manifest.TypeApt:
+		case strings.HasSuffix(c.Record.Path, clientconf.AptSourcesPath):
+			if entries, err := clientconf.AptStanzaEntries(string(c.New)); err == nil && len(entries) > 0 && len(entries[0].Suites) > 0 {
+				return entries[0].Suites[0]
+			}
+		case strings.HasSuffix(c.Record.Path, clientconf.AptSourcesListPath):
+			if f := strings.Fields(string(c.New)); len(f) > 2 {
+				return f[2]
+			}
+		}
+	}
+	return suite[strings.LastIndex(suite, "/")+1:]
+}
+
+// releaseCodename is the form of a Debian or Ubuntu release codename.
+var releaseCodename = regexp.MustCompile(`^[a-z]+$`)
+
+// aptRetiredArchives finds the files c, the plan's file for a vendor archive's
+// suite on the release the host runs, replaces: the same archive's files
+// doctor wrote for another release. A host runs one release, so after a
+// release upgrade the archive's suite for the old one is the source c
+// replaces, and leaving it in place keeps apt fetching it. A file is retired
+// only when its name is the archive's for a release codename
+// (bodega-{archive}_{codename}.sources) and every stanza in it reads that
+// codename from the URIs c reads: an archive at another root, a suite that is
+// not a release, or a stanza the host added stays.
+func aptRetiredArchives(c clientconf.Change, suite string) ([]*aptSwap, error) {
+	dir, name := filepath.Split(c.Target)
+	stem, ok := strings.CutPrefix(strings.TrimSuffix(name, ".sources"), "bodega-")
+	archive, codename, cut := strings.Cut(stem, "_")
+	if !ok || !cut || codename != suite || filepath.Ext(name) != ".sources" ||
+		!strings.HasSuffix(c.Record.Path, clientconf.AptArchiveSourcesPath(archive+"/"+codename)) {
+		return nil, nil
+	}
+	planned, err := clientconf.AptStanzaEntries(string(c.New))
+	if err != nil || len(planned) == 0 {
+		return nil, nil
+	}
+	uris := planned[0].URIs
+	siblings, err := filepath.Glob(filepath.Join(dir, "bodega-"+archive+"_*.sources"))
+	if err != nil {
+		return nil, err
+	}
+	var out []*aptSwap
+	for _, target := range siblings {
+		other := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(target), "bodega-"+archive+"_"), ".sources")
+		if other == codename || !releaseCodename.MatchString(other) {
+			continue
+		}
+		before, err := os.ReadFile(target)
+		if err != nil {
+			return nil, fmt.Errorf("apt: read %s: %w; nothing was written. Run doctor as root, then re-run", target, err)
+		}
+		entries, err := clientconf.AptStanzaEntries(string(before))
+		if err != nil || len(entries) == 0 || slices.ContainsFunc(entries, func(e clientconf.AptSourceEntry) bool {
+			return !slices.Equal(e.URIs, uris) || !slices.Equal(e.Suites, []string{other})
+		}) {
+			fmt.Printf("keep       %-10s %s  holds more than %s's %s suite; remove it by hand once %s serves this host\n",
+				manifest.TypeApt, target, archive, other, filepath.Base(c.Target))
+			continue
+		}
+		out = append(out, &aptSwap{write: c, remove: clientconf.AptArchiveSourcesPath(archive + "/" + other), target: target, before: before})
+	}
+	return out, nil
 }
 
 // apply backs up and removes the replaced file, then records the removal and
@@ -555,12 +649,12 @@ func (s *aptSwap) apply(suffix string) error {
 	}
 	fmt.Printf("backed up  %s -> %s\n", s.target, backup)
 	if err := os.Remove(s.target); err != nil {
-		return fmt.Errorf("remove %s: %w; %s now names the same suites beside it, so remove one by hand", s.target, err, s.write.Target)
+		return fmt.Errorf("remove %s: %w; %s replaces it, so remove it by hand", s.target, err, s.write.Target)
 	}
 	fmt.Printf("removed    %s\n", s.target)
 	before := string(s.before)
 	steps := []string{}
-	if !s.write.Unchanged() {
+	if s.keep != "" && !s.write.Unchanged() {
 		w := upgraderWrite{Path: s.keep, After: string(s.write.New)}
 		if s.write.Existed {
 			old := string(s.write.Old)
