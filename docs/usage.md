@@ -1996,8 +1996,17 @@ A session reaches exactly what its token reaches as `Authorization: Bearer`, and
 - Audit rows name the token the way a bearer request's rows do: its `bodega identity bind token` identity, or for an [exchanged token](#ci-token-exchange) its subject and issuer.
 - A request carrying both a cookie and an `Authorization` header is decided by the header alone.
 
-A `POST`, `PATCH` or `DELETE` authorized by the cookie must also come from this server's own origin and carry the session's CSRF value: an `Origin` header matching `public_url`, with the scheme's default port ignored as a browser ignores it (or, with `public_url` unset, the scheme and host the request arrived on), or `Sec-Fetch-Site: same-origin` when the browser sent no `Origin`, plus an `X-Bodega-CSRF` header equal to the `csrf` field above.
+A `POST`, `PATCH` or `DELETE` authorized by the cookie must also come from this server's own origin and carry the session's CSRF value: an `Origin` header matching `public_url` or an entry of `web_origins`, with the scheme's default port ignored as a browser ignores it (or, with `public_url` unset, the scheme and host the request arrived on), or `Sec-Fetch-Site: same-origin` when the browser sent no `Origin`, plus an `X-Bodega-CSRF` header equal to the `csrf` field above.
 Without both, the request gets `403` and a `denied` row with status `session_csrf`.
+
+When a reverse proxy publishes the page on another origin, for example at `https://admin.example.com/pkg/` in front of a bodega whose `public_url` is `https://bodega.example.com`, the browser sends that proxy's origin, and both sign-in and every cookie-authorized mutation are refused until `web_origins` names it:
+
+```json
+"web_origins": ["https://admin.example.com"]
+```
+
+An entry is an origin, `scheme://host[:port]`, and matches only that scheme, host and port: `https://admin.example.com` does not admit `http://admin.example.com`, `https://admin.example.com:8443` or `https://x.admin.example.com`.
+List only origins you control, because a page on a listed origin can sign a visitor's browser into any token its author holds.
 
 A browser attaches the cookie to a cross-site form post on its own; these two headers are what tell that post from the page's.
 Bearer requests need neither.
@@ -2009,7 +2018,7 @@ Sign-in is refused:
 | `401`  | The token matches no token on this server, which includes a revoked one, or it has expired                                                                                                                                                                                                                                                                                |
 | `403`  | The token holds only `inventory`. That is a host's push credential, and it does not sign in                                                                                                                                                                                                                                                                               |
 | `403`  | The request arrived over plain HTTP from an address that is not loopback. Serve bodega over TLS (`tls_cert` and `tls_key`), or behind a TLS proxy listed in `trusted_proxies` that sends `X-Forwarded-Proto: https`, with `public_url` set to its `https://` URL. An `https://` `public_url` alone does not count: the backend may still answer plain HTTP on the network |
-| `403`  | The request carries an `Origin` naming another site: a page elsewhere is trying to sign this browser into a token of its choosing. A script that sends no `Origin` is unaffected                                                                                                                                                                                          |
+| `403`  | The request carries an `Origin` naming another site, one that is neither `public_url` nor listed in `web_origins`: a page elsewhere is trying to sign this browser into a token of its choosing. A script that sends no `Origin` is unaffected                                                                                                                           |
 | `429`  | Ten sign-ins from this address were refused in the last 10 minutes. `Retry-After` says when the oldest leaves the window. The count is kept in memory, so a restart clears it                                                                                                                                                                                             |
 
 The cookie is `__Host-bodega_session`, set `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/`.
@@ -6907,6 +6916,10 @@ Both are read at startup.
 `web_session_ttl` (default `8h`) is how long a [web sign-in](#web-sign-in) lasts.
 A session ends sooner when the token it stands in for expires or is revoked.
 Load refuses a value that is not a positive Go duration (`30m`, `8h`).
+It is read at startup.
+
+`web_origins` (default empty) lists the origins besides `public_url` that publish the web page, such as a reverse proxy on another host; a browser `Origin` naming one counts as this server's own for [web sign-in](#web-sign-in) and for the CSRF check.
+Load refuses an entry that is not `scheme://host[:port]` over `http` or `https`, with no path, query or user info, and drops a trailing `/`.
 It is read at startup.
 
 Config files are written with mode `0600` (owner read/write only).
