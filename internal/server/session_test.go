@@ -555,30 +555,43 @@ func TestSessionSigninRefusedOverPlaintext(t *testing.T) {
 }
 
 // sessionPageProbe drives the page's sign-in control against a canned
-// /api/v1/auth/session: signed out, signed in through the field, signed out
-// again. It prints each state and every request the control made.
+// /api/v1/auth/session: signed out, a refused sign-in, a sign-in through the
+// field, which reloads the page, the reloaded page's session read, and a
+// sign-out. It prints each state, the reloads, and every request the control
+// made.
 const sessionPageProbe = `
 const __calls = [];
+const __session = {authenticated: true, token_id: 'tok123', scopes: 'read,admin', expires_at: '2026-12-04T23:00:00Z', csrf: 'c5rf'};
+let __signedIn = false;
 globalThis.fetch = async (url, opts) => {
   opts = opts || {};
   const method = opts.method || 'GET';
   __calls.push({url, method, headers: opts.headers || {}, body: opts.body || ''});
   if (url === '/api/v1/auth/session' && method === 'POST') {
-    return {ok: true, status: 200, json: async () => ({authenticated: true, token_id: 'tok123', scopes: 'read,admin', expires_at: '2026-12-04T23:00:00Z', csrf: 'c5rf'})};
+    if (opts.body.includes('bodega_ak_refused')) return {ok: false, status: 401, json: async () => ({error: 'the token matches no token on this server'})};
+    __signedIn = true;
+    return {ok: true, status: 200, json: async () => __session};
   }
-  if (url === '/api/v1/auth/session') return {ok: true, status: 200, json: async () => ({authenticated: false})};
+  if (url === '/api/v1/auth/session' && method === 'DELETE') __signedIn = false;
+  if (url === '/api/v1/auth/session') return {ok: true, status: 200, json: async () => (__signedIn ? __session : {authenticated: false})};
   return {ok: false, status: 404, json: async () => null};
 };
 const __describe = el => (el.childNodes || []).map(c => ({tag: c.tagName, type: c.type || '', text: c.textContent || '', kids: __describe(c)}));
 (async () => {
   await loadAuthState();
   const signedOut = __describe(document.getElementById('session-bar'));
+  document.getElementById('session-token').value = 'bodega_ak_refused';
+  await authSignIn({preventDefault() {}});
+  const refused = __describe(document.getElementById('session-bar'));
+  const refusedReloads = location.reloads;
   document.getElementById('session-token').value = 'bodega_ak_pasted';
   await authSignIn({preventDefault() {}});
+  const reloads = location.reloads;
+  await loadAuthState();
   const signedIn = __describe(document.getElementById('session-bar'));
   await authSignOut();
   const after = __describe(document.getElementById('session-bar'));
-  console.log(JSON.stringify({signedOut, signedIn, after, calls: __calls}));
+  console.log(JSON.stringify({signedOut, refused, refusedReloads, reloads, signedIn, after, calls: __calls}));
 })().catch(e => { console.error(e); process.exit(1); });
 `
 
@@ -591,8 +604,9 @@ func TestWebPageSignInControl(t *testing.T) {
 		Kids            []node
 	}
 	var got struct {
-		SignedOut, SignedIn, After []node
-		Calls                      []struct {
+		SignedOut, Refused, SignedIn, After []node
+		RefusedReloads, Reloads             int
+		Calls                               []struct {
 			URL, Method, Body string
 			Headers           map[string]string
 		}
@@ -608,9 +622,17 @@ func TestWebPageSignInControl(t *testing.T) {
 		}
 		return b.String()
 	}
-	out, in, after := flat(got.SignedOut), flat(got.SignedIn), flat(got.After)
+	out, refused, in, after := flat(got.SignedOut), flat(got.Refused), flat(got.SignedIn), flat(got.After)
 	if !strings.Contains(out, "<input password>") || !strings.Contains(out, "sign in") || strings.Contains(out, "sign out") {
 		t.Errorf("signed out, the control is %q; want a password field and a sign-in button", out)
+	}
+	// A refused sign-in keeps the page and names why; an accepted one reloads
+	// it, so every view is drawn again for the session.
+	if !strings.Contains(refused, "<input password>") || !strings.Contains(refused, "matches no token") || got.RefusedReloads != 0 {
+		t.Errorf("refused, the control is %q after %d reloads; want the field, the reason and no reload", refused, got.RefusedReloads)
+	}
+	if got.Reloads != 1 {
+		t.Errorf("an accepted sign-in reloaded the page %d times, want 1", got.Reloads)
 	}
 	if !strings.Contains(in, "tok123") || !strings.Contains(in, "read,admin") || !strings.Contains(in, "sign out") || strings.Contains(in, "<input") {
 		t.Errorf("signed in, the control is %q; want the token id, its scopes and sign out", in)
@@ -623,7 +645,7 @@ func TestWebPageSignInControl(t *testing.T) {
 		switch {
 		case c.Method == http.MethodGet:
 		case c.Method == http.MethodPost && c.URL == authSessionPath:
-			post = strings.Contains(c.Body, `"token":"bodega_ak_pasted"`) && c.Headers["Content-Type"] == "application/json"
+			post = post || strings.Contains(c.Body, `"token":"bodega_ak_pasted"`) && c.Headers["Content-Type"] == "application/json"
 		case c.Method == http.MethodDelete && c.URL == authSessionPath:
 			del = c.Headers[csrfHeader] == "c5rf"
 		default:

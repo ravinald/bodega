@@ -218,7 +218,7 @@ globalThis.document = {
 };
 globalThis.localStorage = { getItem() { return null; }, setItem() {} };
 globalThis.window = { innerWidth: 1280, addEventListener() {} };
-globalThis.location = { hash: process.env.HARNESS_HASH || '', origin: 'http://127.0.0.1', protocol: 'http:' };
+globalThis.location = { hash: process.env.HARNESS_HASH || '', origin: 'http://127.0.0.1', protocol: 'http:', reloads: 0, reload() { this.reloads++; } };
 const __base = process.env.HARNESS_BASE;
 const __canned = JSON.parse(process.env.HARNESS_CANNED || '{}');
 const __realFetch = globalThis.fetch;
@@ -2208,6 +2208,8 @@ func TestWebDashboardTrafficRow(t *testing.T) {
 	}
 }
 
+// A sign-in on /stats reloads the page, and the reloaded page shows an admin
+// the hosts.
 func TestReviewF135StatsSignInLoadsHosts(t *testing.T) {
 	routes := statsRoutes(true)
 	routes["/api/v1/auth/session"] = statsRoute{200, map[string]any{"authenticated": false}}
@@ -2222,7 +2224,9 @@ func TestReviewF135StatsSignInLoadsHosts(t *testing.T) {
 	probe := strings.Replace(statsProbe, "  await init();", `  await init();
   __routes['/api/v1/auth/session'].body = JSON.parse(process.env.REVIEW_ADMIN);
   document.getElementById('session-token').value = 'test-admin';
-  await authSignIn({preventDefault() {}});`, 1)
+  await authSignIn({preventDefault() {}});
+  if (location.reloads !== 1) throw new Error('sign-in reloaded the page ' + location.reloads + ' times, want 1');
+  await init();`, 1)
 	out := runScript(t, probe, "STATS_PATH=/stats", "STATS_ROUTES="+string(r), "REVIEW_ADMIN="+string(a))
 	var got statsPage
 	if err := json.Unmarshal(out, &got); err != nil {

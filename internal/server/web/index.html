@@ -2145,10 +2145,6 @@ var authProviders = [];
 // arrives before it is filtered for the reader the session names.
 var authLoaded = Promise.resolve();
 
-// catalogGen orders the catalog reloads a sign-in or sign-out starts: a
-// response from an older one, the admin catalog in particular, never lands.
-var catalogGen = 0;
-
 // forReader is the catalog the current reader may see. The server sends the
 // _origin key, which names capture hosts, only to a caller holding admin;
 // a response fetched under a session that has since ended loses it here.
@@ -2162,19 +2158,6 @@ function forReader(pkgs) {
     }
   }
   return pkgs;
-}
-
-// reloadCatalog re-reads the package list for whoever is signed in now.
-async function reloadCatalog() {
-  var gen = ++catalogGen;
-  try {
-    var res = await fetch('/api/v1/packages?summary=true', { credentials: 'same-origin' });
-    if (!res.ok) return;
-    var pkgs = await res.json();
-    if (gen !== catalogGen) return;
-    allData = forReader(pkgs);
-    render();
-  } catch (e) { /* the catalog on screen stays, filtered for this reader */ }
 }
 
 async function loadAuthState() {
@@ -2283,16 +2266,14 @@ async function authSignIn(ev) {
     errorText = 'sign-in failed: ' + e.message;
   }
   if (field) field.value = '';
-  renderAuthState(errorText);
-  // The stats view on screen was drawn for the session before this one, so
-  // it is drawn again with the window and selector its URL keeps.
-  if (isStatsPath()) {
-    if (authState) await reloadCatalog();
-    showStats(statsParams());
+  // Every view on screen was drawn for the signed-out reader. The page keeps
+  // its state in the URL, so a reload draws each of them for the new session
+  // without each view redrawing itself here.
+  if (authState) {
+    location.reload();
     return;
   }
-  if (authState) reloadCatalog();
-  if (isAdminSession()) openHostLink();
+  renderAuthState(errorText);
 }
 
 async function authSignOut() {
@@ -2306,7 +2287,6 @@ async function authSignOut() {
   } catch (e) { /* the cookie is cleared or stale either way */ }
   var wasAdmin = isAdminSession();
   authState = null;
-  catalogGen++;
   allData = forReader(allData);
   renderAuthState('');
   // A host view, a capture page, a version's capture hosts or its host list

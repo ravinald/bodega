@@ -1967,6 +1967,7 @@ See [Device sign-in](#device-sign-in).
 
 The web page signs in with a bodega token rather than a username and password.
 Paste a token into the **bodega token** field at the top right and press **sign in**: the page sends it to `POST /api/v1/auth/session`, and bodega answers with a session cookie that stands in for the token.
+The page then reloads, so every view on it is drawn again for what the token reaches; a refused sign-in leaves the page as it was and names the reason beside the field.
 The session ends at the first of three events, each checked on every request: `web_session_ttl` passes (default `8h`), the token expires, or `bodega token revoke` removes the token.
 **sign out** calls `DELETE /api/v1/auth/session`, which ends the session and clears the cookie.
 A pasted token stays valid, because a script may hold it too.
