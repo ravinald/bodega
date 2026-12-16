@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -695,4 +696,47 @@ func TestForeignOriginFreeBSDNamesThePlanRepository(t *testing.T) {
 	)
 	got = h.classesOf(h.latest("web-01", "agent"))
 	wantClass(t, got, "bash@1.0", ClassForeignOrigin, "pkg says it came from bodega-latest, not bodega")
+}
+
+// Health counts hosts the way Hosts judges them: a host stale on any source
+// counts once, a mapped host that never reported counts apart from the stale
+// ones, and an unbound external id counts however many reports it sent.
+func TestHealthCounts(t *testing.T) {
+	h := newHarness(t)
+	h.bom("fresh-01", purl("pkg:deb/debian/bash@5.2.15-2", "bash", "5.2.15-2", ""))
+	h.bom("web-01", purl("pkg:deb/debian/bash@5.2.15-2", "bash", "5.2.15-2", ""))
+	h.bind("agent", "node-7", "web-01")
+	h.bind("agent", "node-9", "quiet-01")
+	h.agent("node-x", inventory.Component{Ecosystem: manifest.TypeApt, Name: "bash", Version: "5.2.15-2"})
+	h.agent("node-x", inventory.Component{Ecosystem: manifest.TypeApt, Name: "bash", Version: "5.2.15-2"})
+	start := time.Now()
+
+	for _, tc := range []struct {
+		after              time.Duration
+		stale, never       int
+		minAge, maxAgeSecs int64
+	}{
+		{after: 90 * time.Minute, stale: 1, never: 1, minAge: 5390, maxAgeSecs: 5410},
+		{after: 150 * time.Minute, stale: 2, never: 1, minAge: 8990, maxAgeSecs: 9010},
+	} {
+		h.rc.Now = func() time.Time { return start.Add(tc.after) }
+		got, err := h.rc.Health(h.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Mapped != 3 || got.Stale != tc.stale || got.NeverReported != tc.never || got.Unbound != 1 ||
+			got.OldestReportAgeSeconds < tc.minAge || got.OldestReportAgeSeconds > tc.maxAgeSecs {
+			t.Errorf("at +%s: health = %+v, want 3 mapped, %d stale, %d never reported, 1 unbound, oldest age in [%d, %d]",
+				tc.after, got, tc.stale, tc.never, tc.minAge, tc.maxAgeSecs)
+		}
+		var stale int
+		for _, s := range hostsByID(t, h) {
+			if s.Identity != "quiet-01" && slices.ContainsFunc(s.Sources, func(st SourceState) bool { return st.Stale }) {
+				stale++
+			}
+		}
+		if stale != got.Stale {
+			t.Errorf("at +%s: Hosts lists %d reporting hosts with a stale source, Health counts %d", tc.after, stale, got.Stale)
+		}
+	}
 }

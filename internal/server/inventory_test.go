@@ -19,6 +19,7 @@ import (
 	"github.com/ravinald/bodega/internal/admit"
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/config"
+	"github.com/ravinald/bodega/internal/inventory/reconcile"
 	"github.com/ravinald/bodega/internal/manifest"
 )
 
@@ -580,5 +581,33 @@ func TestInventoryReadsWriteAuditRows(t *testing.T) {
 		if rd.token == "bodega_ex_admin" && (row.Actor != p.Subject || row.Identity != p.Issuer) {
 			t.Errorf("exchanged-token read row: actor %q identity %q, want the subject and issuer", row.Actor, row.Identity)
 		}
+	}
+}
+
+// GET /api/v1/status carries the inventory counts for a caller holding no
+// token, outside admin_permit_cidr, and names no host doing it: the sweep in
+// TestNoRouteNamesAHostWithoutAdmin covers the naming, this the counts.
+func TestStatusCountsInventoryHostsForAnyone(t *testing.T) {
+	s := newHostFixture(t, []string{"10.0.0.0/8"})
+	if _, err := s.auditDB.BindInventoryHost(context.Background(), "hosts", "never-sent", "quiet-01"); err != nil {
+		t.Fatal(err)
+	}
+	rec := send(s, http.MethodGet, "/api/v1/status", outsideAddr, "", "")
+	var body struct {
+		Inventory *reconcile.Health `json:"inventory"`
+	}
+	// The fixture has no storage backend, so status answers 503; the
+	// inventory block is filled in before that check either way.
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("status = %d %s", rec.Code, rec.Body)
+	}
+	got := body.Inventory
+	if got == nil || got.Mapped != 3 || got.NeverReported != 1 || got.Stale != 0 || got.Unbound != 0 || got.OldestReportAgeSeconds > 60 {
+		t.Errorf("status inventory = %+v, want 3 mapped, 1 never reported, none stale or unbound, newest reports under a minute old", got)
+	}
+
+	none := newDenialServer(t, []string{"127.0.0.0/8"}, nil)
+	if rec := send(none, http.MethodGet, "/api/v1/status", outsideAddr, "", ""); strings.Contains(rec.Body.String(), `"inventory"`) {
+		t.Errorf("a server with no inventory source answered an inventory block: %s", rec.Body)
 	}
 }

@@ -222,6 +222,49 @@ ORDER BY r.source, r.external_id`)
 	return out, rows.Err()
 }
 
+// InventoryLastReport is the newest report one mapped host delivered through
+// one source instance. ReceivedAt is zero when the host never reported there.
+type InventoryLastReport struct {
+	Source     string
+	Identity   string
+	ReceivedAt time.Time
+}
+
+// InventoryLastReports returns, for each source and identity the host
+// mapping pairs, when the newest report stored under them arrived. It reads
+// no components, so a health check can call it as often as it likes.
+func (a *DB) InventoryLastReports(ctx context.Context) ([]InventoryLastReport, error) {
+	rows, err := a.db.QueryContext(ctx, `
+SELECT h.source, h.identity,
+       COALESCE((SELECT MAX(r.received_at) FROM inventory_reports r WHERE r.source = h.source AND r.identity = h.identity), '')
+FROM inventory_hosts h GROUP BY h.source, h.identity ORDER BY h.identity, h.source`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []InventoryLastReport
+	for rows.Next() {
+		var l InventoryLastReport
+		var at string
+		if err := rows.Scan(&l.Source, &l.Identity, &at); err != nil {
+			return nil, err
+		}
+		l.ReceivedAt = parseInvTime(at)
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// CountUnboundInventoryHosts counts the external ids ListUnboundInventoryHosts
+// lists, without reading their reports.
+func (a *DB) CountUnboundInventoryHosts(ctx context.Context) (int64, error) {
+	var n int64
+	err := a.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM (SELECT DISTINCT r.source, r.external_id FROM inventory_reports r
+WHERE NOT EXISTS (SELECT 1 FROM inventory_hosts h WHERE h.source = r.source AND h.external_id = r.external_id))`).Scan(&n)
+	return n, err
+}
+
 // storedForm reduces a report to what its row and component rows can hold:
 // times in UTC at millisecond precision, and no components as nil, because
 // InventoryReports reads an empty report back with nil Components.
