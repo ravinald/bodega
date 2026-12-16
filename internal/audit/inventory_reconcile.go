@@ -171,8 +171,9 @@ FROM inventory_reports WHERE id IN (`+in+`)`, args...)
 	}
 	//nolint:gosec // G202: the IN list is placeholders only; every value is bound.
 	crows, err := a.db.QueryContext(ctx, `
-SELECT report_id, ecosystem, name, version, path, digest_alg, digest, origin, purl
-FROM inventory_components WHERE report_id IN (`+in+`) ORDER BY rowid`, args...)
+SELECT r.id, c.ecosystem, c.name, c.version, c.path, c.digest_alg, c.digest, c.origin, c.purl
+FROM inventory_reports r JOIN inventory_components c ON c.report_id = `+componentsOf+`
+WHERE r.id IN (`+in+`) ORDER BY r.id, c.rowid`, args...)
 	if err != nil {
 		return nil, err
 	}

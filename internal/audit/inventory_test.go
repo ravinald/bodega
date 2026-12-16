@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -371,5 +372,159 @@ func TestInventoryBaselineNamesOneSubject(t *testing.T) {
 	}
 	if none, err := db.CurrentInventoryBaseline(ctx, "", "a"); err != nil || none != nil {
 		t.Errorf("an identity's baseline answered as a profile's: %+v, %v", none, err)
+	}
+}
+
+// A report whose set matches the previous one in its chain stores no rows of
+// its own, reads back whole, and still chains: the reference always names the
+// report holding the rows, and a changed set is stored whole again.
+func TestUnchangedInventorySetIsStoredByReference(t *testing.T) {
+	ctx := context.Background()
+	db := newIdentityTestDB(t)
+	setA := []InventoryComponent{{Ecosystem: "apt", Name: "curl", Version: "8"}, {Ecosystem: "apt", Name: "bash", Version: "5"}}
+	setB := []InventoryComponent{{Ecosystem: "apt", Name: "curl", Version: "9"}, {Ecosystem: "apt", Name: "bash", Version: "5"}}
+	reversed := []InventoryComponent{setA[1], setA[0]}
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	sets := [][]InventoryComponent{setA, setA, setA, setB, setA, reversed}
+	for i, cs := range sets {
+		at := t0.Add(time.Duration(i) * time.Hour)
+		if _, err := db.AppendInventoryReport(ctx, InventoryReport{Source: "osq", ExternalID: "k", Identity: "web-01",
+			ObservedAt: at, ReceivedAt: at, Components: cs}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A report from another host with the same set copies it: references
+	// follow one chain only.
+	if _, err := db.AppendInventoryReport(ctx, InventoryReport{Source: "osq", ExternalID: "k2", Identity: "db-01",
+		ObservedAt: t0, ReceivedAt: t0, Components: setA}); err != nil {
+		t.Fatal(err)
+	}
+
+	stored, err := db.InventoryReports(ctx, "osq")
+	if err != nil || len(stored) != 7 {
+		t.Fatalf("reports = %d, %v", len(stored), err)
+	}
+	want := append(sets, setA)
+	prev := ""
+	for i, s := range stored {
+		if !reflect.DeepEqual(s.Components, want[i]) {
+			t.Errorf("report %d reads %+v, want %+v", i, s.Components, want[i])
+		}
+		if sum, _ := reportDigest(s); sum != s.SHA256 {
+			t.Errorf("report %d: stored sha256 %s, recomputed %s", i, s.SHA256, sum)
+		}
+		if i < 6 {
+			if s.PrevSHA256 != prev {
+				t.Errorf("report %d: prev_sha256 %q, want %q", i, s.PrevSHA256, prev)
+			}
+			prev = s.SHA256
+		}
+	}
+	byID, err := db.InventoryReportsByID(ctx, []int64{stored[2].ID, stored[1].ID})
+	if err != nil || len(byID) != 2 || !reflect.DeepEqual(byID[0].Components, setA) || !reflect.DeepEqual(byID[1].Components, setA) {
+		t.Errorf("by id = %+v, %v; want both referenced reports whole", byID, err)
+	}
+
+	from := map[int64]int64{}
+	rows, err := db.db.Query(`SELECT id, components_from FROM inventory_reports ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id, f int64
+		_ = rows.Scan(&id, &f)
+		from[id] = f
+	}
+	rows.Close()
+	wantFrom := []int64{0, stored[0].ID, stored[0].ID, 0, 0, 0, 0}
+	for i, s := range stored {
+		if from[s.ID] != wantFrom[i] {
+			t.Errorf("report %d components_from = %d, want %d", i, from[s.ID], wantFrom[i])
+		}
+	}
+	var n int
+	_ = db.db.QueryRow(`SELECT COUNT(*) FROM inventory_components`).Scan(&n)
+	if n != 5*2 {
+		t.Errorf("%d component rows stored, want 10: the two repeats of the first set share its rows", n)
+	}
+}
+
+// Retention keeps a report past the cutoff while a newer report reads its
+// rows, and removes it with the last report that does.
+func TestPruneKeepsAReferencedSet(t *testing.T) {
+	ctx := context.Background()
+	db := newIdentityTestDB(t)
+	set := []InventoryComponent{{Ecosystem: "apt", Name: "curl", Version: "8"}}
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 3 {
+		at := t0.Add(time.Duration(i) * 24 * time.Hour)
+		if _, err := db.AppendInventoryReport(ctx, InventoryReport{Source: "osq", ExternalID: "k", Identity: "web-01",
+			ObservedAt: at, ReceivedAt: at, Components: set}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.PruneInventory(ctx, "osq", t0.Add(36*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	reps, _ := db.InventoryReports(ctx, "osq")
+	if len(reps) != 2 || !reps[1].ReceivedAt.Equal(t0.Add(48*time.Hour)) || !reflect.DeepEqual(reps[1].Components, set) {
+		t.Errorf("after the first prune = %+v; want the holder kept and the newest report whole", reps)
+	}
+	if _, err := db.PruneInventory(ctx, "osq", t0.Add(72*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	var reports, comps int
+	_ = db.db.QueryRow(`SELECT COUNT(*) FROM inventory_reports`).Scan(&reports)
+	_ = db.db.QueryRow(`SELECT COUNT(*) FROM inventory_components`).Scan(&comps)
+	if reports != 0 || comps != 0 {
+		t.Errorf("after everything expired: %d reports, %d components; want none", reports, comps)
+	}
+}
+
+// Rolling the migration back copies each referenced set onto the report
+// that referenced it, so every report still holds its components.
+func TestInventoryComponentsFromMigrationRollsBackWhole(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	set := []InventoryComponent{{Ecosystem: "apt", Name: "curl", Version: "8"}, {Ecosystem: "apt", Name: "bash", Version: "5"}}
+	for i := range 3 {
+		at := time.Date(2026, 12, 1, i, 0, 0, 0, time.UTC)
+		if _, err := db.AppendInventoryReport(ctx, InventoryReport{Source: "osq", ExternalID: "k", Identity: "web-01",
+			ObservedAt: at, ReceivedAt: at, Components: set}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = db.Close()
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if err := migrator(t, raw).Migrate(47); err != nil {
+		t.Fatalf("migrate down to 47: %v", err)
+	}
+	rows, err := raw.Query(`SELECT r.id, c.name FROM inventory_reports r JOIN inventory_components c ON c.report_id = r.id ORDER BY r.id, c.rowid`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	got := map[int64][]string{}
+	for rows.Next() {
+		var id int64
+		var name string
+		_ = rows.Scan(&id, &name)
+		got[id] = append(got[id], name)
+	}
+	if len(got) != 3 {
+		t.Fatalf("after rollback %d reports hold components, want 3: %v", len(got), got)
+	}
+	for id, names := range got {
+		if !reflect.DeepEqual(names, []string{"curl", "bash"}) {
+			t.Errorf("report %d holds %v after rollback, want [curl bash] in order", id, names)
+		}
 	}
 }
