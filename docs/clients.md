@@ -1024,6 +1024,37 @@ podman push --tls-verify=false bodega.example:8080/registry.example.com/team/mya
 `--tls-verify=false` is for a plaintext bodega alone; against one serving TLS, leave it out.
 [OCI push](usage.md#oci-push) has the scope, the limits and `bodega gc oci`.
 
+## Homebrew bottles
+
+Homebrew fetches bottles from `ghcr.io` as OCI artifacts, so bodega's `/v2/` routes serve them under the `ghcr.io` key of [`oci_upstreams`](usage.md#upstream-hosts).
+doctor writes nothing for Homebrew; set two variables in the environment `brew` runs in, such as `~/.zprofile` on macOS:
+
+```sh
+export HOMEBREW_ARTIFACT_DOMAIN=https://bodega.example/v2/ghcr.io
+export HOMEBREW_ARTIFACT_DOMAIN_NO_FALLBACK=1
+```
+
+The domain ends in `/v2/ghcr.io`, and Homebrew leaves out its own `/v2/` when the domain already carries one, so a bottle request reaches `/v2/ghcr.io/homebrew/core/{formula}/...`.
+`HOMEBREW_ARTIFACT_DOMAIN_NO_FALLBACK` stops `brew` fetching from `ghcr.io` itself when bodega refuses or fails.
+
+Only bottles move.
+Formula and cask metadata still come from `formulae.brew.sh`, and a cask still downloads from its vendor's URL; [Threat model](threat-model.md#homebrew-casks-and-brew-without-homebrew_no_auto_update) covers both.
+
+### Check
+
+Run `brew fetch --force tree`, then:
+
+```bash
+bodega audit events --type serve_fetch --pkg-type oci --name ghcr.io/homebrew/core/tree --client 192.0.2.10
+```
+
+### Traps
+
+- **The bare domain.** `HOMEBREW_ARTIFACT_DOMAIN=https://bodega.example` sends `/v2/homebrew/core/...`, which bodega reads as a Docker Hub repository.
+  You see `brew` fail with `502` and bodega's error naming `registry-1.docker.io`.
+- **No `HOMEBREW_ARTIFACT_DOMAIN_NO_FALLBACK`.** A bottle bodega refuses comes from `ghcr.io` instead.
+  You see the install succeed with no row, or `dial tcp: lookup ghcr.io` on a locked host.
+
 ## git
 
 A `git_upstreams` namespace on the server gives every clone from its forge a route through bodega:
