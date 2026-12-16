@@ -152,11 +152,18 @@ func TestAuditAPIAfterIDCursor(t *testing.T) {
 		return resp.StatusCode, events
 	}
 
+	// Without a cursor the order is by timestamp, and the three rows can
+	// share one, so the cursor is read off the row by name.
 	code, all := get("limit=10")
-	if code != http.StatusOK || len(all) != 3 || all[0].PkgName != "third" {
-		t.Fatalf("without a cursor = %d %+v, want 200 with three rows newest first", code, all)
+	if code != http.StatusOK || len(all) != 3 {
+		t.Fatalf("without a cursor = %d %+v, want 200 with three rows", code, all)
 	}
-	firstID := all[2].ID
+	var firstID int64
+	for _, e := range all {
+		if e.PkgName == "first" {
+			firstID = e.ID
+		}
+	}
 	code, page := get("limit=1&after_id=" + strconv.FormatInt(firstID, 10))
 	if code != http.StatusOK || len(page) != 1 || page[0].PkgName != "second" {
 		t.Fatalf("after_id=%d&limit=1 = %d %+v, want 200 with only the second row", firstID, code, page)
