@@ -425,6 +425,9 @@ bodega audit events --type serve_fetch --pkg-type binary --client 192.0.2.10   #
   You see the same node-gyp failure in a CI runner that works in a login shell; add `Environment=NODEJS_ORG_MIRROR=https://bodega.example/binaries/nodejs/dist` to the unit.
 - **A project `.npmrc`.** It overrides the user's file, and doctor does not read it.
   You see the project install from the registry it names, with no row.
+- **`npm audit`.** npm posts its advisory query to `/npm/-/npm/v1/security/advisories/bulk`, and bodega serves no such route: it answers a POST under `/npm/` with `405`, naming what `/npm/` accepts.
+  You see `npm audit` exit 1 with `audit endpoint returned an error`, while `npm install` skips its own audit step without a word.
+  Set `audit=false` in the `.npmrc`; bodega's OSV check already judges each npm version it fetches, and [`bodega policy osv`](usage.md#bodega-policy-osv-syncsetlistremoverescanmalware) reports what it holds.
 
 ### Publishing
 
