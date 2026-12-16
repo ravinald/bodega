@@ -12843,7 +12843,7 @@ It reads the whole catalog from storage in the background at start and again aft
 | GET    | `/api/v1/stats/hosts`                                  | Pulls and bytes per host over `?window=`, narrowed by `identity`, `client`, or `pkg_type` and `name`. Admin-gated. See [`bodega stats`](#bodega-stats)                                  |
 | GET    | `/api/v1/packages/{type}/{name}/{version}/attestation` | The newest attestation bodega signed for the version, else the `attestation_uri` passthrough; `?source=upstream` forces the passthrough. See [Attestations](#fetching)                  |
 | GET    | `/api/v1/attestation/keys`                             | Every published attestation signing key, unauthenticated. See [Attestation signing key](#attestation-signing-key)                                                                       |
-| GET    | `/api/v1/audit`                                        | Query audit events (supports filters)                                                                                                                                                   |
+| GET    | `/api/v1/audit`                                        | Query audit events (supports filters). `after_id` pages oldest first from a cursor; see [Reading the trail in pages](#reading-the-trail-in-pages)                                       |
 | GET    | `/api/v1/profiles/{name}/pins`                         | One profile's pins, with their reason, review date and OSV state. `?stale=true` narrows to the overdue ones. Admin-gated. See [Pins as recorded decisions](#pins-as-recorded-decisions) |
 | GET    | `/client/plan`, `/client/plan.txt`                     | Which client files the requesting host installs, from its identity and profile. See [Client plan and per-system files](#client-plan-and-per-system-files)                               |
 | GET    | `/client/setup.sh`                                     | The client setup script, behind the same admission as the plan. See [Setup script](#setup-script)                                                                                       |
@@ -13820,6 +13820,31 @@ The parent directory of `audit_db` (and of a `jsonl` path) is created on first u
 
 A destination that goes away **after** startup does not stop the server.
 The write error is logged at `Error`, which the shipped default `log_level` prints, and bodega keeps serving packages: killing a package proxy because syslog restarted is the worse outcome.
+
+### Reading the trail in pages
+
+`GET /api/v1/audit` returns the newest events first, at most `limit` of them (default 50, capped at 5,000), so a window holding more than the cap loses its oldest rows without saying so.
+A scheduled reader pages with `after_id` instead: the route then returns only events whose `ID` is greater, oldest first, and the reader passes the `ID` of the last event it read on the next request.
+
+```bash
+# Start at the oldest event, or at the ID saved by the last run.
+cursor=0
+while :; do
+  page=$(curl -s -H "Authorization: Bearer $BODEGA_TOKEN" \
+    "https://bodega.example:8080/api/v1/audit?type=denied&after_id=$cursor&limit=5000")
+  [ "$(echo "$page" | jq length)" -eq 0 ] && break
+  echo "$page" | jq -c '.[]'
+  cursor=$(echo "$page" | jq '.[-1].ID')
+done
+```
+
+The cursor goes by `ID` rather than timestamp because two events can share a timestamp, and a reader resuming between them would skip or repeat one.
+The other filters apply as without a cursor, and a page holding `limit` events may have more behind it.
+An `after_id` that is not a non-negative integer answers 400, rather than falling back to newest first and handing the reader the wrong end of the window.
+
+**Under `sqlite` nothing is skipped.** SQLite takes one writer at a time, so an event commits before the next one gets a higher `ID`.
+**Under `postgres` a row can commit behind the cursor.** `postgres` hands out IDs as rows are inserted, and with several connections, or several bodega instances on one database, a row holding a lower `ID` can commit after a reader has already passed a higher one.
+A poller there that must see every row should read again from a cursor some way behind the last `ID` it saw, and drop the IDs it already has.
 
 ### Write path
 
