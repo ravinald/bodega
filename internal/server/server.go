@@ -1431,6 +1431,7 @@ func (s *Server) registerRoutes() {
 
 	// Upstream allow-list policies (mutation-gated)
 	m.HandleFunc("GET /api/v1/policies", s.handleListPolicies)
+	m.HandleFunc("GET /api/v1/policies/report", s.handlePolicyReport)
 	m.HandleFunc("POST /api/v1/policies", s.handleCreatePolicy)
 	m.HandleFunc("DELETE /api/v1/policies/{id}", s.handleRevokePolicy)
 
@@ -2470,6 +2471,42 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, rules)
+}
+
+// handlePolicyReport serves the report `bodega policy report --json` prints,
+// so a reader holding an admin token can watch a rollout without a shell on
+// the bodega host.
+func (s *Server) handlePolicyReport(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAdmin(w, r) {
+		return
+	}
+	if s.auditDB == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "audit database not configured"})
+		return
+	}
+	if !s.auditDB.EventsQueryable() {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{
+			"error": (&audit.UnqueryableSinkError{Sink: s.auditDB.SinkName(), Op: "the admission decisions this report reads"}).Error(),
+			"sink":  s.auditDB.SinkName(),
+		})
+		return
+	}
+	since := r.URL.Query().Get("since")
+	if since == "" {
+		since = "7d"
+	}
+	window, err := config.ParseTTL(since)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "since: " + err.Error()})
+		return
+	}
+	rep, err := policy.ReadReport(r.Context(), s.auditDB, s.store, time.Now().Add(-window))
+	if err != nil {
+		s.logger.Error("policy report failed", "error", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
 }
 
 func (s *Server) handleCreatePolicy(w http.ResponseWriter, r *http.Request) {

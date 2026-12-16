@@ -6057,6 +6057,14 @@ The report reads at most 200,000 rows for the window and says so when it reaches
 It needs an audit sink with an admissions table; `syslog` and `jsonl` keep none.
 `--json` prints `{since, flagged, baseline_debt, truncated}`, each entry carrying `ecosystem`, `check`, `package`, `status`, `on_enforce`, `requests`, `versions`, `hosts`, `unidentified` and `detail`.
 
+`GET /api/v1/policies/report` answers the same JSON, so a job watching a rollout needs an admin token rather than a shell on the bodega host.
+It takes the window as `?since=` (default `7d`), answers 400 for one that does not parse, and is an admin read like `GET /api/v1/audit`: the caller's address in `admin_permit_cidr` and a token or session holding `admin`.
+
+```bash
+curl -s -H "Authorization: Bearer $BODEGA_TOKEN" \
+  "https://bodega.example:8080/api/v1/policies/report?since=30d" | jq '.baseline_debt'
+```
+
 ### `bodega policy baseline clear <ecosystem> [--older-than DURATION]`
 
 Removes the [baseline](#--baseline) mark from every version of the ecosystem, or with `--older-than` only from versions marked at least that long ago, so the gates apply to them.
@@ -13153,6 +13161,7 @@ Minting also needs that token bound to an identity, or minted by an exchange or 
 | GET    | `/api/v1/policies[?type=TYPE]` | List allow-list rules (optionally scoped to one registry type)                                                                                                                                                                                                                                                                                                               |
 | POST   | `/api/v1/policies`             | Add a rule (JSON body: `{registry_type, pattern, comment, confirm_near_popular}`). An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits of a popular one answers 409 with `near_popular` and `distance` and writes nothing; resend with `confirm_near_popular` set to that `near_popular`. A rule that already exists answers 409 with its `id` |
 | DELETE | `/api/v1/policies/{id}`        | Remove a rule by ID                                                                                                                                                                                                                                                                                                                                                          |
+| GET    | `/api/v1/policies/report`      | What the gates flagged over `?since=` (default `7d`) and the baseline debt; the JSON `bodega policy report --json` prints. See [`bodega policy report`](#bodega-policy-report---since-duration---json)                                                                                                                                                                       |
 
 Policy mutations invalidate the in-memory cache, so changes take effect on the next request without a restart.
 
