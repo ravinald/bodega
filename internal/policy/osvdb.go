@@ -67,8 +67,12 @@ type osvRecord struct {
 	// Malicious is database_specific reduced to the one bit the gate reads.
 	// An archive synced before it existed decodes to false, so a malware
 	// record there is recognized by its MAL- id alone until the next sync.
-	Malicious bool            `json:"malicious,omitempty"`
-	Affected  osvAffectedList `json:"affected"`
+	Malicious bool `json:"malicious,omitempty"`
+	// Rating is database_specific.severity; see osvVuln.Rating. An archive
+	// synced before it existed decodes to "", which the severity floor reads
+	// as unrated, and so as at the floor, until the next sync.
+	Rating   string          `json:"rating,omitempty"`
+	Affected osvAffectedList `json:"affected"`
 }
 
 func (r *osvRecord) UnmarshalJSON(b []byte) error {
@@ -77,7 +81,7 @@ func (r *osvRecord) UnmarshalJSON(b []byte) error {
 	if err := json.Unmarshal(b, &v); err != nil {
 		return err
 	}
-	v.ID, v.Summary = internOSV(v.ID), internOSV(v.Summary)
+	v.ID, v.Summary, v.Rating = internOSV(v.ID), internOSV(v.Summary), internOSV(v.Rating)
 	*r = osvRecord(v)
 	return nil
 }
@@ -535,7 +539,7 @@ func (d *OSVDatabase) Match(ecosystem, name, version string) (vulns []osvVuln, s
 		switch {
 		case hit && !hits[rec.ID]:
 			hits[rec.ID] = true
-			vulns = append(vulns, osvVuln{ID: rec.ID, Summary: rec.Summary, Severity: rec.Severity, Malicious: rec.Malicious})
+			vulns = append(vulns, osvVuln{ID: rec.ID, Summary: rec.Summary, Severity: rec.Severity, Malicious: rec.Malicious, Rating: rec.Rating})
 		case !hit && unorderable != "" && !skips[rec.ID]:
 			skips[rec.ID] = true
 			skipped = append(skipped, fmt.Sprintf("%s (bound %q)", rec.ID, unorderable))
@@ -768,7 +772,8 @@ func distill(ecosystems []string, zipPath string, trim bool) (map[string]*osvInd
 			for key, affected := range byPackage {
 				indexes[eco].Packages[key] = append(indexes[eco].Packages[key], &osvRecord{
 					ID: raw.ID, Summary: raw.Summary, Severity: raw.Severity,
-					Malicious: raw.DBSpecific.malicious(), Affected: affected,
+					Malicious: raw.DBSpecific.malicious(), Rating: osvRating(raw.DBSpecific.Severity),
+					Affected: affected,
 				})
 			}
 		}

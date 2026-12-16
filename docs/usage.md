@@ -4640,6 +4640,7 @@ Malware records answer to a separate action that blocks with no configuration; s
 bodega policy osv sync
 bodega policy osv set cargo block
 bodega policy osv set npm warn
+bodega policy osv set npm block --min-severity critical
 bodega policy osv list
 bodega policy osv rescan --type npm
 bodega policy osv remove npm
@@ -4649,6 +4650,22 @@ bodega policy osv malware set pypi ignore --reason "internal index, vetted by se
 
 `sync` is the only OSV subcommand that reaches the network.
 Admission reads the synced directory and nothing else, unless `osv_api_fallback` is on.
+
+#### Severity floor
+
+`set <ecosystem> block --min-severity <low|medium|high|critical>` blocks only the advisories rated at or above the floor.
+An advisory below it is recorded as `warn` on the admission row, with `below_min_severity` naming it, so the report still shows it.
+The severity is the highest CVSS v3 base score on the record, banded as low below 4.0, medium below 7.0, high below 9.0 and critical from 9.0.
+A record with no v3 vector falls back to its `database_specific.severity` rating, which GitHub advisories carry.
+A record with neither counts as at the floor, so a missing score never weakens a block.
+Malware records keep their own action, and the floor does not apply to them.
+`policy osv list` shows the floor, and the npm index filter applies it too: a version whose only advisories are below the floor stays listed.
+An archive synced before the floor existed holds no ratings, so run `bodega policy osv sync` after upgrading.
+
+```bash
+$ bodega policy osv set npm block --min-severity critical
+Set npm OSV policy: block at critical and above, warn below
+```
 
 | Key                 | Default                                         | Meaning                                                                          |
 | ------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------- |
@@ -6237,6 +6254,7 @@ The change uses the words the policy commands use, as `ecosystem=value`, and eac
 | Flag                       | Same as                                                                         |
 | -------------------------- | ------------------------------------------------------------------------------- |
 | `--osv npm=block`          | `bodega policy osv set npm block`                                               |
+| `--osv npm=block:critical` | `bodega policy osv set npm block --min-severity critical`                       |
 | `--age pypi=14d:block`     | `bodega policy age set pypi 14d block`                                          |
 | `--provenance npm=block`   | `bodega policy provenance set npm block`                                        |
 | `--similarity cargo=block` | `bodega policy similarity set cargo block`                                      |

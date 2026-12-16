@@ -225,7 +225,7 @@ simulation over many versions makes as many reads.`,
 			return printSimulation(cmd.OutOrStdout(), sim, asJSON)
 		},
 	}
-	cmd.Flags().StringArrayVar(&osvFlags, "osv", nil, "Proposed OSV action, ecosystem=warn|block|ignore|remove (repeatable)")
+	cmd.Flags().StringArrayVar(&osvFlags, "osv", nil, "Proposed OSV action, ecosystem=warn|block|ignore|remove, or ecosystem=block:<min-severity> (repeatable)")
 	cmd.Flags().StringArrayVar(&ageFlags, "age", nil, "Proposed age gate, ecosystem=<min-age>:warn|block|ignore or ecosystem=remove (repeatable)")
 	cmd.Flags().StringArrayVar(&provFlags, "provenance", nil, "Proposed upstream provenance action, ecosystem=warn|block|ignore|remove (repeatable)")
 	cmd.Flags().StringArrayVar(&simFlags, "similarity", nil, "Proposed name similarity action, ecosystem=warn|block|ignore|remove (repeatable)")
@@ -245,12 +245,6 @@ func parsePolicyChange(adb *audit.DB, osvFlags, ageFlags, provFlags, simFlags []
 		set     func(eco, action string)
 	}
 	gates := []gate{
-		{"--osv", osvFlags, policy.OSVEcosystems(), func(eco, a string) {
-			o.osv[eco] = nil
-			if a != policyRemove {
-				o.osv[eco] = &audit.OSVPolicy{Ecosystem: eco, Action: a}
-			}
-		}},
 		{"--provenance", provFlags, manifest.AllTypes, func(eco, a string) {
 			o.provenance[eco] = nil
 			if a != policyRemove {
@@ -263,6 +257,28 @@ func parsePolicyChange(adb *audit.DB, osvFlags, ageFlags, provFlags, simFlags []
 				o.similarity[eco] = &audit.SimilarityPolicy{Ecosystem: eco, Action: a}
 			}
 		}},
+	}
+	for _, v := range osvFlags {
+		eco, rest, err := splitPolicyFlag("--osv", v, policy.OSVEcosystems())
+		if err != nil {
+			return nil, err
+		}
+		action, floor, hasFloor := strings.Cut(rest, ":")
+		if err := checkAction("--osv", action, true); err != nil {
+			return nil, err
+		}
+		if hasFloor {
+			if action != policy.ActionBlock {
+				return nil, fmt.Errorf("--osv %s: a severity floor applies only to block, as in npm=block:critical", v)
+			}
+			if floor, err = policy.ParseSeverity(floor); err != nil || floor == "" {
+				return nil, fmt.Errorf("--osv %s: severity must be one of %s", v, strings.Join(policy.SeverityBands, "|"))
+			}
+		}
+		o.osv[eco] = nil
+		if action != policyRemove {
+			o.osv[eco] = &audit.OSVPolicy{Ecosystem: eco, Action: action, MinSeverity: floor}
+		}
 	}
 	for _, g := range gates {
 		for _, v := range g.values {
