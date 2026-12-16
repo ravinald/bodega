@@ -207,7 +207,7 @@ func (h *aptSandboxHost) aptSandboxRequest(healthz string) (aptFetch, error) {
 // healthzURL is bodega's /healthz for a host whose apt reads from bodega,
 // and "" for one whose apt does not. With base set, a source must name its
 // host and port under {base}/apt; without one, the server is the one
-// bodega.sources names, which is how a client configured from its plan
+// bodega.sources or bodega.list names, which is how a client configured from its plan
 // knows bodega.
 func (h *aptSandboxHost) healthzURL(base string) string {
 	entries, err := clientconf.LoadAptSources(h.root)
@@ -228,9 +228,8 @@ func (h *aptSandboxHost) healthzURL(base string) string {
 		}
 		return ""
 	}
-	ours := filepath.Join(h.root, clientconf.AptSourcesPath)
 	for _, e := range entries {
-		if e.File != ours {
+		if e.File != filepath.Join(h.root, clientconf.AptSourcesPath) && e.File != filepath.Join(h.root, clientconf.AptSourcesListPath) {
 			continue
 		}
 		for _, uri := range e.URIs {

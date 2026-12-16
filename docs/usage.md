@@ -4255,7 +4255,11 @@ On an Ubuntu host (`ID=ubuntu` in `/etc/os-release`) of a server that mirrors at
   Those two values change and no other byte of the file does: each option keeps its indentation, spelling and separator, the file is read by the same rules as the upgrader's ConfigParser, and a missing option is added under `[METARELEASE]` indented like the options below it.
   A host without the file gets `ubuntu-release-upgrader-core`'s default with the two URLs swapped.
 - `/etc/update-manager/release-upgrades.d/bodega.cfg` holds `[Sources]` and `AllowThirdParty=yes` under a comment naming bodega.
-  Without it the upgrader disables every source not on its own mirror list, `bodega.sources` included, and falls back to `archive.ubuntu.com`.
+  Without it the upgrader disables every source not on its own mirror list, bodega's own sources file included, and falls back to `archive.ubuntu.com`.
+  That file is `bodega.sources`, a deb822 stanza, from Ubuntu 24.04 on, and on 22.04 and earlier `bodega.list`, one `deb` line per suite, for a mirrored codename.
+  The 22.04 upgrader's `python3-apt` has no deb822 support, so it reads no `.sources` file and finds nothing to upgrade.
+  It also reads a one-line entry carrying an option such as `[signed-by=...]` as invalid, and the deb822 migration it runs last deletes the file holding it, so a suite bodega signs or marks trusted stays in `bodega.sources` on every release.
+  An apply that writes one format removes the other left by an earlier doctor run, backed up and recorded like the writes below.
 
 Both are backed up beside themselves like the plan's other files, and each write is recorded in `/etc/bodega/doctor-apt-sources.json` with what the file held before it.
 `--restore-apt-sources` puts the earlier content back, or removes a file the plan created, provided the file still holds what doctor wrote; one edited since stops the restore with the file untouched and the record kept.
@@ -8481,7 +8485,7 @@ Every `/client/` route answers 403 to a host no binding names, the script includ
    ```
 
 2. Check its digest.
-   This release serves SHA-256 `fe84a2e620c5b96f64b3a5cbd722d42cda8ae63e562e0e93fae93801216c3699`, and the running server reports the one it serves as `client_setup_sha256` in `GET /api/v1/status`:
+   This release serves SHA-256 `cefc18a34452099b5534c1bfcc5a94d23489ed10726a9e3a7fc4fc69373504fc`, and the running server reports the one it serves as `client_setup_sha256` in `GET /api/v1/status`:
 
    ```sh
    sha256sum setup.sh              # FreeBSD: sha256 setup.sh
@@ -10872,7 +10876,16 @@ For the packument that read is capped at 256 MB on every path it takes — the c
 ### Upgrading hosts to the next Ubuntu release
 
 `do-release-upgrade` can run entirely through bodega on a host `doctor --configure apt` configured.
-The upgrader reads its index of releases from bodega, fetches the upgrader tarball from bodega's mirror, and rewrites `bodega.sources` to the new codename rather than disabling it.
+The upgrader reads its index of releases from bodega, fetches the upgrader tarball from bodega's mirror, and rewrites bodega's sources file to the new codename rather than disabling it.
+
+Which file that is depends on the release.
+On 24.04 and later doctor writes `bodega.sources`, and the upgrader rewrites it.
+On 22.04 and earlier a mirrored codename goes in `bodega.list` as one-line entries, one per suite, because the 22.04 upgrader rewrites a deb822 file only through `python3-apt`'s `Deb822SourceEntry`, which 22.04's `python3-apt` lacks: a host reading bodega through `bodega.sources` there upgrades nothing and exits 0 on the old release.
+The one-line form carries no option, because that upgrader reads a line with `[signed-by=...]` or `[trusted=yes]` as invalid and its closing migration to deb822 deletes the file holding it; a suite bodega generates, signed or not, stays in `bodega.sources` on every release.
+Run `doctor --configure apt --apply` again after the upgrade and it writes `bodega.sources` and removes `bodega.list`.
+
+A vendor archive's `bodega-{key}.sources` is deb822 on every release, so the 22.04 upgrader leaves it alone: it keeps the old codename through the upgrade.
+Re-point it once the host runs the new release with `bodega doctor --configure apt --suite {new codename} --archive {key} --apply`, naming the archive's `apt_upstreams` key for the new codename.
 
 #### What the server serves
 

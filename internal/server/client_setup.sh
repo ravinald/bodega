@@ -1027,9 +1027,10 @@ done 3<"$work/changes"
 # every enabled one, so a distro source left on lets apt fetch around bodega.
 # The script makes no per-host decision, so it names those sources and leaves
 # disabling them to doctor, which records each edit and can undo it. The
-# sources directory is the one the plan writes bodega.sources into.
+# sources directory is the one the plan writes bodega.sources or bodega.list
+# into.
 
-apt_parts=$(awk -F "$tab" '$2 == "apt" && $3 ~ /\/sources\.list\.d\/bodega\.sources$/ {sub(/\/[^\/]*$/, "", $3); print $3; exit}' "$work/changes")
+apt_parts=$(awk -F "$tab" '$2 == "apt" && $3 ~ /\/sources\.list\.d\/bodega\.(sources|list)$/ {sub(/\/[^\/]*$/, "", $3); print $3; exit}' "$work/changes")
 if [ -n "$apt_parts" ]; then
 	around=
 	for f in "${apt_parts%/*}/sources.list" "$apt_parts"/*.list "$apt_parts"/*.sources; do

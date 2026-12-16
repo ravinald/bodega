@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -340,5 +341,130 @@ func TestDoctorRestoreAptSourcesKeepsTheRecordWhenRefused(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(h.record); string(b) != string(rec) {
 		t.Errorf("a refused restore changed the record:\n%s", b)
+	}
+}
+
+// aptFormatPlanServer answers /client/plan with bodega's sources file at
+// path, holding body.
+func aptFormatPlanServer(t *testing.T, path, body string) *httptest.Server {
+	t.Helper()
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /client/plan", func(w http.ResponseWriter, r *http.Request) {
+		sum := sha256.Sum256([]byte(body))
+		_ = json.NewEncoder(w).Encode(clientconf.Plan{Records: []clientconf.PlanRecord{{
+			Identity: "ubuntu-host", Match: "cidr:192.0.2.1/32", System: manifest.TypeApt, Action: clientconf.PlanInstall,
+			Path: "~" + path, URL: srv.URL + "/client/apt", SHA256: hex.EncodeToString(sum[:]),
+		}}})
+	})
+	mux.HandleFunc("GET /client/apt", func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, body) })
+	srv = httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// treeBytes maps every regular file under root to its content.
+func treeBytes(t *testing.T, root string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		b, err := os.ReadFile(p) //nolint:gosec // a test temp dir nothing else writes to
+		out[strings.TrimPrefix(p, root)] = string(b)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// bodega's sources file moves between its two formats as the host's release
+// decides: the apply that writes one removes the other, backed up and
+// recorded, and --restore-apt-sources returns the root to its starting bytes.
+func TestDoctorConfigureAptSwapsBodegaSourcesFormat(t *testing.T) {
+	const (
+		deb822  = "Types: deb\nURIs: http://bodega.example/apt/\nSuites: jammy jammy-updates\nComponents: main universe\n"
+		oneLine = "deb http://bodega.example/apt/ jammy main universe\ndeb http://bodega.example/apt/ jammy-updates main universe\n"
+	)
+	for _, tc := range []struct {
+		name                 string
+		held, heldBody       string
+		planned, plannedBody string
+	}{
+		{"deb822 to one-line", clientconf.AptSourcesPath, deb822, clientconf.AptSourcesListPath, oneLine},
+		{"one-line to deb822", clientconf.AptSourcesListPath, oneLine, clientconf.AptSourcesPath, deb822},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			writeAptTree(t, home, map[string]string{tc.held: tc.heldBody})
+			start := treeBytes(t, home)
+			var ran []string
+			var fail error
+			stubAptHost(t, home, &ran, &fail)
+			srv := aptFormatPlanServer(t, tc.planned, tc.plannedBody)
+			args := []string{"--configure", "apt", "--url", srv.URL, "--allow-plaintext"}
+			held, planned := filepath.Join(home, tc.held), filepath.Join(home, tc.planned)
+
+			out, err := runDoctor(t, args...)
+			if err != nil {
+				t.Fatalf("dry run = %v:\n%s", err, out)
+			}
+			for _, want := range []string{
+				"remove     apt        " + held + "  " + filepath.Base(tc.planned) + " replaces it",
+				"removal of " + filepath.Base(tc.held),
+			} {
+				if !strings.Contains(out, want) {
+					t.Errorf("dry run lacks %q:\n%s", want, out)
+				}
+			}
+			if got := treeBytes(t, home); len(got) != len(start) || got[tc.held] != tc.heldBody {
+				t.Fatalf("the dry run touched the tree: %v", got)
+			}
+
+			out, err = runDoctor(t, append(args, "--apply")...)
+			if err != nil {
+				t.Fatalf("--apply = %v:\n%s", err, out)
+			}
+			if _, err := os.Stat(held); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s survived the apply: %v", tc.held, err)
+			}
+			if b, _ := os.ReadFile(planned); string(b) != tc.plannedBody {
+				t.Errorf("%s = %q, want %q", tc.planned, b, tc.plannedBody)
+			}
+			backups, _ := filepath.Glob(held + ".bodega-*")
+			if len(backups) != 1 {
+				t.Fatalf("backups of %s = %v", tc.held, backups)
+			} else if b, _ := os.ReadFile(backups[0]); string(b) != tc.heldBody {
+				t.Errorf("backup holds %q", b)
+			}
+			for _, want := range []string{"backed up  " + held + " -> " + backups[0], "removed    " + held, "recorded   " + aptSources.record} {
+				if !strings.Contains(out, want) {
+					t.Errorf("--apply lacks %q:\n%s", want, out)
+				}
+			}
+			var rec proRecord
+			if b, err := os.ReadFile(aptSources.record); err != nil || json.Unmarshal(b, &rec) != nil || len(rec.Steps) != 2 {
+				t.Errorf("record = %+v (%v), want the write and the removal", rec, err)
+			}
+			if len(ran) != 0 {
+				t.Errorf("ran %v", ran)
+			}
+
+			out, err = runDoctor(t, append(args, "--apply")...)
+			if err != nil || !strings.Contains(out, "Nothing to change") {
+				t.Errorf("second --apply = %v:\n%s", err, out)
+			}
+
+			if out, err := runDoctor(t, "--restore-apt-sources"); err != nil {
+				t.Fatalf("--restore-apt-sources = %v:\n%s", err, out)
+			}
+			if got := treeBytes(t, home); !maps.Equal(got, start) {
+				t.Errorf("after restore the tree is\n%v\nwant\n%v", got, start)
+			}
+		})
 	}
 }

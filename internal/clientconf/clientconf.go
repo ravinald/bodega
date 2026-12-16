@@ -372,8 +372,14 @@ func MakeConf(base string) File {
 	}
 }
 
-// AptSourcesPath is where a client installs the deb822 stanza.
-const AptSourcesPath = "/etc/apt/sources.list.d/bodega.sources"
+// AptSourcesPath is where a client installs the deb822 stanza, and
+// AptSourcesListPath where it installs the one-line form instead. A host holds
+// one of the two: the other names the same suites, and apt reading both warns
+// that each is configured twice.
+const (
+	AptSourcesPath     = "/etc/apt/sources.list.d/bodega.sources"
+	AptSourcesListPath = "/etc/apt/sources.list.d/bodega.list"
+)
 
 // Apt wraps a stanza aptsources rendered, with its notes. The caller renders
 // it because only the caller knows the suite, the signing state and whether
@@ -387,6 +393,17 @@ func Apt(src aptsources.Sources) File {
 		Content: src.Deb822 + "\n",
 		Notes:   src.Notes,
 	}
+}
+
+// AptList is Apt in the one-line form, for an Ubuntu release whose upgrader
+// rewrites no deb822 file. Only a stanza that names no trust is valid there:
+// that upgrader's python3-apt reads a bracketed option as an invalid entry,
+// and its closing migration to deb822 deletes the file holding it.
+func AptList(src aptsources.Sources) File {
+	f := Apt(src)
+	f.Paths = map[string]string{OSLinux: AptSourcesListPath}
+	f.Content = src.OneLine + "\n"
+	return f
 }
 
 // AptArchiveKeyPath is where a client installs a vendor archive's key, and

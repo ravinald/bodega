@@ -68,7 +68,8 @@ func (h *aptSourcesHost) step(name string) (quietStep, bool) {
 	}, true
 }
 
-// bodegaAptSources returns the target of the plan's bodega.sources, or ""
+// bodegaAptSources returns the target of the plan's bodega.sources or
+// bodega.list, or ""
 // when the plan writes none, and every apt target the plan writes.
 func bodegaAptSources(changes []clientconf.Change) (string, []string) {
 	var main string
@@ -78,7 +79,7 @@ func bodegaAptSources(changes []clientconf.Change) (string, []string) {
 			continue
 		}
 		targets = append(targets, c.Target)
-		if strings.HasSuffix(c.Record.Path, clientconf.AptSourcesPath) {
+		if strings.HasSuffix(c.Record.Path, clientconf.AptSourcesPath) || strings.HasSuffix(c.Record.Path, clientconf.AptSourcesListPath) {
 			main = c.Target
 		}
 	}
@@ -373,15 +374,24 @@ func aptServedRootsAt(base, token string, allowPlaintext bool) func() (map[strin
 // nil for a file that did not exist) and what the plan wrote. The plan's
 // backup sits beside the file under a timestamp, which a restore cannot
 // name, so the record carries the bytes itself; both files are a few lines.
+//
+// The same record carries the swap of bodega's own sources file between its
+// two formats (aptSwap): Removed for the file the plan no longer writes, with
+// Backup naming its copy, and a write for the one that replaced it.
 type upgraderWrite struct {
-	Path   string  `json:"upgrader_path"`
-	Before *string `json:"before"`
-	After  string  `json:"after"`
+	Path    string  `json:"upgrader_path"`
+	Before  *string `json:"before"`
+	After   string  `json:"after"`
+	Removed bool    `json:"removed,omitempty"`
+	Backup  string  `json:"backup,omitempty"`
 }
 
-// upgraderPaths are the files an upgraderWrite may name, so a record edited
-// by hand cannot point a restore at any other file.
+// upgraderPaths are the release-upgrade files upgraderWrites records.
 var upgraderPaths = []string{clientconf.UbuntuMetaReleasePath, clientconf.UbuntuUpgraderConfigPath}
+
+// recordedWritePaths are the files an upgraderWrite may name, so a record
+// edited by hand cannot point a restore at any other file.
+var recordedWritePaths = append(slices.Clone(upgraderPaths), clientconf.AptSourcesPath, clientconf.AptSourcesListPath)
 
 func (w upgraderWrite) name() string {
 	b, err := json.Marshal(w)
@@ -398,8 +408,11 @@ func parseUpgraderWrite(s string) (upgraderWrite, error) {
 	if err := d.Decode(&w); err != nil {
 		return upgraderWrite{}, err
 	}
-	if !slices.Contains(upgraderPaths, w.Path) {
+	if !slices.Contains(recordedWritePaths, w.Path) {
 		return upgraderWrite{}, fmt.Errorf("%q names %s, which is not a release-upgrade file doctor writes", s, w.Path)
+	}
+	if w.Backup != "" && filepath.Dir(w.Backup) != filepath.Dir(w.Path) {
+		return upgraderWrite{}, fmt.Errorf("%q names a backup outside %s", s, filepath.Dir(w.Path))
 	}
 	return w, nil
 }
@@ -431,6 +444,12 @@ func upgraderWrites(changes []clientconf.Change, root string) []string {
 func (w upgraderWrite) apply(root string) error {
 	path := filepath.Join(root, w.Path)
 	got, err := os.ReadFile(path)
+	if w.Removed {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%s is still in place, so its removal was not recorded; re-run doctor", path)
+		}
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("read %s: %w", path, err)
 	}
@@ -445,6 +464,9 @@ func (w upgraderWrite) apply(root string) error {
 func (w upgraderWrite) revert(root string) error {
 	path := filepath.Join(root, w.Path)
 	got, err := os.ReadFile(path)
+	if w.Removed {
+		return w.unremove(root, path, err)
+	}
 	switch {
 	case errors.Is(err, fs.ErrNotExist) && w.Before == nil:
 		return nil
@@ -456,4 +478,101 @@ func (w upgraderWrite) revert(root string) error {
 		return os.Remove(path)
 	}
 	return os.WriteFile(path, []byte(*w.Before), 0o644)
+}
+
+// unremove puts back a file the swap removed, provided nothing has taken its
+// place since, and then drops the backup the removal made, which holds the
+// same bytes.
+func (w upgraderWrite) unremove(root, path string, statErr error) error {
+	switch {
+	case statErr == nil:
+		return fmt.Errorf("%s exists again since doctor removed it, so it was not restored. Compare it with doctor's backup beside it, then remove its entry from the record", path)
+	case !errors.Is(statErr, fs.ErrNotExist):
+		return fmt.Errorf("read %s: %w", path, statErr)
+	case w.Before == nil:
+		return nil
+	}
+	if err := os.WriteFile(path, []byte(*w.Before), 0o644); err != nil {
+		return err
+	}
+	if w.Backup == "" {
+		return nil
+	}
+	backup := filepath.Join(root, w.Backup)
+	if got, err := os.ReadFile(backup); err == nil && string(got) == *w.Before {
+		return os.Remove(backup)
+	}
+	return nil
+}
+
+// aptSwap is the plan's bodega sources file replacing the one in the other
+// format: bodega.list on an Ubuntu release whose upgrader reads no deb822
+// file, bodega.sources everywhere else. Both name the same suites, so the old
+// one goes in the apply that writes the new.
+type aptSwap struct {
+	// write is the plan's change to keep; remove is the path, rooted like
+	// keep, and target the file, of the one it replaces.
+	write  clientconf.Change
+	keep   string
+	remove string
+	target string
+	before []byte
+}
+
+// plannedAptSwap finds the other format's file beside the bodega sources file
+// the plan writes, or nil when there is none.
+func plannedAptSwap(changes []clientconf.Change) (*aptSwap, error) {
+	for _, c := range changes {
+		if c.Record.System != manifest.TypeApt {
+			continue
+		}
+		keep, other := clientconf.AptSourcesPath, clientconf.AptSourcesListPath
+		if strings.HasSuffix(c.Record.Path, clientconf.AptSourcesListPath) {
+			keep, other = other, keep
+		} else if !strings.HasSuffix(c.Record.Path, clientconf.AptSourcesPath) {
+			continue
+		}
+		target := strings.TrimSuffix(c.Target, keep) + other
+		before, err := os.ReadFile(target)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return nil, nil
+		case err != nil:
+			return nil, fmt.Errorf("apt: read %s: %w; nothing was written. Run doctor as root, then re-run", target, err)
+		}
+		return &aptSwap{write: c, keep: keep, remove: other, target: target, before: before}, nil
+	}
+	return nil, nil
+}
+
+// apply backs up and removes the replaced file, then records the removal and
+// the write that replaced it, so --restore-apt-sources returns both. The
+// plan has written the new file by now.
+func (s *aptSwap) apply(suffix string) error {
+	backup, err := clientconf.Backup(s.target, suffix)
+	if err != nil {
+		return fmt.Errorf("back up %s, so it was not removed: %w", s.target, err)
+	}
+	fmt.Printf("backed up  %s -> %s\n", s.target, backup)
+	if err := os.Remove(s.target); err != nil {
+		return fmt.Errorf("remove %s: %w; %s now names the same suites beside it, so remove one by hand", s.target, err, s.write.Target)
+	}
+	fmt.Printf("removed    %s\n", s.target)
+	before := string(s.before)
+	steps := []string{}
+	if !s.write.Unchanged() {
+		w := upgraderWrite{Path: s.keep, After: string(s.write.New)}
+		if s.write.Existed {
+			old := string(s.write.Old)
+			w.Before = &old
+		}
+		steps = append(steps, w.name())
+	}
+	steps = append(steps, upgraderWrite{Path: s.remove, Before: &before, Removed: true, Backup: filepath.Join(filepath.Dir(s.remove), filepath.Base(backup))}.name())
+	l := aptSources.ledger()
+	if err := l.quiet(steps); err != nil {
+		return err
+	}
+	fmt.Printf("recorded   %s (undo: bodega doctor %s)\n", l.path, l.restoreFlag)
+	return nil
 }

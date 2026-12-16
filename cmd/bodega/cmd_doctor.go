@@ -879,6 +879,13 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 		fmt.Printf("\nrun        %-10s %s\n", clientconf.SystemCA, strings.Join(caStep, " "))
 		fmt.Println("           (rebuilds the system trust store with the CA above in it)")
 	}
+	swap, err := plannedAptSwap(changes)
+	if err != nil {
+		return err
+	}
+	if swap != nil {
+		fmt.Printf("\nremove     %-10s %s  %s replaces it\n", manifest.TypeApt, swap.target, filepath.Base(swap.write.Target))
+	}
 	bodegaSources, aptWritten := bodegaAptSources(changes)
 	var aptPlan []string
 	if bodegaSources != "" {
@@ -904,14 +911,17 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 		osPlan = steps
 	}
 	switch {
-	case changed == 0 && len(proPlan) == 0 && len(osPlan) == 0 && len(aptPlan) == 0 && dnfStep == nil && caStep == nil:
+	case changed == 0 && len(proPlan) == 0 && len(osPlan) == 0 && len(aptPlan) == 0 && dnfStep == nil && caStep == nil && swap == nil:
 		fmt.Println("\nNothing to change: every file already matches the plan.")
 		if ca != nil && req.apply {
 			return unreadCA(caOwed, caOSStore, planBase(records, client.BaseURL))
 		}
 		return nil
-	case !req.apply && len(proPlan)+len(osPlan)+len(aptPlan) > 0 || !req.apply && dnfStep != nil || !req.apply && caStep != nil:
+	case !req.apply && len(proPlan)+len(osPlan)+len(aptPlan) > 0 || !req.apply && dnfStep != nil || !req.apply && caStep != nil || !req.apply && swap != nil:
 		var runs []string
+		if swap != nil {
+			runs = append(runs, "removal of "+filepath.Base(swap.target))
+		}
 		if caStep != nil {
 			runs = append(runs, "the trust store step")
 		}
@@ -951,6 +961,11 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 				return err
 			}
 			fmt.Printf("recorded   %s (undo: bodega doctor %s)\n", l.path, l.restoreFlag)
+		}
+	}
+	if swap != nil {
+		if err := swap.apply(clientconf.BackupSuffix(time.Now())); err != nil {
+			return err
 		}
 	}
 	// Ahead of every step that fetches from bodega: apt-get update against a
@@ -1002,7 +1017,7 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 	for _, c := range changes {
 		switch {
 		case c.Unchanged():
-		case c.Record.System == manifest.TypeApt && strings.HasSuffix(c.Target, ".sources") && !aptHinted:
+		case c.Record.System == manifest.TypeApt && (strings.HasSuffix(c.Target, ".sources") || strings.HasSuffix(c.Target, ".list")) && !aptHinted:
 			aptHinted = true
 			fmt.Println("\nApply it:  apt-get update")
 		case c.Record.System == manifest.TypeRpm && strings.HasSuffix(c.Record.Path, clientconf.RpmRepoPath):

@@ -165,6 +165,17 @@ type Sources struct {
 // with a single line to spend on them.
 func (s Sources) Note() string { return strings.Join(s.Notes, " ") }
 
+// NamesTrust reports whether any stanza in s carries Signed-By: or Trusted:,
+// which a one-line entry can say only as a bracketed option.
+func (s Sources) NamesTrust() bool {
+	for _, line := range strings.Split(s.Deb822, "\n") {
+		if strings.HasPrefix(line, "Signed-By:") || strings.HasPrefix(line, "Trusted:") {
+			return true
+		}
+	}
+	return false
+}
+
 // BaseURL returns the base URL a client fetches from, resolving the
 // placeholder when State reports no public URL.
 func (s State) BaseURL() string {
@@ -236,21 +247,30 @@ func Render(st State) Sources {
 		"Components: " + components,
 	}
 
+	// A one-line entry names one suite, so a stanza of several is as many
+	// lines.
+	oneLine := func(option string) string {
+		lines := make([]string, len(suites))
+		for i, suite := range suites {
+			lines[i] = fmt.Sprintf("deb %s%s %s %s", option, uri, suite, components)
+		}
+		return strings.Join(lines, "\n")
+	}
 	out := Sources{Signed: st.Signed, Suite: suites[0], URI: uri, Archive: st.Archive, Mirrored: st.Mirrored, Components: components}
 	switch {
 	case st.Mirrored:
 		// No trust option at all. apt falls back to its configured trusted
 		// keyrings, which is where the distro archive key already lives.
 		out.Signed = true
-		out.OneLine = fmt.Sprintf("deb %s %s %s", uri, suites[0], components)
+		out.OneLine = oneLine("")
 		out.Notes = append(out.Notes, MirroredNote)
 	case st.Signed:
 		stanza = append(stanza, "Signed-By: "+ClientKeyringPath)
-		out.OneLine = fmt.Sprintf("deb [signed-by=%s] %s %s %s", ClientKeyringPath, uri, suites[0], components)
+		out.OneLine = oneLine("[signed-by=" + ClientKeyringPath + "] ")
 		out.Notes = append(out.Notes, SignedNote)
 	default:
 		stanza = append(stanza, "Trusted: yes")
-		out.OneLine = fmt.Sprintf("deb [trusted=yes] %s %s %s", uri, suites[0], components)
+		out.OneLine = oneLine("[trusted=yes] ")
 		out.Notes = append(out.Notes, UnsignedNote)
 	}
 	if strings.TrimRight(st.PublicURL, "/") == "" {
