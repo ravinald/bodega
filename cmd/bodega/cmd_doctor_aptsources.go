@@ -587,8 +587,34 @@ func planCodename(changes []clientconf.Change, suite string) string {
 	return suite[strings.LastIndex(suite, "/")+1:]
 }
 
-// releaseCodename is the form of a Debian or Ubuntu release codename.
-var releaseCodename = regexp.MustCompile(`^[a-z]+$`)
+// releaseForm is the form of a release codename, which every name in
+// releaseDistribution has and a pocket or another archive's stem does not.
+var releaseForm = regexp.MustCompile(`^[a-z]+$`)
+
+// releaseDistribution maps each Ubuntu and Debian release codename, as
+// distro-info-data's ubuntu.csv and debian.csv list them, to its distribution.
+// A suite's form cannot say it is a release: a vendor's "stable" or "nightly"
+// is as all-letter as "jammy", and often sits at the same URI. A release this
+// table lacks is kept and printed rather than guessed at.
+var releaseDistribution = func() map[string]string {
+	m := map[string]string{}
+	for dist, names := range map[string]string{
+		"ubuntu": "warty hoary breezy dapper edgy feisty gutsy hardy intrepid jaunty karmic lucid maverick natty oneiric precise quantal raring saucy trusty utopic vivid wily xenial yakkety zesty artful bionic cosmic disco eoan focal groovy hirsute impish jammy kinetic lunar mantic noble oracular plucky questing resolute",
+		"debian": "buzz rex bo hamm slink potato woody sarge etch lenny squeeze wheezy jessie stretch buster bullseye bookworm trixie forky duke",
+	} {
+		for _, name := range strings.Fields(names) {
+			m[name] = dist
+		}
+	}
+	return m
+}()
+
+// sameDistributionRelease reports whether other is another release of the
+// distribution suite is a release of.
+func sameDistributionRelease(suite, other string) bool {
+	dist, ok := releaseDistribution[suite]
+	return ok && other != suite && releaseDistribution[other] == dist
+}
 
 // aptRetiredArchives finds the files c, the plan's file for a vendor archive's
 // suite on the release the host runs, replaces: the same archive's files
@@ -635,7 +661,7 @@ func aptRetiredArchives(c clientconf.Change, suite string) ([]*aptSwap, error) {
 	var out []*aptSwap
 	for _, target := range siblings {
 		other := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(target), "bodega-"+prefix), ".sources")
-		if other == suite || !releaseCodename.MatchString(other) {
+		if other == suite || !releaseForm.MatchString(other) {
 			continue
 		}
 		before, err := os.ReadFile(target)
@@ -652,6 +678,13 @@ func aptRetiredArchives(c clientconf.Change, suite string) ([]*aptSwap, error) {
 		}) {
 			fmt.Printf("keep       %-10s %s  holds more than %s's %s suite; remove it by hand once %s serves this host\n",
 				manifest.TypeApt, target, owner, other, filepath.Base(c.Target))
+			continue
+		}
+		if !sameDistributionRelease(suite, other) {
+			if releaseDistribution[other] == "" {
+				fmt.Printf("keep       %-10s %s  %s is not a release codename doctor knows; remove it by hand if it is %s's old release\n",
+					manifest.TypeApt, target, other, owner)
+			}
 			continue
 		}
 		key := other

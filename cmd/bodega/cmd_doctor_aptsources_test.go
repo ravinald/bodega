@@ -710,3 +710,103 @@ func TestRetiredBareKeyArchiveKeepsOtherArchivesFiles(t *testing.T) {
 		t.Fatalf("want only bodega-jammy.sources retired, got %+v", swaps)
 	}
 }
+
+func TestDoctorUpgradeKeepsUnrelatedVendorAtDefaultRoot(t *testing.T) {
+	for _, archive := range []string{"tailscale", ""} {
+		name := archive
+		if name == "" {
+			name = "shared default root"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("HOME", root)
+			var ran []string
+			var fail error
+			stubAptHost(t, root, &ran, &fail)
+			var srv *httptest.Server
+			mux := http.NewServeMux()
+			files := map[string]string{}
+			mux.HandleFunc("GET /client/plan", func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("codename") != "ubuntu/noble" || r.URL.Query().Get("archives") != archive+"/noble" {
+					t.Errorf("unexpected plan query: %s", r.URL.RawQuery)
+				}
+				var plan clientconf.Plan
+				for path, body := range files {
+					sum := sha256.Sum256([]byte(body))
+					plan.Records = append(plan.Records, clientconf.PlanRecord{
+						Identity: "ubuntu-host", System: manifest.TypeApt, Action: clientconf.PlanInstall,
+						Path: "~" + path, URL: srv.URL + path, SHA256: hex.EncodeToString(sum[:]),
+					})
+				}
+				_ = json.NewEncoder(w).Encode(plan)
+			})
+			mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, files[r.URL.Path])
+			})
+			srv = httptest.NewServer(mux)
+			t.Cleanup(srv.Close)
+			distro := "Types: deb\nURIs: " + srv.URL + "/apt/ubuntu/\nSuites: noble\nComponents: main\n"
+			old := clientconf.AptArchiveIn(srv.URL, archive, "jammy", []string{"main"})
+			next := clientconf.AptArchiveIn(srv.URL, archive, "noble", []string{"main"})
+			grafana := clientconf.AptArchiveIn(srv.URL, "", "stable", []string{"main"})
+			writeAptTree(t, root, map[string]string{
+				clientconf.AptSourcesPath:        distro,
+				old.Path(clientconf.OSLinux):     old.Content,
+				grafana.Path(clientconf.OSLinux): grafana.Content,
+			})
+			files[clientconf.AptSourcesPath] = distro
+			files[next.Path(clientconf.OSLinux)] = next.Content
+			out, err := runDoctor(t, "--configure", "apt", "--suite", "ubuntu/noble", "--archive", archive+"/noble",
+				"--apply", "--url", srv.URL, "--allow-plaintext")
+			if err != nil {
+				t.Fatalf("documented vendor upgrade command: %v\n%s", err, out)
+			}
+			if got, err := os.ReadFile(filepath.Join(root, grafana.Path(clientconf.OSLinux))); err != nil || string(got) != grafana.Content {
+				t.Errorf("re-pointing the release vendor removed or changed Grafana's stable source: %v\n%s", err, out)
+			}
+			entries, err := clientconf.LoadAptSources(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			foundStable := false
+			for _, entry := range entries {
+				for _, suite := range entry.Suites {
+					foundStable = foundStable || suite == "stable"
+				}
+			}
+			if !foundStable {
+				t.Error("apt no longer reads the unrelated stable vendor suite")
+			}
+		})
+	}
+}
+
+// Within one archive, only another release of the planned codename's
+// distribution is the old release: a channel such as stable, or another
+// distribution's release, stays.
+func TestRetiredArchiveIsOnlyAnotherReleaseOfTheSameDistribution(t *testing.T) {
+	root := t.TempDir()
+	base := "https://bodega.example"
+	var write []string
+	tree := map[string]string{}
+	for _, key := range []string{"vendor/jammy", "vendor/stable", "vendor/bookworm", "vendor/nightly"} {
+		f := clientconf.AptArchiveIn(base, "vendor", key, []string{"main"})
+		tree[f.Path(clientconf.OSLinux)] = f.Content
+		write = append(write, f.Path(clientconf.OSLinux))
+	}
+	writeAptTree(t, root, tree)
+	next := clientconf.AptArchiveIn(base, "vendor", "vendor/noble", []string{"main"})
+	path := next.Path(clientconf.OSLinux)
+	c := clientconf.Change{
+		Record: clientconf.PlanRecord{System: manifest.TypeApt, Path: "~" + path},
+		Target: filepath.Join(root, path),
+		New:    []byte(next.Content),
+	}
+	swaps, err := aptRetiredArchives(c, "noble")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(swaps) != 1 || swaps[0].remove != clientconf.AptArchiveSourcesPath("vendor/jammy") {
+		t.Fatalf("want only vendor/jammy retired from %v, got %+v", write, swaps)
+	}
+}
