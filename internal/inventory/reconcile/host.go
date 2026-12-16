@@ -25,7 +25,11 @@ type SourceState struct {
 	LastReport *time.Time `json:"last_report"`
 	LastPoll   *time.Time `json:"last_poll,omitempty"`
 	Stale      bool       `json:"stale"`
-	Reason     string     `json:"reason,omitempty"`
+	// Awaiting is set for a host mapped to the instance that has not
+	// reported yet and was mapped (an osquery node enrolled) less than twice
+	// the interval ago: it is new, not broken, and not stale yet.
+	Awaiting bool   `json:"awaiting_first_report,omitempty"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 // Component is one installed component in a host's current set: the union of
@@ -70,10 +74,10 @@ func (r *Reconciler) Host(ctx context.Context, identity string) (*HostReport, er
 	if err != nil {
 		return nil, err
 	}
-	mapped := map[string]bool{}
+	mapped := map[string]time.Time{}
 	for _, h := range hosts {
 		if h.Identity == identity {
-			mapped[h.Source] = true
+			mapped[h.Source] = earliest(mapped[h.Source], h.FirstSeen)
 		}
 	}
 	if len(mapped) == 0 {
@@ -82,7 +86,17 @@ func (r *Reconciler) Host(ctx context.Context, identity string) (*HostReport, er
 	return r.host(ctx, identity, mapped)
 }
 
-func (r *Reconciler) host(ctx context.Context, identity string, mapped map[string]bool) (*HostReport, error) {
+// earliest is the earlier of two times, a zero one counting as absent.
+func earliest(a, b time.Time) time.Time {
+	if a.IsZero() || (!b.IsZero() && b.Before(a)) {
+		return b
+	}
+	return a
+}
+
+// host assembles identity's state from mapped, each source instance mapped
+// to it with when it was first mapped there.
+func (r *Reconciler) host(ctx context.Context, identity string, mapped map[string]time.Time) (*HostReport, error) {
 	now := r.now()
 	latest, err := r.DB.LatestInventoryReports(ctx, identity)
 	if err != nil {
@@ -102,8 +116,8 @@ func (r *Reconciler) host(ctx context.Context, identity string, mapped map[strin
 	for _, rep := range latest {
 		bySource[rep.Source] = rep
 	}
-	for _, src := range sortedKeys(mapped) {
-		st, err := r.sourceState(ctx, src, bySource[src], now)
+	for _, src := range sortedKeys(boolKeys(mapped)) {
+		st, err := r.sourceState(ctx, src, bySource[src], mapped[src], now)
 		if err != nil {
 			return nil, err
 		}
@@ -178,7 +192,11 @@ func (r *Reconciler) attachAdvisories(ctx context.Context, comps []Component) er
 // instance's interval. For a pull source a report exists only where a poll
 // succeeded and returned the host, so its last report is its last successful
 // poll covering the host.
-func (r *Reconciler) sourceState(ctx context.Context, src string, rep audit.InventoryReport, now time.Time) (SourceState, error) {
+//
+// A push host that never reported is awaiting its first report, not stale,
+// until twice the interval has passed since mappedAt: an osquery node's
+// enrollment, or the bind. It still names no report and is no alert.
+func (r *Reconciler) sourceState(ctx context.Context, src string, rep audit.InventoryReport, mappedAt, now time.Time) (SourceState, error) {
 	st := SourceState{Instance: src, ReportID: rep.ID}
 	if !rep.ReceivedAt.IsZero() {
 		t := rep.ReceivedAt
@@ -205,6 +223,9 @@ func (r *Reconciler) sourceState(ctx context.Context, src string, rep audit.Inve
 	switch {
 	case st.LastReport == nil && inst.Source.Mode() == inventory.ModePull:
 		st.Stale, st.Reason = true, "no successful poll has returned this host"
+	case st.LastReport == nil && !mappedAt.IsZero() && now.Sub(mappedAt) <= window:
+		st.Awaiting = true
+		st.Reason = fmt.Sprintf("enrolled, awaiting first report (mapped %s ago)", now.Sub(mappedAt).Round(time.Minute))
 	case st.LastReport == nil:
 		st.Stale, st.Reason = true, "this host has never reported through this instance"
 	case now.Sub(*st.LastReport) > window:
@@ -337,12 +358,12 @@ func (r *Reconciler) Hosts(ctx context.Context) ([]HostSummary, error) {
 	if err != nil {
 		return nil, err
 	}
-	byIdentity := map[string]map[string]bool{}
+	byIdentity := map[string]map[string]time.Time{}
 	for _, h := range hosts {
 		if byIdentity[h.Identity] == nil {
-			byIdentity[h.Identity] = map[string]bool{}
+			byIdentity[h.Identity] = map[string]time.Time{}
 		}
-		byIdentity[h.Identity][h.Source] = true
+		byIdentity[h.Identity][h.Source] = earliest(byIdentity[h.Identity][h.Source], h.FirstSeen)
 	}
 	out := make([]HostSummary, 0, len(byIdentity))
 	for _, id := range sortedKeys(boolKeys(byIdentity)) {

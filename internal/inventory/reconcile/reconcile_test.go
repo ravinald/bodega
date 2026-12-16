@@ -527,8 +527,9 @@ func TestStalenessPerInstance(t *testing.T) {
 	if fresh["cdx"].Stale || fresh["vendor"].Stale {
 		t.Errorf("at 1.5 intervals: cdx %+v, vendor %+v; want neither stale", fresh["cdx"], fresh["vendor"])
 	}
-	if !fresh["agent"].Stale || !strings.Contains(fresh["agent"].Reason, "never reported") {
-		t.Errorf("agent = %+v, want stale: mapped and never reported", fresh["agent"])
+	// Mapped 90 minutes ago and silent since: new, not yet stale.
+	if fresh["agent"].Stale || !fresh["agent"].Awaiting || !strings.Contains(fresh["agent"].Reason, "awaiting first report") {
+		t.Errorf("agent = %+v, want awaiting its first report within twice the interval of its mapping", fresh["agent"])
 	}
 	if fresh["vendor"].LastPoll == nil {
 		t.Error("a pull instance's state carries its last successful poll")
@@ -537,6 +538,9 @@ func TestStalenessPerInstance(t *testing.T) {
 	late := state(time.Now().Add(150 * time.Minute))
 	if !late["cdx"].Stale || !late["vendor"].Stale {
 		t.Errorf("at 2.5 intervals: cdx %+v, vendor %+v; want both stale", late["cdx"], late["vendor"])
+	}
+	if !late["agent"].Stale || late["agent"].Awaiting || !strings.Contains(late["agent"].Reason, "never reported") {
+		t.Errorf("agent = %+v, want stale: mapped more than twice the interval ago and never reported", late["agent"])
 	}
 
 	h.bind("vendor", "v-43", "db-01")

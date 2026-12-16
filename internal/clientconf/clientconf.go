@@ -607,6 +607,11 @@ type OsqueryFlag struct {
 // public_url's port and the endpoints carry its path. It is nil when base or
 // the endpoint does not parse.
 //
+// The distributed flags let bodega ask a node for its package query between
+// scheduled snapshots: at enrollment, so a new host reports within one
+// distributed_interval rather than one schedule interval, and on
+// `bodega inventory refresh`. bodega queues no other query.
+//
 // logger_plugin is merged rather than set because a deployed host may feed
 // its filesystem log, osquery's default, to something else. host_identifier
 // defaults to uuid because osquery's own default, hostname, changes when a
@@ -642,6 +647,10 @@ func OsqueryFlags(base string, src OsqueryPlan, goos string) []OsqueryFlag {
 		OsqueryFlag{OsqueryFlagDefault, "logger_plugin", "filesystem,tls"},
 		OsqueryFlag{OsqueryFlagInclude, "logger_plugin", "tls"},
 		set("logger_tls_endpoint", path+"/log"),
+		set("disable_distributed", "false"),
+		set("distributed_plugin", "tls"),
+		set("distributed_tls_read_endpoint", path+"/distributed_read"),
+		set("distributed_tls_write_endpoint", path+"/distributed_write"),
 	)
 	if src.Origins {
 		out = append(out, OsqueryFlag{OsqueryFlagDefault, "extensions_autoload", OsqueryAutoloadPaths[goos]})

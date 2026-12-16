@@ -1111,6 +1111,10 @@ A Linux host with no flagfile ends up with the following, and one that has a fla
 --host_identifier=uuid
 --logger_plugin=filesystem,tls
 --logger_tls_endpoint=/api/v1/inventory/sources/osq/log
+--disable_distributed=false
+--distributed_plugin=tls
+--distributed_tls_read_endpoint=/api/v1/inventory/sources/osq/distributed_read
+--distributed_tls_write_endpoint=/api/v1/inventory/sources/osq/distributed_write
 --extensions_autoload=/etc/osquery/extensions.load
 ```
 
@@ -1130,6 +1134,10 @@ On FreeBSD:
 --host_identifier=uuid
 --logger_plugin=filesystem,tls
 --logger_tls_endpoint=/api/v1/inventory/sources/osq/log
+--disable_distributed=false
+--distributed_plugin=tls
+--distributed_tls_read_endpoint=/api/v1/inventory/sources/osq/distributed_read
+--distributed_tls_write_endpoint=/api/v1/inventory/sources/osq/distributed_write
 --extensions_autoload=/usr/local/etc/osquery/extensions.load
 ```
 

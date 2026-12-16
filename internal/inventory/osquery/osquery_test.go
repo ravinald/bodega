@@ -157,7 +157,7 @@ func TestSettings(t *testing.T) {
 		}
 		return out
 	}
-	if got := paths(insts[0].Source); !reflect.DeepEqual(got, []string{RouteEnroll, RouteConfig, RouteLog}) {
+	if got := paths(insts[0].Source); !reflect.DeepEqual(got, []string{RouteEnroll, RouteConfig, RouteLog, RouteDistributedRead, RouteDistributedWrite}) {
 		t.Errorf("server routes = %v", got)
 	}
 	if got := paths(insts[1].Source); !reflect.DeepEqual(got, []string{RouteResults}) {
@@ -504,4 +504,85 @@ func mustEvent(t *testing.T, s string) event {
 		t.Fatal(err)
 	}
 	return ev
+}
+
+// A node is asked for its package query from enrollment until it answers,
+// and again after a refresh. The answer is stored as a report under the
+// node's identity, like a scheduled snapshot, and a node not pending is
+// handed no query.
+func TestDistributedFirstReport(t *testing.T) {
+	h := serverHarness(t)
+	ctx := context.Background()
+	key := h.enroll(h.secret("s1", "web-01", nil))
+
+	type work struct {
+		Queries   map[string]string `json:"queries"`
+		Discovery map[string]string `json:"discovery"`
+	}
+	read := func() work {
+		t.Helper()
+		rec := h.post(RouteDistributedRead, `{"node_key":"`+key+`"}`)
+		var w work
+		if err := json.Unmarshal(rec.Body.Bytes(), &w); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("distributed read = %d %s", rec.Code, rec.Body)
+		}
+		return w
+	}
+	first := read()
+	sched := Schedule(config.OsqueryDirs{}, 30*time.Minute, false)
+	for _, name := range []string{QueryLinux, QueryFreeBSD} {
+		if first.Queries[name] != sched[name].Query {
+			t.Errorf("pending node: %s = %q, want the schedule's query", name, first.Queries[name])
+		}
+	}
+	if !strings.Contains(first.Discovery[QueryLinux], "name = 'deb_packages'") ||
+		!strings.Contains(first.Discovery[QueryFreeBSD], "name = '"+TableFreeBSDPkg+"'") {
+		t.Errorf("discovery = %+v, want each query guarded by its platform's table", first.Discovery)
+	}
+
+	// The linux host ran its query; the freebsd one never passed discovery
+	// and so is absent from the write.
+	rec := h.post(RouteDistributedWrite, `{"node_key":"`+key+`","queries":{"`+QueryLinux+`":[
+ {"ecosystem":"apt","name":"curl","version":"8.5.0","path":""}]},"statuses":{"`+QueryLinux+`":0},"messages":{}}`)
+	if rec.Code != http.StatusOK || decode(t, rec)["node_invalid"] != false {
+		t.Fatalf("distributed write = %d %s", rec.Code, rec.Body)
+	}
+	reps, err := h.db.InventoryReports(ctx, "osq")
+	if err != nil || len(reps) != 1 || reps[0].Identity != "web-01" || reps[0].ExternalID != KeyDigest(key) ||
+		len(reps[0].Components) != 1 || reps[0].Components[0].Name != "curl" {
+		t.Fatalf("reports after the write = %+v, %v; want curl under web-01", reps, err)
+	}
+	if again := read(); len(again.Queries) != 0 {
+		t.Errorf("answered node handed %+v, want no query", again.Queries)
+	}
+
+	if n, err := h.db.RequestOsqueryRefresh(ctx, "", "web-01"); err != nil || n != 1 {
+		t.Fatalf("refresh = %d, %v", n, err)
+	}
+	if len(read().Queries) != 2 {
+		t.Error("a refreshed node was handed no query")
+	}
+	// A query the host could not run is not asked again every check-in,
+	// and stores nothing.
+	rec = h.post(RouteDistributedWrite, `{"node_key":"`+key+`","queries":{"`+QueryLinux+`":[]},"statuses":{"`+QueryLinux+`":1},"messages":{"`+QueryLinux+`":"no such table"}}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("failed-query write = %d %s", rec.Code, rec.Body)
+	}
+	if reps, _ := h.db.InventoryReports(ctx, "osq"); len(reps) != 1 {
+		t.Errorf("a failed query stored a report: %d reports", len(reps))
+	}
+	if again := read(); len(again.Queries) != 0 {
+		t.Errorf("node that failed its query handed %+v, want none", again.Queries)
+	}
+
+	before := h.refusals()
+	forged := strings.Repeat("cd", 32)
+	for _, route := range []string{RouteDistributedRead, RouteDistributedWrite} {
+		if out := decode(t, h.post(route, `{"node_key":"`+forged+`"}`)); out["node_invalid"] != true {
+			t.Errorf("%s with a forged node_key = %v, want node_invalid", route, out)
+		}
+	}
+	if h.refusals() != before+2 {
+		t.Errorf("forged node_keys recorded %d refusals, want 2", h.refusals()-before)
+	}
 }
