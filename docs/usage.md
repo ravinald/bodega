@@ -4234,12 +4234,19 @@ It reads them by the rules the `apt-sources` row uses, `mirror+file` lists inclu
 The files the plan writes, `bodega.sources` among them, are never touched.
 
 A source naming neither a public archive nor bodega, such as a vendor's repository, is listed and left in place.
+
+A source naming bodega's host is compared with the files the plan writes, `bodega.sources` or `bodega.list` alike, target by target: every type, URI, suite and component it expands to, with a URI's trailing slash ignored as apt ignores it.
+When every one of its targets is one the plan writes, apt would warn on each `apt-get update` that the target is configured multiple times, so the source is disabled like a public one and the line names the file it duplicates.
+This is the host moved to bodega by hand before doctor ran, and the host whose release upgrade moved bodega's lines into `third-party.sources`.
+A source naming bodega for any target the plan does not write, such as another pocket, another component or a vendor archive's root, is listed with those targets and left in place.
 Without `--apply` the plan prints each source it would disable:
 
 ```text
 disable    apt        /etc/apt/sources.list.d/ubuntu.sources:9  http://archive.ubuntu.com/ubuntu/ names archive.ubuntu.com; adds Enabled: no
 disable    apt        /etc/apt/sources.list.d/ubuntu.sources:17  http://security.ubuntu.com/ubuntu/ names security.ubuntu.com; adds Enabled: no
+disable    apt        /etc/apt/sources.list.d/third-party.sources:1  https://bodega.internal/apt/ubuntu duplicates /etc/apt/sources.list.d/bodega.sources; adds Enabled: no
 keep       apt        /etc/apt/sources.list.d/docker.sources:1  https://download.docker.com/linux/ubuntu names neither a public archive nor bodega; left in place
+keep       apt        /etc/apt/sources.list:3  https://bodega.internal/apt/ubuntu/ names bodega for deb https://bodega.internal/apt/ubuntu/ resolute-proposed main, which no file the plan writes configures; left in place
            (undo: bodega doctor --restore-apt-sources)
 ```
 

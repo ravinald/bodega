@@ -70,28 +70,88 @@ func (h *aptSourcesHost) step(name string) (quietStep, bool) {
 }
 
 // bodegaAptSources returns the target of the plan's bodega.sources or
-// bodega.list, or ""
-// when the plan writes none, and every apt target the plan writes.
-func bodegaAptSources(changes []clientconf.Change) (string, []string) {
+// bodega.list, or "" when the plan writes none, and every apt file the plan
+// writes.
+func bodegaAptSources(changes []clientconf.Change) (string, []clientconf.Change) {
 	var main string
-	var targets []string
+	var written []clientconf.Change
 	for _, c := range changes {
 		if c.Record.System != manifest.TypeApt {
 			continue
 		}
-		targets = append(targets, c.Target)
+		written = append(written, c)
 		if strings.HasSuffix(c.Record.Path, clientconf.AptSourcesPath) || strings.HasSuffix(c.Record.Path, clientconf.AptSourcesListPath) {
 			main = c.Target
 		}
 	}
-	return main, targets
+	return main, written
+}
+
+// aptTarget is one index apt fetches for a source. apt warns that a target
+// two enabled sources both name is "configured multiple times".
+type aptTarget struct{ typ, uri, suite, component string }
+
+func (t aptTarget) String() string {
+	return strings.TrimSpace(strings.Join([]string{t.typ, t.uri, t.suite, t.component}, " "))
+}
+
+// aptTargets expands an entry into every target it names. apt appends a
+// slash to a URI that lacks one, so both spellings are one URI.
+func aptTargets(e clientconf.AptSourceEntry) []aptTarget {
+	comps := e.Components
+	if len(comps) == 0 {
+		comps = []string{""}
+	}
+	var out []aptTarget
+	for _, typ := range e.Types {
+		for _, uri := range e.URIs {
+			uri = strings.TrimRight(uri, "/") + "/"
+			for _, suite := range e.Suites {
+				for _, c := range comps {
+					out = append(out, aptTarget{typ, uri, suite, c})
+				}
+			}
+		}
+	}
+	return out
+}
+
+// writtenAptTargets maps every target a sources file the plan writes names
+// to that file, as the host will see it.
+func (h *aptSourcesHost) writtenAptTargets(written []clientconf.Change) (map[aptTarget]string, error) {
+	out := map[aptTarget]string{}
+	for _, c := range written {
+		var entries []clientconf.AptSourceEntry
+		var err error
+		switch filepath.Ext(c.Target) {
+		case ".sources":
+			entries, err = clientconf.AptStanzaEntries(string(c.New))
+		case ".list":
+			entries, err = clientconf.AptListEntries(string(c.New))
+		default:
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("apt: the plan's %s: %w", c.Target, err)
+		}
+		shown := "/" + strings.TrimLeft(strings.TrimPrefix(c.Target, strings.TrimRight(h.root, "/")), "/")
+		for _, e := range entries {
+			for _, t := range aptTargets(e) {
+				if _, seen := out[t]; !seen {
+					out[t] = shown
+				}
+			}
+		}
+	}
+	return out, nil
 }
 
 // plan names the edits that disable every public-archive source on this
-// host, and prints each source it disables or leaves in place. written are
-// the files the plan itself writes, never edited; baseURL is the bodega the
-// host reads from, whose sources are neither disabled nor listed.
-func (h *aptSourcesHost) plan(written []string, baseURL string) ([]string, error) {
+// host, and every source naming bodega whose targets the plan's own files
+// already name, and prints each source it disables or leaves in place.
+// written are the apt files the plan writes and removed the ones it removes,
+// neither of them edited here; baseURL is the bodega the host reads from.
+func (h *aptSourcesHost) plan(written []clientconf.Change, removed []string, baseURL string) ([]string, error) {
 	if h.goos != "linux" {
 		return nil, nil
 	}
@@ -101,6 +161,14 @@ func (h *aptSourcesHost) plan(written []string, baseURL string) ([]string, error
 	}
 	if _, err := h.ledger().load(); err != nil {
 		return nil, err
+	}
+	writes, err := h.writtenAptTargets(written)
+	if err != nil {
+		return nil, err
+	}
+	skip := slices.Clone(removed)
+	for _, c := range written {
+		skip = append(skip, c.Target)
 	}
 	bodegaHost := ""
 	if u, err := url.Parse(baseURL); err == nil {
@@ -112,12 +180,35 @@ func (h *aptSourcesHost) plan(written []string, baseURL string) ([]string, error
 			return err == nil && bodegaHost != "" && strings.EqualFold(u.Hostname(), bodegaHost)
 		})
 	}
+	// loaded is read only when a source names bodega, so a host whose other
+	// sources apt cannot read is planned as it was before bodega sources
+	// were compared.
+	var loaded map[string]clientconf.AptSourceEntry
+	var loadErr error
+	entryOf := func(s host.AptSource) (clientconf.AptSourceEntry, error) {
+		if loaded == nil && loadErr == nil {
+			entries, err := clientconf.LoadAptSources(h.root)
+			loadErr = err
+			loaded = map[string]clientconf.AptSourceEntry{}
+			for _, e := range entries {
+				loaded[fmt.Sprintf("%s:%d", e.File, e.Line)] = e
+			}
+		}
+		if loadErr != nil {
+			return clientconf.AptSourceEntry{}, loadErr
+		}
+		e, ok := loaded[fmt.Sprintf("%s:%d", filepath.Join(h.root, s.File), s.Line)]
+		if !ok {
+			return e, errors.New("apt does not read it")
+		}
+		return e, nil
+	}
 
 	var steps []string
 	var order []string
 	byFile := map[string][]host.AptSource{}
 	for _, s := range sources {
-		if slices.Contains(written, filepath.Join(h.root, s.File)) {
+		if slices.Contains(skip, filepath.Join(h.root, s.File)) {
 			continue
 		}
 		if _, seen := byFile[s.File]; !seen {
@@ -128,21 +219,45 @@ func (h *aptSourcesHost) plan(written []string, baseURL string) ([]string, error
 	keep := func(s host.AptSource, why string) {
 		fmt.Printf("keep       %-10s %s:%d  %s %s; left in place\n", manifest.TypeApt, s.File, s.Line, clientconf.RedactLocations(strings.Join(s.URIs, " ")), why)
 	}
+	type off struct {
+		s   host.AptSource
+		why string
+	}
 	for _, file := range order {
-		var disable []host.AptSource
+		var disable []off
 		for _, s := range byFile[file] {
 			switch {
 			case s.Public != "":
-				disable = append(disable, s)
+				disable = append(disable, off{s, "names " + s.Public})
 			case !namesBodega(s.URIs):
 				keep(s, "names neither a public archive nor bodega")
+			default:
+				e, err := entryOf(s)
+				if err != nil {
+					keep(s, "names bodega, and its targets could not be compared with the plan's: "+err.Error())
+					continue
+				}
+				var dups, missing []string
+				for _, t := range aptTargets(e) {
+					if f, ok := writes[t]; !ok {
+						missing = append(missing, t.String())
+					} else if !slices.Contains(dups, f) {
+						dups = append(dups, f)
+					}
+				}
+				if len(missing) > 0 || len(dups) == 0 {
+					keep(s, "names bodega for "+clientconf.RedactLocations(strings.Join(missing, ", "))+", which no file the plan writes configures")
+					continue
+				}
+				disable = append(disable, off{s, "duplicates " + strings.Join(dups, ", ")})
 			}
 		}
 		if len(disable) == 0 {
 			continue
 		}
 		lines := make([]int, len(disable))
-		for i, s := range disable {
+		for i, d := range disable {
+			s := d.s
 			lines[i] = s.Line
 			how := "comments the line out"
 			switch {
@@ -151,9 +266,9 @@ func (h *aptSourcesHost) plan(written []string, baseURL string) ([]string, error
 			case s.Deb822:
 				how = "adds Enabled: no"
 			}
-			fmt.Printf("disable    %-10s %s:%d  %s names %s; %s\n", manifest.TypeApt, s.File, s.Line, clientconf.RedactLocations(strings.Join(s.URIs, " ")), s.Public, how)
+			fmt.Printf("disable    %-10s %s:%d  %s %s; %s\n", manifest.TypeApt, s.File, s.Line, clientconf.RedactLocations(strings.Join(s.URIs, " ")), d.why, how)
 		}
-		e, err := host.DisableAptSources(h.root, file, disable[0].Deb822, lines)
+		e, err := host.DisableAptSources(h.root, file, disable[0].s.Deb822, lines)
 		if err != nil {
 			return nil, fmt.Errorf("apt: %w", err)
 		}

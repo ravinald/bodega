@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -279,7 +280,7 @@ func TestDoctorConfigureAptReappliesToARecordedFile(t *testing.T) {
 			h := &aptSourcesHost{goos: "linux", root: root, record: filepath.Join(root, "record.json")}
 			apply := func() {
 				t.Helper()
-				steps, err := h.plan(nil, "https://bodega.internal")
+				steps, err := h.plan(nil, nil, "https://bodega.internal")
 				if err != nil || len(steps) != 1 {
 					t.Fatalf("plan = %v, %v", steps, err)
 				}
@@ -296,7 +297,7 @@ func TestDoctorConfigureAptReappliesToARecordedFile(t *testing.T) {
 			}
 			apply()
 			assertNoPublicAptSource(t, root)
-			if steps, err := h.plan(nil, "https://bodega.internal"); err != nil || len(steps) != 0 {
+			if steps, err := h.plan(nil, nil, "https://bodega.internal"); err != nil || len(steps) != 0 {
 				t.Errorf("third plan = %v, %v; want nothing", steps, err)
 			}
 			if err := h.ledger().restore(); err != nil {
@@ -319,7 +320,7 @@ func TestDoctorRestoreAptSourcesKeepsTheRecordWhenRefused(t *testing.T) {
 	path := "/etc/apt/sources.list.d/ubuntu.sources"
 	writeAptTree(t, root, map[string]string{path: resoluteUbuntuSources})
 	h := &aptSourcesHost{goos: "linux", root: root, record: filepath.Join(root, "record.json")}
-	steps, err := h.plan(nil, "https://bodega.internal")
+	steps, err := h.plan(nil, nil, "https://bodega.internal")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -808,5 +809,133 @@ func TestRetiredArchiveIsOnlyAnotherReleaseOfTheSameDistribution(t *testing.T) {
 	}
 	if len(swaps) != 1 || swaps[0].remove != clientconf.AptArchiveSourcesPath("vendor/jammy") {
 		t.Fatalf("want only vendor/jammy retired from %v, got %+v", write, swaps)
+	}
+}
+
+// A source naming bodega that names nothing the plan's own file does not is
+// a duplicate apt warns about on every update, so it is disabled like a
+// public archive; one naming any target the plan leaves out is kept and
+// printed. Targets compare as apt expands them, trailing slash or not.
+func TestDoctorConfigureAptDisablesSourcesDuplicatingBodega(t *testing.T) {
+	const (
+		jammyList  = "deb http://127.0.0.1/apt/ubuntu/ jammy main\ndeb http://127.0.0.1/apt/ubuntu/ jammy-updates main\n"
+		jammyHeld  = "deb http://127.0.0.1/apt/ubuntu jammy main\ndeb http://127.0.0.1/apt/ubuntu/ jammy-updates main\ndeb http://127.0.0.1/apt/ubuntu/ jammy-backports main\n"
+		nobleWrite = "Types: deb\nURIs: http://127.0.0.1/apt/ubuntu/\nSuites: noble\nComponents: main universe\n\nTypes: deb\nURIs: http://127.0.0.1/apt/ubuntu/\nSuites: noble-updates\nComponents: main universe\n"
+		nobleHeld  = "Types: deb\nURIs: http://127.0.0.1/apt/ubuntu\nSuites: noble noble-updates\nComponents: main universe\n"
+		thirdParty = "/etc/apt/sources.list.d/third-party.sources"
+	)
+	for _, tc := range []struct {
+		name            string
+		tree            map[string]string
+		planned, body   string
+		want, notWant   []string
+		edited, intact  string
+		editedHasString string
+	}{
+		{
+			name:    "one-line sources.list beside bodega.list",
+			tree:    map[string]string{"/etc/apt/sources.list": jammyHeld},
+			planned: clientconf.AptSourcesListPath, body: jammyList,
+			want: []string{
+				"disable    apt        /etc/apt/sources.list:1  http://127.0.0.1/apt/ubuntu duplicates " + clientconf.AptSourcesListPath + "; comments the line out",
+				"disable    apt        /etc/apt/sources.list:2  http://127.0.0.1/apt/ubuntu/ duplicates " + clientconf.AptSourcesListPath + "; comments the line out",
+				"keep       apt        /etc/apt/sources.list:3  http://127.0.0.1/apt/ubuntu/ names bodega for deb http://127.0.0.1/apt/ubuntu/ jammy-backports main, which no file the plan writes configures; left in place",
+			},
+			edited:          "/etc/apt/sources.list",
+			editedHasString: "# deb http://127.0.0.1/apt/ubuntu jammy main\n# deb http://127.0.0.1/apt/ubuntu/ jammy-updates main\ndeb http://127.0.0.1/apt/ubuntu/ jammy-backports main\n",
+		},
+		{
+			name:    "deb822 third-party.sources beside bodega.sources",
+			tree:    map[string]string{thirdParty: nobleHeld},
+			planned: clientconf.AptSourcesPath, body: nobleWrite,
+			want: []string{
+				"disable    apt        " + thirdParty + ":1  http://127.0.0.1/apt/ubuntu duplicates " + clientconf.AptSourcesPath + "; adds Enabled: no",
+			},
+			notWant:         []string{"keep "},
+			edited:          thirdParty,
+			editedHasString: "Enabled: no\n" + nobleHeld,
+		},
+		{
+			name:    "a component the plan does not write is kept",
+			tree:    map[string]string{thirdParty: strings.Replace(nobleHeld, "main universe", "main universe restricted", 1)},
+			planned: clientconf.AptSourcesPath, body: nobleWrite,
+			want: []string{
+				"keep       apt        " + thirdParty + ":1  http://127.0.0.1/apt/ubuntu names bodega for deb http://127.0.0.1/apt/ubuntu/ noble restricted, deb http://127.0.0.1/apt/ubuntu/ noble-updates restricted, which no file the plan writes configures; left in place",
+			},
+			notWant: []string{"disable "},
+		},
+		{
+			name:    "bodega's own file in the other format is removed, not disabled",
+			tree:    map[string]string{clientconf.AptSourcesPath: nobleHeld},
+			planned: clientconf.AptSourcesListPath, body: "deb http://127.0.0.1/apt/ubuntu/ noble main universe\ndeb http://127.0.0.1/apt/ubuntu/ noble-updates main universe\n",
+			want:    []string{"bodega.list replaces it"},
+			notWant: []string{"disable ", "keep "},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			writeAptTree(t, home, tc.tree)
+			start := treeBytes(t, home)
+			var ran []string
+			var fail error
+			stubAptHost(t, home, &ran, &fail)
+			srv := aptFormatPlanServer(t, tc.planned, tc.body)
+			args := []string{"--configure", "apt", "--url", srv.URL, "--allow-plaintext"}
+
+			out, err := runDoctor(t, args...)
+			if err != nil {
+				t.Fatalf("dry run = %v:\n%s", err, out)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(out, want) {
+					t.Errorf("dry run lacks %q:\n%s", want, out)
+				}
+			}
+			for _, not := range tc.notWant {
+				if strings.Contains(out, not) {
+					t.Errorf("dry run has %q:\n%s", not, out)
+				}
+			}
+
+			out, err = runDoctor(t, append(args, "--apply")...)
+			if err != nil {
+				t.Fatalf("--apply = %v:\n%s", err, out)
+			}
+			after := treeBytes(t, home)
+			for p, body := range tc.tree {
+				switch {
+				case p == tc.edited:
+					if after[p] != tc.editedHasString {
+						t.Errorf("%s after --apply = %q, want %q", p, after[p], tc.editedHasString)
+					}
+				case p == clientconf.AptSourcesPath || p == clientconf.AptSourcesListPath:
+				case after[p] != body:
+					t.Errorf("--apply edited %s: %q", p, after[p])
+				}
+			}
+			if tc.edited != "" {
+				var rec proRecord
+				if b, err := os.ReadFile(aptSources.record); err != nil || json.Unmarshal(b, &rec) != nil || !slices.ContainsFunc(rec.Steps, func(s string) bool {
+					e, err := host.ParseAptEdit(s)
+					return err == nil && e.Path == tc.edited
+				}) {
+					t.Errorf("record = %+v (%v), want the edit to %s", rec, err, tc.edited)
+				}
+			}
+
+			if out, err := runDoctor(t, "--restore-apt-sources"); err != nil {
+				t.Fatalf("--restore-apt-sources = %v:\n%s", err, out)
+			}
+			// bodega's own file is what the plan writes, which the restore
+			// leaves unless the plan also recorded it.
+			got := treeBytes(t, home)
+			if _, held := start[tc.planned]; !held {
+				delete(got, tc.planned)
+			}
+			if !maps.Equal(got, start) {
+				t.Errorf("after restore the tree is\n%v\nwant\n%v", got, start)
+			}
+		})
 	}
 }

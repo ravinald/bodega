@@ -889,7 +889,11 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 	bodegaSources, aptWritten := bodegaAptSources(changes)
 	var aptPlan []string
 	if bodegaSources != "" {
-		if aptPlan, err = aptSources.plan(aptWritten, client.BaseURL); err != nil {
+		removed := make([]string, len(swaps))
+		for i, swap := range swaps {
+			removed[i] = swap.target
+		}
+		if aptPlan, err = aptSources.plan(aptWritten, removed, client.BaseURL); err != nil {
 			return err
 		}
 	}

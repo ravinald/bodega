@@ -27,10 +27,16 @@ type AptSourceEntry struct {
 	// the number of a stanza, each counted from 1 as apt's errors count them.
 	File  string
 	Entry int
-	// URIs are the entry's URIs as the file writes them, and Suites the
-	// suites it reads from each.
-	URIs   []string
-	Suites []string
+	// Line is the line the entry opens on: a one-line entry's own, or a
+	// stanza's first field line.
+	Line int
+	// URIs are the entry's URIs as the file writes them, Suites the suites
+	// it reads from each, Components the components of each suite (none for
+	// a suite ending in a slash), and Types deb, deb-src or both.
+	URIs       []string
+	Suites     []string
+	Components []string
+	Types      []string
 }
 
 // aptSourceTypes are the types apt's Debian system registers: debSLTypeDeb
@@ -205,14 +211,22 @@ func parseAptList(file, text string) ([]AptSourceEntry, error) {
 		if !aptFixupURI(uri) {
 			return out, malformed("URI parse")
 		}
-		_, more := word()
+		var comps []string
+		for pos < len(buf) {
+			c, ok := word()
+			if !ok {
+				break
+			}
+			comps = append(comps, c)
+		}
+		more := len(comps) > 0
 		switch absolute := dist != "" && dist[len(dist)-1] == '/'; {
 		case absolute && more:
 			return out, malformed("absolute Suite Component")
 		case !absolute && !more:
 			return out, malformed("Component")
 		}
-		out = append(out, AptSourceEntry{File: file, Entry: n, URIs: []string{uri}, Suites: []string{dist}})
+		out = append(out, AptSourceEntry{File: file, Entry: n, Line: n, URIs: []string{uri}, Suites: []string{dist}, Components: comps, Types: []string{typ}})
 	}
 	return out, nil
 }
@@ -221,6 +235,12 @@ func parseAptList(file, text string) ([]AptSourceEntry, error) {
 // LoadAptSources reads a .sources file.
 func AptStanzaEntries(text string) ([]AptSourceEntry, error) {
 	return parseAptDeb822("rendered sources", text)
+}
+
+// AptListEntries reads a one-line sources block, one bodega rendered, as
+// LoadAptSources reads a .list file.
+func AptListEntries(text string) ([]AptSourceEntry, error) {
+	return parseAptList("rendered sources", text)
 }
 
 // parseAptDeb822 is ParseFileDeb822 with Type::ParseStanza, over a reading of
@@ -232,10 +252,10 @@ func AptStanzaEntries(text string) ([]AptSourceEntry, error) {
 func parseAptDeb822(file, text string) ([]AptSourceEntry, error) {
 	var out []AptSourceEntry
 	stanza, n := map[string]string{}, 0
-	last := ""
+	last, first := "", 0
 	multi := func(field string) []string { return AptWords(stanza[field]) }
 	flush := func() error {
-		defer func() { stanza, last = map[string]string{}, "" }()
+		defer func() { stanza, last, first = map[string]string{}, "", 0 }()
 		if len(stanza) == 0 {
 			return nil
 		}
@@ -278,7 +298,7 @@ func parseAptDeb822(file, text string) ([]AptSourceEntry, error) {
 				}
 			}
 		}
-		out = append(out, AptSourceEntry{File: file, Entry: n, URIs: uris, Suites: suites})
+		out = append(out, AptSourceEntry{File: file, Entry: n, Line: first, URIs: uris, Suites: suites, Components: comps, Types: multi("types")})
 		return nil
 	}
 	for i, line := range strings.Split(text, "\n") {
@@ -301,6 +321,9 @@ func parseAptDeb822(file, text string) ([]AptSourceEntry, error) {
 			}
 			last = strings.ToLower(name)
 			stanza[last] = value
+			if first == 0 {
+				first = i + 1
+			}
 		}
 	}
 	if err := flush(); err != nil {
