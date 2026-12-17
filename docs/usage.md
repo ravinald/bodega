@@ -650,6 +650,7 @@ A frozen pocket such as an Ubuntu release pocket (`resolute`) is dated once, at 
 An upstream `Release` with no `Date` field gives nothing to compare and does not hold the group.
 bodega records the date of the last rewrite in its audit database, so a restart does not end the wait early.
 If bodega restarts while a group is held and cannot build its rewrite, because the archive is unreachable or the apt signing key is missing or expired for example, it answers 503 for the group's `InRelease`, `Release` and `Release.gpg`, with the group and the cause in the body, until a rewrite succeeds.
+It retries the rewrite after 15 seconds, doubling the wait each time up to the hourly rebuild.
 
 The archive's own `InRelease` is no substitute: hosts holding the rewrite trust only bodega's key for that codename.
 The pool keeps refusing hidden versions meanwhile.
@@ -1996,8 +1997,17 @@ A session reaches exactly what its token reaches as `Authorization: Bearer`, and
 - Audit rows name the token the way a bearer request's rows do: its `bodega identity bind token` identity, or for an [exchanged token](#ci-token-exchange) its subject and issuer.
 - A request carrying both a cookie and an `Authorization` header is decided by the header alone.
 
-A `POST`, `PATCH` or `DELETE` authorized by the cookie must also come from this server's own origin and carry the session's CSRF value: an `Origin` header matching `public_url`, with the scheme's default port ignored as a browser ignores it (or, with `public_url` unset, the scheme and host the request arrived on), or `Sec-Fetch-Site: same-origin` when the browser sent no `Origin`, plus an `X-Bodega-CSRF` header equal to the `csrf` field above.
+A `POST`, `PATCH` or `DELETE` authorized by the cookie must also come from this server's own origin and carry the session's CSRF value: an `Origin` header matching `public_url` or an entry of `web_origins`, with the scheme's default port ignored as a browser ignores it (or, with `public_url` unset, the scheme and host the request arrived on), or `Sec-Fetch-Site: same-origin` when the browser sent no `Origin`, plus an `X-Bodega-CSRF` header equal to the `csrf` field above.
 Without both, the request gets `403` and a `denied` row with status `session_csrf`.
+
+When a reverse proxy publishes the page on another origin, for example at `https://admin.example.com/pkg/` in front of a bodega whose `public_url` is `https://bodega.example.com`, the browser sends that proxy's origin, and both sign-in and every cookie-authorized mutation are refused until `web_origins` names it:
+
+```json
+"web_origins": ["https://admin.example.com"]
+```
+
+An entry is an origin, `scheme://host[:port]`, and matches only that scheme, host and port: `https://admin.example.com` does not admit `http://admin.example.com`, `https://admin.example.com:8443` or `https://x.admin.example.com`.
+List only origins you control, because a page on a listed origin can sign a visitor's browser into any token its author holds.
 
 A browser attaches the cookie to a cross-site form post on its own; these two headers are what tell that post from the page's.
 Bearer requests need neither.
@@ -2009,7 +2019,7 @@ Sign-in is refused:
 | `401`  | The token matches no token on this server, which includes a revoked one, or it has expired                                                                                                                                                                                                                                                                                |
 | `403`  | The token holds only `inventory`. That is a host's push credential, and it does not sign in                                                                                                                                                                                                                                                                               |
 | `403`  | The request arrived over plain HTTP from an address that is not loopback. Serve bodega over TLS (`tls_cert` and `tls_key`), or behind a TLS proxy listed in `trusted_proxies` that sends `X-Forwarded-Proto: https`, with `public_url` set to its `https://` URL. An `https://` `public_url` alone does not count: the backend may still answer plain HTTP on the network |
-| `403`  | The request carries an `Origin` naming another site: a page elsewhere is trying to sign this browser into a token of its choosing. A script that sends no `Origin` is unaffected                                                                                                                                                                                          |
+| `403`  | The request carries an `Origin` naming another site, one that is neither `public_url` nor listed in `web_origins`: a page elsewhere is trying to sign this browser into a token of its choosing. A script that sends no `Origin` is unaffected                                                                                                                           |
 | `429`  | Ten sign-ins from this address were refused in the last 10 minutes. `Retry-After` says when the oldest leaves the window. The count is kept in memory, so a restart clears it                                                                                                                                                                                             |
 
 The cookie is `__Host-bodega_session`, set `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/`.
@@ -4640,6 +4650,7 @@ Malware records answer to a separate action that blocks with no configuration; s
 bodega policy osv sync
 bodega policy osv set cargo block
 bodega policy osv set npm warn
+bodega policy osv set npm block --min-severity critical
 bodega policy osv list
 bodega policy osv rescan --type npm
 bodega policy osv remove npm
@@ -4649,6 +4660,22 @@ bodega policy osv malware set pypi ignore --reason "internal index, vetted by se
 
 `sync` is the only OSV subcommand that reaches the network.
 Admission reads the synced directory and nothing else, unless `osv_api_fallback` is on.
+
+#### Severity floor
+
+`set <ecosystem> block --min-severity <low|medium|high|critical>` blocks only the advisories rated at or above the floor.
+An advisory below it is recorded as `warn` on the admission row, with `below_min_severity` naming it, so the report still shows it.
+The severity is the highest CVSS v3 base score on the record, banded as low below 4.0, medium below 7.0, high below 9.0 and critical from 9.0.
+A record with no v3 vector falls back to its `database_specific.severity` rating, which GitHub advisories carry.
+A record with neither counts as at the floor, so a missing score never weakens a block.
+Malware records keep their own action, and the floor does not apply to them.
+`policy osv list` shows the floor, and the npm index filter applies it too: a version whose only advisories are below the floor stays listed.
+An archive synced before the floor existed holds no ratings, so run `bodega policy osv sync` after upgrading.
+
+```bash
+$ bodega policy osv set npm block --min-severity critical
+Set npm OSV policy: block at critical and above, warn below
+```
 
 | Key                 | Default                                         | Meaning                                                                          |
 | ------------------- | ----------------------------------------------- | -------------------------------------------------------------------------------- |
@@ -6057,6 +6084,14 @@ The report reads at most 200,000 rows for the window and says so when it reaches
 It needs an audit sink with an admissions table; `syslog` and `jsonl` keep none.
 `--json` prints `{since, flagged, baseline_debt, truncated}`, each entry carrying `ecosystem`, `check`, `package`, `status`, `on_enforce`, `requests`, `versions`, `hosts`, `unidentified` and `detail`.
 
+`GET /api/v1/policies/report` answers the same JSON, so a job watching a rollout needs an admin token rather than a shell on the bodega host.
+It takes the window as `?since=` (default `7d`), answers 400 for one that does not parse, and is an admin read like `GET /api/v1/audit`: the caller's address in `admin_permit_cidr` and a token or session holding `admin`.
+
+```bash
+curl -s -H "Authorization: Bearer $BODEGA_TOKEN" \
+  "https://bodega.example:8080/api/v1/policies/report?since=30d" | jq '.baseline_debt'
+```
+
 ### `bodega policy baseline clear <ecosystem> [--older-than DURATION]`
 
 Removes the [baseline](#--baseline) mark from every version of the ecosystem, or with `--older-than` only from versions marked at least that long ago, so the gates apply to them.
@@ -6237,6 +6272,7 @@ The change uses the words the policy commands use, as `ecosystem=value`, and eac
 | Flag                       | Same as                                                                         |
 | -------------------------- | ------------------------------------------------------------------------------- |
 | `--osv npm=block`          | `bodega policy osv set npm block`                                               |
+| `--osv npm=block:critical` | `bodega policy osv set npm block --min-severity critical`                       |
 | `--age pypi=14d:block`     | `bodega policy age set pypi 14d block`                                          |
 | `--provenance npm=block`   | `bodega policy provenance set npm block`                                        |
 | `--similarity cargo=block` | `bodega policy similarity set cargo block`                                      |
@@ -6907,6 +6943,10 @@ Both are read at startup.
 `web_session_ttl` (default `8h`) is how long a [web sign-in](#web-sign-in) lasts.
 A session ends sooner when the token it stands in for expires or is revoked.
 Load refuses a value that is not a positive Go duration (`30m`, `8h`).
+It is read at startup.
+
+`web_origins` (default empty) lists the origins besides `public_url` that publish the web page, such as a reverse proxy on another host; a browser `Origin` naming one counts as this server's own for [web sign-in](#web-sign-in) and for the CSRF check.
+Load refuses an entry that is not `scheme://host[:port]` over `http` or `https`, with no path, query or user info, and drops a trailing `/`.
 It is read at startup.
 
 Config files are written with mode `0600` (owner read/write only).
@@ -12843,7 +12883,7 @@ It reads the whole catalog from storage in the background at start and again aft
 | GET    | `/api/v1/stats/hosts`                                  | Pulls and bytes per host over `?window=`, narrowed by `identity`, `client`, or `pkg_type` and `name`. Admin-gated. See [`bodega stats`](#bodega-stats)                                  |
 | GET    | `/api/v1/packages/{type}/{name}/{version}/attestation` | The newest attestation bodega signed for the version, else the `attestation_uri` passthrough; `?source=upstream` forces the passthrough. See [Attestations](#fetching)                  |
 | GET    | `/api/v1/attestation/keys`                             | Every published attestation signing key, unauthenticated. See [Attestation signing key](#attestation-signing-key)                                                                       |
-| GET    | `/api/v1/audit`                                        | Query audit events (supports filters)                                                                                                                                                   |
+| GET    | `/api/v1/audit`                                        | Query audit events (supports filters). `after_id` pages oldest first from a cursor; see [Reading the trail in pages](#reading-the-trail-in-pages)                                       |
 | GET    | `/api/v1/profiles/{name}/pins`                         | One profile's pins, with their reason, review date and OSV state. `?stale=true` narrows to the overdue ones. Admin-gated. See [Pins as recorded decisions](#pins-as-recorded-decisions) |
 | GET    | `/client/plan`, `/client/plan.txt`                     | Which client files the requesting host installs, from its identity and profile. See [Client plan and per-system files](#client-plan-and-per-system-files)                               |
 | GET    | `/client/setup.sh`                                     | The client setup script, behind the same admission as the plan. See [Setup script](#setup-script)                                                                                       |
@@ -13153,6 +13193,7 @@ Minting also needs that token bound to an identity, or minted by an exchange or 
 | GET    | `/api/v1/policies[?type=TYPE]` | List allow-list rules (optionally scoped to one registry type)                                                                                                                                                                                                                                                                                                               |
 | POST   | `/api/v1/policies`             | Add a rule (JSON body: `{registry_type, pattern, comment, confirm_near_popular}`). An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits of a popular one answers 409 with `near_popular` and `distance` and writes nothing; resend with `confirm_near_popular` set to that `near_popular`. A rule that already exists answers 409 with its `id` |
 | DELETE | `/api/v1/policies/{id}`        | Remove a rule by ID                                                                                                                                                                                                                                                                                                                                                          |
+| GET    | `/api/v1/policies/report`      | What the gates flagged over `?since=` (default `7d`) and the baseline debt; the JSON `bodega policy report --json` prints. See [`bodega policy report`](#bodega-policy-report---since-duration---json)                                                                                                                                                                       |
 
 Policy mutations invalidate the in-memory cache, so changes take effect on the next request without a restart.
 
@@ -13821,6 +13862,31 @@ The parent directory of `audit_db` (and of a `jsonl` path) is created on first u
 A destination that goes away **after** startup does not stop the server.
 The write error is logged at `Error`, which the shipped default `log_level` prints, and bodega keeps serving packages: killing a package proxy because syslog restarted is the worse outcome.
 
+### Reading the trail in pages
+
+`GET /api/v1/audit` returns the newest events first, at most `limit` of them (default 50, capped at 5,000), so a window holding more than the cap loses its oldest rows without saying so.
+A scheduled reader pages with `after_id` instead: the route then returns only events whose `ID` is greater, oldest first, and the reader passes the `ID` of the last event it read on the next request.
+
+```bash
+# Start at the oldest event, or at the ID saved by the last run.
+cursor=0
+while :; do
+  page=$(curl -s -H "Authorization: Bearer $BODEGA_TOKEN" \
+    "https://bodega.example:8080/api/v1/audit?type=denied&after_id=$cursor&limit=5000")
+  [ "$(echo "$page" | jq length)" -eq 0 ] && break
+  echo "$page" | jq -c '.[]'
+  cursor=$(echo "$page" | jq '.[-1].ID')
+done
+```
+
+The cursor goes by `ID` rather than timestamp because two events can share a timestamp, and a reader resuming between them would skip or repeat one.
+The other filters apply as without a cursor, and a page holding `limit` events may have more behind it.
+An `after_id` that is not a non-negative integer answers 400, rather than falling back to newest first and handing the reader the wrong end of the window.
+
+**Under `sqlite` nothing is skipped.** SQLite takes one writer at a time, so an event commits before the next one gets a higher `ID`.
+**Under `postgres` a row can commit behind the cursor.** `postgres` hands out IDs as rows are inserted, and with several connections, or several bodega instances on one database, a row holding a lower `ID` can commit after a reader has already passed a higher one.
+A poller there that must see every row should read again from a cursor some way behind the last `ID` it saw, and drop the IDs it already has.
+
 ### Write path
 
 `cache_hit`, `cache_miss` and `serve_fetch` rows are written asynchronously, in batches.
@@ -14308,22 +14374,27 @@ A host belongs to one: a `server` instance accepts no shipped results, and a `sh
 | `interval`       | `"1h"`              | How often the schedule's snapshot queries run, in whole seconds. Minimum `"1m"`. In `shipper` mode it is advisory: the plan states it, and the config owner decides                                                                                      |
 | `max_body_bytes` | `16777216` (16 MiB) | Cap on a `log` or `results` post; a larger body is refused with `413`. `enroll` and `config` are capped at 64 KiB                                                                                                                                        |
 | `origins`        | `false`             | Join bodega's osquery extension tables and pkg's repository annotation into the schedule, so components carry the origin their package manager recorded. Every host the instance serves must load the extension; see [Package origins](#package-origins) |
+| `apps`           | `false`             | Add a macOS host's application bundles (`apps`: bundle name, short version and path) to the darwin query. Off by default: the list is long and mostly vendor software                                                                                    |
 
 ##### Tables and ecosystems
 
 bodega's schedule is one snapshot query per platform, unioning every table that platform has, so one run yields one report holding the host's whole installed set:
 
-| osquery table         | Platform       | Ecosystem recorded                            | Scanned                                    |
-| --------------------- | -------------- | --------------------------------------------- | ------------------------------------------ |
-| `deb_packages`        | Linux          | `apt`                                         | only `status = 'install ok installed'`     |
-| `rpm_packages`        | Linux          | `other`, with purl `pkg:rpm/<name>@<version>` | always                                     |
-| `bodega_pkg_packages` | FreeBSD        | `freebsd`                                     | always                                     |
-| `python_packages`     | Linux, FreeBSD | `pypi`, with the package's path               | only `directory IN (...)` the python trees |
-| `npm_packages`        | Linux, FreeBSD | `npm`, with the package's path                | only `directory IN (...)` the npm trees    |
+| osquery table         | Platform              | Ecosystem recorded                            | Scanned                                    |
+| --------------------- | --------------------- | --------------------------------------------- | ------------------------------------------ |
+| `deb_packages`        | Linux                 | `apt`                                         | only `status = 'install ok installed'`     |
+| `rpm_packages`        | Linux                 | `other`, with purl `pkg:rpm/<name>@<version>` | always                                     |
+| `bodega_pkg_packages` | FreeBSD               | `freebsd`                                     | always                                     |
+| `homebrew_packages`   | macOS                 | `other`, with the package's path              | always                                     |
+| `apps`                | macOS                 | `other`, with the bundle's path               | only when `apps` is `true`                 |
+| `python_packages`     | Linux, FreeBSD, macOS | `pypi`, with the package's path               | only `directory IN (...)` the python trees |
+| `npm_packages`        | Linux, FreeBSD, macOS | `npm`, with the package's path                | only `directory IN (...)` the npm trees    |
 
-The queries are named `bodega_packages_linux` and `bodega_packages_freebsd`.
+The queries are named `bodega_packages_linux`, `bodega_packages_freebsd` and `bodega_packages_darwin`.
 The normalizer reads only snapshot events of a query whose name contains `bodega_packages`, which still matches when a fleet manager prefixes it (osquery packs write `pack_<pack>_<query>`), and skips every other line.
-Nothing here covers gomod, cargo, helm, git, binaries or distfiles, and a macOS host is scheduled no query.
+Nothing here covers gomod, cargo, helm, git, binaries or distfiles.
+bodega serves no Homebrew or macOS applications, so a Mac's Homebrew packages and bundles class `unknown` until a baseline covers them; its pip and npm trees reconcile as a Linux host's do.
+The darwin query never joins the origin tables, even under `origins`, because bodega's extension is built for Linux and FreeBSD only.
 
 `osquery_scan_dirs` declares the language trees.
 `default` applies to a host with no profile or a profile with no entry; a profile's entry replaces the default rather than adding to it.
@@ -14627,13 +14698,18 @@ Nothing here writes to the manifest store.
 No code path updates or deletes a row in the three append-only tables, or in `inventory_classifications`, except `retention`, which is off by default and deletes whole rows by age (a report's classification goes with the report).
 A trigger on each table refuses `UPDATE` outright.
 
+A report whose component set is identical, in the same order, to the previous report in its chain stores no component rows.
+Its `components_from` column names the report that holds them, always the one that stored them rather than another reference, and every read returns the report's components through it, so `inventory report`, `by-package` and classification see the same set either way.
+`components_sha256` is the SHA-256 of the set as reported; a host reporting an unchanged package list adds one report row per run, and staleness still advances with each.
+Retention keeps a report past its cutoff while a newer report reads its rows, and removes it with the last one that does.
+
 Reports are chained.
 Each carries a sequence number and the sha256 of the previous report from the same host under the same source instance (keyed on the identity, or on the external id while the host is unbound), so a missing or substituted row shows as a gap in the chain.
 Retention cuts the chain at its boundary: the oldest surviving report names a predecessor that is gone.
 
 A report's `sha256` is the hex SHA-256 of the JSON encoding of `audit.InventoryReport` (`internal/audit/inventory.go`) with `id` set to `0` and `sha256` set to `""`, both times in UTC at millisecond precision (the precision the row stores), and `components` encoded as `null` when there are none, in the order they were stored.
 It covers `prev_sha256`, so each report commits to its predecessor.
-Every field it covers is a column, so a reader verifies the chain from the stored rows alone: recompute each report's hash, compare it with its `sha256`, and compare it with the next report's `prev_sha256`.
+Every field it covers is a column, or a component read through `components_from`, so a reader verifies the chain from the stored rows alone: recompute each report's hash, compare it with its `sha256`, and compare it with the next report's `prev_sha256`.
 
 ### Writing a source
 
@@ -14805,6 +14881,21 @@ They are read when the report is, not when it arrived, so an advisory published 
 
 The web page and the TUI flag and order components from this field, so a session holding `admin` without `read`, which the catalog refuses, still sees which components are flagged.
 `bodega inventory report` prints them under each component; it reads them from the catalog, and warns on stderr without failing when the catalog cannot be loaded.
+
+### Inventory health without a credential
+
+`GET /api/v1/status` carries an `inventory` block for every caller, token or not, whenever an inventory source is configured.
+It counts hosts and names none, so a monitor can alert on a stale host without holding the admin token the reads above need:
+
+```json
+"inventory": {"mapped": 28, "stale": 1, "never_reported": 0, "unbound": 2, "oldest_report_age_seconds": 25400}
+```
+
+`mapped` counts the identities the host mapping knows, and `never_reported` the ones no mapped source has reported for yet.
+`stale` counts the identities that have reported but have a source stale by the rule `bodega inventory hosts` applies, so a host never counts in both.
+`unbound` counts the external ids that report with no mapping, as `bodega inventory unbound` lists them.
+`oldest_report_age_seconds` is the age of the oldest newest report across every mapped host and source, and `0` when none has reported.
+An admin session then finds the host with `bodega inventory hosts`.
 
 The same rule hides hosts elsewhere.
 The package reads (`/api/v1/packages` and the routes under it) drop the `_origin` metadata key, which names the hosts a captured version came from, for a caller without `admin`, and return it unchanged to one holding it.

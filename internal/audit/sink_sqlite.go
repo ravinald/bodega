@@ -153,13 +153,17 @@ func (s *sqliteSink) QueryEvents(ctx context.Context, f Filter) ([]StoredEvent, 
 		where = append(where, "timestamp <= ?")
 		args = append(args, f.Until.UTC().Format(time.RFC3339Nano))
 	}
+	if f.AfterID != nil {
+		where = append(where, "id > ?")
+		args = append(args, *f.AfterID)
+	}
 
 	query := "SELECT id, timestamp, event_type, pkg_type, pkg_name, pkg_version, client_ip, user_agent, status, duration_ms, details, actor, identity, COALESCE(object_key, ''), COALESCE(digest, ''), bytes, COALESCE(served_from, '') FROM events"
 	if len(where) > 0 {
 		//nolint:gosec // G202: WHERE clause assembled from a fixed slice of internal predicates; values are bound via ? parameters in `args`.
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
-	query += " ORDER BY timestamp DESC"
+	query += eventOrder(f)
 	//nolint:gosec // G202: LIMIT clause built from a clamped int literal, no user-controlled string interpolation.
 	query += fmt.Sprintf(" LIMIT %d", effectiveLimit(f.Limit))
 
@@ -414,6 +418,16 @@ func (s *sqliteSink) DiscoveryCount(ctx context.Context, registryType string) (i
 			registryType).Scan(&n)
 	}
 	return n, err
+}
+
+// eventOrder is the ORDER BY both queryable sinks give QueryEvents. A cursor
+// read goes by id rather than timestamp: two rows can share a timestamp, and a
+// reader resuming between them would skip or repeat one.
+func eventOrder(f Filter) string {
+	if f.AfterID != nil {
+		return " ORDER BY id ASC"
+	}
+	return " ORDER BY timestamp DESC"
 }
 
 // effectiveLimit clamps a filter's row cap. Every queryable sink applies the

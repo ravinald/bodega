@@ -42,7 +42,7 @@ info:
 
     Three routes authenticate by something other than a bodega token and sit outside `admin_permit_cidr`: `POST /api/v1/auth/exchange` takes an OIDC ID token, `POST /api/v1/policy/revet` takes an HMAC signature over its body, and the inventory push routes take a token scoped `inventory` or the source's own credential.
 
-    A browser signs in with `POST /api/v1/auth/session`, which takes a bodega token and sets a session cookie that stands in for it. A request carrying the cookie and no `Authorization` header is held to that token's scopes and to `admin_permit_cidr` exactly as the token would be, and a cookie-authorized `POST`, `PATCH` or `DELETE` also needs this server's `Origin` and the session's `X-Bodega-CSRF` value.
+    A browser signs in with `POST /api/v1/auth/session`, which takes a bodega token and sets a session cookie that stands in for it. A request carrying the cookie and no `Authorization` header is held to that token's scopes and to `admin_permit_cidr` exactly as the token would be, and a cookie-authorized `POST`, `PATCH` or `DELETE` also needs this server's `Origin` (`public_url` or an entry of `web_origins`) and the session's `X-Bodega-CSRF` value.
 
     ### Making a token
 
@@ -818,7 +818,12 @@ paths:
   /api/v1/audit:
     get:
       summary: Query audit events
-      description: Returns audit events matching the given filters.
+      description: >
+        Returns audit events matching the given filters, newest first. With
+        after_id, returns the events whose ID is greater, oldest first, so a
+        poller passes the ID of the last event it read and gets the next page
+        with nothing skipped or repeated. A page holding limit events may have
+        more behind it.
       operationId: queryAudit
       tags: [status]
       parameters:
@@ -850,6 +855,17 @@ paths:
           schema:
             type: integer
             default: 50
+            maximum: 5000
+        - name: after_id
+          in: query
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+          description: >
+            Return only events whose ID is greater, oldest first. 0 starts at
+            the oldest event. A value that is not a non-negative integer
+            answers 400.
       responses:
         "200":
           description: Audit events
@@ -859,6 +875,8 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/AuditEvent"
+        "400":
+          $ref: "#/components/responses/BadRequest"
 
   /api/v1/inventory/sources/{instance}/{route}:
     post:
@@ -1667,7 +1685,8 @@ paths:
             The token holds only inventory, which is a host's push credential;
             the request arrived over plain HTTP from a non-loopback address
             (the message names TLS and public_url as the fix), or its Origin
-            names another site
+            names another site, one that is neither public_url nor listed in
+            web_origins
           content:
             application/json:
               schema:
@@ -1687,8 +1706,9 @@ paths:
         Ends the caller's session and clears the cookie. The token a
         pasted-token session stood in for stays valid; the token an OIDC
         sign-in minted for its session is revoked with it. Like every cookie-authorized DELETE it needs
-        an Origin naming this server (or Sec-Fetch-Site same-origin) and the
-        session's X-Bodega-CSRF value, and is refused with 403 without them.
+        an Origin naming this server, public_url or an entry of web_origins
+        (or Sec-Fetch-Site same-origin), and the session's X-Bodega-CSRF
+        value, and is refused with 403 without them.
       operationId: authSessionDelete
       tags: [auth]
       security: []
@@ -1902,6 +1922,46 @@ paths:
                     type: integer
                     description: Edits between the pattern and near_popular
                     example: 1
+        "503":
+          description: Audit database not configured
+
+  /api/v1/policies/report:
+    get:
+      summary: Policy rollout report
+      description: |
+        What the gates flagged in the window, grouped by ecosystem, check and
+        package, and the baseline debt: versions still marked baseline whose
+        newest admission row admitted past a failing check, whatever the
+        window. The same JSON `bodega policy report --json` prints.
+        `on_enforce` is the action a check takes once its ecosystem is
+        enforced, so a `warn` entry whose `on_enforce` is `block` is what
+        `bodega policy enforce <ecosystem> enforce` would start refusing.
+        It names hosts, so it is an admin read behind `admin_permit_cidr`.
+      operationId: getPolicyReport
+      tags: [status]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            default: 7d
+          description: Window to report on, like 7d or 72h
+      responses:
+        "200":
+          description: The report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PolicyReport"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Client IP is not in admin_permit_cidr, or the token does not hold admin
+        "501":
+          description: The audit sink is write-only and keeps no admission rows
         "503":
           description: Audit database not configured
 
@@ -3101,6 +3161,61 @@ components:
             list could not be read; the rule was written anyway and its create
             event records near_popular_check=failed.
 
+    PolicyReport:
+      type: object
+      description: What the gates flagged since a moment, and the baseline debt.
+      properties:
+        since:
+          type: string
+          format: date-time
+        flagged:
+          type: array
+          items:
+            $ref: "#/components/schemas/PolicyReportEntry"
+        baseline_debt:
+          type: array
+          items:
+            $ref: "#/components/schemas/PolicyReportEntry"
+        truncated:
+          type: boolean
+          description: The window held more than 200,000 admission rows, so the counts are a floor
+
+    PolicyReportEntry:
+      type: object
+      description: One (ecosystem, check, package) group of a policy report.
+      properties:
+        ecosystem:
+          type: string
+          example: npm
+        check:
+          type: string
+          example: age
+        package:
+          type: string
+        status:
+          type: string
+          description: The worst status the check recorded in the group, block or warn, or baseline for a baseline debt entry
+        on_enforce:
+          type: string
+          description: The action the check takes once the ecosystem is enforced; absent when the check has no policy row
+        requests:
+          type: integer
+        versions:
+          type: array
+          items:
+            type: string
+        hosts:
+          type: array
+          items:
+            type: string
+          description: Identities whose requests the group's rows recorded
+        unidentified:
+          type: integer
+          description: Rows that carried no identity, a CLI import or a request no identity binding resolved
+        detail:
+          type: string
+          description: The most recent row's detail for the check
+
     PolicyRule:
       type: object
       description: |
@@ -3581,6 +3696,36 @@ components:
             `upstream_tls_post_quantum` in force, present only for a caller
             inside `admin_permit_cidr`. False means outbound TLS key exchange is
             classical (X25519, then P-256).
+        inventory:
+          type: object
+          description: >-
+            Inventory hosts counted by reporting state, for every caller: the
+            counts name no host, so a monitor alerting on a stale one needs no
+            token. Absent when no inventory source is configured or the counts
+            could not be read. `stale` and `never_reported` never overlap.
+          required: [mapped, stale, never_reported, unbound, oldest_report_age_seconds]
+          properties:
+            mapped:
+              type: integer
+              description: Identities the host mapping knows.
+            stale:
+              type: integer
+              description: >-
+                Identities that have reported and have a source stale by the
+                rule `bodega inventory hosts` applies.
+            never_reported:
+              type: integer
+              description: Identities no mapped source has reported for yet.
+            unbound:
+              type: integer
+              format: int64
+              description: External ids that report with no mapping.
+            oldest_report_age_seconds:
+              type: integer
+              format: int64
+              description: >-
+                Age of the oldest newest report across every mapped host and
+                source, `0` when none has reported.
 
     SpoolStats:
       type: object

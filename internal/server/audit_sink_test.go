@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -111,6 +112,70 @@ func TestAuditAPIAnswersUnderSQLite(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+}
+
+// after_id pages oldest first from the cursor, and a cursor that does not
+// parse is refused rather than read as no cursor, which would hand a poller
+// the newest rows and lose the ones between.
+func TestAuditAPIAfterIDCursor(t *testing.T) {
+	s := newSinkServer(t, audit.SinkSQLite, "")
+	if s.auditErr != nil {
+		t.Fatalf("sqlite sink did not open: %v", s.auditErr)
+	}
+	token := adminReader(t, s)
+	for _, name := range []string{"first", "second", "third"} {
+		if err := s.auditDB.Record(t.Context(), audit.Event{EventType: audit.EventServeFetch, PkgType: "npm", PkgName: name}); err != nil {
+			t.Fatalf("Record %s: %v", name, err)
+		}
+	}
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(ts.Close)
+	get := func(query string) (int, []audit.StoredEvent) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/audit?type=serve_fetch&"+query, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /api/v1/audit?%s: %v", query, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var events []audit.StoredEvent
+		if resp.StatusCode == http.StatusOK {
+			if err := json.NewDecoder(resp.Body).Decode(&events); err != nil {
+				t.Fatalf("decode: %v", err)
+			}
+		}
+		return resp.StatusCode, events
+	}
+
+	// Without a cursor the order is by timestamp, and the three rows can
+	// share one, so the cursor is read off the row by name.
+	code, all := get("limit=10")
+	if code != http.StatusOK || len(all) != 3 {
+		t.Fatalf("without a cursor = %d %+v, want 200 with three rows", code, all)
+	}
+	var firstID int64
+	for _, e := range all {
+		if e.PkgName == "first" {
+			firstID = e.ID
+		}
+	}
+	code, page := get("limit=1&after_id=" + strconv.FormatInt(firstID, 10))
+	if code != http.StatusOK || len(page) != 1 || page[0].PkgName != "second" {
+		t.Fatalf("after_id=%d&limit=1 = %d %+v, want 200 with only the second row", firstID, code, page)
+	}
+	code, page = get("after_id=0")
+	if code != http.StatusOK || len(page) != 3 || page[0].PkgName != "first" || page[2].PkgName != "third" {
+		t.Fatalf("after_id=0 = %d %+v, want 200 with all three rows oldest first", code, page)
+	}
+	for _, bad := range []string{"abc", "-1", "1.5"} {
+		if code, _ := get("after_id=" + bad); code != http.StatusBadRequest {
+			t.Errorf("after_id=%s = %d, want 400", bad, code)
+		}
 	}
 }
 

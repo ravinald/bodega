@@ -74,12 +74,13 @@ func AutoTables(origins bool) map[string]AutoTable {
 }
 
 // The schedule's query names, one per platform. A result line is read as
-// inventory when its query name contains QueryMarker, which covers both and
+// inventory when its query name contains QueryMarker, which covers each and
 // any name a fleet manager builds around them (osquery packs prefix
 // "pack_<pack>_").
 const (
 	QueryLinux   = "bodega_packages_linux"
 	QueryFreeBSD = "bodega_packages_freebsd"
+	QueryDarwin  = "bodega_packages_darwin"
 	QueryMarker  = "bodega_packages"
 )
 
@@ -98,11 +99,21 @@ const (
 // osquery fails a query naming a table the host has not loaded, whole, so a
 // host without the extension would report nothing at all.
 //
+// macOS gets Homebrew's packages, and with apps the bundles under the
+// application folders, both as "other": bodega serves neither, so they class
+// unknown until a baseline covers them. The darwin query never joins the
+// origin tables, because bodega's extension is not built for macOS.
+//
 // The output depends on its arguments alone, with directories sorted and
 // deduplicated, so the schedule changes only when the plan does.
-func Schedule(dirs config.OsqueryDirs, interval time.Duration, origins bool) map[string]Query {
+func Schedule(dirs config.OsqueryDirs, interval time.Duration, origins, apps bool) map[string]Query {
 	secs := int64(interval / time.Second)
 	lang := languageSelects(dirs, origins)
+	darwin := []string{"SELECT '" + inventory.EcosystemOther + "' AS ecosystem, name, version, path FROM homebrew_packages"}
+	if apps {
+		darwin = append(darwin, "SELECT '"+inventory.EcosystemOther+"', bundle_name, bundle_short_version, path FROM apps WHERE bundle_name <> ''")
+	}
+	darwin = append(darwin, languageSelects(dirs, false)...)
 	linux := []string{
 		"SELECT 'apt' AS ecosystem, name, version, '' AS path FROM deb_packages WHERE status = 'install ok installed'",
 		"SELECT 'rpm', name, version || '-' || release, '' FROM rpm_packages",
@@ -124,6 +135,10 @@ func Schedule(dirs config.OsqueryDirs, interval time.Duration, origins bool) map
 		QueryFreeBSD: {
 			Query:    unionAll(append(freebsd, lang...)),
 			Interval: secs, Snapshot: true, Platform: "freebsd",
+		},
+		QueryDarwin: {
+			Query:    unionAll(darwin),
+			Interval: secs, Snapshot: true, Platform: "darwin",
 		},
 	}
 }

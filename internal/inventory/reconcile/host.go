@@ -203,8 +203,8 @@ func (r *Reconciler) sourceState(ctx context.Context, src string, rep audit.Inve
 		st.LastReport = &t
 	}
 	inst := r.instance(src)
+	st.Stale, st.Awaiting, st.Reason = staleness(inst, rep.ReceivedAt, mappedAt, now)
 	if inst == nil {
-		st.Stale, st.Reason = true, "instance is mapped to this host but not configured in inventory_sources"
 		return st, nil
 	}
 	st.Type, st.Mode, st.Enabled = inst.Source.Type(), string(inst.Source.Mode()), inst.Enabled
@@ -219,20 +219,89 @@ func (r *Reconciler) sourceState(ctx context.Context, src string, rep audit.Inve
 			st.LastPoll = &t
 		}
 	}
-	window := 2 * inst.Interval
-	switch {
-	case st.LastReport == nil && inst.Source.Mode() == inventory.ModePull:
-		st.Stale, st.Reason = true, "no successful poll has returned this host"
-	case st.LastReport == nil && !mappedAt.IsZero() && now.Sub(mappedAt) <= window:
-		st.Awaiting = true
-		st.Reason = fmt.Sprintf("enrolled, awaiting first report (mapped %s ago)", now.Sub(mappedAt).Round(time.Minute))
-	case st.LastReport == nil:
-		st.Stale, st.Reason = true, "this host has never reported through this instance"
-	case now.Sub(*st.LastReport) > window:
-		st.Stale = true
-		st.Reason = fmt.Sprintf("last report %s ago, beyond twice the %s interval", now.Sub(*st.LastReport).Round(time.Minute), inst.Interval)
-	}
 	return st, nil
+}
+
+// staleness is the rule sourceState applies to one source on one host, given
+// when its newest report arrived (zero for never) and when the host was first
+// mapped to the instance (zero when unknown). inst is nil for an instance the
+// mapping names and the configuration does not. A push host that has not
+// reported yet is awaiting its first report, not stale, until twice the
+// interval has passed since it was mapped: an osquery node's enrollment, or
+// the bind.
+func staleness(inst *inventory.Instance, last, mappedAt, now time.Time) (stale, awaiting bool, reason string) {
+	switch {
+	case inst == nil:
+		return true, false, "instance is mapped to this host but not configured in inventory_sources"
+	case last.IsZero() && inst.Source.Mode() == inventory.ModePull:
+		return true, false, "no successful poll has returned this host"
+	case last.IsZero() && !mappedAt.IsZero() && now.Sub(mappedAt) <= 2*inst.Interval:
+		return false, true, fmt.Sprintf("enrolled, awaiting first report (mapped %s ago)", now.Sub(mappedAt).Round(time.Minute))
+	case last.IsZero():
+		return true, false, "this host has never reported through this instance"
+	case now.Sub(last) > 2*inst.Interval:
+		return true, false, fmt.Sprintf("last report %s ago, beyond twice the %s interval", now.Sub(last).Round(time.Minute), inst.Interval)
+	}
+	return false, false, ""
+}
+
+// Health is the fleet's reporting state as counts, naming no host, so a
+// monitor can read it without a credential that could name one. Mapped
+// counts the identities the host mapping knows. NeverReported counts those
+// with no report from any source mapped to them, and Stale those that have
+// reported but have a source stale by sourceState's rule; the two never
+// overlap. Unbound counts the external ids reporting with no mapping.
+// OldestReportAgeSeconds is the age of the stalest newest report across every
+// mapped host and source, zero when none has reported.
+type Health struct {
+	Mapped                 int   `json:"mapped"`
+	Stale                  int   `json:"stale"`
+	NeverReported          int   `json:"never_reported"`
+	Unbound                int64 `json:"unbound"`
+	OldestReportAgeSeconds int64 `json:"oldest_report_age_seconds"`
+}
+
+// Health counts the mapped hosts by reporting state. It reads when each
+// host last reported and nothing of what it reported, so it costs two
+// queries however large the reports are.
+func (r *Reconciler) Health(ctx context.Context) (Health, error) {
+	var h Health
+	last, err := r.DB.InventoryLastReports(ctx)
+	if err != nil {
+		return h, err
+	}
+	if h.Unbound, err = r.DB.CountUnboundInventoryHosts(ctx); err != nil {
+		return h, err
+	}
+	now := r.now()
+	type state struct{ reported, stale bool }
+	hosts := map[string]*state{}
+	for _, l := range last {
+		st := hosts[l.Identity]
+		if st == nil {
+			st = &state{}
+			hosts[l.Identity] = st
+		}
+		if stale, _, _ := staleness(r.instance(l.Source), l.ReceivedAt, l.MappedAt, now); stale {
+			st.stale = true
+		}
+		if !l.ReceivedAt.IsZero() {
+			st.reported = true
+			if age := int64(now.Sub(l.ReceivedAt) / time.Second); age > h.OldestReportAgeSeconds {
+				h.OldestReportAgeSeconds = age
+			}
+		}
+	}
+	h.Mapped = len(hosts)
+	for _, st := range hosts {
+		switch {
+		case !st.reported:
+			h.NeverReported++
+		case st.stale:
+			h.Stale++
+		}
+	}
+	return h, nil
 }
 
 // union merges the latest reports into one component list. A component two

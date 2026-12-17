@@ -3,6 +3,7 @@ package config_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -105,6 +106,25 @@ func TestLoadValidatesWebSessionTTL(t *testing.T) {
 			t.Errorf("%s: resolved %s, want 30m", tc.body, cfg.ResolveWebSessionTTL())
 		case tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)):
 			t.Errorf("%s: err = %v, want one containing %q", tc.body, err, tc.err)
+		}
+	}
+}
+
+// Load accepts a web_origins entry only when it is an origin, and drops the
+// trailing slash a copied URL carries.
+func TestLoadValidatesWebOrigins(t *testing.T) {
+	writeConfig(t, `{"web_origins":["https://admin.example.com/", " http://10.0.0.5:8080 "]}`)
+	cfg, err := config.Load(t.TempDir(), "", "", "", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"https://admin.example.com", "http://10.0.0.5:8080"}; !slices.Equal(cfg.WebOrigins, want) {
+		t.Errorf("web_origins = %q, want %q", cfg.WebOrigins, want)
+	}
+	for _, bad := range []string{"admin.example.com", "https://admin.example.com/pkg/", "https://user@admin.example.com", "https://admin.example.com?x", "ftp://admin.example.com", "*", "null"} {
+		writeConfig(t, `{"web_origins":["`+bad+`"]}`)
+		if _, err := config.Load(t.TempDir(), "", "", "", false, false); err == nil || !strings.Contains(err.Error(), "web_origins entry") {
+			t.Errorf("%q: err = %v, want a web_origins refusal", bad, err)
 		}
 	}
 }

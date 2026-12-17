@@ -222,6 +222,52 @@ ORDER BY r.source, r.external_id`)
 	return out, rows.Err()
 }
 
+// InventoryLastReport is the newest report one mapped host delivered through
+// one source instance. ReceivedAt is zero when the host never reported there.
+type InventoryLastReport struct {
+	Source     string
+	Identity   string
+	ReceivedAt time.Time
+	MappedAt   time.Time
+}
+
+// InventoryLastReports returns, for each source and identity the host
+// mapping pairs, when the newest report stored under them arrived and when
+// the pair was first mapped. It reads no components, so a health check can
+// call it as often as it likes.
+func (a *DB) InventoryLastReports(ctx context.Context) ([]InventoryLastReport, error) {
+	rows, err := a.db.QueryContext(ctx, `
+SELECT h.source, h.identity,
+       COALESCE((SELECT MAX(r.received_at) FROM inventory_reports r WHERE r.source = h.source AND r.identity = h.identity), ''),
+       MIN(h.first_seen)
+FROM inventory_hosts h GROUP BY h.source, h.identity ORDER BY h.identity, h.source`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []InventoryLastReport
+	for rows.Next() {
+		var l InventoryLastReport
+		var at, mapped string
+		if err := rows.Scan(&l.Source, &l.Identity, &at, &mapped); err != nil {
+			return nil, err
+		}
+		l.ReceivedAt, l.MappedAt = parseInvTime(at), parseInvTime(mapped)
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// CountUnboundInventoryHosts counts the external ids ListUnboundInventoryHosts
+// lists, without reading their reports.
+func (a *DB) CountUnboundInventoryHosts(ctx context.Context) (int64, error) {
+	var n int64
+	err := a.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM (SELECT DISTINCT r.source, r.external_id FROM inventory_reports r
+WHERE NOT EXISTS (SELECT 1 FROM inventory_hosts h WHERE h.source = r.source AND h.external_id = r.external_id))`).Scan(&n)
+	return n, err
+}
+
 // storedForm reduces a report to what its row and component rows can hold:
 // times in UTC at millisecond precision, and no components as nil, because
 // InventoryReports reads an empty report back with nil Components.
@@ -277,14 +323,14 @@ func (a *DB) AppendInventoryReport(ctx context.Context, r InventoryReport) (Inve
 	// external id continues its own history. An unbound report has no
 	// identity to chain on and chains on its external id instead.
 	var (
-		prevSeq int64
-		prevSum string
+		prevSeq, prevID, prevFrom int64
+		prevSum, prevSet          string
 	)
 	err = tx.QueryRowContext(ctx, `
-SELECT seq, sha256 FROM inventory_reports
+SELECT seq, sha256, id, components_sha256, components_from FROM inventory_reports
 WHERE source = ? AND identity = ? AND (identity <> '' OR external_id = ?)
 ORDER BY seq DESC, id DESC LIMIT 1`,
-		r.Source, r.Identity, r.ExternalID).Scan(&prevSeq, &prevSum)
+		r.Source, r.Identity, r.ExternalID).Scan(&prevSeq, &prevSum, &prevID, &prevSet, &prevFrom)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return r, err
 	}
@@ -292,16 +338,34 @@ ORDER BY seq DESC, id DESC LIMIT 1`,
 	if r.SHA256, err = reportDigest(r); err != nil {
 		return r, err
 	}
+	set, err := componentsDigest(r.Components)
+	if err != nil {
+		return r, err
+	}
+	// The set the previous report in the chain stored, or referenced, is
+	// this one's too: point at the report holding the rows instead of
+	// copying them. The digest above still covers the components, so the
+	// chain reads the same either way.
+	var from int64
+	if len(r.Components) > 0 && prevSet == set {
+		from = prevID
+		if prevFrom != 0 {
+			from = prevFrom
+		}
+	}
 
 	res, err := tx.ExecContext(ctx, `
-INSERT INTO inventory_reports (source, external_id, identity, observed_at, received_at, seq, prev_sha256, sha256)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		r.Source, r.ExternalID, r.Identity, invTime(r.ObservedAt), invTime(r.ReceivedAt), r.Seq, r.PrevSHA256, r.SHA256)
+INSERT INTO inventory_reports (source, external_id, identity, observed_at, received_at, seq, prev_sha256, sha256, components_sha256, components_from)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.Source, r.ExternalID, r.Identity, invTime(r.ObservedAt), invTime(r.ReceivedAt), r.Seq, r.PrevSHA256, r.SHA256, set, from)
 	if err != nil {
 		return r, err
 	}
 	if r.ID, err = res.LastInsertId(); err != nil {
 		return r, err
+	}
+	if from != 0 {
+		return r, a.touchInventoryHost(ctx, tx, r)
 	}
 	stmt, err := tx.PrepareContext(ctx, `
 INSERT INTO inventory_components (report_id, ecosystem, name, version, path, digest_alg, digest, origin, purl)
@@ -316,15 +380,38 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 			return r, err
 		}
 	}
+	return r, a.touchInventoryHost(ctx, tx, r)
+}
+
+// touchInventoryHost moves a mapped host's last_seen to the report's arrival
+// and commits tx.
+func (a *DB) touchInventoryHost(ctx context.Context, tx *sql.Tx, r InventoryReport) error {
 	if r.Identity != "" {
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE inventory_hosts SET last_seen = ? WHERE source = ? AND external_id = ?`,
 			invTime(r.ReceivedAt), r.Source, r.ExternalID); err != nil {
-			return r, err
+			return err
 		}
 	}
-	return r, tx.Commit()
+	return tx.Commit()
 }
+
+// componentsDigest is the hex sha256 of a report's components as stored,
+// in the order reported. Two reports share their rows only when it matches,
+// so a set reported in another order is stored again rather than read back
+// in an order it did not arrive in.
+func componentsDigest(cs []InventoryComponent) (string, error) {
+	b, err := json.Marshal(cs)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// componentsOf is the SQL naming the report whose component rows report r
+// reads: its own, or the one components_from points at.
+const componentsOf = `CASE WHEN r.components_from <> 0 THEN r.components_from ELSE r.id END`
 
 // InventoryReports returns the stored reports for one source, oldest first,
 // with their components. An empty source returns every source's.
@@ -353,9 +440,9 @@ FROM inventory_reports WHERE (? = '' OR source = ?) ORDER BY id`, source, source
 		return nil, err
 	}
 	crows, err := a.db.QueryContext(ctx, `
-SELECT c.report_id, c.ecosystem, c.name, c.version, c.path, c.digest_alg, c.digest, c.origin, c.purl
-FROM inventory_components c JOIN inventory_reports r ON r.id = c.report_id
-WHERE (? = '' OR r.source = ?) ORDER BY c.rowid`, source, source)
+SELECT r.id, c.ecosystem, c.name, c.version, c.path, c.digest_alg, c.digest, c.origin, c.purl
+FROM inventory_reports r JOIN inventory_components c ON c.report_id = `+componentsOf+`
+WHERE (? = '' OR r.source = ?) ORDER BY r.id, c.rowid`, source, source)
 	if err != nil {
 		return nil, err
 	}
@@ -490,18 +577,21 @@ func (a *DB) PruneInventory(ctx context.Context, source string, cutoff time.Time
 	}
 	defer func() { _ = tx.Rollback() }()
 	ts := invTime(cutoff)
+	// A report past the cutoff whose rows a newer report still reads stays,
+	// whole, until no report reads them: deleting its rows would empty the
+	// newer one.
+	expired := `SELECT id FROM inventory_reports o WHERE o.source = ? AND o.received_at < ?
+    AND NOT EXISTS (SELECT 1 FROM inventory_reports n WHERE n.components_from = o.id AND n.received_at >= ?)`
 	if _, err := tx.ExecContext(ctx, `
-DELETE FROM inventory_classifications WHERE report_id IN
-    (SELECT id FROM inventory_reports WHERE source = ? AND received_at < ?)`, source, ts); err != nil {
+DELETE FROM inventory_classifications WHERE report_id IN (`+expired+`)`, source, ts, ts); err != nil {
 		return 0, err
 	}
 	if _, err := tx.ExecContext(ctx, `
-DELETE FROM inventory_components WHERE report_id IN
-    (SELECT id FROM inventory_reports WHERE source = ? AND received_at < ?)`, source, ts); err != nil {
+DELETE FROM inventory_components WHERE report_id IN (`+expired+`)`, source, ts, ts); err != nil {
 		return 0, err
 	}
-	res, err := tx.ExecContext(ctx,
-		`DELETE FROM inventory_reports WHERE source = ? AND received_at < ?`, source, ts)
+	res, err := tx.ExecContext(ctx, `
+DELETE FROM inventory_reports WHERE id IN (`+expired+`)`, source, ts, ts)
 	if err != nil {
 		return 0, err
 	}

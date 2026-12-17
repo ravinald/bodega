@@ -346,6 +346,10 @@ type Filter struct {
 	Since     time.Time // zero = no lower bound
 	Until     time.Time // zero = no upper bound
 	Limit     int       // 0 = default (1000)
+	// AfterID, when set, returns only events whose ID is greater, oldest
+	// first, so a reader resumes from the last ID it saw. Nil keeps the
+	// newest-first order.
+	AfterID *int64
 }
 
 // DB is the embedded SQLite store that holds operational state, and the front
@@ -832,8 +836,9 @@ func (a *DB) BeginWrite(ctx context.Context) (*sql.Tx, error) {
 	return a.writer().BeginTx(ctx, nil)
 }
 
-// Query returns events matching the filter, ordered by timestamp descending,
-// with timestamps rendered in the display timezone. It refuses rather than
+// Query returns events matching the filter, ordered by timestamp descending
+// (by ID ascending when f.AfterID is set), with timestamps rendered in the
+// display timezone. It refuses rather than
 // returning an empty page when the configured sink keeps no table.
 func (a *DB) Query(ctx context.Context, f Filter) ([]StoredEvent, error) {
 	a.awaitPending(ctx)

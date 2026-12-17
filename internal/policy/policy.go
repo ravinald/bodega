@@ -542,17 +542,25 @@ func Digest(ctx context.Context, store DigestStore) (string, error) {
 		Ecosystem string `json:"ecosystem"`
 		Action    string `json:"action"`
 	}
+	// osvAdvisory is osv's two fields plus the floor, which is omitted when
+	// empty so a row with no floor cites the digest it cited before the
+	// column existed.
+	type osvAdvisory struct {
+		Ecosystem   string `json:"ecosystem"`
+		Action      string `json:"action"`
+		MinSeverity string `json:"min_severity,omitempty"`
+	}
 	type integration struct {
 		Instance  string `json:"instance"`
 		Ecosystem string `json:"ecosystem"`
 		Action    string `json:"action"`
 	}
 	canon := struct {
-		Version   int    `json:"v"`
-		AllowList []rule `json:"allowlist"`
-		Age       []age  `json:"age"`
-		OSV       []osv  `json:"osv"`
-		Malware   []osv  `json:"osv_malware"`
+		Version   int           `json:"v"`
+		AllowList []rule        `json:"allowlist"`
+		Age       []age         `json:"age"`
+		OSV       []osvAdvisory `json:"osv"`
+		Malware   []osv         `json:"osv_malware"`
 		// Provenance reuses osv's two fields: an ecosystem and an action.
 		Provenance []osv `json:"upstream_provenance"`
 		Similarity []osv `json:"name_similarity"`
@@ -562,7 +570,7 @@ func Digest(ctx context.Context, store DigestStore) (string, error) {
 		// integration_policy row cites the digest it cited before the table
 		// existed.
 		Integrations []integration `json:"integrations,omitempty"`
-	}{Version: 1, AllowList: []rule{}, Age: []age{}, OSV: []osv{}, Malware: []osv{}, Provenance: []osv{}, Similarity: []osv{}}
+	}{Version: 1, AllowList: []rule{}, Age: []age{}, OSV: []osvAdvisory{}, Malware: []osv{}, Provenance: []osv{}, Similarity: []osv{}}
 	for _, r := range rules {
 		canon.AllowList = append(canon.AllowList, rule{r.RegistryType, r.RuleKind, r.Pattern})
 	}
@@ -570,7 +578,7 @@ func Digest(ctx context.Context, store DigestStore) (string, error) {
 		canon.Age = append(canon.Age, age{a.Ecosystem, a.MinAgeSeconds, a.Action})
 	}
 	for _, o := range osvs {
-		canon.OSV = append(canon.OSV, osv{o.Ecosystem, o.Action})
+		canon.OSV = append(canon.OSV, osvAdvisory{o.Ecosystem, o.Action, o.MinSeverity})
 	}
 	for _, m := range malware {
 		canon.Malware = append(canon.Malware, osv{m.Ecosystem, m.Action})
@@ -603,7 +611,7 @@ func Digest(ctx context.Context, store DigestStore) (string, error) {
 		return strings.Compare(a.Type+"\x00"+a.Kind+"\x00"+a.Pattern, b.Type+"\x00"+b.Kind+"\x00"+b.Pattern)
 	})
 	slices.SortFunc(canon.Age, func(a, b age) int { return strings.Compare(a.Ecosystem, b.Ecosystem) })
-	slices.SortFunc(canon.OSV, func(a, b osv) int { return strings.Compare(a.Ecosystem, b.Ecosystem) })
+	slices.SortFunc(canon.OSV, func(a, b osvAdvisory) int { return strings.Compare(a.Ecosystem, b.Ecosystem) })
 	slices.SortFunc(canon.Malware, func(a, b osv) int { return strings.Compare(a.Ecosystem, b.Ecosystem) })
 	slices.SortFunc(canon.Provenance, func(a, b osv) int { return strings.Compare(a.Ecosystem, b.Ecosystem) })
 	slices.SortFunc(canon.Similarity, func(a, b osv) int { return strings.Compare(a.Ecosystem, b.Ecosystem) })

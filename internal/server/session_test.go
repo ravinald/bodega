@@ -378,6 +378,56 @@ func TestSessionMutationNeedsCSRFAndOrigin(t *testing.T) {
 	}
 }
 
+// A page a proxy publishes on an origin web_origins lists signs in and
+// mutates as the page on public_url does. An origin that differs from the
+// listed one in scheme, port or host is still another site's page.
+func TestSessionWebOriginsCountAsOurs(t *testing.T) {
+	const proxied = "https://admin.example"
+	s := newSessionServer(t, nil, func(c *config.Config) {
+		c.PublicURL = sessOrigin
+		c.WebOrigins = []string{proxied}
+	})
+	h := s.handler()
+	signinFrom := func(origin string) (string, int) {
+		r := sessReq(http.MethodPost, authSessionPath, outsideAddr, "", `{"token":"`+sessSuperToken+`"}`)
+		r.Header.Set("Origin", origin)
+		rec := serve(h, r)
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == sessionCookieName && c.Value != "" {
+				return c.Value, rec.Code
+			}
+		}
+		return "", rec.Code
+	}
+	for _, foreign := range []string{"http://admin.example", "https://admin.example:8443", "https://evil.admin.example", "https://evil.example"} {
+		if cookie, code := signinFrom(foreign); code != http.StatusForbidden || cookie != "" {
+			t.Errorf("sign-in from %s = %d, cookie %q; want 403 and no cookie", foreign, code, cookie)
+		}
+	}
+	if _, code := signinFrom(sessOrigin); code != http.StatusOK {
+		t.Errorf("sign-in from public_url = %d, want 200", code)
+	}
+	cookie, code := signinFrom("https://ADMIN.example:443")
+	if code != http.StatusOK || cookie == "" {
+		t.Fatalf("sign-in from the listed origin = %d, want 200 and a session", code)
+	}
+	csrf := sessionState(t, h, cookie).CSRF
+
+	mintFrom := func(origin string) int {
+		r := sessReq(http.MethodPost, "/api/v1/tokens", adminAddr, cookie, `{"label":"from-`+strings.TrimPrefix(origin, "https://")+`","scope":"read","expiry":"30d"}`)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Origin", origin)
+		r.Header.Set(csrfHeader, csrf)
+		return serve(h, r).Code
+	}
+	if code := mintFrom(proxied); code < 200 || code > 299 {
+		t.Errorf("cookie mutation from the listed origin = %d, want 2xx", code)
+	}
+	if code := mintFrom("https://evil.example"); code != http.StatusForbidden {
+		t.Errorf("cookie mutation from another site = %d, want 403", code)
+	}
+}
+
 // 7(e): ten refused sign-ins from one address in ten minutes, and the
 // eleventh attempt is answered 429 with Retry-After, even with a good token.
 // Another address is unaffected.
@@ -555,30 +605,46 @@ func TestSessionSigninRefusedOverPlaintext(t *testing.T) {
 }
 
 // sessionPageProbe drives the page's sign-in control against a canned
-// /api/v1/auth/session: signed out, signed in through the field, signed out
-// again. It prints each state and every request the control made.
+// /api/v1/auth/session: signed out, a refused token, a token signed in
+// through the field, the page as the reload that follows draws it, signed
+// out again. It prints each state, the reloads and every request made.
 const sessionPageProbe = `
 const __calls = [];
+const __session = {authenticated: true, token_id: 'tok123', scopes: 'read,admin', expires_at: '2026-12-04T23:00:00Z', csrf: 'c5rf'};
+let __signedIn = false;
 globalThis.fetch = async (url, opts) => {
   opts = opts || {};
   const method = opts.method || 'GET';
   __calls.push({url, method, headers: opts.headers || {}, body: opts.body || ''});
   if (url === '/api/v1/auth/session' && method === 'POST') {
-    return {ok: true, status: 200, json: async () => ({authenticated: true, token_id: 'tok123', scopes: 'read,admin', expires_at: '2026-12-04T23:00:00Z', csrf: 'c5rf'})};
+    if (opts.body.includes('bodega_ak_refused')) {
+      return {ok: false, status: 401, json: async () => ({authenticated: false, error: 'token refused'})};
+    }
+    __signedIn = true;
+    return {ok: true, status: 200, json: async () => __session};
   }
-  if (url === '/api/v1/auth/session') return {ok: true, status: 200, json: async () => ({authenticated: false})};
+  if (url === '/api/v1/auth/session' && method === 'DELETE') __signedIn = false;
+  if (url === '/api/v1/auth/session') return {ok: true, status: 200, json: async () => (__signedIn ? __session : {authenticated: false})};
   return {ok: false, status: 404, json: async () => null};
 };
 const __describe = el => (el.childNodes || []).map(c => ({tag: c.tagName, type: c.type || '', text: c.textContent || '', kids: __describe(c)}));
 (async () => {
   await loadAuthState();
   const signedOut = __describe(document.getElementById('session-bar'));
+  document.getElementById('session-token').value = 'bodega_ak_refused';
+  await authSignIn({preventDefault() {}});
+  const refused = __describe(document.getElementById('session-bar'));
+  const refusedField = document.getElementById('session-token').value;
+  const refusedReloads = location.reloads;
   document.getElementById('session-token').value = 'bodega_ak_pasted';
   await authSignIn({preventDefault() {}});
+  const reloads = location.reloads;
+  const pastedField = document.getElementById('session-token').value;
+  await loadAuthState();
   const signedIn = __describe(document.getElementById('session-bar'));
   await authSignOut();
   const after = __describe(document.getElementById('session-bar'));
-  console.log(JSON.stringify({signedOut, signedIn, after, calls: __calls}));
+  console.log(JSON.stringify({signedOut, refused, refusedField, refusedReloads, reloads, pastedField, signedIn, after, calls: __calls}));
 })().catch(e => { console.error(e); process.exit(1); });
 `
 
@@ -591,8 +657,10 @@ func TestWebPageSignInControl(t *testing.T) {
 		Kids            []node
 	}
 	var got struct {
-		SignedOut, SignedIn, After []node
-		Calls                      []struct {
+		SignedOut, Refused, SignedIn, After []node
+		RefusedField, PastedField           string
+		RefusedReloads, Reloads             int
+		Calls                               []struct {
 			URL, Method, Body string
 			Headers           map[string]string
 		}
@@ -609,6 +677,14 @@ func TestWebPageSignInControl(t *testing.T) {
 		return b.String()
 	}
 	out, in, after := flat(got.SignedOut), flat(got.SignedIn), flat(got.After)
+	refused := flat(got.Refused)
+	if got.RefusedReloads != 0 || got.RefusedField != "" || !strings.Contains(refused, "token refused") || !strings.Contains(refused, "<input password>") {
+		t.Errorf("a refused sign-in reloaded %d times, left %q in the field, and drew %q; want no reload, an empty field and the error beside it",
+			got.RefusedReloads, got.RefusedField, refused)
+	}
+	if got.Reloads != 1 || got.PastedField != "" {
+		t.Errorf("a successful sign-in reloaded the page %d times and left %q in the field; want one reload and an empty field", got.Reloads, got.PastedField)
+	}
 	if !strings.Contains(out, "<input password>") || !strings.Contains(out, "sign in") || strings.Contains(out, "sign out") {
 		t.Errorf("signed out, the control is %q; want a password field and a sign-in button", out)
 	}
@@ -623,7 +699,7 @@ func TestWebPageSignInControl(t *testing.T) {
 		switch {
 		case c.Method == http.MethodGet:
 		case c.Method == http.MethodPost && c.URL == authSessionPath:
-			post = strings.Contains(c.Body, `"token":"bodega_ak_pasted"`) && c.Headers["Content-Type"] == "application/json"
+			post = post || strings.Contains(c.Body, `"token":"bodega_ak_pasted"`) && c.Headers["Content-Type"] == "application/json"
 		case c.Method == http.MethodDelete && c.URL == authSessionPath:
 			del = c.Headers[csrfHeader] == "c5rf"
 		default:
@@ -636,6 +712,21 @@ func TestWebPageSignInControl(t *testing.T) {
 
 	// Nothing else on the page names a method: every other fetch is a GET.
 	src := webIndex(t)
+
+	// The reload draws every view, so the sign-in redraws none of them itself.
+	start := strings.Index(src, "async function authSignIn(")
+	end := strings.Index(src[start:], "\n}\n")
+	if start < 0 || end < 0 {
+		t.Fatal("index.html: authSignIn not found")
+	}
+	for _, redraw := range []string{"showStats(", "openHostLink(", "reloadCatalog(", "render("} {
+		if strings.Contains(src[start:start+end], redraw) {
+			t.Errorf("authSignIn still calls %s after the reload made it redundant", redraw)
+		}
+	}
+	if strings.Contains(src, "function reloadCatalog(") || strings.Contains(src, "catalogGen") {
+		t.Error("reloadCatalog and its generation counter outlived their only caller, the sign-in")
+	}
 	if n := strings.Count(src, "method:"); n != 2 {
 		t.Errorf("index.html names a request method %d times, want 2 (sign-in and sign-out)", n)
 	}
@@ -775,6 +866,74 @@ func TestWebPageHostViewsOnlyForAdmin(t *testing.T) {
 			}
 		}
 	})
+}
+
+// signInLinkProbe opens the page signed out under HARNESS_HASH, signs in with
+// an admin token through the field, then runs init() again as the reload the
+// sign-in asks for would. It prints the pane before and after and the reloads.
+const signInLinkProbe = `
+let __signedIn = false;
+const __ok = body => ({ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body)});
+const __admin = {authenticated: true, token_id: 't1', scopes: 'read,admin', csrf: 'c'};
+globalThis.fetch = async (url, opts) => {
+  const method = (opts && opts.method) || 'GET';
+  if (url === '/api/v1/auth/session' && method === 'POST') { __signedIn = true; return __ok(__admin); }
+  if (url === '/api/v1/auth/session') return __ok(__signedIn ? __admin : {authenticated: false});
+  if (url === '/api/v1/inventory') return __ok([
+    {identity: 'web-01', alert: false, counts: {served: 1}, sources: [{instance: 'cdx', last_report: '2026-12-04T10:00:00Z', stale: false}]}]);
+  if (url === '/api/v1/inventory/web-01') return __ok({identity: 'web-01', counts: {served: 1}, disagreements: [],
+    sources: [{instance: 'cdx', mode: 'push', interval: '1h0m0s', last_report: '2026-12-04T10:00:00Z', report_id: 7, stale: false}],
+    components: [{ecosystem: 'apt', name: 'openssl', version: '3.0.13', class: 'served', sources: ['cdx'], reason: 'r'}]});
+  if (url.startsWith('/api/v1/packages')) return __ok({apt: [{name: 'openssl', type: 'apt', versions: [
+    {version: '3.0.13', metadata: __signedIn ? {_origin: 'web-01'} : {}}]}]});
+  if (url.startsWith('/api/v1/status')) return __ok({entry_count: {apt: 1}});
+  return {ok: false, status: 404, json: async () => null, text: async () => ''};
+};
+const __d = document.getElementById('detail');
+const __tick = async () => { for (let i = 0; i < 5; i++) await new Promise(setImmediate); };
+(async () => {
+  await init();
+  await __tick();
+  const before = __d.textContent + __d._html;
+  document.getElementById('session-token').value = 'bodega_ak_admin';
+  await authSignIn({preventDefault() {}});
+  const reloads = location.reloads;
+  location.hash = process.env.HARNESS_HASH;
+  __d.textContent = '';
+  __d._html = '';
+  await init();
+  await __tick();
+  console.log(JSON.stringify({before, reloads, after: __d.textContent + __d._html}));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+// A view that refuses a signed-out reader keeps its link, so a token sign-in
+// from it reloads the page onto the view itself, drawn for the new session.
+func TestWebPageSignInFromRefusedViewLandsOnIt(t *testing.T) {
+	for _, tc := range []struct{ hash, want string }{
+		{"#hosts", "web-01"},
+		{"#host%3Aweb-01", "openssl"},
+		{"#capture%3Aweb-01", "Captured from web-01"},
+	} {
+		t.Run(tc.hash, func(t *testing.T) {
+			var got struct {
+				Before, After string
+				Reloads       int
+			}
+			if err := json.Unmarshal(runScript(t, signInLinkProbe, "HARNESS_HASH="+tc.hash), &got); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(got.Before, "Sign in with a token") && !strings.Contains(got.Before, "signed-in token holding admin") {
+				t.Errorf("signed out, %s shows %.300s; want the sign-in note", tc.hash, got.Before)
+			}
+			if got.Reloads != 1 {
+				t.Errorf("signing in from %s reloaded the page %d times, want 1", tc.hash, got.Reloads)
+			}
+			if !strings.Contains(got.After, tc.want) || strings.Contains(got.After, "holding admin") {
+				t.Errorf("after the reload %s shows %.300s; want the view naming %q", tc.hash, got.After, tc.want)
+			}
+		})
+	}
 }
 
 // Requirement 7(f): the script requests an inventory route in one place,

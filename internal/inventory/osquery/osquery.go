@@ -83,6 +83,7 @@ type Source struct {
 	interval time.Duration
 	maxBody  int64
 	origins  bool
+	apps     bool
 	scanDirs func(identity string) config.OsqueryDirs
 }
 
@@ -119,7 +120,11 @@ func newSource(instance string, s *inventory.Settings) (inventory.Source, error)
 	if err != nil {
 		return nil, err
 	}
-	return &Source{instance: instance, mode: mode, interval: interval, maxBody: maxBody, origins: origins}, nil
+	apps, err := s.Bool("apps", false)
+	if err != nil {
+		return nil, err
+	}
+	return &Source{instance: instance, mode: mode, interval: interval, maxBody: maxBody, origins: origins, apps: apps}, nil
 }
 
 func (*Source) Type() string         { return TypeName }
@@ -328,7 +333,7 @@ func (s *Source) serveConfig(w http.ResponseWriter, r *http.Request, env *invent
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"schedule":                Schedule(s.dirsFor(n.Identity), s.interval, s.origins),
+		"schedule":                Schedule(s.dirsFor(n.Identity), s.interval, s.origins, s.apps),
 		"auto_table_construction": AutoTables(s.origins),
 	})
 	env.Served(r, n.Identity, map[string]string{"route": env.Route.Path, "host_identifier": n.HostIdentifier})
@@ -444,7 +449,7 @@ func (s *Source) serveDistributedRead(w http.ResponseWriter, r *http.Request, en
 	}
 	queries, discovery := map[string]string{}, map[string]string{}
 	if n.QueryPending {
-		for name, q := range Schedule(s.dirsFor(n.Identity), s.interval, s.origins) {
+		for name, q := range Schedule(s.dirsFor(n.Identity), s.interval, s.origins, s.apps) {
 			table, ok := platformTables[q.Platform]
 			if !ok {
 				continue

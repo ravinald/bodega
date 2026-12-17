@@ -335,9 +335,60 @@ func TestConfigSchedule(t *testing.T) {
 }
 
 func TestScheduleQuotesDirectories(t *testing.T) {
-	s := Schedule(config.OsqueryDirs{Python: []string{"/opt/it's"}}, time.Hour, false)
+	s := Schedule(config.OsqueryDirs{Python: []string{"/opt/it's"}}, time.Hour, false, false)
 	if !strings.Contains(s[QueryLinux].Query, "('/opt/it''s')") {
 		t.Errorf("a quote reached the query undoubled: %s", s[QueryLinux].Query)
+	}
+}
+
+// A Mac is scheduled Homebrew, its declared language trees and, under the
+// apps key, its application bundles, and reports them as "other". Origins
+// never reach the darwin query: bodega's extension has no macOS build, and a
+// query naming a table the host lacks fails whole.
+func TestScheduleDarwin(t *testing.T) {
+	dirs := config.OsqueryDirs{Python: []string{"/opt/a"}, NPM: []string{"/srv/app"}}
+	d := Schedule(dirs, time.Hour, true, false)[QueryDarwin]
+	if d.Platform != "darwin" || !d.Snapshot || d.Interval != 3600 {
+		t.Errorf("darwin query = %+v", d)
+	}
+	for _, want := range []string{
+		"SELECT 'other' AS ecosystem, name, version, path FROM homebrew_packages",
+		"FROM python_packages WHERE directory IN ('/opt/a')",
+		"FROM npm_packages WHERE directory IN ('/srv/app')",
+	} {
+		if !strings.Contains(d.Query, want) {
+			t.Errorf("darwin query lacks %q: %s", want, d.Query)
+		}
+	}
+	for _, never := range []string{TablePipOrigins, TableNPMOrigins, "FROM apps"} {
+		if strings.Contains(d.Query, never) {
+			t.Errorf("darwin query names %s: %s", never, d.Query)
+		}
+	}
+	withApps := Schedule(dirs, time.Hour, false, true)
+	if q := withApps[QueryDarwin].Query; !strings.Contains(q, "bundle_name, bundle_short_version, path FROM apps") {
+		t.Errorf("apps key set, yet the darwin query reads no bundles: %s", q)
+	}
+	if strings.Contains(withApps[QueryLinux].Query, "FROM apps") {
+		t.Errorf("the apps key reached the linux query: %s", withApps[QueryLinux].Query)
+	}
+
+	ev := `{"name":"bodega_packages_darwin","action":"snapshot","snapshot":[
+ {"ecosystem":"other","name":"jq","version":"1.7.1","path":"/opt/homebrew/Cellar/jq/1.7.1"},
+ {"ecosystem":"other","name":"Notes Pro","version":"4.2","path":"/Applications/Notes Pro.app"},
+ {"ecosystem":"pypi","name":"six","version":"1.17.0","path":"/opt/a/six-1.17.0.dist-info"}
+]}`
+	b, err := (&Source{}).Normalize([]byte(ev), "mac-01")
+	if err != nil || len(b.Reports) != 1 {
+		t.Fatalf("Normalize = %+v, %v", b, err)
+	}
+	want := []inventory.Component{
+		{Ecosystem: inventory.EcosystemOther, Name: "jq", Version: "1.7.1", Path: "/opt/homebrew/Cellar/jq/1.7.1"},
+		{Ecosystem: inventory.EcosystemOther, Name: "Notes Pro", Version: "4.2", Path: "/Applications/Notes Pro.app"},
+		{Ecosystem: "pypi", Name: "six", Version: "1.17.0", Path: "/opt/a/six-1.17.0.dist-info"},
+	}
+	if got := b.Reports[0].Components; !reflect.DeepEqual(got, want) {
+		t.Errorf("darwin components = %+v\nwant %+v", got, want)
 	}
 }
 
@@ -529,14 +580,15 @@ func TestDistributedFirstReport(t *testing.T) {
 		return w
 	}
 	first := read()
-	sched := Schedule(config.OsqueryDirs{}, 30*time.Minute, false)
-	for _, name := range []string{QueryLinux, QueryFreeBSD} {
+	sched := Schedule(config.OsqueryDirs{}, 30*time.Minute, false, false)
+	for _, name := range []string{QueryLinux, QueryFreeBSD, QueryDarwin} {
 		if first.Queries[name] != sched[name].Query {
 			t.Errorf("pending node: %s = %q, want the schedule's query", name, first.Queries[name])
 		}
 	}
 	if !strings.Contains(first.Discovery[QueryLinux], "name = 'deb_packages'") ||
-		!strings.Contains(first.Discovery[QueryFreeBSD], "name = '"+TableFreeBSDPkg+"'") {
+		!strings.Contains(first.Discovery[QueryFreeBSD], "name = '"+TableFreeBSDPkg+"'") ||
+		!strings.Contains(first.Discovery[QueryDarwin], "name = 'apps'") {
 		t.Errorf("discovery = %+v, want each query guarded by its platform's table", first.Discovery)
 	}
 
@@ -559,7 +611,7 @@ func TestDistributedFirstReport(t *testing.T) {
 	if n, err := h.db.RequestOsqueryRefresh(ctx, "", "web-01"); err != nil || n != 1 {
 		t.Fatalf("refresh = %d, %v", n, err)
 	}
-	if len(read().Queries) != 2 {
+	if len(read().Queries) != len(sched) {
 		t.Error("a refreshed node was handed no query")
 	}
 	// A query the host could not run is not asked again every check-in,

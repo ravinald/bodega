@@ -21,6 +21,7 @@ import (
 	"github.com/ravinald/bodega/internal/manifest"
 	"github.com/ravinald/bodega/internal/pins"
 	"github.com/ravinald/bodega/internal/pkgrepos"
+	"github.com/ravinald/bodega/internal/policy"
 	"github.com/ravinald/bodega/internal/stats"
 	"github.com/ravinald/bodega/internal/storage"
 )
@@ -260,6 +261,8 @@ var schemaStructs = map[string]any{
 	"Dependency":         manifest.Dependency{},
 	"Checksum":           manifest.Checksum{},
 	"PolicyRule":         audit.PolicyInfo{},
+	"PolicyReport":       policy.Report{},
+	"PolicyReportEntry":  policy.ReportEntry{},
 	"Override":           audit.Override{},
 	"OverrideVote":       audit.OverrideVote{},
 	"QueueRow":           audit.QueueRow{},

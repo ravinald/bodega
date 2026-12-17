@@ -160,13 +160,20 @@ func (s *Server) sessionMutationRefusal(r *http.Request, as *activeSession) stri
 }
 
 // originIsOurs reports whether r's Origin names this server: public_url, or
-// with none set the scheme and host the request arrived on.
+// with none set the scheme and host the request arrived on, or one of
+// web_origins, the other origins an operator publishes the page on.
 func (s *Server) originIsOurs(r *http.Request) bool {
 	want := s.cfg.ResolvePublicURL("")
 	if want == "" {
 		want = requestScheme(r) + "://" + r.Host
 	}
-	return strings.EqualFold(originOf(r.Header.Get("Origin")), originOf(want))
+	got := originOf(r.Header.Get("Origin"))
+	for _, o := range append([]string{want}, s.cfg.WebOrigins...) {
+		if strings.EqualFold(got, originOf(o)) {
+			return true
+		}
+	}
+	return false
 }
 
 // originOf reduces a URL to scheme://host[:port], the form a browser sends

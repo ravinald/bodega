@@ -19,11 +19,6 @@ import (
 	"github.com/ravinald/bodega/internal/policy"
 )
 
-// reportRowLimit bounds the admission rows `policy report` reads for its
-// window. A window holding more says so rather than printing a floor as a
-// count.
-const reportRowLimit = 200000
-
 func newPolicyModeCmd(gf *globalFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "mode",
@@ -263,25 +258,14 @@ window. 'bodega policy baseline clear' removes the mark.
 				return fmt.Errorf("audit DB unavailable")
 			}
 			defer adb.Close()
-			ctx := context.Background()
-			from := time.Now().Add(-window)
-			flagged, err := adb.Admissions(ctx, audit.AdmissionFilter{Since: from, Limit: reportRowLimit})
-			if err != nil {
-				return err
-			}
-			var debt []audit.Admission
 			store, err := loadStore(gf)
 			if err != nil {
 				fmt.Fprintf(cmd.ErrOrStderr(), "warning: baseline debt not listed: load manifests: %v\n", err)
-			} else if debt, err = baselineRows(ctx, adb, store); err != nil {
-				return err
 			}
-			onEnforce, err := policy.EnforceActions(ctx, adb, manifest.AllTypes)
+			rep, err := policy.ReadReport(context.Background(), adb, store, time.Now().Add(-window))
 			if err != nil {
 				return err
 			}
-			rep := policy.BuildReport(from, flagged, debt, onEnforce)
-			rep.Truncated = len(flagged) == reportRowLimit
 			if asJSON {
 				enc := json.NewEncoder(cmd.OutOrStdout())
 				enc.SetIndent("", "  ")
@@ -295,39 +279,10 @@ window. 'bodega policy baseline clear' removes the mark.
 	return cmd
 }
 
-// baselineRows returns the newest admission row of every version the store
-// still marks baseline.
-func baselineRows(ctx context.Context, adb *audit.DB, store *manifest.Store) ([]audit.Admission, error) {
-	var out []audit.Admission
-	for _, t := range manifest.AllTypes {
-		for _, name := range store.ListPackages(t) {
-			pm, err := store.GetPackage(ctx, t, name)
-			if err != nil {
-				return nil, fmt.Errorf("load %s/%s: %w", t, name, err)
-			}
-			for _, ve := range pm.Versions {
-				if !ve.Baseline {
-					continue
-				}
-				version := ve.Version
-				if version == "" {
-					version = ve.Ref
-				}
-				rows, err := adb.Admissions(ctx, audit.AdmissionFilter{PkgType: t, PkgName: pm.Name, PkgVersion: version, Limit: 1})
-				if err != nil {
-					return nil, err
-				}
-				out = append(out, rows...)
-			}
-		}
-	}
-	return out, nil
-}
-
 func printReport(out io.Writer, rep policy.Report) error {
 	fmt.Fprintf(out, "Flagged since %s\n", rep.Since.UTC().Format(time.RFC3339))
 	if rep.Truncated {
-		fmt.Fprintf(out, "(the window holds more than %d admission rows; counts are a floor, narrow --since)\n", reportRowLimit)
+		fmt.Fprintf(out, "(the window holds more than %d admission rows; counts are a floor, narrow --since)\n", policy.ReportRowLimit)
 	}
 	if len(rep.Flagged) == 0 {
 		fmt.Fprintln(out, "  nothing flagged")
