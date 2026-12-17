@@ -62,6 +62,7 @@ set only governs the other advisories.
 
   bodega policy osv sync
   bodega policy osv set npm block
+  bodega policy osv set npm block --min-severity critical
   bodega policy osv set apt block
   bodega policy osv list
   bodega policy osv rescan --type npm
@@ -79,18 +80,36 @@ set only governs the other advisories.
 }
 
 func newPolicyOSVSetCmd(gf *globalFlags) *cobra.Command {
-	return &cobra.Command{
+	var minSeverity string
+	cmd := &cobra.Command{
 		Use:   "set <ecosystem> <action>",
 		Short: "Set the OSV policy action for an ecosystem",
-		Args:  cobra.ExactArgs(2),
+		Long: `Set the action for OSV advisories in one ecosystem: warn, block or ignore.
+
+--min-severity limits the action to advisories rated at or above a band
+(low, medium, high, critical). One rated below it is recorded as warn, so
+the report still names it. Severity is the highest CVSS v3 base score on
+the record, else its database_specific rating; a record with neither counts
+as at the floor, so a missing score never weakens a block. Malware records
+keep their own action.
+
+  bodega policy osv set npm block --min-severity critical`,
+		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			eco, action := args[0], strings.ToLower(args[1])
+			floor, err := policy.ParseSeverity(minSeverity)
+			if err != nil {
+				return fmt.Errorf("--min-severity: %w", err)
+			}
 			if err := requireEcosystem(eco, policy.OSVEcosystems(), "OSV gate",
 				"the row would be stored and never read, leaving the gate silently off"); err != nil {
 				return err
 			}
 			if action != "warn" && action != "block" && action != "ignore" {
 				return fmt.Errorf("action must be warn|block|ignore, got %q", action)
+			}
+			if floor != "" && action != "block" {
+				return fmt.Errorf("--min-severity applies only to block: under %s every advisory already gets %s", action, action)
 			}
 			cfg, err := loadConfig(gf)
 			if err != nil {
@@ -105,14 +124,20 @@ func newPolicyOSVSetCmd(gf *globalFlags) *cobra.Command {
 			}
 			defer adb.Close()
 			if err := adb.SetOSVPolicy(context.Background(), audit.OSVPolicy{
-				Ecosystem: eco, Action: action,
+				Ecosystem: eco, Action: action, MinSeverity: floor,
 			}); err != nil {
 				return err
+			}
+			if floor != "" {
+				fmt.Printf("Set %s OSV policy: %s at %s and above, warn below\n", eco, action, floor)
+				return nil
 			}
 			fmt.Printf("Set %s OSV policy: %s\n", eco, action)
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&minSeverity, "min-severity", "", "Block only advisories at or above this severity: low|medium|high|critical")
+	return cmd
 }
 
 func newPolicyOSVMalwareCmd(gf *globalFlags) *cobra.Command {
@@ -282,15 +307,15 @@ func newPolicyOSVListCmd(gf *globalFlags) *cobra.Command {
 			}
 
 			w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-			fmt.Fprintln(w, "ECOSYSTEM\tACTION\tUPDATED\tDB SYNCED\tDB AGE")
+			fmt.Fprintln(w, "ECOSYSTEM\tACTION\tMIN SEVERITY\tUPDATED\tDB SYNCED\tDB AGE")
 			stored := make([]string, 0, len(rows))
 			untrimmed := map[string][]string{}
 			missing := map[string][]string{}
 			covered := policy.OSVEcosystems()
 			for _, p := range rows {
 				st := osvDBState(db, cfg, p.Ecosystem, aptSuites)
-				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n",
-					p.Ecosystem, renderAction(p.Action, p.Ecosystem, covered),
+				fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
+					p.Ecosystem, renderAction(p.Action, p.Ecosystem, covered), dash(p.MinSeverity),
 					p.UpdatedAt.Format("2006-01-02"), st.synced, st.age)
 				stored = append(stored, p.Ecosystem)
 				untrimmed[p.Ecosystem] = st.untrimmed

@@ -361,6 +361,7 @@ func TestDigestTracksPolicyContent(t *testing.T) {
 		"age_action_edited":         func(s *digestStore) { s.ages[0].Action = ActionWarn },
 		"age_policy_removed":        func(s *digestStore) { s.ages = nil },
 		"osv_action_edited":         func(s *digestStore) { s.osvs[0].Action = ActionBlock },
+		"osv_floor_set":             func(s *digestStore) { s.osvs[0].MinSeverity = SeverityCritical },
 		"malware_action_edited":     func(s *digestStore) { s.malware[0].Action = ActionIgnore },
 		"malware_policy_removed":    func(s *digestStore) { s.malware = nil },
 		"provenance_action_edited":  func(s *digestStore) { s.provenance[0].Action = ActionWarn },

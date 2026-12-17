@@ -42,7 +42,7 @@ info:
 
     Three routes authenticate by something other than a bodega token and sit outside `admin_permit_cidr`: `POST /api/v1/auth/exchange` takes an OIDC ID token, `POST /api/v1/policy/revet` takes an HMAC signature over its body, and the inventory push routes take a token scoped `inventory` or the source's own credential.
 
-    A browser signs in with `POST /api/v1/auth/session`, which takes a bodega token and sets a session cookie that stands in for it. A request carrying the cookie and no `Authorization` header is held to that token's scopes and to `admin_permit_cidr` exactly as the token would be, and a cookie-authorized `POST`, `PATCH` or `DELETE` also needs this server's `Origin` and the session's `X-Bodega-CSRF` value.
+    A browser signs in with `POST /api/v1/auth/session`, which takes a bodega token and sets a session cookie that stands in for it. A request carrying the cookie and no `Authorization` header is held to that token's scopes and to `admin_permit_cidr` exactly as the token would be, and a cookie-authorized `POST`, `PATCH` or `DELETE` also needs this server's `Origin` (`public_url` or an entry of `web_origins`) and the session's `X-Bodega-CSRF` value.
 
     ### Making a token
 
@@ -1667,7 +1667,8 @@ paths:
             The token holds only inventory, which is a host's push credential;
             the request arrived over plain HTTP from a non-loopback address
             (the message names TLS and public_url as the fix), or its Origin
-            names another site
+            names another site, one that is neither public_url nor listed in
+            web_origins
           content:
             application/json:
               schema:
@@ -1687,8 +1688,9 @@ paths:
         Ends the caller's session and clears the cookie. The token a
         pasted-token session stood in for stays valid; the token an OIDC
         sign-in minted for its session is revoked with it. Like every cookie-authorized DELETE it needs
-        an Origin naming this server (or Sec-Fetch-Site same-origin) and the
-        session's X-Bodega-CSRF value, and is refused with 403 without them.
+        an Origin naming this server, public_url or an entry of web_origins
+        (or Sec-Fetch-Site same-origin), and the session's X-Bodega-CSRF
+        value, and is refused with 403 without them.
       operationId: authSessionDelete
       tags: [auth]
       security: []
