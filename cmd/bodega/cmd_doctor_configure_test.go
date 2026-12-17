@@ -202,6 +202,45 @@ func TestDoctorConfigureNamesSuiteOnAMultiSuiteServer(t *testing.T) {
 	}
 }
 
+// A vendor archive mirroring the host's codename makes the server list the
+// default archive's suite as /{codename}; the hint names that spelling, and a
+// codename served only by a vendor archive is never suggested.
+func TestSuiteHintNamesTheListedSpelling(t *testing.T) {
+	osRelease := filepath.Join(t.TempDir(), "os-release")
+	if err := os.WriteFile(osRelease, []byte("ID=ubuntu\nVERSION_CODENAME=jammy\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prev := doctorOSRelease
+	doctorOSRelease = osRelease
+	t.Cleanup(func() { doctorOSRelease = prev })
+
+	for _, tc := range []struct {
+		name   string
+		suites []string
+		want   string
+	}{
+		{"bare", []string{"focal", "jammy", "noble"}, "re-run with --suite jammy"},
+		{"default archive beside vendors", []string{"akamai/jammy", "docker/jammy", "/jammy", "/noble"}, "re-run with --suite /jammy"},
+		{"vendor only", []string{"akamai/jammy", "/noble"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := &clientconf.BlockedError{Records: []clientconf.PlanRecord{{
+				System: "apt", Action: clientconf.PlanSkip, Reason: clientconf.AptSuiteChoiceReason(tc.suites),
+			}}}
+			got := suiteHint(err, planRequest{})
+			if tc.want == "" {
+				if got != "" {
+					t.Fatalf("suites %q: got hint %q, want none", tc.suites, got)
+				}
+				return
+			}
+			if !strings.HasSuffix(got, tc.want) {
+				t.Fatalf("suites %q: hint %q does not end with %q", tc.suites, got, tc.want)
+			}
+		})
+	}
+}
+
 // B142: the --suite hint follows the apt skip that blocked the run, so a
 // refusal for any other system, or one Select raises before reading a single
 // record, carries no suggestion that --suite would fix it.
