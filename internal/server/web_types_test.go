@@ -218,7 +218,7 @@ globalThis.document = {
 };
 globalThis.localStorage = { getItem() { return null; }, setItem() {} };
 globalThis.window = { innerWidth: 1280, addEventListener() {} };
-globalThis.location = { hash: process.env.HARNESS_HASH || '', origin: 'http://127.0.0.1', protocol: 'http:' };
+globalThis.location = { hash: process.env.HARNESS_HASH || '', origin: 'http://127.0.0.1', protocol: 'http:', reloads: 0, reload() { this.reloads++; } };
 const __base = process.env.HARNESS_BASE;
 const __canned = JSON.parse(process.env.HARNESS_CANNED || '{}');
 const __realFetch = globalThis.fetch;
@@ -2222,11 +2222,21 @@ func TestReviewF135StatsSignInLoadsHosts(t *testing.T) {
 	probe := strings.Replace(statsProbe, "  await init();", `  await init();
   __routes['/api/v1/auth/session'].body = JSON.parse(process.env.REVIEW_ADMIN);
   document.getElementById('session-token').value = 'test-admin';
-  await authSignIn({preventDefault() {}});`, 1)
+  await authSignIn({preventDefault() {}});
+  __reloads = location.reloads;
+  await init();`, 1)
+	probe = strings.Replace(probe, "const __asked = [];", "const __asked = [];\nlet __reloads = 0;", 1)
+	probe = strings.Replace(probe, "url: statsLocation}", "url: statsLocation, reloads: __reloads}", 1)
 	out := runScript(t, probe, "STATS_PATH=/stats", "STATS_ROUTES="+string(r), "REVIEW_ADMIN="+string(a))
-	var got statsPage
+	var got struct {
+		statsPage
+		Reloads int `json:"reloads"`
+	}
 	if err := json.Unmarshal(out, &got); err != nil {
 		t.Fatal(err)
+	}
+	if got.Reloads != 1 {
+		t.Fatalf("a sign-in on /stats reloaded the page %d times, want 1", got.Reloads)
 	}
 	if !strings.Contains(got.HTML, "Hosts (2)") || strings.Contains(got.HTML, "Sign in with a token") {
 		t.Fatalf("admin signed in on /stats but hosts did not load; asked=%v; html=%s", got.Asked, got.HTML)
