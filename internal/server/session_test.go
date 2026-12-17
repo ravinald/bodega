@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -425,6 +426,111 @@ func TestSessionWebOriginsCountAsOurs(t *testing.T) {
 	}
 	if code := mintFrom("https://evil.example"); code != http.StatusForbidden {
 		t.Errorf("cookie mutation from another site = %d, want 403", code)
+	}
+}
+
+// A refusal for a foreign Origin names that origin and web_origins, in the
+// response and in its audit row, so an operator publishing the page through
+// a proxy on another origin can see which origin to list (#493).
+func TestSessionForeignOriginRefusalNamesOrigin(t *testing.T) {
+	const foreign = "https://admin.example.com"
+	s := newSessionServer(t, nil, func(c *config.Config) { c.PublicURL = sessOrigin })
+	h := s.handler()
+
+	signin := sessReq(http.MethodPost, authSessionPath, outsideAddr, "", `{"token":"`+sessSuperToken+`"}`)
+	signin.Header.Set("Origin", foreign)
+	rec := serve(h, signin)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("sign-in from %s = %d, want 403", foreign, rec.Code)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, "sign-in from "+foreign+" is refused") || !strings.Contains(body, "web_origins") {
+		t.Errorf("sign-in refusal body %q names neither the origin nor web_origins", body)
+	}
+
+	cookie, _, ok := signIn(t, h, outsideAddr, sessSuperToken)
+	if ok.Code != http.StatusOK {
+		t.Fatalf("same-origin sign-in = %d, want 200", ok.Code)
+	}
+	csrf := sessionState(t, h, cookie).CSRF
+	mint := sessReq(http.MethodPost, "/api/v1/tokens", adminAddr, cookie, `{"label":"from-proxy","scope":"read","expiry":"30d"}`)
+	mint.Header.Set("Content-Type", "application/json")
+	mint.Header.Set("Origin", foreign)
+	mint.Header.Set(csrfHeader, csrf)
+	rec = serve(h, mint)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cookie mutation from %s = %d, want 403", foreign, rec.Code)
+	}
+	if body := rec.Body.String(); !strings.Contains(body, foreign) || !strings.Contains(body, "web_origins") {
+		t.Errorf("mutation refusal body %q names neither the origin nor web_origins", body)
+	}
+
+	events, err := s.auditDB.Query(context.Background(), audit.Filter{Limit: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var signinRow, mutationRow bool
+	for _, e := range events {
+		var d map[string]string
+		_ = json.Unmarshal([]byte(e.Details), &d)
+		switch {
+		case e.Status == audit.DenialSessionRefused && d["reason"] == signinReasonCrossOrigin:
+			signinRow = true
+			if d["origin"] != foreign {
+				t.Errorf("session_refused row details %v, want origin %q", d, foreign)
+			}
+		case e.Status == audit.DenialSessionCSRF:
+			mutationRow = true
+			if d["origin"] != foreign {
+				t.Errorf("denied mutation row details %v, want origin %q", d, foreign)
+			}
+		}
+	}
+	if !signinRow || !mutationRow {
+		t.Errorf("rows: cross_origin sign-in %v, refused mutation %v; want both", signinRow, mutationRow)
+	}
+}
+
+// TestDocsDescribeWebOrigins holds the threat model and the Web sign-in
+// section of usage.md to what web_origins does: a listed origin is trusted
+// for sign-in and every cookie mutation, only https (or loopback http) may be
+// listed, and an OIDC sign-in still belongs to public_url's origin.
+func TestDocsDescribeWebOrigins(t *testing.T) {
+	read := func(path string) string {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		return string(raw)
+	}
+	threat := read("../../docs/threat-model.md")
+	_, cross, ok := strings.Cut(threat, "- _Cross-site requests._")
+	if !ok {
+		t.Fatal("threat-model.md has no cross-site requests paragraph")
+	}
+	cross, _, _ = strings.Cut(cross, "\n- _")
+	for _, want := range []string{
+		"`public_url` or an entry of `web_origins`",
+		"trusted as this server's page for sign-in and every cookie mutation",
+		"only `https` origins, or `http` on a loopback host, may be listed",
+	} {
+		if !strings.Contains(cross, want) {
+			t.Errorf("the cross-site paragraph of threat-model.md does not say %q", want)
+		}
+	}
+	_, signin, ok := strings.Cut(read("../../docs/usage.md"), "\n### Web sign-in")
+	if !ok {
+		t.Fatal("usage.md has no Web sign-in section")
+	}
+	signin, _, _ = strings.Cut(signin, "\n### ")
+	for _, want := range []string{
+		"An entry must be `https`; `http` is accepted only for a loopback host",
+		"list it in web_origins if you publish the page there",
+		"`details.origin`",
+		"a **sign in with** button still sends the provider back to `public_url`'s callback, so the session it starts belongs to `public_url`'s origin, not the proxy's",
+	} {
+		if !strings.Contains(signin, want) {
+			t.Errorf("the Web sign-in section of usage.md does not say %q", want)
+		}
 	}
 }
 
