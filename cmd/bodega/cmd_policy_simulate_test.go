@@ -98,6 +98,17 @@ func TestPolicySimulateNewlyBlocks(t *testing.T) {
 	}
 }
 
+// TestPolicySimulateSeverityFloorKeepsUnscoredBlocked proposes block with a
+// critical floor. The fixture's advisory carries no severity at all, and a
+// missing score must never weaken a block, so minimist is still refused.
+func TestPolicySimulateSeverityFloorKeepsUnscoredBlocked(t *testing.T) {
+	simulateFixture(t, policy.ActionWarn)
+	sim := runSimulate(t, "--osv", "npm=block:critical")
+	if len(sim.Changes) != 1 || sim.Changes[0].Name != "minimist" || sim.Changes[0].After != audit.AdmissionPolicyBlocked {
+		t.Fatalf("changes = %+v; want minimist newly blocked", sim.Changes)
+	}
+}
+
 func TestPolicySimulateNewlyAdmits(t *testing.T) {
 	f := simulateFixture(t, policy.ActionWarn)
 	adb := f.open(t)
@@ -135,6 +146,9 @@ func TestPolicySimulateRefusesWhatSetRefuses(t *testing.T) {
 		{},
 		{"--osv", "helm=block"},
 		{"--osv", "npm=deny"},
+		{"--osv", "npm=warn:critical"},
+		{"--osv", "npm=block:severe"},
+		{"--osv", "npm=block:"},
 		{"--age", "npm=block"},
 		{"--age", "helm=7d:block"},
 	} {

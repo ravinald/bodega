@@ -10,19 +10,24 @@ import (
 type OSVPolicy struct {
 	Ecosystem string
 	Action    string
-	UpdatedAt time.Time
+	// MinSeverity is the lowest advisory severity (low, medium, high or
+	// critical) the action applies to; one rated below it is a warn. Empty
+	// applies the action to every advisory.
+	MinSeverity string
+	UpdatedAt   time.Time
 }
 
 var ErrOSVPolicyNotFound = errors.New("osv policy not set for ecosystem")
 
 func (a *DB) SetOSVPolicy(ctx context.Context, p OSVPolicy) error {
 	_, err := a.writer().ExecContext(ctx, `
-		INSERT INTO osv_policy (ecosystem, action, updated_at)
-		VALUES (?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+		INSERT INTO osv_policy (ecosystem, action, min_severity, updated_at)
+		VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 		ON CONFLICT(ecosystem) DO UPDATE SET
-			action     = excluded.action,
-			updated_at = excluded.updated_at
-	`, p.Ecosystem, p.Action)
+			action       = excluded.action,
+			min_severity = excluded.min_severity,
+			updated_at   = excluded.updated_at
+	`, p.Ecosystem, p.Action, p.MinSeverity)
 	return err
 }
 
@@ -30,9 +35,9 @@ func (a *DB) GetOSVPolicy(ctx context.Context, ecosystem string) (OSVPolicy, err
 	var p OSVPolicy
 	var ts string
 	err := a.db.QueryRowContext(ctx,
-		`SELECT ecosystem, action, updated_at FROM osv_policy WHERE ecosystem = ?`,
+		`SELECT ecosystem, action, min_severity, updated_at FROM osv_policy WHERE ecosystem = ?`,
 		ecosystem,
-	).Scan(&p.Ecosystem, &p.Action, &ts)
+	).Scan(&p.Ecosystem, &p.Action, &p.MinSeverity, &ts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, ErrOSVPolicyNotFound
 	}
@@ -45,7 +50,7 @@ func (a *DB) GetOSVPolicy(ctx context.Context, ecosystem string) (OSVPolicy, err
 
 func (a *DB) ListOSVPolicies(ctx context.Context) ([]OSVPolicy, error) {
 	rows, err := a.db.QueryContext(ctx,
-		`SELECT ecosystem, action, updated_at FROM osv_policy ORDER BY ecosystem`)
+		`SELECT ecosystem, action, min_severity, updated_at FROM osv_policy ORDER BY ecosystem`)
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +59,7 @@ func (a *DB) ListOSVPolicies(ctx context.Context) ([]OSVPolicy, error) {
 	for rows.Next() {
 		var p OSVPolicy
 		var ts string
-		if err := rows.Scan(&p.Ecosystem, &p.Action, &ts); err != nil {
+		if err := rows.Scan(&p.Ecosystem, &p.Action, &p.MinSeverity, &ts); err != nil {
 			return nil, err
 		}
 		p.UpdatedAt, _ = time.Parse(time.RFC3339Nano, ts)
