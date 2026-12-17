@@ -268,6 +268,7 @@ var adminReadPaths = []string{
 	"/api/v1/audit",
 	"/api/v1/tokens",
 	"/api/v1/policies",
+	"/api/v1/policies/report",
 	"/api/v1/config",
 }
 

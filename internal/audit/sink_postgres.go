@@ -183,13 +183,16 @@ func (s *postgresSink) QueryEvents(ctx context.Context, f Filter) ([]StoredEvent
 	if !f.Until.IsZero() {
 		where = append(where, "timestamp <= "+a.next(f.Until.UTC()))
 	}
+	if f.AfterID != nil {
+		where = append(where, "id > "+a.next(*f.AfterID))
+	}
 
 	q := "SELECT id, timestamp, event_type, pkg_type, pkg_name, pkg_version, client_ip, user_agent, status, duration_ms, details, actor, identity, COALESCE(object_key, ''), COALESCE(digest, ''), bytes, COALESCE(served_from, '') FROM events"
 	if len(where) > 0 {
 		//nolint:gosec // G202: WHERE clause assembled from a fixed slice of internal predicates; values are bound via $N parameters.
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
-	q += " ORDER BY timestamp DESC"
+	q += eventOrder(f)
 	//nolint:gosec // G202: LIMIT clause built from a clamped int literal, no user-controlled string interpolation.
 	q += fmt.Sprintf(" LIMIT %d", effectiveLimit(f.Limit))
 

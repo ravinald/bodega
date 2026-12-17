@@ -132,10 +132,10 @@ func TestScheduleWithoutOriginsUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	dirs := config.OsqueryDirs{Python: []string{"/opt/b", "/opt/a"}, NPM: []string{"/srv/app"}}
-	if got := Schedule(config.OsqueryDirs{}, time.Hour, false); !reflect.DeepEqual(got, want.None) {
+	if got := Schedule(config.OsqueryDirs{}, time.Hour, false, false); !reflect.DeepEqual(got, want.None) {
 		t.Errorf("schedule with no trees =\n%+v\nwant\n%+v", got, want.None)
 	}
-	if got := Schedule(dirs, 30*time.Minute, false); !reflect.DeepEqual(got, want.Dirs) {
+	if got := Schedule(dirs, 30*time.Minute, false, false); !reflect.DeepEqual(got, want.Dirs) {
 		t.Errorf("schedule with trees =\n%+v\nwant\n%+v", got, want.Dirs)
 	}
 	if got := AutoTables(false); !reflect.DeepEqual(got, want.ATC) {
@@ -145,7 +145,7 @@ func TestScheduleWithoutOriginsUnchanged(t *testing.T) {
 
 func TestScheduleWithOrigins(t *testing.T) {
 	dirs := config.OsqueryDirs{Python: []string{"/opt/a"}, NPM: []string{"/srv/app"}}
-	s := Schedule(dirs, time.Hour, true)
+	s := Schedule(dirs, time.Hour, true, false)
 	lin, fbsd := s[QueryLinux].Query, s[QueryFreeBSD].Query
 	for _, q := range []string{lin, fbsd} {
 		for _, want := range []string{
@@ -175,7 +175,7 @@ func TestScheduleWithOrigins(t *testing.T) {
 	}
 	// Without declared trees the extension's tables are not named, so a
 	// host that loads no extension still reports its system packages.
-	bare := Schedule(config.OsqueryDirs{}, time.Hour, true)[QueryLinux].Query
+	bare := Schedule(config.OsqueryDirs{}, time.Hour, true, false)[QueryLinux].Query
 	if strings.Contains(bare, "bodega_npm_origins") || strings.Contains(bare, "bodega_pip_origins") {
 		t.Errorf("no trees declared, yet the query names an extension table: %s", bare)
 	}

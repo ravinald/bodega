@@ -45,9 +45,16 @@ CI_GATE_TARGETS := vet=vet lint=lint fmt=fmt-check tidy=tidy-check test=test tes
 #                 and minutes `check` should not spend on every edit.
 CI_ONLY_GATE_JOBS := test-freebsd reproducible
 
-# The legs `check` runs, in order. `check` has no prerequisites outside this
-# list, so it is what ran, and `ci-drift` reads CI_GATE_TARGETS against it.
+# The legs `check` runs, in order. `check` runs nothing outside this list, so
+# it is what ran, and `ci-drift` reads CI_GATE_TARGETS against it.
 CHECK_LEGS := ci-drift pin-check fmt-check tidy-check harness vet build lint test test-server
+
+# The last legs of CHECK_LEGS, run side by side once the rest have passed.
+# internal/server is one package of mostly serial tests and takes about 14
+# minutes on its own, while `test` spreads every other package across the
+# cores in about 5, so running them one after the other spent those 5 minutes
+# for nothing.
+CHECK_CONCURRENT_LEGS := test test-server
 
 # shfmt and goimports each change their output between releases, so a copy
 # found on PATH makes this gate's verdict depend on what the host's package
@@ -455,7 +462,22 @@ pin-check:
 # Cheapest legs first: a gofmt slip should cost two seconds, not a full race
 # test run. A local gate calls this and nothing else, so its config and the CI
 # job list stay one edit apart.
-check: $(CHECK_LEGS)
+#
+# The concurrent legs stream with each line prefixed by its leg's name, and
+# each leg's exit status goes through a file because /bin/sh has no pipefail.
+# This works under the make 3.81 macOS ships, which has no --output-sync.
+check: $(filter-out $(CHECK_CONCURRENT_LEGS),$(CHECK_LEGS))
+	@rc=$$(mktemp -d); \
+	for leg in $(CHECK_CONCURRENT_LEGS); do \
+		{ $(MAKE) --no-print-directory $$leg 2>&1; echo $$? > $$rc/$$leg; } | sed "s/^/[$$leg] /" & \
+	done; \
+	wait; \
+	failed=; \
+	for leg in $(CHECK_CONCURRENT_LEGS); do \
+		[ "$$(cat $$rc/$$leg)" = 0 ] || failed="$$failed $$leg"; \
+	done; \
+	rm -rf $$rc; \
+	if [ -n "$$failed" ]; then echo "check: failed:$$failed"; exit 1; fi
 	@echo "check: $(words $(CHECK_LEGS)) legs passed locally: $(CHECK_LEGS)"
 
 ## clean: Remove build artifacts

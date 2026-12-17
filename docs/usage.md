@@ -650,6 +650,7 @@ A frozen pocket such as an Ubuntu release pocket (`resolute`) is dated once, at 
 An upstream `Release` with no `Date` field gives nothing to compare and does not hold the group.
 bodega records the date of the last rewrite in its audit database, so a restart does not end the wait early.
 If bodega restarts while a group is held and cannot build its rewrite, because the archive is unreachable or the apt signing key is missing or expired for example, it answers 503 for the group's `InRelease`, `Release` and `Release.gpg`, with the group and the cause in the body, until a rewrite succeeds.
+It retries the rewrite after 15 seconds, doubling the wait each time up to the hourly rebuild.
 
 The archive's own `InRelease` is no substitute: hosts holding the rewrite trust only bodega's key for that codename.
 The pool keeps refusing hidden versions meanwhile.
@@ -6086,6 +6087,14 @@ It reads the manifest store, so a cleared mark drops off the list at once.
 The report reads at most 200,000 rows for the window and says so when it reaches that, since the counts are then a floor.
 It needs an audit sink with an admissions table; `syslog` and `jsonl` keep none.
 `--json` prints `{since, flagged, baseline_debt, truncated}`, each entry carrying `ecosystem`, `check`, `package`, `status`, `on_enforce`, `requests`, `versions`, `hosts`, `unidentified` and `detail`.
+
+`GET /api/v1/policies/report` answers the same JSON, so a job watching a rollout needs an admin token rather than a shell on the bodega host.
+It takes the window as `?since=` (default `7d`), answers 400 for one that does not parse, and is an admin read like `GET /api/v1/audit`: the caller's address in `admin_permit_cidr` and a token or session holding `admin`.
+
+```bash
+curl -s -H "Authorization: Bearer $BODEGA_TOKEN" \
+  "https://bodega.example:8080/api/v1/policies/report?since=30d" | jq '.baseline_debt'
+```
 
 ### `bodega policy baseline clear <ecosystem> [--older-than DURATION]`
 
@@ -12893,7 +12902,7 @@ It reads the whole catalog from storage in the background at start and again aft
 | GET    | `/api/v1/stats/hosts`                                  | Pulls and bytes per host over `?window=`, narrowed by `identity`, `client`, or `pkg_type` and `name`. Admin-gated. See [`bodega stats`](#bodega-stats)                                  |
 | GET    | `/api/v1/packages/{type}/{name}/{version}/attestation` | The newest attestation bodega signed for the version, else the `attestation_uri` passthrough; `?source=upstream` forces the passthrough. See [Attestations](#fetching)                  |
 | GET    | `/api/v1/attestation/keys`                             | Every published attestation signing key, unauthenticated. See [Attestation signing key](#attestation-signing-key)                                                                       |
-| GET    | `/api/v1/audit`                                        | Query audit events (supports filters)                                                                                                                                                   |
+| GET    | `/api/v1/audit`                                        | Query audit events (supports filters). `after_id` pages oldest first from a cursor; see [Reading the trail in pages](#reading-the-trail-in-pages)                                       |
 | GET    | `/api/v1/profiles/{name}/pins`                         | One profile's pins, with their reason, review date and OSV state. `?stale=true` narrows to the overdue ones. Admin-gated. See [Pins as recorded decisions](#pins-as-recorded-decisions) |
 | GET    | `/client/plan`, `/client/plan.txt`                     | Which client files the requesting host installs, from its identity and profile. See [Client plan and per-system files](#client-plan-and-per-system-files)                               |
 | GET    | `/client/setup.sh`                                     | The client setup script, behind the same admission as the plan. See [Setup script](#setup-script)                                                                                       |
@@ -13203,6 +13212,7 @@ Minting also needs that token bound to an identity, or minted by an exchange or 
 | GET    | `/api/v1/policies[?type=TYPE]` | List allow-list rules (optionally scoped to one registry type)                                                                                                                                                                                                                                                                                                               |
 | POST   | `/api/v1/policies`             | Add a rule (JSON body: `{registry_type, pattern, comment, confirm_near_popular}`). An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits of a popular one answers 409 with `near_popular` and `distance` and writes nothing; resend with `confirm_near_popular` set to that `near_popular`. A rule that already exists answers 409 with its `id` |
 | DELETE | `/api/v1/policies/{id}`        | Remove a rule by ID                                                                                                                                                                                                                                                                                                                                                          |
+| GET    | `/api/v1/policies/report`      | What the gates flagged over `?since=` (default `7d`) and the baseline debt; the JSON `bodega policy report --json` prints. See [`bodega policy report`](#bodega-policy-report---since-duration---json)                                                                                                                                                                       |
 
 Policy mutations invalidate the in-memory cache, so changes take effect on the next request without a restart.
 
@@ -13871,6 +13881,31 @@ The parent directory of `audit_db` (and of a `jsonl` path) is created on first u
 A destination that goes away **after** startup does not stop the server.
 The write error is logged at `Error`, which the shipped default `log_level` prints, and bodega keeps serving packages: killing a package proxy because syslog restarted is the worse outcome.
 
+### Reading the trail in pages
+
+`GET /api/v1/audit` returns the newest events first, at most `limit` of them (default 50, capped at 5,000), so a window holding more than the cap loses its oldest rows without saying so.
+A scheduled reader pages with `after_id` instead: the route then returns only events whose `ID` is greater, oldest first, and the reader passes the `ID` of the last event it read on the next request.
+
+```bash
+# Start at the oldest event, or at the ID saved by the last run.
+cursor=0
+while :; do
+  page=$(curl -s -H "Authorization: Bearer $BODEGA_TOKEN" \
+    "https://bodega.example:8080/api/v1/audit?type=denied&after_id=$cursor&limit=5000")
+  [ "$(echo "$page" | jq length)" -eq 0 ] && break
+  echo "$page" | jq -c '.[]'
+  cursor=$(echo "$page" | jq '.[-1].ID')
+done
+```
+
+The cursor goes by `ID` rather than timestamp because two events can share a timestamp, and a reader resuming between them would skip or repeat one.
+The other filters apply as without a cursor, and a page holding `limit` events may have more behind it.
+An `after_id` that is not a non-negative integer answers 400, rather than falling back to newest first and handing the reader the wrong end of the window.
+
+**Under `sqlite` nothing is skipped.** SQLite takes one writer at a time, so an event commits before the next one gets a higher `ID`.
+**Under `postgres` a row can commit behind the cursor.** `postgres` hands out IDs as rows are inserted, and with several connections, or several bodega instances on one database, a row holding a lower `ID` can commit after a reader has already passed a higher one.
+A poller there that must see every row should read again from a cursor some way behind the last `ID` it saw, and drop the IDs it already has.
+
 ### Write path
 
 `cache_hit`, `cache_miss` and `serve_fetch` rows are written asynchronously, in batches.
@@ -14358,22 +14393,27 @@ A host belongs to one: a `server` instance accepts no shipped results, and a `sh
 | `interval`       | `"1h"`              | How often the schedule's snapshot queries run, in whole seconds. Minimum `"1m"`. In `shipper` mode it is advisory: the plan states it, and the config owner decides                                                                                      |
 | `max_body_bytes` | `16777216` (16 MiB) | Cap on a `log` or `results` post; a larger body is refused with `413`. `enroll` and `config` are capped at 64 KiB                                                                                                                                        |
 | `origins`        | `false`             | Join bodega's osquery extension tables and pkg's repository annotation into the schedule, so components carry the origin their package manager recorded. Every host the instance serves must load the extension; see [Package origins](#package-origins) |
+| `apps`           | `false`             | Add a macOS host's application bundles (`apps`: bundle name, short version and path) to the darwin query. Off by default: the list is long and mostly vendor software                                                                                    |
 
 ##### Tables and ecosystems
 
 bodega's schedule is one snapshot query per platform, unioning every table that platform has, so one run yields one report holding the host's whole installed set:
 
-| osquery table         | Platform       | Ecosystem recorded                            | Scanned                                    |
-| --------------------- | -------------- | --------------------------------------------- | ------------------------------------------ |
-| `deb_packages`        | Linux          | `apt`                                         | only `status = 'install ok installed'`     |
-| `rpm_packages`        | Linux          | `other`, with purl `pkg:rpm/<name>@<version>` | always                                     |
-| `bodega_pkg_packages` | FreeBSD        | `freebsd`                                     | always                                     |
-| `python_packages`     | Linux, FreeBSD | `pypi`, with the package's path               | only `directory IN (...)` the python trees |
-| `npm_packages`        | Linux, FreeBSD | `npm`, with the package's path                | only `directory IN (...)` the npm trees    |
+| osquery table         | Platform              | Ecosystem recorded                            | Scanned                                    |
+| --------------------- | --------------------- | --------------------------------------------- | ------------------------------------------ |
+| `deb_packages`        | Linux                 | `apt`                                         | only `status = 'install ok installed'`     |
+| `rpm_packages`        | Linux                 | `other`, with purl `pkg:rpm/<name>@<version>` | always                                     |
+| `bodega_pkg_packages` | FreeBSD               | `freebsd`                                     | always                                     |
+| `homebrew_packages`   | macOS                 | `other`, with the package's path              | always                                     |
+| `apps`                | macOS                 | `other`, with the bundle's path               | only when `apps` is `true`                 |
+| `python_packages`     | Linux, FreeBSD, macOS | `pypi`, with the package's path               | only `directory IN (...)` the python trees |
+| `npm_packages`        | Linux, FreeBSD, macOS | `npm`, with the package's path                | only `directory IN (...)` the npm trees    |
 
-The queries are named `bodega_packages_linux` and `bodega_packages_freebsd`.
+The queries are named `bodega_packages_linux`, `bodega_packages_freebsd` and `bodega_packages_darwin`.
 The normalizer reads only snapshot events of a query whose name contains `bodega_packages`, which still matches when a fleet manager prefixes it (osquery packs write `pack_<pack>_<query>`), and skips every other line.
-Nothing here covers gomod, cargo, helm, git, binaries or distfiles, and a macOS host is scheduled no query.
+Nothing here covers gomod, cargo, helm, git, binaries or distfiles.
+bodega serves no Homebrew or macOS applications, so a Mac's Homebrew packages and bundles class `unknown` until a baseline covers them; its pip and npm trees reconcile as a Linux host's do.
+The darwin query never joins the origin tables, even under `origins`, because bodega's extension is built for Linux and FreeBSD only.
 
 `osquery_scan_dirs` declares the language trees.
 `default` applies to a host with no profile or a profile with no entry; a profile's entry replaces the default rather than adding to it.
@@ -14848,6 +14888,21 @@ They are read when the report is, not when it arrived, so an advisory published 
 
 The web page and the TUI flag and order components from this field, so a session holding `admin` without `read`, which the catalog refuses, still sees which components are flagged.
 `bodega inventory report` prints them under each component; it reads them from the catalog, and warns on stderr without failing when the catalog cannot be loaded.
+
+### Inventory health without a credential
+
+`GET /api/v1/status` carries an `inventory` block for every caller, token or not, whenever an inventory source is configured.
+It counts hosts and names none, so a monitor can alert on a stale host without holding the admin token the reads above need:
+
+```json
+"inventory": {"mapped": 28, "stale": 1, "never_reported": 0, "unbound": 2, "oldest_report_age_seconds": 25400}
+```
+
+`mapped` counts the identities the host mapping knows, and `never_reported` the ones no mapped source has reported for yet.
+`stale` counts the identities that have reported but have a source stale by the rule `bodega inventory hosts` applies, so a host never counts in both.
+`unbound` counts the external ids that report with no mapping, as `bodega inventory unbound` lists them.
+`oldest_report_age_seconds` is the age of the oldest newest report across every mapped host and source, and `0` when none has reported.
+An admin session then finds the host with `bodega inventory hosts`.
 
 The same rule hides hosts elsewhere.
 The package reads (`/api/v1/packages` and the routes under it) drop the `_origin` metadata key, which names the hosts a captured version came from, for a caller without `admin`, and return it unchanged to one holding it.

@@ -588,6 +588,45 @@ func testEventSink(t *testing.T, mk func(t *testing.T) sinkHarness) {
 				t.Errorf("CountEvents = %d, want 2", n)
 			}
 		}},
+
+		{"after_id_pages_oldest_first_with_nothing_skipped_or_repeated", 0, func(t *testing.T, ctx context.Context, h sinkHarness) {
+			if !h.queryable {
+				t.Skip("write-only sink: no query surface to page through")
+			}
+			r := h.sink.(EventReader)
+			// A denied row between the fetches: the cursor has to step over
+			// an ID the type filter leaves out.
+			for _, name := range []string{"p1", "p2", "-", "p3", "p4", "p5"} {
+				ev := Event{EventType: EventServeFetch, PkgType: "npm", PkgName: name}
+				if name == "-" {
+					ev = Event{EventType: EventDenied, PkgType: "npm", PkgName: name}
+				}
+				if err := h.sink.Record(ctx, ev); err != nil {
+					t.Fatalf("Record %s: %v", name, err)
+				}
+			}
+			var read []string
+			cursor := int64(0)
+			for page := 0; page < 5; page++ {
+				got, err := r.QueryEvents(ctx, Filter{EventType: EventServeFetch, AfterID: &cursor, Limit: 2})
+				if err != nil {
+					t.Fatalf("QueryEvents after %d: %v", cursor, err)
+				}
+				if len(got) == 0 {
+					break
+				}
+				for _, se := range got {
+					if se.ID <= cursor {
+						t.Fatalf("after_id %d returned ID %d", cursor, se.ID)
+					}
+					read = append(read, se.PkgName)
+				}
+				cursor = got[len(got)-1].ID
+			}
+			if want := []string{"p1", "p2", "p3", "p4", "p5"}; !slices.Equal(read, want) {
+				t.Errorf("paged by after_id = %v, want %v", read, want)
+			}
+		}},
 	}
 
 	for _, tc := range cases {
