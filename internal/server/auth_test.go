@@ -655,6 +655,7 @@ func TestEveryAPIRouteHasAChosenScope(t *testing.T) {
 		"GET /api/v1/inventory/{identity}":                         audit.ScopeAdmin,
 		"GET /api/v1/inventory/by-package/{type}/{name}":           audit.ScopeAdmin,
 		"GET /api/v1/policies":                                     audit.ScopeAdmin,
+		"GET /api/v1/policies/report":                              audit.ScopeAdmin,
 		"POST /api/v1/policies":                                    audit.ScopeAdmin,
 		"DELETE /api/v1/policies/{id}":                             audit.ScopeAdmin,
 		"GET /api/v1/overrides":                                    adminOrApprove,

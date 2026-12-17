@@ -1925,6 +1925,46 @@ paths:
         "503":
           description: Audit database not configured
 
+  /api/v1/policies/report:
+    get:
+      summary: Policy rollout report
+      description: |
+        What the gates flagged in the window, grouped by ecosystem, check and
+        package, and the baseline debt: versions still marked baseline whose
+        newest admission row admitted past a failing check, whatever the
+        window. The same JSON `bodega policy report --json` prints.
+        `on_enforce` is the action a check takes once its ecosystem is
+        enforced, so a `warn` entry whose `on_enforce` is `block` is what
+        `bodega policy enforce <ecosystem> enforce` would start refusing.
+        It names hosts, so it is an admin read behind `admin_permit_cidr`.
+      operationId: getPolicyReport
+      tags: [status]
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: since
+          in: query
+          required: false
+          schema:
+            type: string
+            default: 7d
+          description: Window to report on, like 7d or 72h
+      responses:
+        "200":
+          description: The report
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PolicyReport"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          description: Client IP is not in admin_permit_cidr, or the token does not hold admin
+        "501":
+          description: The audit sink is write-only and keeps no admission rows
+        "503":
+          description: Audit database not configured
+
   /api/v1/policies/{id}:
     delete:
       summary: Revoke an allow-list rule
@@ -3120,6 +3160,61 @@ components:
             name was not compared with the popular names because the popular
             list could not be read; the rule was written anyway and its create
             event records near_popular_check=failed.
+
+    PolicyReport:
+      type: object
+      description: What the gates flagged since a moment, and the baseline debt.
+      properties:
+        since:
+          type: string
+          format: date-time
+        flagged:
+          type: array
+          items:
+            $ref: "#/components/schemas/PolicyReportEntry"
+        baseline_debt:
+          type: array
+          items:
+            $ref: "#/components/schemas/PolicyReportEntry"
+        truncated:
+          type: boolean
+          description: The window held more than 200,000 admission rows, so the counts are a floor
+
+    PolicyReportEntry:
+      type: object
+      description: One (ecosystem, check, package) group of a policy report.
+      properties:
+        ecosystem:
+          type: string
+          example: npm
+        check:
+          type: string
+          example: age
+        package:
+          type: string
+        status:
+          type: string
+          description: The worst status the check recorded in the group, block or warn, or baseline for a baseline debt entry
+        on_enforce:
+          type: string
+          description: The action the check takes once the ecosystem is enforced; absent when the check has no policy row
+        requests:
+          type: integer
+        versions:
+          type: array
+          items:
+            type: string
+        hosts:
+          type: array
+          items:
+            type: string
+          description: Identities whose requests the group's rows recorded
+        unidentified:
+          type: integer
+          description: Rows that carried no identity, a CLI import or a request no identity binding resolved
+        detail:
+          type: string
+          description: The most recent row's detail for the check
 
     PolicyRule:
       type: object

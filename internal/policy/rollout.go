@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ravinald/bodega/internal/audit"
+	"github.com/ravinald/bodega/internal/manifest"
 )
 
 // RolloutGates are the gates `policy enforce` switches, in the order an
@@ -160,6 +161,64 @@ type Report struct {
 	// Truncated is set when the window held more rows than were read, so the
 	// counts are a floor.
 	Truncated bool `json:"truncated"`
+}
+
+// ReportRowLimit bounds the admission rows a report reads for its window. A
+// window holding more sets Report.Truncated rather than printing a floor as a
+// count.
+const ReportRowLimit = 200000
+
+// ReadReport builds the report `bodega policy report` prints and
+// GET /api/v1/policies/report serves: what the gates flagged since since, the
+// baseline debt in store, and what each check does once enforced. A nil store
+// lists no baseline debt.
+func ReadReport(ctx context.Context, db *audit.DB, store *manifest.Store, since time.Time) (Report, error) {
+	flagged, err := db.Admissions(ctx, audit.AdmissionFilter{Since: since, Limit: ReportRowLimit})
+	if err != nil {
+		return Report{}, err
+	}
+	var debt []audit.Admission
+	if store != nil {
+		if debt, err = baselineRows(ctx, db, store); err != nil {
+			return Report{}, err
+		}
+	}
+	onEnforce, err := EnforceActions(ctx, db, manifest.AllTypes)
+	if err != nil {
+		return Report{}, err
+	}
+	rep := BuildReport(since, flagged, debt, onEnforce)
+	rep.Truncated = len(flagged) == ReportRowLimit
+	return rep, nil
+}
+
+// baselineRows returns the newest admission row of every version the store
+// still marks baseline.
+func baselineRows(ctx context.Context, db *audit.DB, store *manifest.Store) ([]audit.Admission, error) {
+	var out []audit.Admission
+	for _, t := range manifest.AllTypes {
+		for _, name := range store.ListPackages(t) {
+			pm, err := store.GetPackage(ctx, t, name)
+			if err != nil {
+				return nil, fmt.Errorf("load %s/%s: %w", t, name, err)
+			}
+			for _, ve := range pm.Versions {
+				if !ve.Baseline {
+					continue
+				}
+				version := ve.Version
+				if version == "" {
+					version = ve.Ref
+				}
+				rows, err := db.Admissions(ctx, audit.AdmissionFilter{PkgType: t, PkgName: pm.Name, PkgVersion: version, Limit: 1})
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, rows...)
+			}
+		}
+	}
+	return out, nil
 }
 
 // BuildReport groups flagged, admission rows newest first, by ecosystem,
