@@ -130,8 +130,11 @@ func TestDoctorConfigureAptDisablesDistroSourcesAndRestores(t *testing.T) {
 	if got, _ := os.ReadFile(ubuntu); string(got) != resoluteUbuntuSources {
 		t.Errorf("a failed update still disabled ubuntu.sources:\n%s", got)
 	}
-	if _, err := os.Stat(aptSources.record); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("a failed update left a record: %v", err)
+	var gated proRecord
+	if b, err := os.ReadFile(aptSources.record); err != nil || json.Unmarshal(b, &gated) != nil || len(gated.Steps) != 1 {
+		t.Errorf("a failed update recorded %+v (%v), want bodega.sources alone", gated, err)
+	} else if w, err := parseUpgraderWrite(gated.Steps[0]); err != nil || w.Path != clientconf.AptSourcesPath || w.Before != nil {
+		t.Errorf("a failed update recorded %q, want the creation of %s", gated.Steps[0], clientconf.AptSourcesPath)
 	}
 	if !strings.Contains(read(clientconf.AptSourcesPath), srv.URL) {
 		t.Error("bodega.sources was not written before the gate")
@@ -152,9 +155,9 @@ func TestDoctorConfigureAptDisablesDistroSourcesAndRestores(t *testing.T) {
 		t.Error("--apply edited the third-party source")
 	}
 	var rec proRecord
-	if b, err := os.ReadFile(aptSources.record); err != nil || json.Unmarshal(b, &rec) != nil || len(rec.Steps) != 1 {
+	if b, err := os.ReadFile(aptSources.record); err != nil || json.Unmarshal(b, &rec) != nil || len(rec.Steps) != 2 {
 		t.Errorf("record = %+v (%v)", rec, err)
-	} else if e, err := host.ParseAptEdit(rec.Steps[0]); err != nil || e.String() != "deb822 /etc/apt/sources.list.d/ubuntu.sources 3,10" {
+	} else if e, err := host.ParseAptEdit(rec.Steps[1]); err != nil || e.String() != "deb822 /etc/apt/sources.list.d/ubuntu.sources 3,10" {
 		t.Errorf("recorded edit = %v (%v)", e, err)
 	}
 
@@ -927,14 +930,67 @@ func TestDoctorConfigureAptDisablesSourcesDuplicatingBodega(t *testing.T) {
 			if out, err := runDoctor(t, "--restore-apt-sources"); err != nil {
 				t.Fatalf("--restore-apt-sources = %v:\n%s", err, out)
 			}
-			// bodega's own file is what the plan writes, which the restore
-			// leaves unless the plan also recorded it.
-			got := treeBytes(t, home)
-			if _, held := start[tc.planned]; !held {
-				delete(got, tc.planned)
-			}
-			if !maps.Equal(got, start) {
+			if got := treeBytes(t, home); !maps.Equal(got, start) {
 				t.Errorf("after restore the tree is\n%v\nwant\n%v", got, start)
+			}
+		})
+	}
+}
+
+func TestDoctorAptDocumentedDuplicateRestore(t *testing.T) {
+	usage := readDoc(t, "usage.md")
+	for _, want := range []string{
+		"A source naming bodega's host is compared with the files the plan writes",
+		"disable    apt        /etc/apt/sources.list.d/third-party.sources:1  https://bodega.internal/apt/ubuntu duplicates /etc/apt/sources.list.d/bodega.sources; adds Enabled: no",
+		"keep       apt        /etc/apt/sources.list:3  https://bodega.internal/apt/ubuntu/ names bodega for deb https://bodega.internal/apt/ubuntu/ resolute-proposed main, which no file the plan writes configures; left in place",
+	} {
+		if !strings.Contains(usage, want) {
+			t.Errorf("usage.md lacks %q", want)
+		}
+	}
+	for _, tc := range []struct {
+		name, held, before, planned, body string
+	}{
+		{
+			name:    "one-line",
+			held:    "/etc/apt/sources.list",
+			before:  "deb http://127.0.0.1/apt/ubuntu jammy main\ndeb http://127.0.0.1/apt/ubuntu/ jammy-updates main\n",
+			planned: clientconf.AptSourcesListPath,
+			body:    "deb http://127.0.0.1/apt/ubuntu/ jammy main\ndeb http://127.0.0.1/apt/ubuntu/ jammy-updates main\n",
+		},
+		{
+			name:    "deb822",
+			held:    "/etc/apt/sources.list.d/third-party.sources",
+			before:  "Types: deb\nURIs: http://127.0.0.1/apt/ubuntu\nSuites: noble noble-updates\nComponents: main universe\n",
+			planned: clientconf.AptSourcesPath,
+			body:    "Types: deb\nURIs: http://127.0.0.1/apt/ubuntu/\nSuites: noble noble-updates\nComponents: main universe\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			writeAptTree(t, home, map[string]string{tc.held: tc.before})
+			start := treeBytes(t, home)
+			var ran []string
+			var fail error
+			stubAptHost(t, home, &ran, &fail)
+			srv := aptFormatPlanServer(t, tc.planned, tc.body)
+			args := []string{"--configure", "apt", "--url", srv.URL, "--allow-plaintext"}
+			out, err := runDoctor(t, args...)
+			if err != nil {
+				t.Fatalf("plan: %v\n%s", err, out)
+			}
+			if !strings.Contains(out, "duplicates "+tc.planned) {
+				t.Fatalf("plan does not name the duplicate: %s", out)
+			}
+			if out, err := runDoctor(t, append(args, "--apply")...); err != nil {
+				t.Fatalf("apply: %v\n%s", err, out)
+			}
+			if out, err := runDoctor(t, "--restore-apt-sources"); err != nil {
+				t.Fatalf("restore: %v\n%s", err, out)
+			}
+			if got := treeBytes(t, home); !maps.Equal(got, start) {
+				t.Errorf("restore left %s=%q; fixture has %d files, started with %d", tc.planned, got[tc.planned], len(got), len(start))
 			}
 		})
 	}

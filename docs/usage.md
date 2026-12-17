@@ -4253,9 +4253,10 @@ keep       apt        /etc/apt/sources.list:3  https://bodega.internal/apt/ubunt
 With `--apply`, doctor writes the plan's files, then runs `apt-get update -o Dir::Etc::SourceList=/etc/apt/sources.list.d/bodega.sources -o Dir::Etc::SourceParts=- -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any`, which reads bodega's stanza alone and fails on any index it cannot fetch.
 Only when that succeeds does it edit the distro's sources, so a host whose bodega does not answer keeps the sources it has; a failed update disables nothing and says what to fix.
 Each edit is recorded in `/etc/bodega/doctor-apt-sources.json` with the lines it replaced and the lines it wrote, and the edit is refused, with the file untouched, if a source no longer reads as it did when planned.
+The write of `bodega.sources` or `bodega.list` is recorded there too, with what the file held before, so a restore that re-enables a source the plan disabled as a duplicate does not leave both in apt's path.
 
 A second run finds those sources disabled and plans nothing, and the `apt-sources` row reports `OK`; a public source added to an edited file since is planned and recorded beside the earlier edit.
-`--restore-apt-sources` undoes the recorded edits, newest first, which returns each file byte for byte to what it was, and deletes the record.
+`--restore-apt-sources` undoes the recorded edits, newest first, which returns each file byte for byte to what it was, removes a `bodega.sources` or `bodega.list` the plan created, and deletes the record.
 A file whose recorded lines no longer read as doctor left them, where it left them, stops the restore with the file untouched and the record kept, because doctor can no longer prove which lines it wrote; a record naming a file apt does not read sources from is refused.
 
 ```bash

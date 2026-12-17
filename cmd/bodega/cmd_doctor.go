@@ -959,7 +959,7 @@ func configureFromPlan(gf *globalFlags, req planRequest) error {
 		if err != nil {
 			return err
 		}
-		if steps := upgraderWrites(changes, aptSources.root); len(steps) > 0 {
+		if steps := upgraderWrites(changes, swaps, aptSources.root); len(steps) > 0 {
 			l := aptSources.ledger()
 			if err := l.quiet(steps); err != nil {
 				return err

@@ -502,7 +502,7 @@ type upgraderWrite struct {
 	Backup  string  `json:"backup,omitempty"`
 }
 
-// upgraderPaths are the release-upgrade files upgraderWrites records.
+// upgraderPaths are the release-upgrade files the plan writes.
 var upgraderPaths = []string{clientconf.UbuntuMetaReleasePath, clientconf.UbuntuUpgraderConfigPath}
 
 // recordedWritePaths are the files an upgraderWrite may name, so a record
@@ -541,16 +541,22 @@ func parseUpgraderWrite(s string) (upgraderWrite, error) {
 	return w, nil
 }
 
-// upgraderWrites records each release-upgrade file the plan changed. root is
-// what the targets sit under, / on a host.
-func upgraderWrites(changes []clientconf.Change, root string) []string {
+// upgraderWrites records each release-upgrade file the plan changed, and
+// bodega's own sources file, so a restore that re-enables a source the plan
+// disabled as a duplicate of that file does not leave both in apt's path. A
+// sources file a swap replaces is left to the swap, which records it beside
+// the removal. root is what the targets sit under, / on a host.
+func upgraderWrites(changes []clientconf.Change, swaps []*aptSwap, root string) []string {
 	var out []string
 	for _, c := range changes {
 		if c.Unchanged() || c.Record.System != manifest.TypeApt {
 			continue
 		}
 		rel, err := filepath.Rel(root, c.Target)
-		if err != nil || !slices.Contains(upgraderPaths, "/"+rel) {
+		if err != nil || !slices.Contains(recordedWritePaths, "/"+rel) {
+			continue
+		}
+		if slices.ContainsFunc(swaps, func(s *aptSwap) bool { return s.keep != "" && s.write.Target == c.Target }) {
 			continue
 		}
 		w := upgraderWrite{Path: "/" + rel, After: string(c.New)}
