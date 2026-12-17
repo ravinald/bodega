@@ -2695,6 +2695,11 @@ func (s *Server) recordCacheServed(r *http.Request, regType, policyCandidate, di
 	s.recordCacheEvent(r, audit.CacheHit, regType, s.cachedOrigin(r, s3Key, obj), policyCandidate, discoveryPkgName, s3Key)
 }
 
+// cacheOriginLookup reads the committed origin row for one key and identity.
+// A variable so a test can land a fill's row in the window where cachedOrigin
+// reads, finds nothing, and falls back to the in-flight attribution (#454).
+var cacheOriginLookup = admit.CacheOrigin
+
 // cachedOrigin is the upstream recorded for the object obj identifies at
 // s3Key, or "" when none is.
 //
@@ -2716,7 +2721,7 @@ func (s *Server) cachedOrigin(r *http.Request, s3Key string, obj cachedObject) s
 	if origin := s.pendingOrigin(ctx, s3Key, obj); origin != "" {
 		return origin
 	}
-	origin, err := admit.CacheOrigin(ctx, s.auditDB, s.stores, obj.store, s3Key, obj.id)
+	origin, err := cacheOriginLookup(ctx, s.auditDB, s.stores, obj.store, s3Key, obj.id)
 	if err != nil {
 		// Unknown, not guessed. The row says the origin is unrecorded, which
 		// is the honest answer to a lookup that could not run.
