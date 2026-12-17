@@ -278,7 +278,22 @@ func (c *OSVChecker) check(ctx context.Context, pm *manifest.PackageManifest, ve
 			pm.Name, ve.Version, describeMalware(malware)))
 	}
 	if len(advisories) > 0 {
-		action = stricter(action, acts.advisory)
+		// An advisory rated below the floor is still named, and the row
+		// still records it, but as a warn: the floor narrows what the
+		// action refuses, never what the report shows.
+		var below []osvVuln
+		for _, v := range advisories {
+			if belowFloor(v, acts.floor) {
+				below = append(below, v)
+			} else {
+				action = stricter(action, acts.advisory)
+			}
+		}
+		if len(below) > 0 {
+			action = stricter(action, ActionWarn)
+			details["min_severity"] = acts.floor
+			details["below_min_severity"] = vulnIDs(below)
+		}
 		ids := vulnIDs(advisories)
 		details["vulns"] = ids
 		details["count"] = len(advisories)
@@ -295,6 +310,10 @@ func (c *OSVChecker) check(ctx context.Context, pm *manifest.PackageManifest, ve
 		} else {
 			parts = append(parts, fmt.Sprintf("%s@%s has %d OSV record(s): %s",
 				pm.Name, ve.Version, len(advisories), strings.Join(ids, ", ")))
+		}
+		if len(below) > 0 {
+			parts = append(parts, fmt.Sprintf("below the %s floor, so warned on: %s",
+				acts.floor, describeBelowFloor(below)))
 		}
 	}
 
@@ -317,8 +336,11 @@ func (c *OSVChecker) check(ctx context.Context, pm *manifest.PackageManifest, ve
 // ecosystem, plus anything that went wrong reading those settings.
 type osvActions struct {
 	advisory string
-	malware  string
-	notes    []string
+	// floor is the osv_policy row's min_severity: an advisory rated below it
+	// is a warn whatever advisory says. Empty applies advisory to them all.
+	floor   string
+	malware string
+	notes   []string
 }
 
 // actions reads both settings. An unreadable advisory row warns, as it always
@@ -338,7 +360,7 @@ func (c *OSVChecker) actions(ctx context.Context, registryType string) osvAction
 		out.advisory = ActionWarn
 		out.notes = append(out.notes, "load osv policy: "+err.Error())
 	default:
-		out.advisory = p.Action
+		out.advisory, out.floor = p.Action, p.MinSeverity
 	}
 	var err error
 	out.malware, err = c.MalwareAction(ctx, registryType)
@@ -399,6 +421,19 @@ func priorMalware(pm *manifest.PackageManifest, ve *manifest.VersionEntry, actio
 			pm.Name, ve.Version, strings.Join(ids, ", "), degraded),
 		Details: map[string]any{"malware": ids},
 	}, true
+}
+
+// describeBelowFloor names each advisory under the floor with the severity
+// that put it there, so an operator can see why a block let it through.
+func describeBelowFloor(vs []osvVuln) string {
+	sorted := append([]osvVuln(nil), vs...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
+	parts := make([]string, 0, len(sorted))
+	for _, v := range sorted {
+		_, source := recordSeverity(v)
+		parts = append(parts, fmt.Sprintf("%s (%s)", v.ID, source))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // stricter returns the more restrictive of two actions.
@@ -659,6 +694,9 @@ type osvVuln struct {
 	// Malicious is what database_specific said, decoded at sync or at query
 	// time; see osvDatabaseSpecific.
 	Malicious bool `json:"-"`
+	// Rating is database_specific.severity, the band a record carries when
+	// it publishes no CVSS v3 vector the floor can score; see recordSeverity.
+	Rating string `json:"-"`
 }
 
 // isMalware reports whether the record describes a malicious package rather
@@ -676,6 +714,9 @@ func (v osvVuln) isMalware() bool {
 type osvDatabaseSpecific struct {
 	MaliciousOrigins json.RawMessage `json:"malicious-packages-origins"`
 	CWEIDs           []string        `json:"cwe_ids"`
+	// Severity is GitHub's rating (LOW, MODERATE, HIGH, CRITICAL). Raw,
+	// because a key no schema fixes may hold anything; see osvRating.
+	Severity json.RawMessage `json:"severity"`
 }
 
 func (d osvDatabaseSpecific) malicious() bool {
@@ -777,6 +818,7 @@ func (c *OSVChecker) query(ctx context.Context, ecosystem, name, version string)
 			continue
 		}
 		v.Malicious = v.DatabaseSpecific.malicious()
+		v.Rating = osvRating(v.DatabaseSpecific.Severity)
 		vulns = append(vulns, v.osvVuln)
 	}
 	return vulns, nil

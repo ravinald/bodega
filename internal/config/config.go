@@ -441,6 +441,12 @@ type Config struct {
 	// revoked.
 	WebSessionTTL string `json:"web_session_ttl,omitempty"`
 
+	// WebOrigins are the origins besides public_url that publish this
+	// server's web page, such as a reverse proxy on another host. A browser
+	// Origin naming one counts as this server's own for sign-in and for the
+	// CSRF check on a cookie-authorized mutation.
+	WebOrigins []string `json:"web_origins,omitempty"`
+
 	LocalConfig bool `json:"-"`
 	Verbose     bool `json:"-"`
 
@@ -2362,6 +2368,9 @@ func Load(manifestDir, flagBucket, flagRegion, flagBuildRoot string, localConfig
 	if err := cfg.validateWebSessionTTL(); err != nil {
 		return nil, err
 	}
+	if err := cfg.validateWebOrigins(); err != nil {
+		return nil, err
+	}
 
 	// Mutation allow-list: default to localhost only.
 	if len(cfg.AdminPermitCIDR) == 0 {
@@ -3351,6 +3360,9 @@ func defaultConfigContent() []byte {
 
   "_comment_web_session": "web_session_ttl: how long a web page sign-in lasts (default 8h). A session stands in for the bodega token pasted at sign-in and ends sooner when that token expires or is revoked. Sign-in needs https, or a loopback address.",
   "web_session_ttl": "8h",
+
+  "_comment_web_origins": "web_origins: origins besides public_url that publish the web page, such as a reverse proxy on another host (e.g. [\"https://admin.example.com\"]). A browser Origin naming one counts as this server's own for sign-in and the CSRF check. Each entry is scheme://host[:port] with no path; list only origins you control.",
+  "web_origins": [],
 
   "_comment_tls_min": "tls_min_version: floor for bodega's own listener, \"1.2\" or \"1.3\" (default 1.3). Irrelevant when a proxy terminates TLS.",
   "tls_min_version": "1.3",

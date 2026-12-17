@@ -590,6 +590,26 @@ func TestPoolProbeErrorIsNotRememberedAsAbsent(t *testing.T) {
 	}
 }
 
+// repo.powerdns.com answers HEAD with 403 and serves the .deb to a GET. The
+// probe asks again with a GET, so the package resolves, and a path the
+// archive lacks is still a 404 rather than a 502.
+func TestPoolProbeRetriesAGETWhenHEADIsForbidden(t *testing.T) {
+	archive := newFixtureArchive(t, map[string]string{fixtureDeb: fixtureDebBody})
+	s := mirrorServer(t, archive)
+	archive.answerHead(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	})
+
+	if code, body := mirrorGet(t, s, "/apt/"+fixtureDeb); code != http.StatusOK || string(body) != fixtureDebBody {
+		t.Fatalf("pool fetch with HEAD forbidden = %d %q, want 200 and the archive's bytes", code, body)
+	}
+
+	missing := "pool/main/z/zzz/zzz_1.0-1_amd64.deb"
+	if code, _ := mirrorGet(t, s, "/apt/"+missing); code != http.StatusNotFound {
+		t.Fatalf("missing pool path with HEAD forbidden = %d, want 404", code)
+	}
+}
+
 // writeWatcher records whether a handler wrote anything to its client.
 type writeWatcher struct {
 	header http.Header
