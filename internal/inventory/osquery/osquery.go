@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/ravinald/bodega/internal/audit"
@@ -42,10 +43,12 @@ const (
 
 // Route paths below /api/v1/inventory/sources/{instance}/.
 const (
-	RouteEnroll  = "enroll"
-	RouteConfig  = "config"
-	RouteLog     = "log"
-	RouteResults = "results"
+	RouteEnroll           = "enroll"
+	RouteConfig           = "config"
+	RouteLog              = "log"
+	RouteDistributedRead  = "distributed_read"
+	RouteDistributedWrite = "distributed_write"
+	RouteResults          = "results"
 )
 
 // Interval bounds for the schedule's snapshot queries. A package list
@@ -150,13 +153,14 @@ func (s *Source) SetScanDirs(f func(identity string) config.OsqueryDirs) { s.sca
 // host meets them.
 func RoutePaths(mode string) []string {
 	if mode == ModeServer {
-		return []string{RouteEnroll, RouteConfig, RouteLog}
+		return []string{RouteEnroll, RouteConfig, RouteLog, RouteDistributedRead, RouteDistributedWrite}
 	}
 	return []string{RouteResults}
 }
 
-// Routes registers osquery's three remote API endpoints in server mode, and
-// the results route alone in shipper mode. A server-mode instance accepts no
+// Routes registers osquery's remote API endpoints in server mode (enroll,
+// config, logger and the distributed read and write pair), and the results
+// route alone in shipper mode. A server-mode instance accepts no
 // shipped results, so a host cannot report through both doors of one
 // instance under two external ids.
 func (s *Source) Routes() []inventory.Route {
@@ -165,6 +169,8 @@ func (s *Source) Routes() []inventory.Route {
 			{Method: http.MethodPost, Path: RouteEnroll, MaxBody: controlBodyBytes, Handler: s.serveEnroll},
 			{Method: http.MethodPost, Path: RouteConfig, MaxBody: controlBodyBytes, Handler: s.serveConfig},
 			{Method: http.MethodPost, Path: RouteLog, MaxBody: s.maxBody, Handler: s.serveLog},
+			{Method: http.MethodPost, Path: RouteDistributedRead, MaxBody: controlBodyBytes, Handler: s.serveDistributedRead},
+			{Method: http.MethodPost, Path: RouteDistributedWrite, MaxBody: s.maxBody, Handler: s.serveDistributedWrite},
 		}
 	}
 	return []inventory.Route{{Method: http.MethodPost, Path: RouteResults, MaxBody: s.maxBody}}
@@ -407,6 +413,110 @@ func (s *Source) serveLog(w http.ResponseWriter, r *http.Request, env *inventory
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{})
+}
+
+// platformTables names, for each platform the schedule has a query for, a
+// table only that platform's osquery registers. A distributed query carries
+// no platform key, so the read route sends each with a discovery query
+// asking for that table, and a host runs only its own platform's query.
+// FreeBSD's is the one the config mounts over pkg's database, which only a
+// FreeBSD host builds.
+var platformTables = map[string]string{
+	"linux":   "deb_packages",
+	"freebsd": TableFreeBSDPkg,
+	"darwin":  "apps",
+}
+
+// serveDistributedRead answers osquery's distributed read. A node marked
+// pending gets the schedule's package queries, each guarded by a discovery
+// query for its platform; every other node gets none, so the route costs a
+// lookup per check-in and nothing on the host.
+func (s *Source) serveDistributedRead(w http.ResponseWriter, r *http.Request, env *inventory.RouteEnv) {
+	body, ok := env.ReadBody(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		NodeKey string `json:"node_key"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		s.deny(w, r, env, audit.DenialTokenMissing, "node_key", "malformed request", nil)
+		return
+	}
+	n, ok := s.node(r.Context(), w, r, env, req.NodeKey)
+	if !ok {
+		return
+	}
+	queries, discovery := map[string]string{}, map[string]string{}
+	if n.QueryPending {
+		for name, q := range Schedule(s.dirsFor(n.Identity), s.interval, s.origins, s.apps) {
+			table, ok := platformTables[q.Platform]
+			if !ok {
+				continue
+			}
+			queries[name] = q.Query
+			discovery[name] = "SELECT 1 FROM osquery_registry WHERE registry = 'table' AND name = '" + table + "';"
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"queries": queries, "discovery": discovery, "node_invalid": false})
+}
+
+// serveDistributedWrite stores the package query's result as the node's
+// report, the same as a scheduled snapshot, and clears the node's mark. A
+// query the host could not run clears it too, logged with osquery's
+// message, so a host that cannot answer is not asked again every check-in;
+// its scheduled snapshot still reports.
+func (s *Source) serveDistributedWrite(w http.ResponseWriter, r *http.Request, env *inventory.RouteEnv) {
+	body, ok := env.ReadBody(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		NodeKey  string                      `json:"node_key"`
+		Queries  map[string][]map[string]any `json:"queries"`
+		Statuses map[string]int              `json:"statuses"`
+		Messages map[string]string           `json:"messages"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		s.deny(w, r, env, audit.DenialTokenMissing, "node_key", "malformed request", nil)
+		return
+	}
+	n, ok := s.node(r.Context(), w, r, env, req.NodeKey)
+	if !ok {
+		return
+	}
+	var events []event
+	answered := false
+	for name, rows := range req.Queries {
+		if !strings.Contains(name, QueryMarker) {
+			continue
+		}
+		answered = true
+		if st := req.Statuses[name]; st != 0 {
+			env.Logger().Warn("osquery node could not run the package query", "instance", s.instance,
+				"identity", n.Identity, "query", name, "status", st, "message", truncate(req.Messages[name], maxStatusLine))
+			continue
+		}
+		events = append(events, event{Name: name, Action: "snapshot", Snapshot: rows})
+	}
+	batch, err := normalize(events, n.KeySHA256)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if len(batch.Reports) > 0 {
+		if _, err := env.Ingest(r.Context(), inventory.Principal{ExternalID: n.KeySHA256}, batch); err != nil {
+			env.WriteIngestError(w, err)
+			return
+		}
+	}
+	if answered {
+		if err := env.DB().ClearOsqueryQueryPending(r.Context(), s.instance, n.KeySHA256); err != nil {
+			s.internalError(w, env, "clear the pending query", err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"node_invalid": false})
 }
 
 func (s *Source) internalError(w http.ResponseWriter, env *inventory.RouteEnv, what string, err error) {

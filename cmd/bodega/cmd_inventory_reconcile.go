@@ -197,7 +197,9 @@ func newInventoryHostsCmd(gf *globalFlags) *cobra.Command {
 		Long: `hosts lists every identity the host mapping knows, including mapped hosts
 that never reported. For each source instance mapped to it: the last report
 (and for a pull source the last successful poll), the interval, and whether it
-is stale, meaning no report within twice that interval. The counts are the
+is stale, meaning no report within twice that interval. A host mapped (an
+osquery node enrolled) less than twice the interval ago that has not
+reported yet reads "awaiting first report" instead. The counts are the
 classes of the host's current set, as 'bodega inventory report' shows them.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -230,8 +232,11 @@ func runInventoryHosts(ctx context.Context, w io.Writer, rc *reconcile.Reconcile
 	for _, h := range hosts {
 		for i, st := range h.Sources {
 			stale := "no"
-			if st.Stale {
+			switch {
+			case st.Stale:
 				stale = "yes"
+			case st.Awaiting:
+				stale = "awaiting first report"
 			}
 			counts := "\t\t\t\t"
 			if i == 0 {

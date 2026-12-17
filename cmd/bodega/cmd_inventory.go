@@ -20,7 +20,7 @@ import (
 // through, and reports on the configured sources.
 func newInventoryCmd(gf *globalFlags) *cobra.Command {
 	parent := &cobra.Command{
-		Use:   "inventory <sources|bind|unbind|unbound|report|hosts|by-package|accept|baseline>",
+		Use:   "inventory <sources|bind|unbind|unbound|report|hosts|by-package|accept|baseline|refresh>",
 		Short: "Inspect inventory sources, map their hosts, and reconcile what hosts installed",
 		Long: `Inventory sources deliver each host's installed packages to bodega, either
 pushed to a route the source registers or polled from a vendor API. Each
@@ -40,7 +40,8 @@ Examples:
   bodega inventory hosts
   bodega inventory by-package apt openssl --version 3.0.13-0ubuntu3.4
   bodega inventory accept web-01 --comment "golden image"
-  bodega inventory baseline web-01`,
+  bodega inventory baseline web-01
+  bodega inventory refresh web-01`,
 	}
 	parent.AddCommand(
 		newInventorySourcesCmd(gf),
@@ -52,6 +53,7 @@ Examples:
 		newInventoryByPackageCmd(gf),
 		newInventoryAcceptCmd(gf),
 		newInventoryBaselineCmd(gf),
+		newInventoryRefreshCmd(gf),
 	)
 	return parent
 }
@@ -106,6 +108,47 @@ An id already mapped to a different identity is refused. Unbind it first.`,
 			return nil
 		},
 	}
+}
+
+func newInventoryRefreshCmd(gf *globalFlags) *cobra.Command {
+	var source string
+	c := &cobra.Command{
+		Use:   "refresh <identity>",
+		Short: "Ask an identity's osquery nodes for a fresh report",
+		Long: `refresh marks every osquery node enrolled as <identity> for the package
+query, so each runs it at its next distributed check-in (osquery's
+--distributed_interval, 60 seconds by default) and its answer is stored as
+a report, the same as a scheduled snapshot. --source narrows to one
+server-mode instance.
+
+Only nodes that read bodega's distributed routes answer: a host whose
+flagfile predates them reports at its next scheduled snapshot as before.
+Re-run setup.sh --systems osquery on it to add the flags.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, adb, err := openACLStore(gf)
+			if err != nil {
+				return err
+			}
+			defer adb.Close()
+			if source != "" {
+				if err := inventoryInstance(cfg, source); err != nil {
+					return err
+				}
+			}
+			n, err := adb.RequestOsqueryRefresh(backgroundCtx(), source, args[0])
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return fmt.Errorf("no osquery node is enrolled as %q; bodega osquery secret list shows each secret's identity and node count", args[0])
+			}
+			fmt.Printf("Asked %d osquery node(s) enrolled as %s for a fresh report; each answers at its next distributed check-in.\n", n, args[0])
+			return nil
+		},
+	}
+	c.Flags().StringVar(&source, "source", "", "Only nodes of this osquery instance")
+	return c
 }
 
 func newInventoryUnbindCmd(gf *globalFlags) *cobra.Command {
