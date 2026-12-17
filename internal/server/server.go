@@ -1857,6 +1857,11 @@ type statusResponse struct {
 	// admin caller only, so an opt-out to classical key exchange is visible
 	// without reading the config file.
 	UpstreamTLSPostQuantum *bool `json:"upstream_tls_post_quantum,omitempty"`
+	// Inventory counts the mapped hosts by reporting state, for every
+	// caller: it names no host, so a monitor alerting on a stale one holds
+	// no credential that could list them. Omitted when no inventory source
+	// is configured, or the counts could not be read.
+	Inventory *reconcile.Health `json:"inventory,omitempty"`
 }
 
 // backendEntryStatus is one probe row, reported against the backend that
@@ -1929,6 +1934,7 @@ func (s *Server) handleAPIStatus(w http.ResponseWriter, r *http.Request) {
 		OsqueryShipSHA256: osqueryShipSHA256,
 
 		UpstreamTLSPostQuantum: postQuantum,
+		Inventory:              s.inventoryHealth(r.Context()),
 	}
 
 	if s.stores == nil {

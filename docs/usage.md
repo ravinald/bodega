@@ -14870,6 +14870,21 @@ They are read when the report is, not when it arrived, so an advisory published 
 The web page and the TUI flag and order components from this field, so a session holding `admin` without `read`, which the catalog refuses, still sees which components are flagged.
 `bodega inventory report` prints them under each component; it reads them from the catalog, and warns on stderr without failing when the catalog cannot be loaded.
 
+### Inventory health without a credential
+
+`GET /api/v1/status` carries an `inventory` block for every caller, token or not, whenever an inventory source is configured.
+It counts hosts and names none, so a monitor can alert on a stale host without holding the admin token the reads above need:
+
+```json
+"inventory": {"mapped": 28, "stale": 1, "never_reported": 0, "unbound": 2, "oldest_report_age_seconds": 25400}
+```
+
+`mapped` counts the identities the host mapping knows, and `never_reported` the ones no mapped source has reported for yet.
+`stale` counts the identities that have reported but have a source stale by the rule `bodega inventory hosts` applies, so a host never counts in both.
+`unbound` counts the external ids that report with no mapping, as `bodega inventory unbound` lists them.
+`oldest_report_age_seconds` is the age of the oldest newest report across every mapped host and source, and `0` when none has reported.
+An admin session then finds the host with `bodega inventory hosts`.
+
 The same rule hides hosts elsewhere.
 The package reads (`/api/v1/packages` and the routes under it) drop the `_origin` metadata key, which names the hosts a captured version came from, for a caller without `admin`, and return it unchanged to one holding it.
 So do the hide and freeze toggles (`PATCH /api/v1/packages/{type}/{name}/hide`, `/freeze` and their per-version forms), which answer with the stored entry: the stored `_origin` is untouched.

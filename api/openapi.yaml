@@ -3696,6 +3696,36 @@ components:
             `upstream_tls_post_quantum` in force, present only for a caller
             inside `admin_permit_cidr`. False means outbound TLS key exchange is
             classical (X25519, then P-256).
+        inventory:
+          type: object
+          description: >-
+            Inventory hosts counted by reporting state, for every caller: the
+            counts name no host, so a monitor alerting on a stale one needs no
+            token. Absent when no inventory source is configured or the counts
+            could not be read. `stale` and `never_reported` never overlap.
+          required: [mapped, stale, never_reported, unbound, oldest_report_age_seconds]
+          properties:
+            mapped:
+              type: integer
+              description: Identities the host mapping knows.
+            stale:
+              type: integer
+              description: >-
+                Identities that have reported and have a source stale by the
+                rule `bodega inventory hosts` applies.
+            never_reported:
+              type: integer
+              description: Identities no mapped source has reported for yet.
+            unbound:
+              type: integer
+              format: int64
+              description: External ids that report with no mapping.
+            oldest_report_age_seconds:
+              type: integer
+              format: int64
+              description: >-
+                Age of the oldest newest report across every mapped host and
+                source, `0` when none has reported.
 
     SpoolStats:
       type: object

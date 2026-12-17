@@ -111,6 +111,22 @@ func (s *Server) newReconciler(instances []*inventory.Instance) *reconcile.Recon
 	return rc
 }
 
+// inventoryHealth is the status block's inventory counts, nil when no
+// source is configured or the store cannot answer. A failure is logged and
+// leaves the server healthy: the counts describe the hosts, not whether
+// bodega can serve them.
+func (s *Server) inventoryHealth(ctx context.Context) *reconcile.Health {
+	if s.auditDB == nil || s.reconciler == nil || len(s.reconciler.Instances) == 0 {
+		return nil
+	}
+	h, err := s.reconciler.Health(ctx)
+	if err != nil {
+		s.logger.Error("could not count inventory hosts for the status", "error", err)
+		return nil
+	}
+	return &h
+}
+
 // inventoryReadable gates the inventory reads: requireAdmin, then a store to
 // read from.
 func (s *Server) inventoryReadable(w http.ResponseWriter, r *http.Request) bool {
