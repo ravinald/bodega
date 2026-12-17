@@ -137,8 +137,8 @@ func TestDoctorConfigureAptUbuntuUpgraderFilesAndRestore(t *testing.T) {
 			recorded = append(recorded, w.Path)
 		}
 	}
-	if strings.Join(recorded, " ") != clientconf.UbuntuMetaReleasePath+" "+clientconf.UbuntuUpgraderConfigPath {
-		t.Errorf("recorded upgrader writes = %v, want both files", recorded)
+	if strings.Join(recorded, " ") != clientconf.AptSourcesPath+" "+clientconf.UbuntuMetaReleasePath+" "+clientconf.UbuntuUpgraderConfigPath {
+		t.Errorf("recorded writes = %v, want bodega.sources and both upgrader files", recorded)
 	}
 
 	out, err = runDoctor(t, "--restore-apt-sources")

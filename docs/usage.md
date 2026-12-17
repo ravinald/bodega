@@ -4234,21 +4234,29 @@ It reads them by the rules the `apt-sources` row uses, `mirror+file` lists inclu
 The files the plan writes, `bodega.sources` among them, are never touched.
 
 A source naming neither a public archive nor bodega, such as a vendor's repository, is listed and left in place.
+
+A source naming bodega's host is compared with the files the plan writes, `bodega.sources` or `bodega.list` alike, target by target: every type, URI, suite and component it expands to, with a URI's trailing slash ignored as apt ignores it.
+When every one of its targets is one the plan writes, apt would warn on each `apt-get update` that the target is configured multiple times, so the source is disabled like a public one and the line names the file it duplicates.
+This is the host moved to bodega by hand before doctor ran, and the host whose release upgrade moved bodega's lines into `third-party.sources`.
+A source naming bodega for any target the plan does not write, such as another pocket, another component or a vendor archive's root, is listed with those targets and left in place.
 Without `--apply` the plan prints each source it would disable:
 
 ```text
 disable    apt        /etc/apt/sources.list.d/ubuntu.sources:9  http://archive.ubuntu.com/ubuntu/ names archive.ubuntu.com; adds Enabled: no
 disable    apt        /etc/apt/sources.list.d/ubuntu.sources:17  http://security.ubuntu.com/ubuntu/ names security.ubuntu.com; adds Enabled: no
+disable    apt        /etc/apt/sources.list.d/third-party.sources:1  https://bodega.internal/apt/ubuntu duplicates /etc/apt/sources.list.d/bodega.sources; adds Enabled: no
 keep       apt        /etc/apt/sources.list.d/docker.sources:1  https://download.docker.com/linux/ubuntu names neither a public archive nor bodega; left in place
+keep       apt        /etc/apt/sources.list:3  https://bodega.internal/apt/ubuntu/ names bodega for deb https://bodega.internal/apt/ubuntu/ resolute-proposed main, which no file the plan writes configures; left in place
            (undo: bodega doctor --restore-apt-sources)
 ```
 
 With `--apply`, doctor writes the plan's files, then runs `apt-get update -o Dir::Etc::SourceList=/etc/apt/sources.list.d/bodega.sources -o Dir::Etc::SourceParts=- -o APT::Get::List-Cleanup=0 -o APT::Update::Error-Mode=any`, which reads bodega's stanza alone and fails on any index it cannot fetch.
 Only when that succeeds does it edit the distro's sources, so a host whose bodega does not answer keeps the sources it has; a failed update disables nothing and says what to fix.
 Each edit is recorded in `/etc/bodega/doctor-apt-sources.json` with the lines it replaced and the lines it wrote, and the edit is refused, with the file untouched, if a source no longer reads as it did when planned.
+The write of `bodega.sources` or `bodega.list` is recorded there too, with what the file held before, so a restore that re-enables a source the plan disabled as a duplicate does not leave both in apt's path.
 
 A second run finds those sources disabled and plans nothing, and the `apt-sources` row reports `OK`; a public source added to an edited file since is planned and recorded beside the earlier edit.
-`--restore-apt-sources` undoes the recorded edits, newest first, which returns each file byte for byte to what it was, and deletes the record.
+`--restore-apt-sources` undoes the recorded edits, newest first, which returns each file byte for byte to what it was, removes a `bodega.sources` or `bodega.list` the plan created, and deletes the record.
 A file whose recorded lines no longer read as doctor left them, where it left them, stops the restore with the file untouched and the record kept, because doctor can no longer prove which lines it wrote; a record naming a file apt does not read sources from is refused.
 
 ```bash
