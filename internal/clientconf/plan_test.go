@@ -347,6 +347,10 @@ func TestOsqueryFlagsNameCertsOnlyOverTLS(t *testing.T) {
 			OsqueryFlag{OsqueryFlagDefault, "logger_plugin", "filesystem,tls"},
 			OsqueryFlag{OsqueryFlagInclude, "logger_plugin", "tls"},
 			OsqueryFlag{OsqueryFlagSet, "logger_tls_endpoint", ep + "/log"},
+			OsqueryFlag{OsqueryFlagSet, "disable_distributed", "false"},
+			OsqueryFlag{OsqueryFlagSet, "distributed_plugin", "tls"},
+			OsqueryFlag{OsqueryFlagSet, "distributed_tls_read_endpoint", ep + "/distributed_read"},
+			OsqueryFlag{OsqueryFlagSet, "distributed_tls_write_endpoint", ep + "/distributed_write"},
 		)
 		if got := OsqueryFlags(c.base, src, c.goos); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s on %s:\n got  %+v\n want %+v", c.base, c.goos, got, want)

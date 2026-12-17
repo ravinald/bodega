@@ -32,6 +32,10 @@ type OsqueryNode struct {
 	SecretID       string
 	Identity       string
 	HostIdentifier string
+	// QueryPending is set while bodega wants the node's package query
+	// answered over the distributed routes: from enrollment until its first
+	// result arrives, and again after RequestOsqueryRefresh.
+	QueryPending bool
 }
 
 // ErrNoOsquerySecret is a secret id or hash no row holds.
@@ -166,8 +170,8 @@ func (a *DB) EnrollOsqueryNode(ctx context.Context, n OsqueryNode) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	res, err := tx.ExecContext(ctx, `
-INSERT INTO osquery_nodes (source, key_sha256, secret_id, identity, host_identifier)
-SELECT ?, ?, ?, ?, ?
+INSERT INTO osquery_nodes (source, key_sha256, secret_id, identity, host_identifier, query_pending)
+SELECT ?, ?, ?, ?, ?, 1
 WHERE EXISTS (SELECT 1 FROM osquery_enroll_secrets WHERE id = ? AND source = ? AND identity = ?)`,
 		n.Source, n.KeySHA256, n.SecretID, n.Identity, n.HostIdentifier,
 		n.SecretID, n.Source, n.Identity)
@@ -195,8 +199,8 @@ WHERE EXISTS (SELECT 1 FROM osquery_enroll_secrets WHERE id = ? AND source = ? A
 func (a *DB) OsqueryNodeByKey(ctx context.Context, source, keySHA256 string) (OsqueryNode, bool, error) {
 	n := OsqueryNode{Source: source, KeySHA256: keySHA256}
 	err := a.db.QueryRowContext(ctx,
-		`SELECT secret_id, identity, host_identifier FROM osquery_nodes WHERE source = ? AND key_sha256 = ?`,
-		source, keySHA256).Scan(&n.SecretID, &n.Identity, &n.HostIdentifier)
+		`SELECT secret_id, identity, host_identifier, query_pending FROM osquery_nodes WHERE source = ? AND key_sha256 = ?`,
+		source, keySHA256).Scan(&n.SecretID, &n.Identity, &n.HostIdentifier, &n.QueryPending)
 	if errors.Is(err, sql.ErrNoRows) {
 		return OsqueryNode{}, false, nil
 	}
@@ -204,4 +208,30 @@ func (a *DB) OsqueryNodeByKey(ctx context.Context, source, keySHA256 string) (Os
 		return OsqueryNode{}, false, err
 	}
 	return n, true, nil
+}
+
+// ClearOsqueryQueryPending records that a node answered its package query.
+func (a *DB) ClearOsqueryQueryPending(ctx context.Context, source, keySHA256 string) error {
+	if a.readOnly {
+		return errors.New("audit db is read-only")
+	}
+	_, err := a.writer().ExecContext(ctx,
+		`UPDATE osquery_nodes SET query_pending = 0 WHERE source = ? AND key_sha256 = ?`, source, keySHA256)
+	return err
+}
+
+// RequestOsqueryRefresh marks every node enrolled as identity for its
+// package query, under source or, when source is empty, under every
+// source, and returns how many nodes it marked.
+func (a *DB) RequestOsqueryRefresh(ctx context.Context, source, identity string) (int64, error) {
+	if a.readOnly {
+		return 0, errors.New("audit db is read-only")
+	}
+	res, err := a.writer().ExecContext(ctx,
+		`UPDATE osquery_nodes SET query_pending = 1 WHERE identity = ? AND (? = '' OR source = ?)`,
+		strings.TrimSpace(identity), source, source)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

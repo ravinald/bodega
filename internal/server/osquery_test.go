@@ -236,7 +236,11 @@ func TestOsquerySystemFlagsFile(t *testing.T) {
 			"default\thost_identifier\tuuid\n" +
 			"default\tlogger_plugin\tfilesystem,tls\n" +
 			"include\tlogger_plugin\ttls\n" +
-			"set\tlogger_tls_endpoint\t/b/api/v1/inventory/sources/osq/log\n"
+			"set\tlogger_tls_endpoint\t/b/api/v1/inventory/sources/osq/log\n" +
+			"set\tdisable_distributed\tfalse\n" +
+			"set\tdistributed_plugin\ttls\n" +
+			"set\tdistributed_tls_read_endpoint\t/b/api/v1/inventory/sources/osq/distributed_read\n" +
+			"set\tdistributed_tls_write_endpoint\t/b/api/v1/inventory/sources/osq/distributed_write\n"
 		code, body := clientGet(t, s, f.token, rec.URL[strings.Index(rec.URL, "/client/"):])
 		if code != http.StatusOK || body != want {
 			t.Errorf("%s: GET %s = %d\n%s\nwant\n%s", c.os, rec.URL, code, body, want)

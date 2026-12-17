@@ -228,15 +228,18 @@ type InventoryLastReport struct {
 	Source     string
 	Identity   string
 	ReceivedAt time.Time
+	MappedAt   time.Time
 }
 
 // InventoryLastReports returns, for each source and identity the host
-// mapping pairs, when the newest report stored under them arrived. It reads
-// no components, so a health check can call it as often as it likes.
+// mapping pairs, when the newest report stored under them arrived and when
+// the pair was first mapped. It reads no components, so a health check can
+// call it as often as it likes.
 func (a *DB) InventoryLastReports(ctx context.Context) ([]InventoryLastReport, error) {
 	rows, err := a.db.QueryContext(ctx, `
 SELECT h.source, h.identity,
-       COALESCE((SELECT MAX(r.received_at) FROM inventory_reports r WHERE r.source = h.source AND r.identity = h.identity), '')
+       COALESCE((SELECT MAX(r.received_at) FROM inventory_reports r WHERE r.source = h.source AND r.identity = h.identity), ''),
+       MIN(h.first_seen)
 FROM inventory_hosts h GROUP BY h.source, h.identity ORDER BY h.identity, h.source`)
 	if err != nil {
 		return nil, err
@@ -245,11 +248,11 @@ FROM inventory_hosts h GROUP BY h.source, h.identity ORDER BY h.identity, h.sour
 	var out []InventoryLastReport
 	for rows.Next() {
 		var l InventoryLastReport
-		var at string
-		if err := rows.Scan(&l.Source, &l.Identity, &at); err != nil {
+		var at, mapped string
+		if err := rows.Scan(&l.Source, &l.Identity, &at, &mapped); err != nil {
 			return nil, err
 		}
-		l.ReceivedAt = parseInvTime(at)
+		l.ReceivedAt, l.MappedAt = parseInvTime(at), parseInvTime(mapped)
 		out = append(out, l)
 	}
 	return out, rows.Err()

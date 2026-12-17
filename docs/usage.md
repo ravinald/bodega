@@ -14473,6 +14473,10 @@ For a Linux host with `public_url` set to `https://bodega.example.com:8443` and 
 --host_identifier=uuid
 --logger_plugin=filesystem,tls
 --logger_tls_endpoint=/api/v1/inventory/sources/osq/log
+--disable_distributed=false
+--distributed_plugin=tls
+--distributed_tls_read_endpoint=/api/v1/inventory/sources/osq/distributed_read
+--distributed_tls_write_endpoint=/api/v1/inventory/sources/osq/distributed_write
 ```
 
 | OS      | Default flags file                     | Discovered from                                        | Enroll secret                          | `--tls_server_certs`                 |
@@ -14486,7 +14490,7 @@ It never writes `osqueryd_flagfile` itself; on FreeBSD the only `rc.conf` write 
 
 The merge keeps the host's file and changes only what bodega needs:
 
-- bodega owns `--tls_hostname`, `--tls_server_certs` (only over https), `--enroll_secret_path`, `--enroll_tls_endpoint`, `--config_plugin`, `--config_tls_endpoint`, `--config_refresh` and `--logger_tls_endpoint`.
+- bodega owns `--tls_hostname`, `--tls_server_certs` (only over https), `--enroll_secret_path`, `--enroll_tls_endpoint`, `--config_plugin`, `--config_tls_endpoint`, `--config_refresh`, `--logger_tls_endpoint`, `--disable_distributed`, `--distributed_plugin`, `--distributed_tls_read_endpoint` and `--distributed_tls_write_endpoint`.
   A line setting one of them, as `--flag=value` or `--flag value`, is replaced in place by bodega's `--flag=value`; one the file lacks is appended, in the order above.
 - `--logger_plugin` keeps the host's plugins and gains `tls`, last, when it lacks it: `filesystem` becomes `filesystem,tls`, and `filesystem,tls` is left alone.
   A file without it gets `filesystem,tls`, osquery's default logger plus bodega's, so a host feeding its filesystem log elsewhere keeps doing so.
@@ -14501,19 +14505,27 @@ osquery speaks only HTTPS to a tls plugin, so bodega must answer TLS at `--tls_h
 The plan skips osquery when `public_url` is `http://`.
 `--tls_server_certs` names the host's system trust store rather than the bundle osquery's package carries, so a private CA that signed bodega's certificate is trusted once it is added the usual way: `update-ca-certificates` on Debian and Ubuntu, or a copy in `/usr/local/share/certs` and `certctl rehash` on FreeBSD (`certctl trust` alone does not survive the next rehash).
 `--config_refresh` is the source's `interval`, so a schedule change reaches the host without a restart.
-The three routes are exempt from `admin_permit_cidr` like every registered push route.
+The five routes are exempt from `admin_permit_cidr` like every registered push route.
 
-| Endpoint | Request                                            | Answer                                                                                                               |
-| -------- | -------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `enroll` | `enroll_secret`, `host_identifier`, `host_details` | `{"node_key": "...", "node_invalid": false}` for a valid, unexpired secret of this instance                          |
-| `config` | `node_key`                                         | `{"schedule": {...}, "auto_table_construction": {...}}` for the node's identity                                      |
-| `log`    | `node_key`, `log_type`, `data`                     | `{}`. A `result` batch is stored as one report per snapshot run; `status` lines are logged at `DEBUG` and not stored |
+| Endpoint            | Request                                            | Answer                                                                                                                    |
+| ------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `enroll`            | `enroll_secret`, `host_identifier`, `host_details` | `{"node_key": "...", "node_invalid": false}` for a valid, unexpired secret of this instance                               |
+| `config`            | `node_key`                                         | `{"schedule": {...}, "auto_table_construction": {...}}` for the node's identity                                           |
+| `log`               | `node_key`, `log_type`, `data`                     | `{}`. A `result` batch is stored as one report per snapshot run; `status` lines are logged at `DEBUG` and not stored      |
+| `distributed_read`  | `node_key`                                         | The package query, with a discovery query per platform, while the node is pending; no queries otherwise                   |
+| `distributed_write` | `node_key`, `queries`, `statuses`, `messages`      | `{}`. The package query's rows are stored as a report, the same as a scheduled snapshot, and the node stops being pending |
 
 A successful enroll hands out a fresh random `node_key` and maps the key's sha256 to the secret's identity in the [host mapping](#host-mapping), so reports carry that identity from the first one.
 bodega keeps only the sha256.
 Every failed check (an unknown, revoked or expired secret, another instance's secret, an unknown or revoked `node_key`, a malformed body) gets the same `200 {"node_invalid": true}`, which tells osquery to re-enroll.
 The response never says which check failed; the server's `WARN` line and a `denied` audit row do, with the check in `details`.
 A body over the cap is `413`, and an unknown `log_type` is `400`.
+
+A node is pending from its enrollment until it answers the package query, so a new host reports within one `--distributed_interval` (osquery's default is 60 seconds) instead of one schedule `interval`.
+`bodega inventory refresh <identity>` marks every node enrolled as that identity pending again, for a fresh report on demand.
+A distributed query carries no platform, so each package query goes out with a discovery query asking whether the node registers that platform's table (`deb_packages`, `bodega_pkg_packages`), and a node runs only its own.
+A node that answers with an error is logged at `WARN` with osquery's message and stops being pending; its scheduled snapshot still reports.
+A node enrolled before this route existed is not pending and reports on its schedule, as before.
 
 Each `config` answer to a known node writes a `serve_fetch` row with `pkg_type` `osquery`, the instance as its name, the node's identity, and the route and `host_identifier` in `details`, so `bodega audit events --type serve_fetch --pkg-type osquery --client <ip>` shows a host reaching bodega once per `--config_refresh`.
 It names no stored object, so `bodega audit served` and the attestation reports leave it out.

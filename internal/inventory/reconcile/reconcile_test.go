@@ -528,8 +528,9 @@ func TestStalenessPerInstance(t *testing.T) {
 	if fresh["cdx"].Stale || fresh["vendor"].Stale {
 		t.Errorf("at 1.5 intervals: cdx %+v, vendor %+v; want neither stale", fresh["cdx"], fresh["vendor"])
 	}
-	if !fresh["agent"].Stale || !strings.Contains(fresh["agent"].Reason, "never reported") {
-		t.Errorf("agent = %+v, want stale: mapped and never reported", fresh["agent"])
+	// Mapped 90 minutes ago and silent since: new, not yet stale.
+	if fresh["agent"].Stale || !fresh["agent"].Awaiting || !strings.Contains(fresh["agent"].Reason, "awaiting first report") {
+		t.Errorf("agent = %+v, want awaiting its first report within twice the interval of its mapping", fresh["agent"])
 	}
 	if fresh["vendor"].LastPoll == nil {
 		t.Error("a pull instance's state carries its last successful poll")
@@ -538,6 +539,9 @@ func TestStalenessPerInstance(t *testing.T) {
 	late := state(time.Now().Add(150 * time.Minute))
 	if !late["cdx"].Stale || !late["vendor"].Stale {
 		t.Errorf("at 2.5 intervals: cdx %+v, vendor %+v; want both stale", late["cdx"], late["vendor"])
+	}
+	if !late["agent"].Stale || late["agent"].Awaiting || !strings.Contains(late["agent"].Reason, "never reported") {
+		t.Errorf("agent = %+v, want stale: mapped more than twice the interval ago and never reported", late["agent"])
 	}
 
 	h.bind("vendor", "v-43", "db-01")
@@ -700,7 +704,9 @@ func TestForeignOriginFreeBSDNamesThePlanRepository(t *testing.T) {
 
 // Health counts hosts the way Hosts judges them: a host stale on any source
 // counts once, a mapped host that never reported counts apart from the stale
-// ones, and an unbound external id counts however many reports it sent.
+// ones, a source bound less than two intervals ago that has not reported yet
+// is awaiting rather than stale, and an unbound external id counts however
+// many reports it sent.
 func TestHealthCounts(t *testing.T) {
 	h := newHarness(t)
 	h.bom("fresh-01", purl("pkg:deb/debian/bash@5.2.15-2", "bash", "5.2.15-2", ""))
@@ -716,7 +722,7 @@ func TestHealthCounts(t *testing.T) {
 		stale, never       int
 		minAge, maxAgeSecs int64
 	}{
-		{after: 90 * time.Minute, stale: 1, never: 1, minAge: 5390, maxAgeSecs: 5410},
+		{after: 90 * time.Minute, stale: 0, never: 1, minAge: 5390, maxAgeSecs: 5410},
 		{after: 150 * time.Minute, stale: 2, never: 1, minAge: 8990, maxAgeSecs: 9010},
 	} {
 		h.rc.Now = func() time.Time { return start.Add(tc.after) }
