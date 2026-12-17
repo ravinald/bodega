@@ -14615,13 +14615,18 @@ Nothing here writes to the manifest store.
 No code path updates or deletes a row in the three append-only tables, or in `inventory_classifications`, except `retention`, which is off by default and deletes whole rows by age (a report's classification goes with the report).
 A trigger on each table refuses `UPDATE` outright.
 
+A report whose component set is identical, in the same order, to the previous report in its chain stores no component rows.
+Its `components_from` column names the report that holds them, always the one that stored them rather than another reference, and every read returns the report's components through it, so `inventory report`, `by-package` and classification see the same set either way.
+`components_sha256` is the SHA-256 of the set as reported; a host reporting an unchanged package list adds one report row per run, and staleness still advances with each.
+Retention keeps a report past its cutoff while a newer report reads its rows, and removes it with the last one that does.
+
 Reports are chained.
 Each carries a sequence number and the sha256 of the previous report from the same host under the same source instance (keyed on the identity, or on the external id while the host is unbound), so a missing or substituted row shows as a gap in the chain.
 Retention cuts the chain at its boundary: the oldest surviving report names a predecessor that is gone.
 
 A report's `sha256` is the hex SHA-256 of the JSON encoding of `audit.InventoryReport` (`internal/audit/inventory.go`) with `id` set to `0` and `sha256` set to `""`, both times in UTC at millisecond precision (the precision the row stores), and `components` encoded as `null` when there are none, in the order they were stored.
 It covers `prev_sha256`, so each report commits to its predecessor.
-Every field it covers is a column, so a reader verifies the chain from the stored rows alone: recompute each report's hash, compare it with its `sha256`, and compare it with the next report's `prev_sha256`.
+Every field it covers is a column, or a component read through `components_from`, so a reader verifies the chain from the stored rows alone: recompute each report's hash, compare it with its `sha256`, and compare it with the next report's `prev_sha256`.
 
 ### Writing a source
 
