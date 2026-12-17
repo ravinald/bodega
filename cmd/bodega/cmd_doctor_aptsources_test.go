@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -340,5 +341,472 @@ func TestDoctorRestoreAptSourcesKeepsTheRecordWhenRefused(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(h.record); string(b) != string(rec) {
 		t.Errorf("a refused restore changed the record:\n%s", b)
+	}
+}
+
+// aptFormatPlanServer answers /client/plan with bodega's sources file at
+// path, holding body.
+func aptFormatPlanServer(t *testing.T, path, body string) *httptest.Server {
+	t.Helper()
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /client/plan", func(w http.ResponseWriter, r *http.Request) {
+		sum := sha256.Sum256([]byte(body))
+		_ = json.NewEncoder(w).Encode(clientconf.Plan{Records: []clientconf.PlanRecord{{
+			Identity: "ubuntu-host", Match: "cidr:192.0.2.1/32", System: manifest.TypeApt, Action: clientconf.PlanInstall,
+			Path: "~" + path, URL: srv.URL + "/client/apt", SHA256: hex.EncodeToString(sum[:]),
+		}}})
+	})
+	mux.HandleFunc("GET /client/apt", func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, body) })
+	srv = httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// treeBytes maps every regular file under root to its content.
+func treeBytes(t *testing.T, root string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		b, err := os.ReadFile(p) //nolint:gosec // a test temp dir nothing else writes to
+		out[strings.TrimPrefix(p, root)] = string(b)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// bodega's sources file moves between its two formats as the host's release
+// decides: the apply that writes one removes the other, backed up and
+// recorded, and --restore-apt-sources returns the root to its starting bytes.
+func TestDoctorConfigureAptSwapsBodegaSourcesFormat(t *testing.T) {
+	const (
+		deb822  = "Types: deb\nURIs: http://bodega.example/apt/\nSuites: jammy jammy-updates\nComponents: main universe\n"
+		oneLine = "deb http://bodega.example/apt/ jammy main universe\ndeb http://bodega.example/apt/ jammy-updates main universe\n"
+	)
+	for _, tc := range []struct {
+		name                 string
+		held, heldBody       string
+		planned, plannedBody string
+	}{
+		{"deb822 to one-line", clientconf.AptSourcesPath, deb822, clientconf.AptSourcesListPath, oneLine},
+		{"one-line to deb822", clientconf.AptSourcesListPath, oneLine, clientconf.AptSourcesPath, deb822},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			writeAptTree(t, home, map[string]string{tc.held: tc.heldBody})
+			start := treeBytes(t, home)
+			var ran []string
+			var fail error
+			stubAptHost(t, home, &ran, &fail)
+			srv := aptFormatPlanServer(t, tc.planned, tc.plannedBody)
+			args := []string{"--configure", "apt", "--url", srv.URL, "--allow-plaintext"}
+			held, planned := filepath.Join(home, tc.held), filepath.Join(home, tc.planned)
+
+			out, err := runDoctor(t, args...)
+			if err != nil {
+				t.Fatalf("dry run = %v:\n%s", err, out)
+			}
+			for _, want := range []string{
+				"remove     apt        " + held + "  " + filepath.Base(tc.planned) + " replaces it",
+				"removal of " + filepath.Base(tc.held),
+			} {
+				if !strings.Contains(out, want) {
+					t.Errorf("dry run lacks %q:\n%s", want, out)
+				}
+			}
+			if got := treeBytes(t, home); len(got) != len(start) || got[tc.held] != tc.heldBody {
+				t.Fatalf("the dry run touched the tree: %v", got)
+			}
+
+			out, err = runDoctor(t, append(args, "--apply")...)
+			if err != nil {
+				t.Fatalf("--apply = %v:\n%s", err, out)
+			}
+			if _, err := os.Stat(held); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("%s survived the apply: %v", tc.held, err)
+			}
+			if b, _ := os.ReadFile(planned); string(b) != tc.plannedBody {
+				t.Errorf("%s = %q, want %q", tc.planned, b, tc.plannedBody)
+			}
+			backups, _ := filepath.Glob(held + ".bodega-*")
+			if len(backups) != 1 {
+				t.Fatalf("backups of %s = %v", tc.held, backups)
+			} else if b, _ := os.ReadFile(backups[0]); string(b) != tc.heldBody {
+				t.Errorf("backup holds %q", b)
+			}
+			for _, want := range []string{"backed up  " + held + " -> " + backups[0], "removed    " + held, "recorded   " + aptSources.record} {
+				if !strings.Contains(out, want) {
+					t.Errorf("--apply lacks %q:\n%s", want, out)
+				}
+			}
+			var rec proRecord
+			if b, err := os.ReadFile(aptSources.record); err != nil || json.Unmarshal(b, &rec) != nil || len(rec.Steps) != 2 {
+				t.Errorf("record = %+v (%v), want the write and the removal", rec, err)
+			}
+			if len(ran) != 0 {
+				t.Errorf("ran %v", ran)
+			}
+
+			out, err = runDoctor(t, append(args, "--apply")...)
+			if err != nil || !strings.Contains(out, "Nothing to change") {
+				t.Errorf("second --apply = %v:\n%s", err, out)
+			}
+
+			if out, err := runDoctor(t, "--restore-apt-sources"); err != nil {
+				t.Fatalf("--restore-apt-sources = %v:\n%s", err, out)
+			}
+			if got := treeBytes(t, home); !maps.Equal(got, start) {
+				t.Errorf("after restore the tree is\n%v\nwant\n%v", got, start)
+			}
+		})
+	}
+}
+
+func TestDoctorUpgradeRepointsVendorArchive(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	var ran []string
+	var fail error
+	stubAptHost(t, root, &ran, &fail)
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	files := map[string]string{}
+	mux.HandleFunc("GET /client/plan", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("codename") != "noble" || r.URL.Query().Get("archives") != "vendor/noble" {
+			t.Errorf("unexpected plan query: %s", r.URL.RawQuery)
+		}
+		var plan clientconf.Plan
+		for path, body := range files {
+			sum := sha256.Sum256([]byte(body))
+			plan.Records = append(plan.Records, clientconf.PlanRecord{
+				Identity: "ubuntu-host", System: manifest.TypeApt, Action: clientconf.PlanInstall,
+				Path: "~" + path, URL: srv.URL + path, SHA256: hex.EncodeToString(sum[:]),
+			})
+		}
+		_ = json.NewEncoder(w).Encode(plan)
+	})
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, files[r.URL.Path])
+	})
+	srv = httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	distro := "Types: deb\nURIs: " + srv.URL + "/apt/\nSuites: noble\nComponents: main\n"
+	old := clientconf.AptArchiveIn(srv.URL, "vendor", "vendor/jammy", []string{"main"})
+	next := clientconf.AptArchiveIn(srv.URL, "vendor", "vendor/noble", []string{"main"})
+	writeAptTree(t, root, map[string]string{
+		clientconf.AptSourcesPath:    distro,
+		old.Path(clientconf.OSLinux): old.Content,
+	})
+	files[clientconf.AptSourcesPath] = distro
+	files[next.Path(clientconf.OSLinux)] = next.Content
+	out, err := runDoctor(t, "--configure", "apt", "--suite", "noble", "--archive", "vendor/noble",
+		"--apply", "--url", srv.URL, "--allow-plaintext")
+	if err != nil {
+		t.Fatalf("documented vendor upgrade command: %v\n%s", err, out)
+	}
+	entries, err := clientconf.LoadAptSources(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundNew := false
+	for _, entry := range entries {
+		for _, suite := range entry.Suites {
+			if suite == "jammy" {
+				t.Errorf("documented re-point left old vendor suite enabled: %s\n%s", entry.File, out)
+			}
+			if entry.File == filepath.Join(root, next.Path(clientconf.OSLinux)) && suite == "noble" {
+				foundNew = true
+			}
+		}
+	}
+	if !foundNew {
+		t.Error("doctor did not install the noble vendor source")
+	}
+}
+
+// A vendor archive's file for the release the host left goes in the apply
+// that writes the archive's file for the release it runs, backed up and
+// recorded so --restore-apt-sources returns it. Another archive's file, and
+// one holding a stanza the host added, stay.
+func TestDoctorRetiresVendorArchiveOfOldRelease(t *testing.T) {
+	const base = "http://bodega.example"
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	var ran []string
+	var fail error
+	stubAptHost(t, home, &ran, &fail)
+	distro := "Types: deb\nURIs: " + base + "/apt/\nSuites: noble\nComponents: main\n"
+	next := clientconf.AptArchiveIn(base, "vendor", "vendor/noble", []string{"main"})
+	old := clientconf.AptArchiveIn(base, "vendor", "vendor/jammy", []string{"main"})
+	edited := clientconf.AptArchiveIn(base, "vendor", "vendor/focal", []string{"main"})
+	other := clientconf.AptArchiveIn(base, "docker", "docker/jammy", []string{"stable"})
+	editedBody := edited.Content + "\nTypes: deb\nURIs: https://vendor.example/\nSuites: focal\nComponents: main\n"
+	writeAptTree(t, home, map[string]string{
+		clientconf.AptSourcesPath:       distro,
+		old.Path(clientconf.OSLinux):    old.Content,
+		edited.Path(clientconf.OSLinux): editedBody,
+		other.Path(clientconf.OSLinux):  other.Content,
+	})
+	files := map[string]string{clientconf.AptSourcesPath: distro, next.Path(clientconf.OSLinux): next.Content}
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /client/plan", func(w http.ResponseWriter, r *http.Request) {
+		var plan clientconf.Plan
+		for path, body := range files {
+			sum := sha256.Sum256([]byte(body))
+			plan.Records = append(plan.Records, clientconf.PlanRecord{
+				Identity: "ubuntu-host", System: manifest.TypeApt, Action: clientconf.PlanInstall,
+				Path: "~" + path, URL: srv.URL + path, SHA256: hex.EncodeToString(sum[:]),
+			})
+		}
+		_ = json.NewEncoder(w).Encode(plan)
+	})
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, files[r.URL.Path]) })
+	srv = httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	at := func(f clientconf.File) string { return filepath.Join(home, f.Path(clientconf.OSLinux)) }
+	args := []string{"--configure", "apt", "--archive", "vendor/noble", "--url", srv.URL, "--allow-plaintext"}
+
+	out, err := runDoctor(t, args...)
+	if err != nil {
+		t.Fatalf("dry run = %v:\n%s", err, out)
+	}
+	for _, want := range []string{
+		"remove     apt        " + at(old) + "  " + filepath.Base(at(next)) + " replaces it",
+		"keep       apt        " + at(edited) + "  holds more than vendor's focal suite",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("dry run lacks %q:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, at(other)+"  ") {
+		t.Errorf("dry run names another archive's file:\n%s", out)
+	}
+
+	if out, err = runDoctor(t, append(args, "--apply")...); err != nil {
+		t.Fatalf("--apply = %v:\n%s", err, out)
+	}
+	if _, err := os.Stat(at(old)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("%s survived the apply: %v\n%s", at(old), err, out)
+	}
+	for path, want := range map[string]string{at(next): next.Content, at(edited): editedBody, at(other): other.Content} {
+		if b, _ := os.ReadFile(path); string(b) != want { //nolint:gosec // a test temp dir nothing else writes to
+			t.Errorf("%s = %q, want %q", path, b, want)
+		}
+	}
+
+	if out, err := runDoctor(t, "--restore-apt-sources"); err != nil {
+		t.Fatalf("--restore-apt-sources = %v:\n%s", err, out)
+	}
+	if b, _ := os.ReadFile(at(old)); string(b) != old.Content {
+		t.Errorf("after restore %s = %q, want %q", at(old), b, old.Content)
+	}
+	if backups, _ := filepath.Glob(at(old) + ".bodega-*"); len(backups) != 0 {
+		t.Errorf("restore left the removal's backup: %v", backups)
+	}
+}
+
+func TestDoctorUpgradeRepointsArchiveNamingForms(t *testing.T) {
+	for _, tc := range []struct {
+		name, archive, oldKey, newKey string
+	}{
+		{"qualified", "vendor", "vendor/jammy", "vendor/noble"},
+		{"underscore", "vendor_repo", "vendor_repo/jammy", "vendor_repo/noble"},
+		{"bare keys in named archive", "vendor", "jammy", "noble"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("HOME", root)
+			var ran []string
+			var fail error
+			stubAptHost(t, root, &ran, &fail)
+			var srv *httptest.Server
+			mux := http.NewServeMux()
+			files := map[string]string{}
+			mux.HandleFunc("GET /client/plan", func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("codename") != "ubuntu/noble" || r.URL.Query().Get("archives") != tc.archive+"/noble" {
+					t.Errorf("unexpected plan query: %s", r.URL.RawQuery)
+				}
+				var plan clientconf.Plan
+				for path, body := range files {
+					sum := sha256.Sum256([]byte(body))
+					plan.Records = append(plan.Records, clientconf.PlanRecord{
+						Identity: "ubuntu-host", System: manifest.TypeApt, Action: clientconf.PlanInstall,
+						Path: "~" + path, URL: srv.URL + path, SHA256: hex.EncodeToString(sum[:]),
+					})
+				}
+				_ = json.NewEncoder(w).Encode(plan)
+			})
+			mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, files[r.URL.Path])
+			})
+			srv = httptest.NewServer(mux)
+			t.Cleanup(srv.Close)
+			distro := "Types: deb\nURIs: " + srv.URL + "/apt/ubuntu/\nSuites: noble\nComponents: main\n"
+			old := clientconf.AptArchiveIn(srv.URL, tc.archive, tc.oldKey, []string{"main"})
+			next := clientconf.AptArchiveIn(srv.URL, tc.archive, tc.newKey, []string{"main"})
+			writeAptTree(t, root, map[string]string{
+				clientconf.AptSourcesPath:    distro,
+				old.Path(clientconf.OSLinux): old.Content,
+			})
+			files[clientconf.AptSourcesPath] = distro
+			files[next.Path(clientconf.OSLinux)] = next.Content
+			out, err := runDoctor(t, "--configure", "apt", "--suite", "ubuntu/noble", "--archive", tc.archive+"/noble",
+				"--apply", "--url", srv.URL, "--allow-plaintext")
+			if err != nil {
+				t.Fatalf("documented vendor upgrade command: %v\n%s", err, out)
+			}
+			entries, err := clientconf.LoadAptSources(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			foundNew := false
+			for _, entry := range entries {
+				for _, suite := range entry.Suites {
+					if suite == "jammy" {
+						t.Errorf("documented re-point left old vendor suite enabled: %s\n%s", entry.File, out)
+					}
+					if entry.File == filepath.Join(root, next.Path(clientconf.OSLinux)) && suite == "noble" {
+						foundNew = true
+					}
+				}
+			}
+			if !foundNew {
+				t.Error("doctor did not install the noble vendor source")
+			}
+		})
+	}
+}
+
+func TestRetiredBareKeyArchiveKeepsOtherArchivesFiles(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "etc", "apt", "sources.list.d")
+	base := "https://bodega.example"
+	mine := clientconf.AptArchiveIn(base, "vendor", "jammy", []string{"main"})
+	theirs := clientconf.AptArchiveIn(base, "other", "focal", []string{"main"})
+	next := clientconf.AptArchiveIn(base, "vendor", "noble", []string{"main"})
+	writeAptTree(t, root, map[string]string{
+		mine.Path(clientconf.OSLinux):   mine.Content,
+		theirs.Path(clientconf.OSLinux): theirs.Content,
+	})
+	path := next.Path(clientconf.OSLinux)
+	c := clientconf.Change{
+		Record: clientconf.PlanRecord{System: manifest.TypeApt, Path: "~" + path},
+		Target: filepath.Join(root, path),
+		New:    []byte(next.Content),
+	}
+	swaps, err := aptRetiredArchives(c, "noble")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(swaps) != 1 || swaps[0].target != filepath.Join(dir, "bodega-jammy.sources") || swaps[0].remove != mine.Path(clientconf.OSLinux) {
+		t.Fatalf("want only bodega-jammy.sources retired, got %+v", swaps)
+	}
+}
+
+func TestDoctorUpgradeKeepsUnrelatedVendorAtDefaultRoot(t *testing.T) {
+	for _, archive := range []string{"tailscale", ""} {
+		name := archive
+		if name == "" {
+			name = "shared default root"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("HOME", root)
+			var ran []string
+			var fail error
+			stubAptHost(t, root, &ran, &fail)
+			var srv *httptest.Server
+			mux := http.NewServeMux()
+			files := map[string]string{}
+			mux.HandleFunc("GET /client/plan", func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("codename") != "ubuntu/noble" || r.URL.Query().Get("archives") != archive+"/noble" {
+					t.Errorf("unexpected plan query: %s", r.URL.RawQuery)
+				}
+				var plan clientconf.Plan
+				for path, body := range files {
+					sum := sha256.Sum256([]byte(body))
+					plan.Records = append(plan.Records, clientconf.PlanRecord{
+						Identity: "ubuntu-host", System: manifest.TypeApt, Action: clientconf.PlanInstall,
+						Path: "~" + path, URL: srv.URL + path, SHA256: hex.EncodeToString(sum[:]),
+					})
+				}
+				_ = json.NewEncoder(w).Encode(plan)
+			})
+			mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, files[r.URL.Path])
+			})
+			srv = httptest.NewServer(mux)
+			t.Cleanup(srv.Close)
+			distro := "Types: deb\nURIs: " + srv.URL + "/apt/ubuntu/\nSuites: noble\nComponents: main\n"
+			old := clientconf.AptArchiveIn(srv.URL, archive, "jammy", []string{"main"})
+			next := clientconf.AptArchiveIn(srv.URL, archive, "noble", []string{"main"})
+			grafana := clientconf.AptArchiveIn(srv.URL, "", "stable", []string{"main"})
+			writeAptTree(t, root, map[string]string{
+				clientconf.AptSourcesPath:        distro,
+				old.Path(clientconf.OSLinux):     old.Content,
+				grafana.Path(clientconf.OSLinux): grafana.Content,
+			})
+			files[clientconf.AptSourcesPath] = distro
+			files[next.Path(clientconf.OSLinux)] = next.Content
+			out, err := runDoctor(t, "--configure", "apt", "--suite", "ubuntu/noble", "--archive", archive+"/noble",
+				"--apply", "--url", srv.URL, "--allow-plaintext")
+			if err != nil {
+				t.Fatalf("documented vendor upgrade command: %v\n%s", err, out)
+			}
+			if got, err := os.ReadFile(filepath.Join(root, grafana.Path(clientconf.OSLinux))); err != nil || string(got) != grafana.Content {
+				t.Errorf("re-pointing the release vendor removed or changed Grafana's stable source: %v\n%s", err, out)
+			}
+			entries, err := clientconf.LoadAptSources(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			foundStable := false
+			for _, entry := range entries {
+				for _, suite := range entry.Suites {
+					foundStable = foundStable || suite == "stable"
+				}
+			}
+			if !foundStable {
+				t.Error("apt no longer reads the unrelated stable vendor suite")
+			}
+		})
+	}
+}
+
+// Within one archive, only another release of the planned codename's
+// distribution is the old release: a channel such as stable, or another
+// distribution's release, stays.
+func TestRetiredArchiveIsOnlyAnotherReleaseOfTheSameDistribution(t *testing.T) {
+	root := t.TempDir()
+	base := "https://bodega.example"
+	var write []string
+	tree := map[string]string{}
+	for _, key := range []string{"vendor/jammy", "vendor/stable", "vendor/bookworm", "vendor/nightly"} {
+		f := clientconf.AptArchiveIn(base, "vendor", key, []string{"main"})
+		tree[f.Path(clientconf.OSLinux)] = f.Content
+		write = append(write, f.Path(clientconf.OSLinux))
+	}
+	writeAptTree(t, root, tree)
+	next := clientconf.AptArchiveIn(base, "vendor", "vendor/noble", []string{"main"})
+	path := next.Path(clientconf.OSLinux)
+	c := clientconf.Change{
+		Record: clientconf.PlanRecord{System: manifest.TypeApt, Path: "~" + path},
+		Target: filepath.Join(root, path),
+		New:    []byte(next.Content),
+	}
+	swaps, err := aptRetiredArchives(c, "noble")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(swaps) != 1 || swaps[0].remove != clientconf.AptArchiveSourcesPath("vendor/jammy") {
+		t.Fatalf("want only vendor/jammy retired from %v, got %+v", write, swaps)
 	}
 }

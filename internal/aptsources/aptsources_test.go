@@ -118,8 +118,7 @@ func TestPublicURLBeatsLocalScheme(t *testing.T) {
 	}
 }
 
-// Several suites go on one Suites: line; the one-line form carries one and
-// takes the first.
+// Several suites go on one Suites: line; Suite names the first.
 func TestMultipleSuites(t *testing.T) {
 	got := Render(State{PublicURL: "https://b.example.com", Suites: []string{"noble", "jammy", ""}})
 	if !strings.Contains(got.Deb822, "Suites: noble jammy") {
@@ -127,6 +126,38 @@ func TestMultipleSuites(t *testing.T) {
 	}
 	if got.Suite != "noble" || !strings.Contains(got.OneLine, " noble main") {
 		t.Errorf("one-line = %q, want the first suite", got.OneLine)
+	}
+}
+
+// A one-line entry names one suite, so a four-suite stanza renders four, each
+// with the stanza's URI, components and trust option.
+func TestOneLineNamesEverySuite(t *testing.T) {
+	suites := []string{"jammy", "jammy-updates", "jammy-security", "jammy-backports"}
+	for _, tc := range []struct {
+		name   string
+		st     State
+		option string
+		comps  string
+	}{
+		{"mirrored", State{Mirrored: true}, "", MirroredComponents},
+		{"signed", State{Signed: true}, "[signed-by=" + ClientKeyringPath + "] ", Component},
+		{"unsigned", State{}, "[trusted=yes] ", Component},
+	} {
+		tc.st.PublicURL, tc.st.Suites = "https://b.example.com", suites
+		got := Render(tc.st)
+		lines := strings.Split(got.OneLine, "\n")
+		if len(lines) != len(suites) {
+			t.Errorf("%s: %d one-line entries, want %d:\n%s", tc.name, len(lines), len(suites), got.OneLine)
+			continue
+		}
+		for i, suite := range suites {
+			if want := "deb " + tc.option + "https://b.example.com/apt/ " + suite + " " + tc.comps; lines[i] != want {
+				t.Errorf("%s: entry %d = %q, want %q", tc.name, i+1, lines[i], want)
+			}
+		}
+		if wantTrust := tc.option != ""; got.NamesTrust() != wantTrust {
+			t.Errorf("%s: NamesTrust() = %v, want %v", tc.name, got.NamesTrust(), wantTrust)
+		}
 	}
 }
 

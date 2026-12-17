@@ -776,7 +776,11 @@ func (s *Server) planApt(r *http.Request, h *clientHost, one func(clientconf.Fil
 			return skip(clientconf.AptSuiteChoiceReason(names))
 		}
 	}
-	out := one(clientconf.Apt(*src))
+	file := clientconf.Apt(*src)
+	if ubuntuBeforeDeb822Upgrader(h.q) && !src.NamesTrust() {
+		file = clientconf.AptList(*src)
+	}
+	out := one(file)
 	// A mirrored stanza carries Signed: true for the upstream signature, but
 	// names no Signed-By:, so apt verifies it with the distro keyring and
 	// bodega's would sit unread.
@@ -792,6 +796,31 @@ func (s *Server) planApt(r *http.Request, h *clientHost, one func(clientconf.Fil
 	}
 	out = append(out, s.planUbuntuUpgrader(r, h)...)
 	return append(out, s.planAptArchives(r, h, aptStanzaSources(src.Deb822))...)
+}
+
+// ubuntuBeforeDeb822Upgrader reports whether q states an Ubuntu release
+// before 24.04, whose release upgrader rewrites no deb822 .sources file: it
+// does so only through python3-apt's Deb822SourceEntry, which 22.04's
+// python3-apt lacks. A .sources file there keeps the old codename and the
+// upgrader finds nothing to upgrade. A VERSION_ID that does not read as
+// {major}.{minor} is no such release.
+func ubuntuBeforeDeb822Upgrader(q clientQuery) bool {
+	if q.OSID != "ubuntu" {
+		return false
+	}
+	major, minor, ok := strings.Cut(q.OSVersionID, ".")
+	if !ok {
+		return false
+	}
+	ma, err := strconv.Atoi(major)
+	if err != nil {
+		return false
+	}
+	mi, err := strconv.Atoi(minor)
+	if err != nil {
+		return false
+	}
+	return ma < 24 || ma == 24 && mi < 4
 }
 
 // ubuntuUpgraderFiles are the files that run an Ubuntu host's release

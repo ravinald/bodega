@@ -308,8 +308,11 @@ func kindOf(rec PlanRecord) fileKind {
 	case manifest.TypeHelm:
 		return fileKind{blocks: func(old, planned []string) []string { return mergeYAML(old, planned, "repositories") }, holds: yamlHolds("repositories"), keeps: yamlKeeps("repositories")}
 	case manifest.TypeApt:
-		if strings.HasSuffix(name, ".sources") {
+		switch path.Ext(name) {
+		case ".sources":
 			return fileKind{blocks: mergeDeb822}
+		case ".list":
+			return fileKind{blocks: mergeAptList, holds: aptListHolds}
 		}
 	}
 	return fileKind{}
@@ -967,6 +970,121 @@ func mergeDeb822(old, planned []string) []string {
 		out = append(out, p.lines...)
 	}
 	return out
+}
+
+// aptListEntry is a one-line apt entry as mergeAptList matches it: id is its
+// type, URI and suite as apt reads them, head the line as written through the
+// suite, [option] block included, and tail its comment.
+type aptListEntry struct {
+	id, head, tail string
+	components     []string
+}
+
+// parseAptListEntry reads line as parseAptList does, and is false for a
+// blank line, a comment, or anything apt would not take as an entry.
+func parseAptListEntry(line string) (aptListEntry, bool) {
+	body, tail := line, ""
+	for at := 0; ; at++ {
+		i := strings.IndexByte(line[at:], '#')
+		if i < 0 {
+			break
+		}
+		at += i
+		if strings.Count(line[:at], "[") > strings.Count(line[:at], "]") {
+			continue
+		}
+		body, tail = line[:at], line[at:]
+		break
+	}
+	const space = " \t\n\v\f\r"
+	word := func(s string) (string, string, bool) { return aptQuoteWord(strings.TrimLeft(s, space)) }
+	typ, rest, ok := word(body)
+	if !ok || !slices.Contains(aptSourceTypes, typ) {
+		return aptListEntry{}, false
+	}
+	if rest = strings.TrimLeft(rest, space); strings.HasPrefix(rest, "[") {
+		end := strings.IndexByte(rest, ']')
+		if end < 0 {
+			return aptListEntry{}, false
+		}
+		rest = rest[end+1:]
+	}
+	uri, rest, ok := word(rest)
+	if !ok {
+		return aptListEntry{}, false
+	}
+	suite, rest, ok := word(rest)
+	if !ok {
+		return aptListEntry{}, false
+	}
+	e := aptListEntry{id: typ + " " + uri + " " + suite, head: strings.TrimRightFunc(body[:len(body)-len(rest)], unicode.IsSpace), tail: tail}
+	for {
+		var c string
+		if c, rest, ok = word(rest); !ok {
+			return e, true
+		}
+		e.components = append(e.components, c)
+	}
+}
+
+func (e aptListEntry) String() string {
+	return strings.TrimRightFunc(strings.Join(append([]string{e.head}, e.components...), " ")+" "+e.tail, unicode.IsSpace)
+}
+
+// mergeAptList merges an apt .list file by the policy mergeDeb822 applies to
+// a stanza. A line is one source, a type at a URI for a suite, and the plan's
+// line takes the place of every host line giving that same source: the plan's
+// components, with the host's [option] block and comment kept. A line for any
+// other source, a comment and a commented-out entry stay as they are, and a
+// planned line no host line gives is added last.
+func mergeAptList(old, planned []string) []string {
+	var now []aptListEntry
+	for _, line := range planned {
+		if e, ok := parseAptListEntry(line); ok {
+			now = append(now, e)
+		}
+	}
+	placed := make([]bool, len(now))
+	var out []string
+	for _, line := range old {
+		if e, ok := parseAptListEntry(line); ok {
+			for i, p := range now {
+				if p.id == e.id {
+					placed[i] = true
+					e.components = p.components
+					line = e.String()
+				}
+			}
+		}
+		out = append(out, line)
+	}
+	for i, p := range now {
+		if !placed[i] {
+			out = append(out, p.String())
+		}
+	}
+	return out
+}
+
+// aptListHolds is holds for a .list file: apt loads the merged file, and
+// every source the plan names is one it reads.
+func aptListHolds(merged, planned []byte) error {
+	if _, err := parseAptList("the merged file", string(merged)); err != nil {
+		return err
+	}
+	for _, line := range splitBody(planned) {
+		p, ok := parseAptListEntry(line)
+		if !ok {
+			continue
+		}
+		if !slices.ContainsFunc(splitBody(merged), func(m string) bool {
+			e, ok := parseAptListEntry(m)
+			return ok && e.id == p.id && slices.Equal(e.components, p.components)
+		}) {
+			return fmt.Errorf("the merged file would not read %s %s", p.id, strings.Join(p.components, " "))
+		}
+	}
+	return nil
 }
 
 // stanzaWords is the words a deb822 stanza gives field, over the lines

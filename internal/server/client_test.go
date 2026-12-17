@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -2818,5 +2819,158 @@ func TestReviewB227UsageDocumentsDarwinPlan(t *testing.T) {
 		if !strings.Contains(excluded, "`"+name+"`") {
 			t.Errorf("the macOS unsupported-system list omits %s", name)
 		}
+	}
+}
+
+// jammyPocketServer is pocketServer mirroring jammy's four suites as well.
+func jammyPocketServer(t *testing.T) (*Server, *profileFixture) {
+	t.Helper()
+	s, f := pocketServer(t)
+	for _, c := range []string{"jammy", "jammy-updates", "jammy-security", "jammy-backports"} {
+		s.cfg.AptUpstreams[c] = []config.AptUpstream{{URL: "https://archive.ubuntu.com/ubuntu"}}
+	}
+	return s, f
+}
+
+// aptSourcesRecord returns the plan's record for bodega's own sources file,
+// in either format, failing when there is not exactly one.
+func aptSourcesRecord(t *testing.T, recs []planRecord) planRecord {
+	t.Helper()
+	var out []planRecord
+	for _, r := range recs {
+		if r.Path == clientconf.AptSourcesPath || r.Path == clientconf.AptSourcesListPath {
+			out = append(out, r)
+		}
+	}
+	if len(out) != 1 || out[0].Action != planInstall {
+		t.Fatalf("bodega sources records = %+v, want one install", out)
+	}
+	return out[0]
+}
+
+// Ubuntu 22.04's release upgrader rewrites no deb822 file, so a mirrored
+// stanza reaches a jammy host as one-line entries in bodega.list, one per
+// suite and with no option, which apt reads back as every suite.
+func TestClientAptPlanJammyMirroredIsOneLineList(t *testing.T) {
+	s, f := jammyPocketServer(t)
+	recs := planRecordFor(planJSON(t, s, f.token, "os=linux&codename=jammy&os_id=ubuntu&os_version_id=22.04"), manifest.TypeApt)
+	rec := aptSourcesRecord(t, recs)
+	if rec.Path != clientconf.AptSourcesListPath {
+		t.Fatalf("22.04 plan installs %s, want %s", rec.Path, clientconf.AptSourcesListPath)
+	}
+	code, body := clientGet(t, s, f.token, strings.TrimPrefix(rec.URL, s.cfg.PublicURL))
+	if code != http.StatusOK || sha256Hex(body) != rec.SHA256 {
+		t.Fatalf("GET %s = %d (sha %s, record %s): %s", rec.URL, code, sha256Hex(body), rec.SHA256, body)
+	}
+	suites := []string{"jammy", "jammy-updates", "jammy-backports", "jammy-security"}
+	var want strings.Builder
+	for _, suite := range suites {
+		fmt.Fprintf(&want, "deb http://bodega.example.com:8080/apt/ %s %s\n", suite, aptsources.MirroredComponents)
+	}
+	if body != want.String() {
+		t.Errorf("bodega.list =\n%s\nwant\n%s", body, want.String())
+	}
+
+	root := t.TempDir()
+	list := filepath.Join(root, clientconf.AptSourcesListPath)
+	if err := os.MkdirAll(filepath.Dir(list), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(list, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := clientconf.LoadAptSources(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var read []string
+	for _, e := range entries {
+		read = append(read, e.Suites...)
+	}
+	for _, suite := range suites {
+		if !slices.Contains(read, suite) {
+			t.Errorf("apt reads %v from bodega.list, missing %s", read, suite)
+		}
+	}
+
+	for _, v := range []string{"20.04", "22.04"} {
+		recs := planRecordFor(planJSON(t, s, f.token, "os=linux&codename=jammy&os_id=ubuntu&os_version_id="+v), manifest.TypeApt)
+		for _, r := range recs {
+			if r.Path == clientconf.AptSourcesPath {
+				t.Errorf("%s plan carries %s beside bodega.list", v, clientconf.AptSourcesPath)
+			}
+		}
+	}
+}
+
+// From 24.04 on, and on any host that is not Ubuntu, the plan installs
+// bodega.sources as the deb822 stanza.
+func TestClientAptPlanNobleAndLaterKeepDeb822(t *testing.T) {
+	s, f := jammyPocketServer(t)
+	_, deb822 := clientGet(t, s, f.token, "/client/apt?os=linux&codename=jammy")
+	if !strings.HasPrefix(deb822, "Types: deb\n") {
+		t.Fatalf("unversioned stanza =\n%s", deb822)
+	}
+	for _, q := range []string{
+		"os_id=ubuntu&os_version_id=24.04",
+		"os_id=ubuntu&os_version_id=26.04",
+		"os_id=debian&os_version_id=12",
+		"os_id=ubuntu&os_version_id=jammy",
+	} {
+		rec := aptSourcesRecord(t, planRecordFor(planJSON(t, s, f.token, "os=linux&codename=jammy&"+q), manifest.TypeApt))
+		if rec.Path != clientconf.AptSourcesPath {
+			t.Errorf("%s plan installs %s, want %s", q, rec.Path, clientconf.AptSourcesPath)
+			continue
+		}
+		if _, body := clientGet(t, s, f.token, strings.TrimPrefix(rec.URL, s.cfg.PublicURL)); body != deb822 {
+			t.Errorf("%s bodega.sources =\n%s\nwant\n%s", q, body, deb822)
+		}
+	}
+}
+
+// A stanza that names its trust says it in deb822 alone: the 22.04 upgrader
+// drops a one-line entry carrying [signed-by=...] or [trusted=yes].
+func TestClientAptPlanJammySignedSuiteStaysDeb822(t *testing.T) {
+	s, f := jammyPocketServer(t)
+	rec := aptSourcesRecord(t, planRecordFor(planJSON(t, s, f.token, "os=linux&codename=local&os_id=ubuntu&os_version_id=22.04"), manifest.TypeApt))
+	if rec.Path != clientconf.AptSourcesPath {
+		t.Fatalf("22.04 plan for a signed suite installs %s, want %s", rec.Path, clientconf.AptSourcesPath)
+	}
+	if _, body := clientGet(t, s, f.token, strings.TrimPrefix(rec.URL, s.cfg.PublicURL)); !strings.Contains(body, "Signed-By: "+aptsources.ClientKeyringPath) {
+		t.Errorf("signed stanza =\n%s", body)
+	}
+
+	s.aptSign.Store(nil)
+	rec = aptSourcesRecord(t, planRecordFor(planJSON(t, s, f.token, "os=linux&codename=local&os_id=ubuntu&os_version_id=22.04"), manifest.TypeApt))
+	if rec.Path != clientconf.AptSourcesPath {
+		t.Fatalf("22.04 plan for an unsigned suite installs %s, want %s", rec.Path, clientconf.AptSourcesPath)
+	}
+	if _, body := clientGet(t, s, f.token, strings.TrimPrefix(rec.URL, s.cfg.PublicURL)); !strings.Contains(body, "Trusted: yes") {
+		t.Errorf("unsigned stanza =\n%s", body)
+	}
+}
+
+// docs/usage.md names the sources file each Ubuntu release gets, why, and what
+// happens to a vendor archive's deb822 file on a 22.04 upgrade.
+func TestUsageDocNamesTheSourcesFilePerRelease(t *testing.T) {
+	usage, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := string(usage)
+	for _, want := range []string{
+		"That file is `bodega.sources`, a deb822 stanza, from Ubuntu 24.04 on, and on 22.04 and earlier `bodega.list`",
+		"reads no `.sources` file and finds nothing to upgrade",
+		"On 22.04 and earlier a mirrored codename goes in `bodega.list` as one-line entries, one per suite",
+		"its closing migration to deb822 deletes the file holding it",
+		"A vendor archive's `bodega-{key}.sources` is deb822 on every release, so the 22.04 upgrader leaves it alone: it keeps the old codename through the upgrade.",
+		"Re-point it once the host runs the new release with `bodega doctor --configure apt --suite {new codename} --archive {key} --apply`",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Errorf("docs/usage.md lacks %q", want)
+		}
+	}
+	if strings.Contains(doc, "rewrites `bodega.sources` to the new codename") {
+		t.Error("docs/usage.md still says the upgrader rewrites bodega.sources on every release")
 	}
 }
