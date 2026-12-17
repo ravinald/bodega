@@ -4541,9 +4541,15 @@ components:
           description: Pull instances only, the last successful poll
         stale:
           type: boolean
+        awaiting_first_report:
+          type: boolean
+          description: >-
+            Set, instead of stale, for a push host that has not reported yet
+            and was mapped (an osquery node enrolled) less than twice the
+            interval ago. Absent otherwise.
         reason:
           type: string
-          description: Why the instance is stale
+          description: Why the instance is stale or awaiting its first report
 
     InventoryComponent:
       type: object
