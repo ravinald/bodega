@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2194,7 +2195,7 @@ func TestWebDashboardTrafficRow(t *testing.T) {
 	if row < 0 || cards < 0 || row > cards {
 		t.Fatalf("traffic row missing or below the catalog cards:\n%s", got.HTML)
 	}
-	for _, want := range []string{`href="/stats"`, `<div class="label">Pulls</div>`, `<div class="label">Bytes served</div>`,
+	for _, want := range []string{`href="stats"`, `<div class="label">Pulls</div>`, `<div class="label">Bytes served</div>`,
 		`<div class="label">Cache hit ratio</div>`, `<div class="label">Active hosts</div>`, `<div class="value">5.0 MiB</div><div class="label">Cache</div>`} {
 		if !strings.Contains(got.HTML, want) {
 			t.Errorf("dashboard lacks %s", want)
@@ -2203,7 +2204,7 @@ func TestWebDashboardTrafficRow(t *testing.T) {
 	if len(got.asked("/api/v1/stats?window=24h")) != 1 {
 		t.Errorf("dashboard did not read /api/v1/stats: %v", got.Asked)
 	}
-	if !strings.Contains(webIndex(t), `<a href="/stats" id="stats-link"`) {
+	if !strings.Contains(webIndex(t), `<a href="stats" id="stats-link"`) {
 		t.Error("the header carries no link to /stats")
 	}
 }
@@ -2240,5 +2241,171 @@ func TestReviewF135StatsSignInLoadsHosts(t *testing.T) {
 	}
 	if !strings.Contains(got.HTML, "Hosts (2)") || strings.Contains(got.HTML, "Sign in with a token") {
 		t.Fatalf("admin signed in on /stats but hosts did not load; asked=%v; html=%s", got.Asked, got.HTML)
+	}
+}
+
+// prefixProbe loads the page at PREFIX_BASE, then at PREFIX_BASE + "stats",
+// drills into a host, and leaves the stats view through refresh, recording
+// every address the page wrote through history.
+const prefixProbe = `
+const __routes = JSON.parse(process.env.STATS_ROUTES || '{}');
+const __prefixes = Object.keys(__routes).sort((a, b) => b.length - a.length);
+globalThis.fetch = async function(url) {
+  for (const p of __prefixes) {
+    if (url.startsWith(p)) {
+      const r = __routes[p];
+      return {ok: r.status < 400, status: r.status, json: async () => r.body, text: async () => JSON.stringify(r.body)};
+    }
+  }
+  return {ok: false, status: 404, json: async () => null, text: async () => ''};
+};
+function __go(u) {
+  const i = u.indexOf('?');
+  location.pathname = i < 0 ? u : u.slice(0, i);
+  location.search = i < 0 ? '' : u.slice(i);
+}
+const __pushed = [], __replaced = [];
+globalThis.history = {
+  pushState(s, t, u) { __pushed.push(u); __go(u); },
+  replaceState(s, t, u) { __replaced.push(u); __go(u); },
+};
+(async () => {
+  const base = process.env.PREFIX_BASE;
+  const out = {};
+  __go(base);
+  out.baseIsStats = isStatsPath();
+  await init();
+  await new Promise(setImmediate);
+  out.dashboard = document.getElementById('detail')._html;
+  __go(base + 'stats?window=24h');
+  out.statsIsStats = isStatsPath();
+  await init();
+  out.opened = statsLocation;
+  await showStats({window: '7d', host: 'web-01'});
+  out.drilled = document.getElementById('detail')._html;
+  out.drilledIsStats = isStatsPath();
+  out.pushed = __pushed.slice();
+  await refresh();
+  out.replaced = __replaced.slice();
+  out.left = location.pathname + location.search;
+  out.leftIsStats = isStatsPath();
+  console.log(JSON.stringify(out));
+})().catch(e => { console.error(e); process.exit(1); });
+`
+
+type prefixPage struct {
+	BaseIsStats    bool     `json:"baseIsStats"`
+	Dashboard      string   `json:"dashboard"`
+	StatsIsStats   bool     `json:"statsIsStats"`
+	Opened         string   `json:"opened"`
+	Drilled        string   `json:"drilled"`
+	DrilledIsStats bool     `json:"drilledIsStats"`
+	Pushed         []string `json:"pushed"`
+	Replaced       []string `json:"replaced"`
+	Left           string   `json:"left"`
+	LeftIsStats    bool     `json:"leftIsStats"`
+}
+
+var reStatsHref = regexp.MustCompile(`<a href="([^"]*)"[^>]*>(?:details|All traffic|Stats)</a>`)
+
+// A reverse proxy may publish the page under a path prefix, mapping that
+// prefix to bodega's /. Every path the page writes for itself (the stats
+// links, the address the stats view pushes, and the address it restores on
+// leaving) stays under the prefix, so nothing navigates to the proxy's root.
+// At / the page writes exactly the paths it always has. Issue #513.
+func TestWebStatsStaysUnderPathPrefix(t *testing.T) {
+	r, _ := json.Marshal(statsRoutes(true))
+	for _, base := range []string{"/", "/pkg/"} {
+		t.Run(base, func(t *testing.T) {
+			out := runScript(t, prefixProbe, "PREFIX_BASE="+base, "STATS_ROUTES="+string(r))
+			var got prefixPage
+			if err := json.Unmarshal(out, &got); err != nil {
+				t.Fatalf("decode probe output %q: %v", out, err)
+			}
+			if got.BaseIsStats || !got.StatsIsStats || !got.DrilledIsStats || got.LeftIsStats {
+				t.Errorf("isStatsPath at %s = %v, at %sstats = %v/%v, after leaving = %v; want false, true, false",
+					base, got.BaseIsStats, base, got.StatsIsStats, got.DrilledIsStats, got.LeftIsStats)
+			}
+			if want := base + "stats?window=24h"; got.Opened != want {
+				t.Errorf("opening %sstats put %q in the address bar, want %q", base, got.Opened, want)
+			}
+			if want := []string{base + "stats?window=7d&host=web-01"}; !slices.Equal(got.Pushed, want) {
+				t.Errorf("drilling into a host pushed %q, want %q", got.Pushed, want)
+			}
+			if want := []string{base}; !slices.Equal(got.Replaced, want) || got.Left != base {
+				t.Errorf("leaving the stats view replaced %q and left %q, want %q", got.Replaced, got.Left, base)
+			}
+
+			header := regexp.MustCompile(`<a href="([^"]*)" id="stats-link"`).FindStringSubmatch(webIndex(t))
+			if header == nil {
+				t.Fatal("the header carries no stats link")
+			}
+			links := map[string]string{"header": header[1]}
+			if m := reStatsHref.FindStringSubmatch(got.Dashboard); m != nil {
+				links["dashboard traffic"] = m[1]
+			}
+			if m := reStatsHref.FindStringSubmatch(got.Drilled); m != nil {
+				links["All traffic"] = m[1]
+			}
+			if len(links) != 3 {
+				t.Fatalf("found %d of the 3 stats links: %v", len(links), links)
+			}
+			for _, from := range []string{base, base + "stats"} {
+				page, _ := url.Parse("https://admin.example.com" + from)
+				for name, href := range links {
+					ref, err := url.Parse(href)
+					if err != nil {
+						t.Fatalf("%s link %q: %v", name, href, err)
+					}
+					if got := page.ResolveReference(ref).Path; got != base+"stats" {
+						t.Errorf("on %s the %s link %q opens %s, want %sstats", from, name, href, got, base)
+					}
+				}
+			}
+		})
+	}
+}
+
+var (
+	reRootAttr    = regexp.MustCompile(`\b(href|src)\s*=\s*["'](/[^"']*)`)
+	reRootHistory = regexp.MustCompile(`\b(pushState|replaceState)\([^,]*,[^,]*,\s*["'](/[^"']*)`)
+)
+
+// The page reaches its own views and assets by relative paths, so a reverse
+// proxy can publish it under any prefix. Only the API stays root-absolute,
+// at /api/v1/, which the proxy maps on its own. Issue #513.
+func TestWebPageWritesNoRootAbsolutePath(t *testing.T) {
+	for i, line := range strings.Split(webIndex(t), "\n") {
+		for _, re := range []*regexp.Regexp{reRootAttr, reRootHistory} {
+			for _, m := range re.FindAllStringSubmatch(line, -1) {
+				if !strings.HasPrefix(m[2], "/api/v1/") {
+					t.Errorf("web/index.html:%d: %s writes the root-absolute path %q", i+1, m[1], m[2])
+				}
+			}
+		}
+	}
+}
+
+// The Web sign-in section of usage.md tells an operator publishing the page
+// under a path prefix which two paths the proxy maps, and why the API is the
+// second one. Issue #513.
+func TestDocsDescribePathPrefixProxy(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, signin, ok := strings.Cut(string(raw), "\n### Web sign-in")
+	if !ok {
+		t.Fatal("usage.md has no Web sign-in section")
+	}
+	signin, _, _ = strings.Cut(signin, "\n### ")
+	for _, want := range []string{
+		"The page may be published under a path prefix",
+		"The proxy maps that prefix to bodega's `/` and maps `/api/v1/` to bodega's `/api/v1/`, because the page calls the API from the root.",
+		"every view, stats included, then works through the proxy",
+	} {
+		if !strings.Contains(signin, want) {
+			t.Errorf("the Web sign-in section of usage.md does not say %q", want)
+		}
 	}
 }

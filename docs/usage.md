@@ -2016,6 +2016,10 @@ An entry is an origin, `scheme://host[:port]`, and matches only that scheme, hos
 List only origins you control, because a page on a listed origin can sign a visitor's browser into any token its author holds.
 An entry must be `https`; `http` is accepted only for a loopback host (`localhost`, `127.0.0.0/8` or `::1`), because anyone on the network path can serve a page as a plain-HTTP origin.
 
+The page may be published under a path prefix, such as `/pkg/` above.
+The proxy maps that prefix to bodega's `/` and maps `/api/v1/` to bodega's `/api/v1/`, because the page calls the API from the root.
+The page builds its own links from the address it was loaded at, so every view, stats included, then works through the proxy: **Stats** opens `https://admin.example.com/pkg/stats?window=24h`.
+
 A refused request names the origin it carried, for example `sign-in from https://admin.example.com is refused: that Origin is not this server's; list it in web_origins if you publish the page there`, and its `denied` row carries the same origin in `details.origin`, so the audit log shows which origin to add.
 
 `web_origins` covers token sign-in and cookie mutations, not the OIDC flow.
