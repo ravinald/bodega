@@ -90,7 +90,7 @@ func TestIndexDeclaresFavicon(t *testing.T) {
 	if !ok {
 		t.Fatal("index.html has no </head>")
 	}
-	const link = `<link rel="icon" href="/favicon.ico" sizes="16x16 32x32">`
+	const link = `<link rel="icon" href="favicon.ico" sizes="16x16 32x32">`
 	if !strings.Contains(head, link) {
 		t.Errorf("index.html <head> lacks %s", link)
 	}
