@@ -116,6 +116,11 @@ func (s *Store) LoadIndex(ctx context.Context) error {
 	return nil
 }
 
+// WarmWorkers bounds the manifest reads Warm keeps in flight: enough to hide
+// object-store latency, few enough not to look like a burst to a provider's
+// rate limit.
+const WarmWorkers = 16
+
 // Warm reads every indexed manifest into the cache, up to workers at a time,
 // and returns how many it holds afterwards.
 //
@@ -126,6 +131,13 @@ func (s *Store) LoadIndex(ctx context.Context) error {
 // took 22 s. A read that fails is skipped here and reported again by the
 // caller that next asks for that package.
 func (s *Store) Warm(ctx context.Context, workers int) int {
+	return s.WarmTypes(ctx, workers, AllTypes, nil)
+}
+
+// WarmTypes is Warm over the given types alone. read, when set, is called once
+// per manifest after its read finishes, failed or not, from whichever worker
+// read it.
+func (s *Store) WarmTypes(ctx context.Context, workers int, types []string, read func()) int {
 	if workers < 1 {
 		workers = 1
 	}
@@ -144,10 +156,13 @@ func (s *Store) Warm(ctx context.Context, workers int) int {
 					held++
 					mu.Unlock()
 				}
+				if read != nil {
+					read()
+				}
 			}
 		}()
 	}
-	for _, typ := range AllTypes {
+	for _, typ := range types {
 		for _, name := range s.ListPackages(typ) {
 			select {
 			case refs <- ref{typ, name}:

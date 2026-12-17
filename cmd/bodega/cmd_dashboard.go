@@ -77,7 +77,10 @@ how much of it the storage backend holds, storage usage, and recent activity.
 			// local-only install had no coverage numbers at all before.
 			var statuses []inventory.EntryStatus
 			if stores, err := storage.NewResolver(ctx, cfg); err == nil {
-				statuses, _ = inventory.CheckStatus(ctx, stores, store, manifest.AllTypes)
+				progress := inventory.NewTermProgress(os.Stderr)
+				statuses, _ = inventory.CheckStatus(ctx, stores, store, manifest.AllTypes,
+					inventory.StatusOptions{Progress: progress})
+				progress.Clear()
 			}
 
 			// Collect audit activity. Pulls come from the same aggregate

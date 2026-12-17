@@ -203,7 +203,7 @@ func (m appModel) fetchStorageStatus() tea.Cmd {
 	store := m.store
 	stores := m.stores
 	return func() tea.Msg {
-		statuses, err := inventory.CheckStatus(context.Background(), stores, store, manifest.AllTypes)
+		statuses, err := inventory.CheckStatus(context.Background(), stores, store, manifest.AllTypes, inventory.StatusOptions{})
 		return storageStatusMsg{statuses: statuses, err: err}
 	}
 }
