@@ -493,7 +493,8 @@ func TestSessionForeignOriginRefusalNamesOrigin(t *testing.T) {
 // TestDocsDescribeWebOrigins holds the threat model and the Web sign-in
 // section of usage.md to what web_origins does: a listed origin is trusted
 // for sign-in and every cookie mutation, only https (or loopback http) may be
-// listed, and an OIDC sign-in still belongs to public_url's origin.
+// listed, and an OIDC sign-in started on the proxy finds no flow at
+// public_url's callback, so it must start on public_url.
 func TestDocsDescribeWebOrigins(t *testing.T) {
 	read := func(path string) string {
 		raw, err := os.ReadFile(path)
@@ -526,10 +527,17 @@ func TestDocsDescribeWebOrigins(t *testing.T) {
 		"An entry must be `https`; `http` is accepted only for a loopback host",
 		"list it in web_origins if you publish the page there",
 		"`details.origin`",
-		"a **sign in with** button still sends the provider back to `public_url`'s callback, so the session it starts belongs to `public_url`'s origin, not the proxy's",
+		"A **sign in with** button on a proxy with a different host returns to `public_url`'s callback without the host-only login-flow cookie, so the callback refuses the flow with `no_flow` and starts no session.",
+		"OIDC sign-in must start on `public_url`, and the session it starts belongs to that host and does not sign the browser in on the proxy.",
+		"Token sign-in is the supported path on the proxy.",
 	} {
 		if !strings.Contains(signin, want) {
 			t.Errorf("the Web sign-in section of usage.md does not say %q", want)
+		}
+	}
+	for _, stale := range []string{"so the session it starts belongs to `public_url`'s origin"} {
+		if strings.Contains(signin, stale) {
+			t.Errorf("the Web sign-in section of usage.md still promises %q", stale)
 		}
 	}
 }

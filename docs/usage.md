@@ -2018,7 +2018,10 @@ An entry must be `https`; `http` is accepted only for a loopback host (`localhos
 
 A refused request names the origin it carried, for example `sign-in from https://admin.example.com is refused: that Origin is not this server's; list it in web_origins if you publish the page there`, and its `denied` row carries the same origin in `details.origin`, so the audit log shows which origin to add.
 
-`web_origins` covers token sign-in and cookie mutations, not the OIDC flow: a **sign in with** button still sends the provider back to `public_url`'s callback, so the session it starts belongs to `public_url`'s origin, not the proxy's.
+`web_origins` covers token sign-in and cookie mutations, not the OIDC flow.
+A **sign in with** button on a proxy with a different host returns to `public_url`'s callback without the host-only login-flow cookie, so the callback refuses the flow with `no_flow` and starts no session.
+OIDC sign-in must start on `public_url`, and the session it starts belongs to that host and does not sign the browser in on the proxy.
+Token sign-in is the supported path on the proxy.
 
 A browser attaches the cookie to a cross-site form post on its own; these two headers are what tell that post from the page's.
 Bearer requests need neither.
