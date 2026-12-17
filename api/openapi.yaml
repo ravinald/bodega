@@ -818,7 +818,12 @@ paths:
   /api/v1/audit:
     get:
       summary: Query audit events
-      description: Returns audit events matching the given filters.
+      description: >
+        Returns audit events matching the given filters, newest first. With
+        after_id, returns the events whose ID is greater, oldest first, so a
+        poller passes the ID of the last event it read and gets the next page
+        with nothing skipped or repeated. A page holding limit events may have
+        more behind it.
       operationId: queryAudit
       tags: [status]
       parameters:
@@ -850,6 +855,17 @@ paths:
           schema:
             type: integer
             default: 50
+            maximum: 5000
+        - name: after_id
+          in: query
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+          description: >
+            Return only events whose ID is greater, oldest first. 0 starts at
+            the oldest event. A value that is not a non-negative integer
+            answers 400.
       responses:
         "200":
           description: Audit events
@@ -859,6 +875,8 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/AuditEvent"
+        "400":
+          $ref: "#/components/responses/BadRequest"
 
   /api/v1/inventory/sources/{instance}/{route}:
     post:

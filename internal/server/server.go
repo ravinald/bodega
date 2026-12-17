@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2305,6 +2306,17 @@ func (s *Server) handleAPIAudit(w http.ResponseWriter, r *http.Request) {
 		if _, err := fmt.Sscanf(limit, "%d", &n); err == nil && n > 0 {
 			f.Limit = n
 		}
+	}
+	// Unlike since and limit, a cursor that does not parse is refused: read
+	// newest first, a poller would take the wrong end of the window for the
+	// next page and never notice.
+	if after := q.Get("after_id"); after != "" {
+		id, err := strconv.ParseInt(after, 10, 64)
+		if err != nil || id < 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "after_id must be a non-negative integer, the ID of the last event read"})
+			return
+		}
+		f.AfterID = &id
 	}
 	const maxAuditLimit = 5000
 	if f.Limit > maxAuditLimit {
