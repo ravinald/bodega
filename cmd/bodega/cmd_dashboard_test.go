@@ -117,3 +117,18 @@ func TestBoxRowPadsContentCarryingBoxRunes(t *testing.T) {
 		t.Errorf("boxRow padded a row of box runes to %d columns, want 54: %q", n, got)
 	}
 }
+
+// Both status commands read the catalog the same way, and an operator waiting
+// on a large one has to learn from the docs that it reads concurrently, lists
+// each apt pool once and draws progress on a terminal only (#495).
+func TestUsageDocumentsStatusConcurrencyAndProgress(t *testing.T) {
+	usage := readDoc(t, "usage.md")
+	for _, heading := range []string{"### `bodega build status [TYPE...]`", "### `bodega status [TYPE]`"} {
+		sec := docSection(t, usage, heading)
+		for _, want := range []string{"concurrently", "apt pool once", "terminal"} {
+			if !strings.Contains(sec, want) {
+				t.Errorf("%s does not say %q", heading, want)
+			}
+		}
+	}
+}

@@ -453,6 +453,11 @@ See [`bodega status [TYPE]`](#bodega-status-type).
 An apt entry written before the `_pool_path` metadata key existed is located by listing the pool for its exact Debian filename, `<source>_<version>_<arch>.deb`.
 An entry no such object is named for reports no key and `PRESENT: no`, matching what the server does with it: it publishes no `Packages` stanza for an entry it cannot name an object for, so a `KEY` here would be a key nothing serves.
 
+It reads the manifests concurrently, 16 at a time, and probes the backends 16 entries at a time, and it lists each backend's apt pool once per run, however many entries need it, so a catalog of a few thousand entries on an object store finishes in seconds.
+The rows print in the same order whatever finishes first.
+While it works, a single line on stderr names the phase and a count (`reading manifests 812/1938`, then `probing entries 1203/2743`) and is erased before the table prints.
+That line appears only when stderr is a terminal; piped or redirected, stderr carries no progress at all.
+
 ```bash
 bodega build status                # check all types
 bodega build status apt pypi       # check apt and pypi only
@@ -1667,6 +1672,7 @@ bodega status apt      # apt alone
 
 Every configured backend is probed, `local` and `s3` alike.
 Under an `audit_sink` that keeps no table (`syslog`, `jsonl`) the activity line cannot be counted, and a note on stderr says so rather than printing zeros.
+Its coverage figures come from the same walk as [`bodega build status`](#bodega-build-status-type), so it also reads the manifests concurrently, lists each backend's apt pool once, and shows a progress line on stderr only when stderr is a terminal.
 `bodega build status` is the per-entry table this summarizes.
 
 ### `bodega stats`
