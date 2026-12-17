@@ -826,7 +826,7 @@ func normalizeSHA256(d string) string {
 // would claim an index the bytes may not be. Any other path is its own name.
 // details keeps the request, because the name alone no longer says which
 // URL the client asked for.
-func aptFetchRow(path string, releaseFile func(archive, codename, sum string) string) (name, version, details string) {
+func aptFetchRow(path string, releaseFile func(archive, codename, dir, sum string) string) (name, version, details string) {
 	rest := strings.TrimPrefix(path, "/apt/")
 	name = rest
 	d := aptFetchDetails{RequestPath: path}
@@ -857,7 +857,7 @@ var aptCompressionSuffixes = []string{".gz", ".xz", ".bz2", ".lzma", ".lz4", ".z
 // aptByHashName names the by-hash entry under (a path below dists/{codename}/)
 // by the file codename's last recorded Release digests under its SHA256, when
 // that file sits in the directory the request named.
-func aptByHashName(archive, codename, under string, releaseFile func(archive, codename, sum string) string) string {
+func aptByHashName(archive, codename, under string, releaseFile func(archive, codename, dir, sum string) string) string {
 	dir := ""
 	if i := strings.Index(under, "/by-hash"); i >= 0 {
 		dir = under[:i]
@@ -871,12 +871,8 @@ func aptByHashName(archive, codename, under string, releaseFile func(archive, co
 	if releaseFile == nil || len(parts) != 3 || parts[1] != "SHA256" {
 		return unresolved
 	}
-	rel := releaseFile(archive, codename, parts[2])
-	relDir := ""
-	if i := strings.LastIndexByte(rel, '/'); i >= 0 {
-		relDir = rel[:i]
-	}
-	if rel == "" || relDir != dir {
+	rel := releaseFile(archive, codename, dir, parts[2])
+	if rel == "" {
 		return unresolved
 	}
 	for _, ext := range aptCompressionSuffixes {

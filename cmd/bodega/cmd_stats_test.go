@@ -234,3 +234,36 @@ func TestReviewF135StatsHostsDocumentsClientParameter(t *testing.T) {
 	}
 	t.Fatal("stats hosts API row missing")
 }
+
+// TestUsageDocStatsFetchNames holds the Stats page section to the fetch
+// table's names, links, copy icons, by-hash marker and the chart's axes, and
+// the audit events section to what an apt serve_fetch row records.
+func TestUsageDocStatsFetchNames(t *testing.T) {
+	usage := readDoc(t, "usage.md")
+	section := func(start, end string) string {
+		i := strings.Index(usage, start)
+		if i < 0 || !strings.Contains(usage[i:], end) {
+			t.Fatalf("docs/usage.md has no %q section ending before %q", start, end)
+		}
+		return usage[i : i+strings.Index(usage[i:], end)]
+	}
+	page := section("### Stats page", "## Manifest Integrity")
+	for _, term := range []string{
+		"**Package** cell", "catalog entry", "`pkg:{type}/{name}`", "copy icon that copies the name",
+		"**by hash** marker", "second copy icon", "`/apt/dists/.../by-hash/SHA256/...`", "index reads",
+		"y axis runs from 0 to the window's largest pull count", "every 6 hours over 24h", "every day over 7d", "every 5 days over 30d",
+	} {
+		if !strings.Contains(page, term) {
+			t.Errorf("the Stats page section does not mention %s", term)
+		}
+	}
+	events := section("### `bodega audit events [flags]`", "### `bodega audit admissions")
+	for _, term := range []string{
+		"An apt `serve_fetch` row names the package and version", "by-hash request", "`{suite}/{directory}/by-hash`",
+		`{"request_path": "/apt/..."}`, `"by_hash": true`,
+	} {
+		if !strings.Contains(events, term) {
+			t.Errorf("the bodega audit events section does not mention %s", term)
+		}
+	}
+}

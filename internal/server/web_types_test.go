@@ -2532,3 +2532,19 @@ func TestWebStatsSeriesAxes(t *testing.T) {
 		}
 	}
 }
+
+// An index name's stats view lists the hosts that read it, with the reads
+// beside the pulls rather than counted in them.
+func TestWebStatsIndexViewShowsReads(t *testing.T) {
+	routes := statsRoutes(true)
+	routes["/api/v1/stats/hosts"] = statsRoute{200, map[string]any{"window": "24h", "hosts": []map[string]any{
+		{"identity": "ns0", "pulls": 0, "index_reads": 3, "bytes": 900, "last_seen": "2026-12-11T12:00:00Z", "by_type": []map[string]any{{"type": "apt", "pulls": 0, "bytes": 900}}},
+	}}}
+	got := runStatsPage(t, "/stats", "?pkg=apt/noble/main/binary-amd64/Packages", routes)
+	if !strings.Contains(got.HTML, "<td>0 (3 index reads)</td>") {
+		t.Errorf("the index view does not show its host's reads beside its pulls:\n%s", got.HTML)
+	}
+	if strings.Contains(got.HTML, "No host pulled anything") {
+		t.Errorf("the index view reports no hosts:\n%s", got.HTML)
+	}
+}

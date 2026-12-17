@@ -1823,7 +1823,7 @@ function statsHostsTableHtml(hosts, title) {
   if (!hosts.length) return html + '<div class="detail-note">No host pulled anything in this window.</div></div>';
   html += '<table class="advisories stats-hosts"><thead><tr><th>Host</th><th>Pulls</th><th>Bytes</th><th>Types</th><th>Last seen</th></tr></thead><tbody>';
   for (const h of hosts.slice(0, 200)) {
-    html += '<tr><td>' + statsHostLink(h) + '</td><td>' + h.pulls + '</td><td>' + humanBytes(h.bytes) + '</td><td>' +
+    html += '<tr><td>' + statsHostLink(h) + '</td><td>' + h.pulls + (h.index_reads ? ' (' + h.index_reads + ' index reads)' : '') + '</td><td>' + humanBytes(h.bytes) + '</td><td>' +
       escapeHtml((h.by_type || []).map(function(t) { return t.type; }).join(', ')) + '</td><td>' + escapeHtml(h.last_seen) + '</td></tr>';
   }
   if (hosts.length > 200) html += '<tr><td colspan="5">' + (hosts.length - 200) + ' more; search host:{identity} or ip:{addr}</td></tr>';

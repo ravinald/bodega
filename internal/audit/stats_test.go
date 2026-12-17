@@ -305,3 +305,53 @@ func TestServeBytesMigrationLeavesOldRowsUnknown(t *testing.T) {
 		t.Errorf("new row = %+v, want 42 bytes from cache_hit", byName["new"])
 	}
 }
+
+// An apt index carries no object, so a host that read one is found by the
+// index's recorded name and counted as a read, never a pull; another type's
+// metadata read under a package's name still lists no host.
+func TestServeHostsFindsAptIndexReaders(t *testing.T) {
+	for name, mk := range map[string]func(*testing.T) statsStore{"sqlite": sqliteStatsStore, "postgres": postgresStatsStore} {
+		t.Run(name, func(t *testing.T) {
+			st := mk(t)
+			rows := append(statsRows(),
+				statsSeedRow{at: statsNow.Add(-time.Hour), eventType: EventServeFetch, pkgType: "apt", pkgName: "noble/main/binary-amd64/Packages", identity: "web-01", clientIP: "10.0.0.1", bytes: n64(300)},
+				statsSeedRow{at: statsNow.Add(-time.Hour), eventType: EventServeFetch, pkgType: "pypi", pkgName: "requests", clientIP: "10.0.0.9", bytes: n64(40)},
+			)
+			for _, r := range rows {
+				st.insert(t, r)
+			}
+			ctx := context.Background()
+			w, _ := ParseStatsWindow("24h", statsNow)
+			hs, err := st.reader.QueryServeHosts(ctx, w, HostFilter{PkgType: "apt", PkgName: "noble/main/binary-amd64/Packages"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(hs) != 1 || hs[0].Identity != "web-01" || hs[0].Pulls != 0 || hs[0].IndexReads != 1 || hs[0].Bytes != 300 {
+				t.Errorf("index readers = %+v, want web-01 with one read, no pulls, 300 bytes", hs)
+			}
+			hs, err = st.reader.QueryServeHosts(ctx, w, HostFilter{PkgType: "pypi", PkgName: "requests"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(hs) != 2 || hs[0].ClientIP != "10.0.0.5" || hs[1].ClientIP != "10.0.0.6" {
+				t.Errorf("pypi requests = %+v, want only the two hosts that pulled a wheel", hs)
+			}
+			hs, err = st.reader.QueryServeHosts(ctx, w, HostFilter{PkgType: "apt", PkgName: "hello"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(hs) != 1 || hs[0].Pulls != 2 || hs[0].IndexReads != 0 {
+				t.Errorf("apt hello = %+v, want web-01 with two pulls and no index reads", hs)
+			}
+			all, err := st.reader.QueryServeHosts(ctx, w, HostFilter{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, h := range all {
+				if h.IndexReads != 0 {
+					t.Errorf("unfiltered host %+v reports index reads", h)
+				}
+			}
+		})
+	}
+}

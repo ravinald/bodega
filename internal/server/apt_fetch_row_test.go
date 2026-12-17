@@ -1,10 +1,13 @@
 package server
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -163,4 +166,110 @@ func TestParsePackagePathOtherTypesUnchanged(t *testing.T) {
 			t.Errorf("parsePackagePath(%q) = %q, want %q", path, got, want)
 		}
 	}
+}
+
+func aptFetchIndexServer(t *testing.T, arches ...string) (*Server, string) {
+	t.Helper()
+	index := gzipFixture("Package: shared-data\nVersion: 1.0\nArchitecture: all\n\n")
+	digest := fmt.Sprintf("%x", sha256.Sum256(index))
+	base := "dists/" + mirroredCodename + "/"
+	release := "Suite: " + mirroredCodename + "\nDate: Thu, 17 Dec 2026 12:00:00 UTC\nSHA256:\n"
+	objects := map[string]string{}
+	for _, arch := range arches {
+		dir := "main/binary-" + arch + "/"
+		release += fmt.Sprintf(" %s %d %sPackages.gz\n", digest, len(index), dir)
+		objects[base+dir+"Packages.gz"] = string(index)
+		objects[base+dir+"by-hash/SHA256/"+digest] = string(index)
+	}
+	objects[base+"InRelease"] = release
+	objects[base+"Release"] = release
+	s := mirrorServer(t, newFixtureArchive(t, objects))
+	if code, body := mirrorGet(t, s, "/apt/"+base+"InRelease"); code != http.StatusOK {
+		t.Fatalf("InRelease = %d: %s", code, body)
+	}
+	return s, digest
+}
+
+func TestAptFetchRowsResolveSharedDigestInEachDirectory(t *testing.T) {
+	s, digest := aptFetchIndexServer(t, "amd64", "arm64")
+	for _, arch := range []string{"amd64", "arm64"} {
+		requestPath := "/apt/dists/" + mirroredCodename + "/main/binary-" + arch + "/by-hash/SHA256/" + digest
+		if code, body := mirrorGet(t, s, requestPath); code != http.StatusOK {
+			t.Fatalf("%s = %d: %s", requestPath, code, body)
+		}
+	}
+	events, err := s.auditDB.Query(t.Context(), audit.Filter{EventType: audit.EventServeFetch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, arch := range []string{"amd64", "arm64"} {
+		requestPath := "/apt/dists/" + mirroredCodename + "/main/binary-" + arch + "/by-hash/SHA256/" + digest
+		want := mirroredCodename + "/main/binary-" + arch + "/Packages"
+		found := false
+		for _, e := range events {
+			var d struct {
+				RequestPath string `json:"request_path"`
+			}
+			if err := json.Unmarshal([]byte(e.Details), &d); err != nil {
+				t.Fatal(err)
+			}
+			if d.RequestPath == requestPath {
+				found = true
+				if e.PkgName != want {
+					t.Errorf("%s names %q, want %q", requestPath, e.PkgName, want)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("no serve_fetch for %s", requestPath)
+		}
+	}
+}
+
+func TestAptFetchIndexLinkFindsItsClient(t *testing.T) {
+	s, digest := aptFetchIndexServer(t, "amd64")
+	nets, err := parseAdminPermitCIDR([]string{"127.0.0.0/8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.adminNets = nets
+	if err := s.refreshACLs(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	requestPath := "/apt/dists/" + mirroredCodename + "/main/binary-amd64/by-hash/SHA256/" + digest
+	if code, body := mirrorGet(t, s, requestPath); code != http.StatusOK {
+		t.Fatalf("index = %d: %s", code, body)
+	}
+	events, err := s.auditDB.Query(t.Context(), audit.Filter{EventType: audit.EventServeFetch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range events {
+		var d struct {
+			RequestPath string `json:"request_path"`
+		}
+		if err := json.Unmarshal([]byte(e.Details), &d); err != nil {
+			t.Fatal(err)
+		}
+		if d.RequestPath != requestPath {
+			continue
+		}
+		code, body := statsGet(t, s, "/api/v1/stats/hosts?window=24h&pkg_type=apt&name="+url.QueryEscape(e.PkgName), adminReader(t, s))
+		if code != http.StatusOK {
+			t.Fatalf("hosts = %d: %s", code, body)
+		}
+		var report struct {
+			Hosts []struct {
+				ClientIP string `json:"client_ip"`
+			} `json:"hosts"`
+		}
+		if err := json.Unmarshal(body, &report); err != nil {
+			t.Fatal(err)
+		}
+		if len(report.Hosts) != 1 || report.Hosts[0].ClientIP != e.ClientIP {
+			t.Fatalf("stats link for %q: %s; want client %s that fetched it", e.PkgName, body, e.ClientIP)
+		}
+		return
+	}
+	t.Fatal("no serve_fetch for the index")
 }

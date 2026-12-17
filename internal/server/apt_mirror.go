@@ -1889,20 +1889,35 @@ func aptReleaseIndexes(release map[string]string) []audit.AptReleaseIndex {
 }
 
 // aptReleaseFilesByDigest inverts a Release's SHA256 block: each file it
-// digests, by lowercase digest.
+// digests, by its directory and lowercase digest. A digest alone is not a key:
+// identical bytes are published under several directories (an empty
+// multiverse Packages.xz for every architecture), and each request names the
+// one it asked for. Within one directory the lowest path wins, so a name never
+// depends on map order.
 func aptReleaseFilesByDigest(release map[string]string) map[string]string {
 	out := map[string]string{}
 	for rel, sum := range aptReleaseDigests(release) {
-		if !aptByHash(rel) {
-			out[strings.ToLower(sum)] = rel
+		if aptByHash(rel) {
+			continue
+		}
+		k := aptReleaseFileKey(path.Dir(rel), sum)
+		if have, ok := out[k]; !ok || rel < have {
+			out[k] = rel
 		}
 	}
 	return out
 }
 
-// aptReleaseFile is the file the last Release bodega recorded for codename,
-// served under archive, digests as sum, or "" when none does.
-func (s *Server) aptReleaseFile(archive, codename, sum string) string {
+func aptReleaseFileKey(dir, sum string) string {
+	if dir == "." {
+		dir = ""
+	}
+	return dir + "\x00" + strings.ToLower(sum)
+}
+
+// aptReleaseFile is the file in dir that the last Release bodega recorded for
+// codename, served under archive, digests as sum, or "" when none does.
+func (s *Server) aptReleaseFile(archive, codename, dir, sum string) string {
 	key, ok := s.cfg.AptSuiteAt(archive, codename)
 	if !ok {
 		return ""
@@ -1911,7 +1926,7 @@ func (s *Server) aptReleaseFile(archive, codename, sum string) string {
 	if !ok {
 		return ""
 	}
-	return files.(map[string]string)[strings.ToLower(sum)]
+	return files.(map[string]string)[aptReleaseFileKey(dir, sum)]
 }
 
 // aptIndexSiblings maps each Packages digest one Release publishes to the

@@ -304,7 +304,7 @@ type Server struct {
 	// the age gate records a second one from the first rather than parsing it.
 	aptReleaseSiblings sync.Map
 	// aptReleaseFiles holds, per apt_upstreams key, every file the last
-	// Release recorded for it digests, path by lowercase SHA256, so a by-hash
+	// Release recorded for it digests, path by directory and lowercase SHA256, so a by-hash
 	// fetch's audit row can name the index it delivered.
 	aptReleaseFiles sync.Map
 

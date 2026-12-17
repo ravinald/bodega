@@ -4490,6 +4490,14 @@ components:
         pulls:
           type: integer
           format: int64
+        index_reads:
+          type: integer
+          format: int64
+          description: >-
+            serve_fetch rows without a stored object recorded under the apt
+            name the request filters on, such as an index a by-hash fetch
+            resolved to. Set only under a name filter, and never counted in
+            pulls.
         bytes:
           type: integer
           format: int64
