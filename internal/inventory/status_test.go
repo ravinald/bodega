@@ -1,11 +1,18 @@
 package inventory_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/ravinald/bodega/internal/inventory"
 	"github.com/ravinald/bodega/internal/manifest"
@@ -16,11 +23,14 @@ import (
 // so a test can assert on what was probed as well as what came back.
 type recorder struct {
 	storage.ObjectStore
+	mu    sync.Mutex
 	heads []string
 }
 
 func (r *recorder) Head(ctx context.Context, key string) (*storage.ObjectInfo, error) {
+	r.mu.Lock()
 	r.heads = append(r.heads, key)
+	r.mu.Unlock()
 	return r.ObjectStore.Head(ctx, key)
 }
 
@@ -79,7 +89,7 @@ func TestCheckAptStatusPoolOnly(t *testing.T) {
 	mem.Seed("packages/apt/pool/main/l/linux-headers/linux-headers_5.15.0_arm64.deb", strings.Repeat("y", 678))
 	rec := &recorder{ObjectStore: mem}
 
-	statuses, err := inventory.CheckStatus(ctx, storage.NewSingle(rec), store, []string{manifest.TypeApt})
+	statuses, err := inventory.CheckStatus(ctx, storage.NewSingle(rec), store, []string{manifest.TypeApt}, inventory.StatusOptions{})
 	if err != nil {
 		t.Fatalf("CheckStatus: %v", err)
 	}
@@ -147,7 +157,7 @@ func TestStatusProbesTheRecordedBackend(t *testing.T) {
 	def, bulk := storage.NewMemory(), storage.NewMemory()
 	bulk.Seed("binaries/example-tool/2.1.0/example-tool.zip", "payload")
 
-	statuses, err := inventory.CheckStatus(ctx, twoBackends(def, bulk), store, []string{manifest.TypeBinary})
+	statuses, err := inventory.CheckStatus(ctx, twoBackends(def, bulk), store, []string{manifest.TypeBinary}, inventory.StatusOptions{})
 	if err != nil {
 		t.Fatalf("CheckStatus: %v", err)
 	}
@@ -184,7 +194,7 @@ func TestOneFailingBackendDoesNotHideTheOthers(t *testing.T) {
 	def.Seed("binaries/good/1.0/good.zip", "payload")
 
 	statuses, err := inventory.CheckStatus(ctx,
-		twoBackends(def, failing{storage.NewMemory()}), store, []string{manifest.TypeBinary})
+		twoBackends(def, failing{storage.NewMemory()}), store, []string{manifest.TypeBinary}, inventory.StatusOptions{})
 	if err != nil {
 		t.Fatalf("CheckStatus returned a fatal error for one unreachable backend: %v", err)
 	}
@@ -283,7 +293,7 @@ func TestAmbiguousPoolPrefixResolvesTheSameWayEveryRun(t *testing.T) {
 
 	keys := func() map[string]string {
 		t.Helper()
-		statuses, err := inventory.CheckStatus(ctx, stores, store, []string{manifest.TypeApt})
+		statuses, err := inventory.CheckStatus(ctx, stores, store, []string{manifest.TypeApt}, inventory.StatusOptions{})
 		if err != nil {
 			t.Fatalf("CheckStatus: %v", err)
 		}
@@ -315,5 +325,240 @@ func TestAmbiguousPoolPrefixResolvesTheSameWayEveryRun(t *testing.T) {
 		if first[name] != key {
 			t.Errorf("%s: Key = %q, want %q", name, first[name], key)
 		}
+	}
+}
+
+// poolCounter counts LISTs of the apt pool and slows every call a little, so
+// concurrent probes finish out of order.
+type poolCounter struct {
+	storage.ObjectStore
+	mu    sync.Mutex
+	lists int
+	fail  bool
+}
+
+func (p *poolCounter) List(ctx context.Context, prefix string) ([]string, error) {
+	if prefix == manifest.AptPoolPrefix {
+		p.mu.Lock()
+		p.lists++
+		p.mu.Unlock()
+	}
+	time.Sleep(time.Millisecond)
+	if p.fail {
+		return nil, errBackendDown
+	}
+	return p.ObjectStore.List(ctx, prefix)
+}
+
+func (p *poolCounter) Head(ctx context.Context, key string) (*storage.ObjectInfo, error) {
+	time.Sleep(time.Duration(len(key)%5) * time.Millisecond)
+	return p.ObjectStore.Head(ctx, key)
+}
+
+func (p *poolCounter) count() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lists
+}
+
+// addAptWithoutPoolPath adds n versions of each name with no _pool_path, the
+// way 'pkg convert' records an inventory capture, and seeds the even ones.
+func addAptWithoutPoolPath(t *testing.T, store *manifest.Store, mem *storage.Memory, backend string, names []string, n int) {
+	t.Helper()
+	for _, name := range names {
+		for i := range n {
+			v := fmt.Sprintf("1.%d", i)
+			if err := store.AddVersion(t.Context(), manifest.TypeApt, name, manifest.VersionEntry{
+				Version:  v,
+				Storage:  backend,
+				Metadata: map[string]string{"Architecture": "amd64"},
+			}); err != nil {
+				t.Fatalf("add %s@%s: %v", name, v, err)
+			}
+			if i%2 == 0 && mem != nil {
+				mem.Seed(fmt.Sprintf("packages/apt/pool/main/%c/%s/%s_%s_amd64.deb", name[0], name, name, v), "deb")
+			}
+		}
+	}
+}
+
+// TestStatusListsEachAptPoolOnce is #495: every apt entry without _pool_path
+// listed the whole pool for itself, about 5,500 LISTs against a catalog
+// 'pkg convert' wrote. One listing per backend serves all of them, and a
+// listing that fails is reported on every entry that needed it.
+func TestStatusListsEachAptPoolOnce(t *testing.T) {
+	ctx := t.Context()
+	store := manifest.NewLocalStore(t.TempDir())
+	defMem := storage.NewMemory()
+	addAptWithoutPoolPath(t, store, defMem, "", []string{"curl", "nginx", "zsh"}, 10)
+	addAptWithoutPoolPath(t, store, nil, "bulk", []string{"bigpkg"}, 7)
+
+	def := &poolCounter{ObjectStore: defMem}
+	bulk := &poolCounter{ObjectStore: storage.NewMemory(), fail: true}
+
+	statuses, err := inventory.CheckStatus(ctx, twoBackends(def, bulk), store, []string{manifest.TypeApt}, inventory.StatusOptions{})
+	if err != nil {
+		t.Fatalf("CheckStatus: %v", err)
+	}
+	if got := def.count(); got != 1 {
+		t.Errorf("default pool listed %d times for 30 versions, want 1", got)
+	}
+	if got := bulk.count(); got != 1 {
+		t.Errorf("bulk pool listed %d times for 7 versions, want 1", got)
+	}
+	if len(statuses) != 37 {
+		t.Fatalf("got %d rows, want 37", len(statuses))
+	}
+	present, failed := 0, 0
+	for _, s := range statuses {
+		switch {
+		case s.Backend == "bulk":
+			if !strings.Contains(s.Error, errBackendDown.Error()) {
+				t.Errorf("%s: Error = %q, want the failed listing", s.Name, s.Error)
+			}
+			failed++
+		case s.Present:
+			present++
+		}
+	}
+	if present != 15 || failed != 7 {
+		t.Errorf("present = %d, failed = %d; want 15 and 7", present, failed)
+	}
+}
+
+// TestConcurrentStatusMatchesSerial pins that probing several entries at once
+// changes the speed and nothing else: the same rows, in the same order, with
+// every field equal, over each kind of entry a walk meets.
+func TestConcurrentStatusMatchesSerial(t *testing.T) {
+	ctx := t.Context()
+	store := manifest.NewLocalStore(t.TempDir())
+	mem := storage.NewMemory()
+
+	addAptWithoutPoolPath(t, store, mem, "", []string{"curl", "nginx"}, 6)
+	for i := range 6 {
+		v := fmt.Sprintf("2.%d", i)
+		rel := "pool/main/o/openssl/openssl_" + v + "_amd64.deb"
+		if err := store.AddVersion(ctx, manifest.TypeApt, "openssl", manifest.VersionEntry{
+			Version:  v,
+			Frozen:   i == 1,
+			Metadata: map[string]string{"Architecture": "amd64", "_pool_path": rel},
+		}); err != nil {
+			t.Fatalf("add openssl@%s: %v", v, err)
+		}
+		if i != 3 {
+			mem.Seed("packages/apt/"+rel, strings.Repeat("s", i+1))
+		}
+	}
+	// Recorded on a backend whose every call fails.
+	addAptWithoutPoolPath(t, store, nil, "bulk", []string{"bigpkg"}, 3)
+	// Recorded on a backend no config names.
+	if err := store.AddVersion(ctx, manifest.TypeApt, "stray", manifest.VersionEntry{
+		Version:  "1.0",
+		Storage:  "nowhere",
+		Metadata: map[string]string{"Architecture": "amd64"},
+	}); err != nil {
+		t.Fatalf("add stray: %v", err)
+	}
+	for _, name := range []string{"requests", "urllib3"} {
+		if err := store.AddVersion(ctx, manifest.TypePypi, name, manifest.VersionEntry{Version: "1.0"}); err != nil {
+			t.Fatalf("add pypi %s: %v", name, err)
+		}
+	}
+	mem.Seed(manifest.PypiWheelPrefix+"MANIFEST.sha256", "sums")
+
+	run := func(workers int) []inventory.EntryStatus {
+		t.Helper()
+		stores := twoBackends(&poolCounter{ObjectStore: mem}, failing{storage.NewMemory()})
+		got, err := inventory.CheckStatus(ctx, stores, store, []string{manifest.TypeApt, manifest.TypePypi},
+			inventory.StatusOptions{Workers: workers})
+		if err != nil {
+			t.Fatalf("CheckStatus with %d workers: %v", workers, err)
+		}
+		return got
+	}
+
+	serial := run(1)
+	if len(serial) != 6*2+6+3+1+2 {
+		t.Fatalf("serial run returned %d rows, want 24", len(serial))
+	}
+	if inventory.Failures(serial) != 4 {
+		t.Fatalf("serial run has %d failures, want 4 (three bulk, one stray)", inventory.Failures(serial))
+	}
+	for range 5 {
+		if got := run(16); !reflect.DeepEqual(got, serial) {
+			t.Fatalf("16 workers returned\n%+v\nwant the serial rows\n%+v", got, serial)
+		}
+	}
+}
+
+// phases records every report a status walk makes.
+type phases struct {
+	mu    sync.Mutex
+	final map[string][2]int
+	last  map[string]int
+	back  bool
+}
+
+func (p *phases) Report(phase string, done, total int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if done < p.last[phase] {
+		p.back = true
+	}
+	p.last[phase] = done
+	p.final[phase] = [2]int{done, total}
+}
+
+// TestCheckStatusReportsBothPhases pins what the progress line counts: every
+// manifest read and every entry probed, never going backwards.
+func TestCheckStatusReportsBothPhases(t *testing.T) {
+	ctx := t.Context()
+	store := manifest.NewLocalStore(t.TempDir())
+	mem := storage.NewMemory()
+	addAptWithoutPoolPath(t, store, mem, "", []string{"curl", "nginx", "zsh"}, 4)
+
+	p := &phases{final: map[string][2]int{}, last: map[string]int{}}
+	if _, err := inventory.CheckStatus(ctx, storage.NewSingle(mem), store, []string{manifest.TypeApt},
+		inventory.StatusOptions{Progress: p}); err != nil {
+		t.Fatalf("CheckStatus: %v", err)
+	}
+	if got := p.final[inventory.PhaseManifests]; got != [2]int{3, 3} {
+		t.Errorf("%s ended at %d/%d, want 3/3", inventory.PhaseManifests, got[0], got[1])
+	}
+	if got := p.final[inventory.PhaseProbe]; got != [2]int{12, 12} {
+		t.Errorf("%s ended at %d/%d, want 12/12", inventory.PhaseProbe, got[0], got[1])
+	}
+	if p.back {
+		t.Error("a count went backwards")
+	}
+}
+
+// TestTermProgressSilentOffTerminal pins that piped output is unchanged: a
+// buffer or a regular file gets no progress, not even the clearing sequence.
+func TestTermProgressSilentOffTerminal(t *testing.T) {
+	ctx := t.Context()
+	store := manifest.NewLocalStore(t.TempDir())
+	mem := storage.NewMemory()
+	addAptWithoutPoolPath(t, store, mem, "", []string{"curl"}, 3)
+
+	f, err := os.Create(filepath.Join(t.TempDir(), "stderr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	var buf bytes.Buffer
+	for _, w := range []io.Writer{&buf, f} {
+		p := inventory.NewTermProgress(w)
+		if _, err := inventory.CheckStatus(ctx, storage.NewSingle(mem), store, []string{manifest.TypeApt},
+			inventory.StatusOptions{Progress: p}); err != nil {
+			t.Fatalf("CheckStatus: %v", err)
+		}
+		p.Clear()
+	}
+	if buf.Len() != 0 {
+		t.Errorf("wrote %q to a buffer", buf.String())
+	}
+	if fi, err := f.Stat(); err != nil || fi.Size() != 0 {
+		t.Errorf("wrote to a regular file: size %v, err %v", fi.Size(), err)
 	}
 }

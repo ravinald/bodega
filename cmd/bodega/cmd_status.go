@@ -50,7 +50,9 @@ which backend is broken.`,
 			for _, ns := range stores.All() {
 				fmt.Printf("Checking %s (%s) ...\n", ns.Name, ns.Store.Label())
 			}
-			statuses, err := inventory.CheckStatus(ctx, stores, store, types)
+			progress := inventory.NewTermProgress(os.Stderr)
+			statuses, err := inventory.CheckStatus(ctx, stores, store, types, inventory.StatusOptions{Progress: progress})
+			progress.Clear()
 			if err != nil {
 				return fmt.Errorf("status check: %w", err)
 			}

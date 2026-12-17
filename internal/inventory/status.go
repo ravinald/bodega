@@ -25,6 +25,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/ravinald/bodega/internal/manifest"
 	"github.com/ravinald/bodega/internal/storage"
@@ -54,23 +55,115 @@ type EntryStatus struct {
 	Error string
 }
 
+// StatusOptions tunes CheckStatus. The zero value is what the commands want.
+type StatusOptions struct {
+	// Workers bounds the manifest reads and the backend probes in flight at
+	// once. Zero means manifest.WarmWorkers.
+	Workers int
+
+	// Progress, when set, is told how far each phase has got. It is called
+	// from one goroutine at a time.
+	Progress Progress
+}
+
+// Progress receives a running count for one phase of a status walk: done of
+// total units finished.
+type Progress interface {
+	Report(phase string, done, total int)
+}
+
+// The phases CheckStatus reports.
+const (
+	PhaseManifests = "reading manifests"
+	PhaseProbe     = "probing entries"
+)
+
 // CheckStatus compares the local manifests against the backends their entries
-// record, one row per entry.
+// record, one row per entry, in manifest order.
 //
 // The returned error covers only failures that make the report meaningless — a
 // manifest that will not load. A backend that will not answer lands in the row
 // it belongs to, so one unreachable backend does not hide the other's rows.
-func CheckStatus(ctx context.Context, stores storage.Resolver, store *manifest.Store, types []string) ([]EntryStatus, error) {
-	c := &checker{stores: stores, store: store, pools: map[string]map[string]string{}}
-	var out []EntryStatus
+//
+// On an object-store catalog every manifest read and every probe is a round
+// trip, so both run opts.Workers at a time: one at a time, 1,938 manifests
+// took more than five minutes on Linode Object Storage (#495).
+func CheckStatus(ctx context.Context, stores storage.Resolver, store *manifest.Store, types []string, opts StatusOptions) ([]EntryStatus, error) {
+	workers := opts.Workers
+	if workers < 1 {
+		workers = manifest.WarmWorkers
+	}
+	rep := &reporter{p: opts.Progress}
+
+	total := 0
 	for _, t := range types {
-		rows, err := c.walk(ctx, t)
-		out = append(out, rows...)
+		total += len(store.ListPackages(t))
+	}
+	rep.start(PhaseManifests, total)
+	store.WarmTypes(ctx, workers, types, rep.step)
+
+	c := &checker{stores: stores, pools: map[string]*poolListing{}}
+	var probes []probe
+	var walkErr error
+	for _, t := range types {
+		got, err := c.walk(ctx, store, t)
+		probes = append(probes, got...)
 		if err != nil {
-			return out, err
+			walkErr = err
+			break
 		}
 	}
-	return out, nil
+
+	out := make([]EntryStatus, len(probes))
+	rep.start(PhaseProbe, len(probes))
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for range min(workers, max(len(probes), 1)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				out[i] = probes[i](ctx)
+				rep.step()
+			}
+		}()
+	}
+	for i := range probes {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	return out, walkErr
+}
+
+// reporter turns completions arriving from several workers into an ordered
+// count, so a Progress never sees the count go backwards.
+type reporter struct {
+	p     Progress
+	mu    sync.Mutex
+	phase string
+	done  int
+	total int
+}
+
+func (r *reporter) start(phase string, total int) {
+	if r.p == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.phase, r.done, r.total = phase, 0, total
+	r.p.Report(r.phase, 0, r.total)
+}
+
+func (r *reporter) step() {
+	if r.p == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.done++
+	r.p.Report(r.phase, r.done, r.total)
 }
 
 // Failures counts rows whose backend could not answer. Callers exit non-zero on
@@ -86,20 +179,49 @@ func Failures(statuses []EntryStatus) int {
 	return n
 }
 
-// checker carries the per-run state the walks share: the resolver, and one
+// checker carries the per-run state the probes share: the resolver, and one
 // lazily-built apt pool listing per backend. The listing is needed only by
 // entries predating the _pool_path metadata key, so it is never fetched until
-// one turns up.
+// one turns up, and then once: a catalog converted by 'pkg convert' carries
+// no _pool_path at all, and listing the pool per version cost one full LIST
+// per entry.
 type checker struct {
 	stores storage.Resolver
-	store  *manifest.Store
-	pools  map[string]map[string]string
+	mu     sync.Mutex
+	pools  map[string]*poolListing
 }
 
-func (c *checker) walk(ctx context.Context, typ string) ([]EntryStatus, error) {
-	var out []EntryStatus
-	for _, name := range c.store.ListPackages(typ) {
-		pm, err := c.store.GetPackage(ctx, typ, name)
+// poolListing is one backend's apt pool, listed at most once per run. A
+// failed listing is kept too, so every entry that needed it reports the same
+// error rather than each retrying the LIST.
+type poolListing struct {
+	once sync.Once
+	pool map[string]string
+	err  error
+}
+
+// aptPool returns the named backend's pool listing, listing it on first use.
+func (c *checker) aptPool(ctx context.Context, backend string, store storage.ObjectStore) (map[string]string, error) {
+	c.mu.Lock()
+	l, ok := c.pools[backend]
+	if !ok {
+		l = &poolListing{}
+		c.pools[backend] = l
+	}
+	c.mu.Unlock()
+	l.once.Do(func() { l.pool, l.err = listAptPool(ctx, store) })
+	return l.pool, l.err
+}
+
+// probe produces one row. The walk builds them in manifest order and the
+// workers fill each row's slot, so the order never depends on which probe
+// finishes first.
+type probe func(context.Context) EntryStatus
+
+func (c *checker) walk(ctx context.Context, store *manifest.Store, typ string) ([]probe, error) {
+	var out []probe
+	for _, name := range store.ListPackages(typ) {
+		pm, err := store.GetPackage(ctx, typ, name)
 		if err != nil {
 			return out, fmt.Errorf("get %s/%s: %w", typ, name, err)
 		}
@@ -107,11 +229,11 @@ func (c *checker) walk(ctx context.Context, typ string) ([]EntryStatus, error) {
 			continue
 		}
 		if typ == manifest.TypePypi {
-			out = append(out, c.pypiRow(ctx, pm))
+			out = append(out, func(ctx context.Context) EntryStatus { return c.pypiRow(ctx, pm) })
 			continue
 		}
 		for _, ve := range pm.Versions {
-			out = append(out, c.row(ctx, pm, ve))
+			out = append(out, func(ctx context.Context) EntryStatus { return c.row(ctx, pm, ve) })
 		}
 	}
 	return out, nil
@@ -130,7 +252,10 @@ func (c *checker) row(ctx context.Context, pm *manifest.PackageManifest, ve mani
 		status.Error = err.Error()
 		return status
 	}
-	keys, err := ArtifactKeys(ctx, store, pm, ve)
+	pool := func(ctx context.Context, s storage.ObjectStore) (map[string]string, error) {
+		return c.aptPool(ctx, status.Backend, s)
+	}
+	keys, err := artifactKeys(ctx, store, pm, ve, pool)
 	if err != nil {
 		status.Error = err.Error()
 		return status
@@ -201,6 +326,13 @@ func EffectiveBackend(recorded string) string {
 // and a freebsd entry names a whole mirrored repository whose object set the
 // catalogue decides.
 func ArtifactKeys(ctx context.Context, store storage.ObjectStore, pm *manifest.PackageManifest, ve manifest.VersionEntry) ([]string, error) {
+	return artifactKeys(ctx, store, pm, ve, listAptPool)
+}
+
+// artifactKeys is ArtifactKeys with the pool listing supplied, so a caller
+// resolving many entries can list each backend's pool once.
+func artifactKeys(ctx context.Context, store storage.ObjectStore, pm *manifest.PackageManifest, ve manifest.VersionEntry,
+	aptPool func(context.Context, storage.ObjectStore) (map[string]string, error)) ([]string, error) {
 	if pm != nil && pm.Type == manifest.TypeFreeBSD {
 		return freeBSDRepoKeys(ctx, store, pm, ve)
 	}
@@ -214,9 +346,13 @@ func ArtifactKeys(ctx context.Context, store storage.ObjectStore, pm *manifest.P
 	if !errors.Is(err, manifest.ErrAptPoolPathUnknown) {
 		return nil, err
 	}
-	rel, err := aptPoolPathFromListing(ctx, store, pm, ve)
-	if err != nil || rel == "" {
+	pool, err := aptPool(ctx, store)
+	if err != nil {
 		return nil, err
+	}
+	rel := aptPoolPath(pool, pm, ve)
+	if rel == "" {
+		return nil, nil
 	}
 	return []string{manifest.AptKey(rel)}, nil
 }
@@ -281,19 +417,15 @@ func rpmPackageKeys(ctx context.Context, store storage.ObjectStore, pm *manifest
 	return keys, nil
 }
 
-// aptPoolPathFromListing finds a version's path relative to manifest.AptPrefix
-// by listing the pool. Only entries predating the _pool_path metadata key
-// reach here; everything else is answered without a round trip.
-func aptPoolPathFromListing(ctx context.Context, store storage.ObjectStore, pm *manifest.PackageManifest, ve manifest.VersionEntry) (string, error) {
+// aptPoolPath finds a version's path relative to manifest.AptPrefix in a pool
+// listing. Only entries predating the _pool_path metadata key reach here;
+// everything else is answered without a round trip.
+func aptPoolPath(pool map[string]string, pm *manifest.PackageManifest, ve manifest.VersionEntry) string {
 	srcName := ve.SourceName
 	if srcName == "" {
 		srcName = pm.Name
 	}
-	pool, err := listAptPool(ctx, store)
-	if err != nil {
-		return "", err
-	}
-	return findDebInPool(pool, srcName, ve.Version, ve.Metadata["Architecture"]), nil
+	return findDebInPool(pool, srcName, ve.Version, ve.Metadata["Architecture"])
 }
 
 // listAptPool maps each pooled .deb basename to its path relative to
