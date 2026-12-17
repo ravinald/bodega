@@ -548,8 +548,9 @@ Both end in the same cookie session.
   Every request joins the session to its token's row, so `bodega token revoke` ends the session on the next request.
 - _What it reaches._ Exactly what its token would: the same scope check, the same `admin_permit_cidr` on mutations and admin reads.
   An `Authorization` header wins over the cookie when both arrive.
-- _Cross-site requests._ A cookie-authorized `POST`, `DELETE` or `PATCH` must carry an `X-Bodega-CSRF` header matching the value issued with the session, and an `Origin` naming this server (`public_url`, or with none set the scheme and host the request arrived on), or, with no `Origin`, `Sec-Fetch-Site: same-origin`.
-  Anything else is a `403` and a `denied` row.
+- _Cross-site requests._ A cookie-authorized `POST`, `DELETE` or `PATCH` must carry an `X-Bodega-CSRF` header matching the value issued with the session, and an `Origin` naming this server (`public_url` or an entry of `web_origins`, or with `public_url` unset the scheme and host the request arrived on), or, with no `Origin`, `Sec-Fetch-Site: same-origin`.
+  Anything else is a `403` and a `denied` row naming the refused origin.
+  A listed `web_origins` entry is trusted as this server's page for sign-in and every cookie mutation, so only `https` origins, or `http` on a loopback host, may be listed: a plain-HTTP origin is one anyone on the network path can serve.
   Sign-in itself refuses a foreign `Origin`, so another site's page cannot sign a browser into a token its author holds, refuses plain HTTP from a non-loopback address, and refuses an address for a while after 10 failed sign-ins in 10 minutes.
 - _The OIDC flow._ The login route stores a fresh state, nonce and PKCE `S256` verifier against a flow cookie that lasts 10 minutes.
   The callback requires the state to match, redeems the code with the verifier, and requires the nonce in the ID token.

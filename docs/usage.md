@@ -2014,6 +2014,14 @@ When a reverse proxy publishes the page on another origin, for example at `https
 
 An entry is an origin, `scheme://host[:port]`, and matches only that scheme, host and port: `https://admin.example.com` does not admit `http://admin.example.com`, `https://admin.example.com:8443` or `https://x.admin.example.com`.
 List only origins you control, because a page on a listed origin can sign a visitor's browser into any token its author holds.
+An entry must be `https`; `http` is accepted only for a loopback host (`localhost`, `127.0.0.0/8` or `::1`), because anyone on the network path can serve a page as a plain-HTTP origin.
+
+A refused request names the origin it carried, for example `sign-in from https://admin.example.com is refused: that Origin is not this server's; list it in web_origins if you publish the page there`, and its `denied` row carries the same origin in `details.origin`, so the audit log shows which origin to add.
+
+`web_origins` covers token sign-in and cookie mutations, not the OIDC flow.
+A **sign in with** button on a proxy with a different host returns to `public_url`'s callback without the host-only login-flow cookie, so the callback refuses the flow with `no_flow` and starts no session.
+OIDC sign-in must start on `public_url`, and the session it starts belongs to that host and does not sign the browser in on the proxy.
+Token sign-in is the supported path on the proxy.
 
 A browser attaches the cookie to a cross-site form post on its own; these two headers are what tell that post from the page's.
 Bearer requests need neither.
@@ -2034,7 +2042,7 @@ A browser accepts a `Secure` cookie from `http://localhost`, which is why a loop
 
 Every sign-in writes a `create` row and every sign-out a `delete` row, with `pkg_type` `session`, `pkg_name` the token id, and `details` naming `session_method` (`token` or `oidc`) and `token_id`; an OIDC sign-in also records `subject`, `issuer` and `provider`.
 A sign-out whose session already ended, or from a browser that no longer holds the cookie, still writes its row; `token_id` is left out when the session row is gone.
-Every refusal writes a `denied` row with status `session_refused` and `details.reason`: `token_unknown`, `token_expired`, `inventory_only`, `plaintext`, `cross_origin`, `rate_limited` or `malformed_request`.
+Every refusal writes a `denied` row with status `session_refused` and `details.reason`: `token_unknown`, `token_expired`, `inventory_only`, `plaintext`, `cross_origin`, `rate_limited` or `malformed_request`; a `cross_origin` row names the refused origin in `details.origin`.
 
 Neither the pasted token nor the session id appears in any row or log line: trace-level logging records no request or response body under `/api/v1/auth/`, and the cookie is never forwarded to an upstream.
 
@@ -6964,6 +6972,7 @@ Load refuses a value that is not a positive Go duration (`30m`, `8h`).
 It is read at startup.
 
 `web_origins` (default empty) lists the origins besides `public_url` that publish the web page, such as a reverse proxy on another host; a browser `Origin` naming one counts as this server's own for [web sign-in](#web-sign-in) and for the CSRF check.
+Each entry is an origin, `scheme://host[:port]`, and must be `https` unless its host is loopback (`localhost`, `127.0.0.0/8` or `::1`); `bodega serve` refuses to load a plain-`http` entry on any other host.
 Load refuses an entry that is not `scheme://host[:port]` over `http` or `https`, with no path, query or user info, and drops a trailing `/`.
 It is read at startup.
 

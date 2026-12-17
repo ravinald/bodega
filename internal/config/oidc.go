@@ -127,7 +127,10 @@ func (c *Config) validateWebSessionTTL() error {
 
 // validateWebOrigins refuses a web_origins entry that is not an origin, the
 // scheme://host[:port] a browser sends in Origin. A path would suggest the
-// check reads one, and it does not: a browser's Origin carries none.
+// check reads one, and it does not: a browser's Origin carries none. A listed
+// origin is trusted as this server's page for sign-in and every cookie
+// mutation, so plain http is refused off loopback: anyone on the path could
+// answer for it.
 func (c *Config) validateWebOrigins() error {
 	for i, raw := range c.WebOrigins {
 		s := strings.TrimSpace(raw)
@@ -135,6 +138,9 @@ func (c *Config) validateWebOrigins() error {
 		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil ||
 			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || strings.HasSuffix(s, "?") || strings.HasSuffix(s, "#") {
 			return fmt.Errorf("web_origins entry %q is not an origin (want scheme://host[:port] with no path, e.g. \"https://admin.example.com\")", raw)
+		}
+		if u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+			return fmt.Errorf("web_origins entry %q is plain http on a non-loopback host; https is required off loopback, because anyone on the network path can serve a page as that origin (want e.g. \"https://%s\")", raw, u.Host)
 		}
 		c.WebOrigins[i] = strings.TrimSuffix(s, "/")
 	}
@@ -216,4 +222,15 @@ func validateIssuer(issuer string) error {
 		}
 	}
 	return fmt.Errorf("issuer %q must be https: its signing keys are fetched from it, and over http anything on the path could substitute its own", issuer)
+}
+
+// isLoopbackHost reports whether host is localhost or a loopback address,
+// the only hosts a plain-http origin cannot be served from by someone else
+// on the network.
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

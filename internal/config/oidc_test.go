@@ -113,18 +113,42 @@ func TestLoadValidatesWebSessionTTL(t *testing.T) {
 // Load accepts a web_origins entry only when it is an origin, and drops the
 // trailing slash a copied URL carries.
 func TestLoadValidatesWebOrigins(t *testing.T) {
-	writeConfig(t, `{"web_origins":["https://admin.example.com/", " http://10.0.0.5:8080 "]}`)
+	writeConfig(t, `{"web_origins":["https://admin.example.com/", " http://127.0.0.1:8080 "]}`)
 	cfg, err := config.Load(t.TempDir(), "", "", "", false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"https://admin.example.com", "http://10.0.0.5:8080"}; !slices.Equal(cfg.WebOrigins, want) {
+	if want := []string{"https://admin.example.com", "http://127.0.0.1:8080"}; !slices.Equal(cfg.WebOrigins, want) {
 		t.Errorf("web_origins = %q, want %q", cfg.WebOrigins, want)
 	}
 	for _, bad := range []string{"admin.example.com", "https://admin.example.com/pkg/", "https://user@admin.example.com", "https://admin.example.com?x", "ftp://admin.example.com", "*", "null"} {
 		writeConfig(t, `{"web_origins":["`+bad+`"]}`)
 		if _, err := config.Load(t.TempDir(), "", "", "", false, false); err == nil || !strings.Contains(err.Error(), "web_origins entry") {
 			t.Errorf("%q: err = %v, want a web_origins refusal", bad, err)
+		}
+	}
+}
+
+// A listed origin is trusted as this server's page, so Load refuses one in
+// plain http that anyone on the network path could serve, and keeps http for
+// loopback, where nobody else can.
+func TestLoadRefusesPlainHTTPWebOriginOffLoopback(t *testing.T) {
+	for _, bad := range []string{"http://10.0.0.5:8080", "http://admin.example.com"} {
+		writeConfig(t, `{"web_origins":["`+bad+`"]}`)
+		_, err := config.Load(t.TempDir(), "", "", "", false, false)
+		if err == nil || !strings.Contains(err.Error(), `web_origins entry "`+bad+`"`) || !strings.Contains(err.Error(), "https is required off loopback") {
+			t.Errorf("%q: err = %v, want a refusal naming the entry and requiring https off loopback", bad, err)
+		}
+	}
+	for _, good := range []string{"http://127.0.0.1:8080", "http://localhost:8080", "http://[::1]:8080", "https://admin.example.com", "https://admin.example.com:8443"} {
+		writeConfig(t, `{"web_origins":["`+good+`"]}`)
+		cfg, err := config.Load(t.TempDir(), "", "", "", false, false)
+		if err != nil {
+			t.Errorf("%q: %v", good, err)
+			continue
+		}
+		if !slices.Equal(cfg.WebOrigins, []string{good}) {
+			t.Errorf("%q: web_origins = %q", good, cfg.WebOrigins)
 		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -555,5 +556,84 @@ func TestF127ReviewStartFailureAuditsRefusal(t *testing.T) {
 				t.Errorf("sessions = %d; want none", got)
 			}
 		})
+	}
+}
+
+// A sign-in button pressed on a proxy listed in web_origins sets its
+// host-only flow cookie on the proxy's host, but the provider returns the
+// browser to public_url's callback, which never sees that cookie. The
+// callback refuses the flow and starts no session on either host; OIDC
+// sign-in has to start on public_url.
+func TestOIDCBrowserProxyButtonFindsNoFlowOnPublicOrigin(t *testing.T) {
+	const proxyOrigin = "https://admin.example.com"
+	s, issuer := newBrowserOIDCServer(t, nil, func(c *config.Config) {
+		c.WebOrigins = []string{proxyOrigin}
+	})
+	issuer.CodeClaims = personClaims()
+	h := s.handler()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginURL, err := url.Parse(proxyOrigin + authLoginPath + "ci")
+	if err != nil {
+		t.Fatal(err)
+	}
+	login := serve(h, httptest.NewRequest(http.MethodGet, loginURL.String(), nil))
+	if login.Code != http.StatusFound {
+		t.Fatalf("login = %d: %s", login.Code, login.Body)
+	}
+	jar.SetCookies(loginURL, login.Result().Cookies())
+	if len(jar.Cookies(loginURL)) == 0 {
+		t.Fatal("proxy origin received no login-flow cookie")
+	}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	response, err := client.Get(login.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = response.Body.Close()
+	if response.StatusCode != http.StatusFound {
+		t.Fatalf("provider = %d", response.StatusCode)
+	}
+	callbackURL, err := url.Parse(response.Header.Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(callbackURL.String(), webCallbackURL+"?") {
+		t.Fatalf("callback URL = %s, want public_url callback", callbackURL)
+	}
+	callbackRequest := httptest.NewRequest(http.MethodGet, callbackURL.String(), nil)
+	for _, cookie := range jar.Cookies(callbackURL) {
+		callbackRequest.AddCookie(cookie)
+	}
+	callback := serve(h, callbackRequest)
+	if callback.Code != http.StatusBadRequest {
+		t.Fatalf("proxy button callback = %d; want 400 with no flow: %s", callback.Code, callback.Body)
+	}
+	for _, cookie := range callback.Result().Cookies() {
+		if cookie.Name == sessionCookieName && cookie.MaxAge >= 0 && cookie.Value != "" {
+			t.Errorf("callback set a session cookie %q", cookie.Value)
+		}
+	}
+	if got := countRows(t, s, "web_sessions"); got != 0 {
+		t.Errorf("sessions = %d; want none", got)
+	}
+	rows, err := s.auditDB.Query(context.Background(), audit.Filter{Limit: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var noFlow int
+	for _, row := range rows {
+		var details map[string]string
+		_ = json.Unmarshal([]byte(row.Details), &details)
+		if row.Status == audit.DenialSessionRefused && details["reason"] == signinReasonNoFlow {
+			noFlow++
+		}
+	}
+	if noFlow != 1 {
+		t.Errorf("session_refused rows with reason %s = %d; want 1", signinReasonNoFlow, noFlow)
 	}
 }

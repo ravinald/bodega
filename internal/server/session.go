@@ -132,10 +132,14 @@ func (s *Server) sessionCSRFMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if reason := s.sessionMutationRefusal(r, as); reason != "" {
+		if reason, origin := s.sessionMutationRefusal(r, as); reason != "" {
 			s.logger.Warn("session mutation blocked", "reason", reason, "token_id", as.TokenID,
 				"client_ip", ClientIP(r), "method", r.Method, "path", r.URL.Path)
-			recordDenial(s.auditDB, r, audit.DenialSessionCSRF, map[string]string{"token_id": as.TokenID, "reason": reason})
+			extra := map[string]string{"token_id": as.TokenID, "reason": reason}
+			if origin != "" {
+				extra["origin"] = origin
+			}
+			recordDenial(s.auditDB, r, audit.DenialSessionCSRF, extra)
 			http.Error(w, "Forbidden: "+reason, http.StatusForbidden)
 			return
 		}
@@ -144,19 +148,28 @@ func (s *Server) sessionCSRFMiddleware(next http.Handler) http.Handler {
 }
 
 // sessionMutationRefusal says why a cookie-authorized mutation is refused,
-// or "" when its origin and CSRF header both match.
-func (s *Server) sessionMutationRefusal(r *http.Request, as *activeSession) string {
-	if r.Header.Get("Origin") != "" {
+// or "" when its origin and CSRF header both match. origin is the Origin the
+// request carried when that is what refused it.
+func (s *Server) sessionMutationRefusal(r *http.Request, as *activeSession) (reason, origin string) {
+	if o := r.Header.Get("Origin"); o != "" {
 		if !s.originIsOurs(r) {
-			return "the request's Origin is not this server's"
+			return foreignOriginRefusal("a session request", o), o
 		}
 	} else if r.Header.Get("Sec-Fetch-Site") != "same-origin" {
-		return "the request names no Origin and is not same-origin"
+		return "the request names no Origin and is not same-origin", ""
 	}
 	if got := r.Header.Get(csrfHeader); subtle.ConstantTimeCompare([]byte(got), []byte(as.csrf)) != 1 {
-		return "the " + csrfHeader + " header does not match the session"
+		return "the " + csrfHeader + " header does not match the session", ""
 	}
-	return ""
+	return "", ""
+}
+
+// foreignOriginRefusal names the refused Origin and the setting that would
+// admit it. An operator publishing the page through a proxy on another
+// origin otherwise has nothing saying which origin to list.
+func foreignOriginRefusal(what, origin string) string {
+	return what + " from " + truncateField(origin, maxDetailField) +
+		" is refused: that Origin is not this server's; list it in web_origins if you publish the page there"
 }
 
 // originIsOurs reports whether r's Origin names this server: public_url, or
@@ -265,9 +278,9 @@ func (s *Server) handleSessionCreate(w http.ResponseWriter, r *http.Request) {
 	// A browser always sends Origin on a POST, and a script usually sends
 	// none. A foreign one is another site's page signing this browser into a
 	// token its author holds.
-	if r.Header.Get("Origin") != "" && !s.originIsOurs(r) {
-		s.refuseSignin(w, r, http.StatusForbidden, signinReasonCrossOrigin, "",
-			"sign-in from another site's page is refused: the request's Origin is not this server's", false)
+	if origin := r.Header.Get("Origin"); origin != "" && !s.originIsOurs(r) {
+		s.refuseSigninWith(w, r, http.StatusForbidden, signinReasonCrossOrigin, "", foreignOriginRefusal("sign-in", origin), false,
+			map[string]string{"origin": origin})
 		return
 	}
 	if !s.signinTransportSecure(r) {
@@ -414,12 +427,22 @@ func isInventoryOnly(scope string) bool {
 // refuseSignin answers a refused sign-in, writes its denied row and, when
 // counted, charges the failure to the client's address.
 func (s *Server) refuseSignin(w http.ResponseWriter, r *http.Request, status int, reason, tokenID, msg string, counted bool) {
+	s.refuseSigninWith(w, r, status, reason, tokenID, msg, counted, nil)
+}
+
+// refuseSigninWith is refuseSignin with further details for the denied row,
+// such as the refused Origin, so the audit log alone shows what web_origins
+// lacks.
+func (s *Server) refuseSigninWith(w http.ResponseWriter, r *http.Request, status int, reason, tokenID, msg string, counted bool, details map[string]string) {
 	if counted {
 		s.signins.fail(ClientIP(r), time.Now())
 	}
 	extra := map[string]string{"session_method": audit.SessionMethodToken, "reason": reason}
 	if tokenID != "" {
 		extra["token_id"] = tokenID
+	}
+	for k, v := range details {
+		extra[k] = v
 	}
 	s.logger.Warn("web sign-in refused", "reason", reason, "token_id", tokenID, "client_ip", ClientIP(r))
 	recordDenial(s.auditDB, r, audit.DenialSessionRefused, extra)

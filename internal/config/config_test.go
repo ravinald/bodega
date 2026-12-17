@@ -252,7 +252,7 @@ func fillConfig(t *testing.T, cfg *config.Config) {
 		"oidc_token_ttl":  "10m",
 		"web_session_ttl": "4h",
 		// Load requires origins, scheme://host[:port] with no path.
-		"web_origins": []string{"https://admin.example.com", "http://10.0.0.5:8080"},
+		"web_origins": []string{"https://admin.example.com", "http://127.0.0.1:8080"},
 		// Load requires an https URL.
 		"gomod_sumdb_url": "https://sum.example.com",
 		// Load requires a verifier key naming sum.golang.org, and patterns
