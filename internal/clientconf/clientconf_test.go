@@ -1167,6 +1167,10 @@ func TestEntryMergeIsFieldLevel(t *testing.T) {
 		{"apt stanza", fileKind{blocks: mergeDeb822}, "# ours\nTypes: deb\nURIs: https://b/apt/\nSuites: noble\nEnabled: no\nArchitectures: amd64\n arm64\nTrusted: yes\n",
 			"Types: deb\nURIs: https://b/apt/\nSuites: noble\nSigned-By: /k.asc\n",
 			"# ours\nTypes: deb\nURIs: https://b/apt/\nSuites: noble\nArchitectures: amd64\n arm64\nSigned-By: /k.asc\n"},
+		{"apt one-line", kindOf(PlanRecord{System: manifest.TypeApt, Path: AptSourcesListPath}),
+			"# ours\ndeb [arch=amd64] https://b/apt/ jammy main # pinned\n# deb https://b/apt/ jammy-proposed main\ndeb-src https://b/apt/ jammy main\ndeb https://corp/ jammy main\n",
+			"deb https://b/apt/ jammy main universe\ndeb https://b/apt/ jammy-security main universe\n",
+			"# ours\ndeb [arch=amd64] https://b/apt/ jammy main universe # pinned\n# deb https://b/apt/ jammy-proposed main\ndeb-src https://b/apt/ jammy main\ndeb https://corp/ jammy main\ndeb https://b/apt/ jammy-security main universe\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := tc.kind.merge([]byte(tc.old), []byte(tc.planned))
@@ -5976,5 +5980,48 @@ func TestAptFilesNameTheArchiveRoot(t *testing.T) {
 	}
 	if AptArchiveIn(testBase, "", "grafana", nil).Content != AptArchive(testBase, "grafana", nil).Content {
 		t.Error("AptArchiveIn with no archive differs from AptArchive")
+	}
+}
+
+func TestCAPlanAddsPocketToExistingAptFormats(t *testing.T) {
+	raw, _, _ := testCA(t, "bodega.example.com")
+	ca, err := ParseCA(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		render func(aptsources.Sources) File
+	}{{"deb822", Apt}, {"one-line", AptList}} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			st := aptsources.State{PublicURL: testBase, Mirrored: true, Suites: []string{"jammy"}}
+			old := tc.render(aptsources.Render(st))
+			writeUnder(t, root, map[string]string{old.Path(OSLinux): old.Content})
+			st.Suites = append(st.Suites, "jammy-security")
+			planned := tc.render(aptsources.Render(st))
+			h := CAHost{Base: testBase, Home: root, Root: root, GOOS: OSLinux,
+				OSRelease: []byte("ID=ubuntu\nVERSION_ID=22.04\n"), Getenv: func(string) string { return "" }}
+			in, err := AddCA(caPlan(t, root, planned), ca, h)
+			if err != nil {
+				t.Fatalf("doctor --configure apt --ca-file after adding jammy-security: %v", err)
+			}
+			if _, err := Apply(in.Changes, ".test-backup"); err != nil {
+				t.Fatal(err)
+			}
+			entries, err := LoadAptSources(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var suites []string
+			for _, entry := range entries {
+				suites = append(suites, entry.Suites...)
+			}
+			for _, suite := range st.Suites {
+				if !slices.Contains(suites, suite) {
+					t.Errorf("applied plan has suites %v, missing %s", suites, suite)
+				}
+			}
+		})
 	}
 }

@@ -373,6 +373,12 @@ func BackupSuffix(t time.Time) string {
 	return ".bodega-" + t.UTC().Format("20060102T150405Z")
 }
 
+// Backup copies path beside itself under suffix, as Apply backs up a file it
+// replaces, and returns the copy's path.
+func Backup(path, suffix string) (string, error) {
+	return backupFile(path, path+suffix)
+}
+
 // Applied is one file Apply wrote, and its backup when it replaced one.
 type Applied struct {
 	Target string
