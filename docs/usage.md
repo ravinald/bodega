@@ -650,6 +650,7 @@ A frozen pocket such as an Ubuntu release pocket (`resolute`) is dated once, at 
 An upstream `Release` with no `Date` field gives nothing to compare and does not hold the group.
 bodega records the date of the last rewrite in its audit database, so a restart does not end the wait early.
 If bodega restarts while a group is held and cannot build its rewrite, because the archive is unreachable or the apt signing key is missing or expired for example, it answers 503 for the group's `InRelease`, `Release` and `Release.gpg`, with the group and the cause in the body, until a rewrite succeeds.
+It retries the rewrite after 15 seconds, doubling the wait each time up to the hourly rebuild.
 
 The archive's own `InRelease` is no substitute: hosts holding the rewrite trust only bodega's key for that codename.
 The pool keeps refusing hidden versions meanwhile.

@@ -460,7 +460,8 @@ const (
 	aptRefreshInterval = time.Hour
 
 	// aptRetryInterval is the first interval used while no snapshot exists at
-	// all. Until one does every apt request is a 503, and the ordinary way to
+	// all, or while a held mirrored group answers 503 (aptNextInterval).
+	// Until one does every apt request is a 503, and the ordinary way to
 	// land there is transient: expired credentials, or a network that was not
 	// up when systemd started the unit. An hour of 503s is the wrong price for
 	// a backend that recovers in seconds.
@@ -685,12 +686,19 @@ func (s *Server) aptRefreshLoopClock(ctx context.Context, after func(time.Durati
 
 // aptNextInterval is the wait before the next rebuild: the refresh interval
 // once a snapshot exists, and aptRetryInterval doubling up to it while none
-// does. prev is the interval just served, or zero for the first wait.
+// does, or while the one published answers 503 for a mirrored group because
+// no rewrite of it has published since start. prev is the interval just
+// served, or zero for the first wait.
 //
-// The first snapshot resets it, so a backend that arrives late is served at
-// the same cadence as one that was there from the start.
+// A held group's 503 is the same outage for its hosts as no snapshot at all,
+// and a read timeout during the first rewrite after a restart is the
+// ordinary way to land there. The doubling still caps a cause that does not
+// clear, such as a missing signing key.
+//
+// The first snapshot with no such group resets it, so a backend that arrives
+// late is served at the same cadence as one that was there from the start.
 func (s *Server) aptNextInterval(prev time.Duration) time.Duration {
-	if s.aptMirrorRewritesReady() {
+	if snap := s.aptSnap.Load(); snap != nil && !snap.local && len(snap.mirrorUnavailable) == 0 {
 		return aptRefreshInterval
 	}
 	if prev < aptRetryInterval {
