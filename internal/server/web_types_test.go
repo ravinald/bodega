@@ -2409,3 +2409,126 @@ func TestDocsDescribePathPrefixProxy(t *testing.T) {
 		}
 	}
 }
+
+// A host's fetch table names what each row fetched: a name linked to its
+// catalog entry when the catalog holds it, and to the hosts that pulled it
+// otherwise, with a copy icon; a by-hash row adds a marker titled with the
+// request and a second icon copying it; a row written before the request was
+// kept shows its name alone with one icon.
+func TestWebStatsFetchTableNamesWhatWasFetched(t *testing.T) {
+	digest := strings.Repeat("ab", 32)
+	byHash := "/apt/dists/noble/main/i18n/by-hash/SHA256/" + digest
+	routes := statsRoutes(true)
+	routes["/api/v1/audit"] = statsRoute{200, []map[string]any{
+		{"Timestamp": "2026-12-11T12:00:00Z", "PkgType": "apt", "PkgName": "hello", "PkgVersion": "2.10", "ObjectKey": "k",
+			"Details": `{"request_path":"/apt/pool/main/h/hello/hello_2.10_amd64.deb"}`},
+		{"Timestamp": "2026-12-11T11:30:00Z", "PkgType": "apt", "PkgName": "xxd", "PkgVersion": "9.1.0016-1ubuntu7.22", "ObjectKey": "k2",
+			"Details": `{"request_path":"/apt/pool/main/v/vim/xxd_9.1.0016-1ubuntu7.22_amd64.deb"}`},
+		{"Timestamp": "2026-12-11T11:00:00Z", "PkgType": "apt", "PkgName": "noble/main/i18n/Translation-en",
+			"Details": `{"request_path":"` + byHash + `","by_hash":true}`},
+		{"Timestamp": "2026-12-11T10:00:00Z", "PkgType": "apt", "PkgName": "dists/noble/InRelease"},
+	}}
+	got := runStatsPage(t, "/stats", "?host=web-01", routes)
+	rows := strings.Split(got.HTML, "<tr>")
+	row := func(name string) string {
+		for _, r := range rows {
+			if strings.Contains(r, name) && strings.Contains(r, "2026-12-11T") {
+				return r
+			}
+		}
+		t.Fatalf("no fetch row names %s:\n%s", name, got.HTML)
+		return ""
+	}
+
+	hello := row(">hello<")
+	if !strings.Contains(hello, `data-type="apt" data-name="hello">hello</a>`) {
+		t.Errorf("a cataloged package does not link its catalog entry: %s", hello)
+	}
+	xxd := row(">xxd<")
+	if !strings.Contains(xxd, `data-stats-pkg="apt/xxd">xxd</a>`) {
+		t.Errorf("an uncataloged package does not link the hosts that pulled it: %s", xxd)
+	}
+	for name, r := range map[string]string{"hello": hello, "xxd": xxd} {
+		if strings.Count(r, `class="copy-link"`) != 1 || !strings.Contains(r, `title="Copy name" data-url="`+name+`"`) || strings.Contains(r, "by hash") {
+			t.Errorf("%s: want one copy icon copying the name and no by-hash marker: %s", name, r)
+		}
+	}
+
+	idx := row("Translation-en")
+	for _, want := range []string{
+		`data-stats-pkg="apt/noble/main/i18n/Translation-en"`,
+		`title="Copy name" data-url="noble/main/i18n/Translation-en"`,
+		`<span class="type-badge" title="` + byHash + `">by hash</span>`,
+		`title="Copy request path" data-url="` + byHash + `"`,
+	} {
+		if !strings.Contains(idx, want) {
+			t.Errorf("by-hash row lacks %s: %s", want, idx)
+		}
+	}
+	if n := strings.Count(idx, `class="copy-link"`); n != 2 {
+		t.Errorf("by-hash row carries %d copy icons, want 2: %s", n, idx)
+	}
+
+	old := row("dists/noble/InRelease")
+	if strings.Contains(old, "<a ") || strings.Count(old, `class="copy-link"`) != 1 || strings.Contains(old, "by hash") {
+		t.Errorf("a row with no recorded request is not its name and one copy icon: %s", old)
+	}
+}
+
+// seriesProbe prints what seriesHtml draws for each window from
+// SERIES_POINTS, a window to point-count map, the points starting at
+// midnight UTC an hour or a day apart, the last one carrying the most pulls.
+const seriesProbe = `
+const __out = {};
+for (const [w, n] of Object.entries(JSON.parse(process.env.SERIES_POINTS))) {
+  const step = w === '24h' ? 3600000 : 86400000, base = Date.UTC(2026, 11, 1);
+  const pts = [];
+  for (let i = 0; i < n; i++) pts.push({start: new Date(base + i * step).toISOString().replace('.000', ''), pulls: i + 1, bytes: 0});
+  __out[w] = seriesHtml(pts, w);
+}
+console.log(JSON.stringify(__out));
+`
+
+// The pulls chart has a y axis from 0 to the window's largest count and an x
+// axis labeled in UTC every 6 hours over 24h, every day over 7d and every 5
+// days over 30d, and each bar keeps its title.
+func TestWebStatsSeriesAxes(t *testing.T) {
+	out := runScript(t, seriesProbe, `SERIES_POINTS={"24h":24,"7d":7,"30d":30}`)
+	var got map[string]string
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode probe output %q: %v", out, err)
+	}
+	reTick := regexp.MustCompile(`<span style="left:[0-9.]+%">([^<]*)</span>`)
+	for _, tc := range []struct {
+		w     string
+		max   int
+		ticks []string
+	}{
+		{"24h", 24, []string{"00:00", "06:00", "12:00", "18:00"}},
+		{"7d", 7, []string{"12-01", "12-02", "12-03", "12-04", "12-05", "12-06", "12-07"}},
+		// 2026-12-03 is day 20790 of the epoch, a multiple of 5, so the ticks
+		// fall on the same dates whichever day the window opens.
+		{"30d", 30, []string{"12-03", "12-08", "12-13", "12-18", "12-23", "12-28"}},
+	} {
+		html := got[tc.w]
+		yAxis := fmt.Sprintf(`<div class="stats-y-axis"><span>%d</span><span>0</span></div>`, tc.max)
+		if !strings.Contains(html, yAxis) {
+			t.Errorf("%s: no y axis labeled %d and 0:\n%s", tc.w, tc.max, html)
+		}
+		xStart := strings.Index(html, `<div class="stats-x-axis">`)
+		if xStart < 0 {
+			t.Errorf("%s: no x axis:\n%s", tc.w, html)
+			continue
+		}
+		var ticks []string
+		for _, m := range reTick.FindAllStringSubmatch(html[xStart:], -1) {
+			ticks = append(ticks, m[1])
+		}
+		if !slices.Equal(ticks, tc.ticks) {
+			t.Errorf("%s: x axis labels %v, want %v", tc.w, ticks, tc.ticks)
+		}
+		if n := strings.Count(html, `class="stats-bar" title="2026-12-`); n != tc.max {
+			t.Errorf("%s: %d bars keep a title, want %d", tc.w, n, tc.max)
+		}
+	}
+}

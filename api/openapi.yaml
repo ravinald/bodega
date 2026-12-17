@@ -4244,7 +4244,15 @@ components:
           format: int64
         Details:
           type: string
-          description: JSON-encoded context, as a string
+          description: >-
+            JSON-encoded context, as a string. An apt serve_fetch carries
+            `request_path`, the path the client requested (`/apt/...`), and
+            `by_hash: true` when that path was a by-hash index; PkgName then
+            names the index the suite's last recorded Release lists under the
+            digest, or `{suite}/{directory}/by-hash` when none does. A pool
+            download's PkgName and PkgVersion are the package and version.
+            Rows written before bodega recorded this carry no details and name
+            the request path.
         Actor:
           type: string
           description: OS user for CLI and TUI events; empty for HTTP events, which carry ClientIP

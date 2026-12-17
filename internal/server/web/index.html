@@ -376,7 +376,12 @@ a.theme-btn { text-decoration: none; font-size: 12px; }
 .dash-section { margin-top: 16px; }
 .stats-controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 14px; }
 .stats-controls input { flex: 1; min-width: 220px; padding: 4px 6px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; font: inherit; }
+.stats-chart { display: flex; gap: 4px; }
+.stats-y-axis { display: flex; flex-direction: column; justify-content: space-between; height: 80px; padding-right: 4px; border-right: 1px solid var(--border); font-size: 11px; color: var(--fg-dim); text-align: right; }
+.stats-plot { flex: 1; min-width: 0; }
 .stats-series { display: flex; align-items: flex-end; gap: 2px; height: 80px; }
+.stats-x-axis { position: relative; height: 16px; border-top: 1px solid var(--border); font-size: 11px; color: var(--fg-dim); }
+.stats-x-axis span { position: absolute; top: 2px; transform: translateX(-50%); white-space: nowrap; }
 .stats-bar { flex: 1; height: 100%; display: flex; align-items: flex-end; background: var(--bg); }
 .stats-bar-fill { width: 100%; background: var(--accent); }
 .dash-section h3 { color: var(--fg-dim); font-size: 12px; margin-bottom: 8px; }
@@ -1078,6 +1083,7 @@ document.getElementById('detail').addEventListener('click', function(ev) {
   else if (a.dataset.inventory) showInventoryHost(a.dataset.inventory);
   else if (a.dataset.statsHost) showStats({window: statsCurrent.window, host: a.dataset.statsHost});
   else if (a.dataset.statsClient) showStats({window: statsCurrent.window, client: a.dataset.statsClient});
+  else if (a.dataset.statsPkg) showStats({window: statsCurrent.window, pkg: a.dataset.statsPkg});
   else if (a.dataset.host) showHost(a.dataset.host);
   else if (a.dataset.type) openEntry(a.dataset.type, a.dataset.name, a.dataset.version || '');
 });
@@ -1764,15 +1770,31 @@ function storageTableHtml(storage) {
   return html + '</tbody></table><div class="detail-note">Measured ' + escapeHtml(storage.computed_at) + '.</div></div>';
 }
 
+// seriesTick is the x axis label for the bar starting at start, or '' for a
+// bar the axis leaves unlabeled: every 6 hours over 24h, every day over 7d,
+// every 5 days over 30d, in UTC as the bar titles are.
+function seriesTick(start, w) {
+  var t = new Date(start);
+  if (isNaN(t.getTime())) return '';
+  var pad = function(n) { return String(n).padStart(2, '0'); };
+  if (w === '24h') return t.getUTCHours() % 6 === 0 ? pad(t.getUTCHours()) + ':00' : '';
+  if (w === '30d' && Math.floor(t.getTime() / 86400000) % 5 !== 0) return '';
+  return pad(t.getUTCMonth() + 1) + '-' + pad(t.getUTCDate());
+}
+
 function seriesHtml(series, w) {
-  var max = 0;
-  for (const pt of series || []) if (pt.pulls > max) max = pt.pulls;
-  var html = '<div class="dash-section"><h3>Pulls per ' + (w === '24h' ? 'hour' : 'day') + '</h3><div class="stats-series">';
-  for (const pt of series || []) {
+  var pts = series || [], max = 0;
+  for (const pt of pts) if (pt.pulls > max) max = pt.pulls;
+  var html = '<div class="dash-section"><h3>Pulls per ' + (w === '24h' ? 'hour' : 'day') + ' (UTC)</h3><div class="stats-chart">' +
+    '<div class="stats-y-axis"><span>' + max + '</span><span>0</span></div><div class="stats-plot"><div class="stats-series">';
+  var ticks = '';
+  pts.forEach(function(pt, i) {
     var h = max > 0 ? Math.round(pt.pulls * 100 / max) : 0;
     html += '<div class="stats-bar" title="' + escapeHtml(pt.start + ': ' + pt.pulls + ' pulls, ' + humanBytes(pt.bytes)) + '"><div class="stats-bar-fill" style="height:' + h + '%"></div></div>';
-  }
-  return html + '</div></div>';
+    var label = seriesTick(pt.start, w);
+    if (label) ticks += '<span style="left:' + ((i + 0.5) * 100 / pts.length).toFixed(2) + '%">' + label + '</span>';
+  });
+  return html + '</div><div class="stats-x-axis">' + ticks + '</div></div></div></div>';
 }
 
 function statsTypeTableHtml(rep) {
@@ -1856,18 +1878,43 @@ async function statsHostHtml(p) {
   if (!ev.ok || !Array.isArray(ev.body)) return html + '<div class="detail-note">' + statsRefusal(ev) + '</div></div>';
   html += '<table class="advisories stats-fetches"><thead><tr><th>Time</th><th>Type</th><th>Package</th><th>Version</th><th>Bytes</th><th>From</th></tr></thead><tbody>';
   for (const e of ev.body) {
-    html += '<tr><td>' + escapeHtml(e.Timestamp) + '</td><td>' + escapeHtml(e.PkgType) + '</td><td>' + escapeHtml(e.PkgName) + '</td><td>' + escapeHtml(e.PkgVersion || '-') +
+    html += '<tr><td>' + escapeHtml(e.Timestamp) + '</td><td>' + escapeHtml(e.PkgType) + '</td><td>' + statsFetchPackageHtml(e) + '</td><td>' + escapeHtml(e.PkgVersion || '-') +
       '</td><td>' + (e.Bytes == null ? 'unrecorded' : humanBytes(e.Bytes)) + '</td><td>' + escapeHtml(e.ServedFrom || (e.ObjectKey ? 'catalog' : 'index')) + '</td></tr>';
   }
   if (!ev.body.length) html += '<tr><td colspan="6">No fetches recorded.</td></tr>';
   return html + '</tbody></table></div>';
 }
 
+function catalogHolds(type, name) {
+  return !!(allData && allData[type] && entriesForType(type).some(function(e) { return e.name === name; }));
+}
+
+function copyIconHtml(title, text) {
+  return ' <span class="copy-link" title="' + escapeHtml(title) + '" data-url="' + escapeHtml(text) + '">\u{1F517}</span>';
+}
+
+// statsFetchPackageHtml is a fetch row's Package cell. A row carrying its
+// request in details links its name to the catalog entry, or to the hosts
+// that pulled it, and a by-hash row says so and lets the operator copy the
+// path apt asked for. A row written before bodega kept the request shows its
+// name alone.
+function statsFetchPackageHtml(e) {
+  var name = e.PkgName || '', d = {};
+  try { d = JSON.parse(e.Details || 'null') || {}; } catch (x) { d = {}; }
+  if (typeof d.request_path !== 'string' || !d.request_path) return escapeHtml(name) + copyIconHtml('Copy name', name);
+  var html = catalogHolds(e.PkgType, name) ? openLink(name, {type: e.PkgType, name: name}) : openLink(name, {'stats-pkg': e.PkgType + '/' + name});
+  html += copyIconHtml('Copy name', name);
+  if (d.by_hash === true) {
+    html += ' <span class="type-badge" title="' + escapeHtml(d.request_path) + '">by hash</span>' + copyIconHtml('Copy request path', d.request_path);
+  }
+  return html;
+}
+
 async function statsPackageHtml(p) {
   var cut = p.pkg.indexOf('/');
   var type = p.pkg.slice(0, cut), name = p.pkg.slice(cut + 1);
   var html = statsHeader(p, '<span class="type-badge">' + escapeHtml(type) + '</span> ' + escapeHtml(name));
-  if (allData && allData[type] && entriesForType(type).some(function(e) { return e.name === name; })) {
+  if (catalogHolds(type, name)) {
     html += '<div class="detail-note">' + openLink('Catalog entry for ' + name, {type: type, name: name}) + '</div>';
   }
   if (!isAdminSession()) return html + statsSignIn('which hosts pulled this package');

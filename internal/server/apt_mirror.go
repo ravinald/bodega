@@ -1854,6 +1854,7 @@ func (s *Server) recordAptRelease(ctx context.Context, codename string, release 
 		}
 		return nil
 	}
+	s.aptReleaseFiles.Store(codename, aptReleaseFilesByDigest(release))
 	if dateErr != nil {
 		s.logger.Warn("a mirrored Release carries no usable Date:, so the age gate dates nothing from it and the versions only it lists are not evaluated",
 			"codename", codename, "error", dateErr)
@@ -1885,6 +1886,32 @@ func aptReleaseIndexes(release map[string]string) []audit.AptReleaseIndex {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out
+}
+
+// aptReleaseFilesByDigest inverts a Release's SHA256 block: each file it
+// digests, by lowercase digest.
+func aptReleaseFilesByDigest(release map[string]string) map[string]string {
+	out := map[string]string{}
+	for rel, sum := range aptReleaseDigests(release) {
+		if !aptByHash(rel) {
+			out[strings.ToLower(sum)] = rel
+		}
+	}
+	return out
+}
+
+// aptReleaseFile is the file the last Release bodega recorded for codename,
+// served under archive, digests as sum, or "" when none does.
+func (s *Server) aptReleaseFile(archive, codename, sum string) string {
+	key, ok := s.cfg.AptSuiteAt(archive, codename)
+	if !ok {
+		return ""
+	}
+	files, ok := s.aptReleaseFiles.Load(key)
+	if !ok {
+		return ""
+	}
+	return files.(map[string]string)[strings.ToLower(sum)]
 }
 
 // aptIndexSiblings maps each Packages digest one Release publishes to the

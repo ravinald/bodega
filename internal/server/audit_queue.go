@@ -52,6 +52,10 @@ type auditQueue struct {
 	wait  time.Duration
 	start sync.Once
 
+	// aptReleaseFile names the file a mirrored suite's last recorded Release
+	// digests under a SHA256, for a by-hash fetch's row. Nil names none.
+	aptReleaseFile func(archive, codename, sum string) string
+
 	// Test hooks, nil in production. onFull runs as an enqueue finds the
 	// queue full and starts waiting for room, onFlush as a flush is queued,
 	// and onWrite in the writer before it writes a batch of n rows.

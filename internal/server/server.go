@@ -303,6 +303,10 @@ type Server struct {
 	// the same index's other compressions. They list the same paragraphs, so
 	// the age gate records a second one from the first rather than parsing it.
 	aptReleaseSiblings sync.Map
+	// aptReleaseFiles holds, per apt_upstreams key, every file the last
+	// Release recorded for it digests, path by lowercase SHA256, so a by-hash
+	// fetch's audit row can name the index it delivered.
+	aptReleaseFiles sync.Map
 
 	// aptRoutes remembers which configured archive answered for each pool
 	// path, because a pool request carries no codename to resolve it by.
@@ -577,6 +581,7 @@ func newServer(cfg *config.Config, store *manifest.Store, stores storage.Resolve
 			}
 			s.auditDB = db
 			s.auditQueue = newAuditQueue(db, logger, auditQueueSize)
+			s.auditQueue.aptReleaseFile = s.aptReleaseFile
 			s.policy = policy.NewChecker(db)
 			s.indexFilter = policy.NewIndexFilter(db, admit.OSVChecker(cfg, db))
 			logger.Info("audit store opened", "path", dbPath, "sink", db.SinkName(), "queryable", db.EventsQueryable())
