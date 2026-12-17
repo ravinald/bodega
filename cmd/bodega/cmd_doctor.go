@@ -1643,6 +1643,12 @@ var doctorMachineID = clientconf.MachineIDPath
 // fixes none of them. It is only a suggestion: the host's release is the
 // likely answer, not a certain one, and a host deliberately reading another
 // suite would be rewritten without notice.
+//
+// Once a vendor archive mirrors the same codename, the server lists the
+// default archive's suite as /{codename}, since a bare one is ambiguous and
+// refused, so the hint names whichever spelling the list carries. A codename
+// listed only under a vendor archive gets no hint: the host's own release is
+// the distribution's suite, not a vendor's.
 func suiteHint(selectErr error, req planRequest) string {
 	var blocked *clientconf.BlockedError
 	if req.suite != "" || !errors.As(selectErr, &blocked) {
@@ -1656,9 +1662,15 @@ func suiteHint(selectErr error, req planRequest) string {
 		if r.System != manifest.TypeApt || r.Action != clientconf.PlanSkip {
 			continue
 		}
-		if suites, ok := clientconf.AptSuiteChoices(r.Reason); ok && slices.Contains(suites, local) {
-			return fmt.Sprintf("  This host's VERSION_CODENAME in %s is %s, which this server serves. To read it, re-run with --suite %s",
-				doctorOSRelease, local, local)
+		suites, ok := clientconf.AptSuiteChoices(r.Reason)
+		if !ok {
+			continue
+		}
+		for _, suite := range []string{local, "/" + local} {
+			if slices.Contains(suites, suite) {
+				return fmt.Sprintf("  This host's VERSION_CODENAME in %s is %s, which this server serves. To read it, re-run with --suite %s",
+					doctorOSRelease, local, suite)
+			}
 		}
 	}
 	return ""
