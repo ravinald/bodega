@@ -378,6 +378,56 @@ func TestSessionMutationNeedsCSRFAndOrigin(t *testing.T) {
 	}
 }
 
+// A page a proxy publishes on an origin web_origins lists signs in and
+// mutates as the page on public_url does. An origin that differs from the
+// listed one in scheme, port or host is still another site's page.
+func TestSessionWebOriginsCountAsOurs(t *testing.T) {
+	const proxied = "https://admin.example"
+	s := newSessionServer(t, nil, func(c *config.Config) {
+		c.PublicURL = sessOrigin
+		c.WebOrigins = []string{proxied}
+	})
+	h := s.handler()
+	signinFrom := func(origin string) (string, int) {
+		r := sessReq(http.MethodPost, authSessionPath, outsideAddr, "", `{"token":"`+sessSuperToken+`"}`)
+		r.Header.Set("Origin", origin)
+		rec := serve(h, r)
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == sessionCookieName && c.Value != "" {
+				return c.Value, rec.Code
+			}
+		}
+		return "", rec.Code
+	}
+	for _, foreign := range []string{"http://admin.example", "https://admin.example:8443", "https://evil.admin.example", "https://evil.example"} {
+		if cookie, code := signinFrom(foreign); code != http.StatusForbidden || cookie != "" {
+			t.Errorf("sign-in from %s = %d, cookie %q; want 403 and no cookie", foreign, code, cookie)
+		}
+	}
+	if _, code := signinFrom(sessOrigin); code != http.StatusOK {
+		t.Errorf("sign-in from public_url = %d, want 200", code)
+	}
+	cookie, code := signinFrom("https://ADMIN.example:443")
+	if code != http.StatusOK || cookie == "" {
+		t.Fatalf("sign-in from the listed origin = %d, want 200 and a session", code)
+	}
+	csrf := sessionState(t, h, cookie).CSRF
+
+	mintFrom := func(origin string) int {
+		r := sessReq(http.MethodPost, "/api/v1/tokens", adminAddr, cookie, `{"label":"from-`+strings.TrimPrefix(origin, "https://")+`","scope":"read","expiry":"30d"}`)
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Origin", origin)
+		r.Header.Set(csrfHeader, csrf)
+		return serve(h, r).Code
+	}
+	if code := mintFrom(proxied); code < 200 || code > 299 {
+		t.Errorf("cookie mutation from the listed origin = %d, want 2xx", code)
+	}
+	if code := mintFrom("https://evil.example"); code != http.StatusForbidden {
+		t.Errorf("cookie mutation from another site = %d, want 403", code)
+	}
+}
+
 // 7(e): ten refused sign-ins from one address in ten minutes, and the
 // eleventh attempt is answered 429 with Retry-After, even with a good token.
 // Another address is unaffected.

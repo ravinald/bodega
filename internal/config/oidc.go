@@ -125,6 +125,22 @@ func (c *Config) validateWebSessionTTL() error {
 	return nil
 }
 
+// validateWebOrigins refuses a web_origins entry that is not an origin, the
+// scheme://host[:port] a browser sends in Origin. A path would suggest the
+// check reads one, and it does not: a browser's Origin carries none.
+func (c *Config) validateWebOrigins() error {
+	for i, raw := range c.WebOrigins {
+		s := strings.TrimSpace(raw)
+		u, err := url.Parse(s)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.User != nil ||
+			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || strings.HasSuffix(s, "?") || strings.HasSuffix(s, "#") {
+			return fmt.Errorf("web_origins entry %q is not an origin (want scheme://host[:port] with no path, e.g. \"https://admin.example.com\")", raw)
+		}
+		c.WebOrigins[i] = strings.TrimSuffix(s, "/")
+	}
+	return nil
+}
+
 // validateOIDC refuses a provider list the exchange could only misread. Every
 // failure here would otherwise surface as a 401 on a CI job, far from the
 // config line that caused it.
