@@ -179,6 +179,80 @@ func TestAuditAPIAfterIDCursor(t *testing.T) {
 	}
 }
 
+// kind= narrows the rows in the query, so limit counts within the kind, and
+// every serve_fetch row says which kind it is in its JSON (#522).
+func TestAuditAPIKind(t *testing.T) {
+	s := newSinkServer(t, audit.SinkSQLite, "")
+	if s.auditErr != nil {
+		t.Fatalf("sqlite sink did not open: %v", s.auditErr)
+	}
+	token := adminReader(t, s)
+	for _, e := range []audit.Event{
+		{EventType: audit.EventServeFetch, PkgType: "apt", PkgName: "hello", ObjectKey: "packages/apt/pool/main/h/hello/hello_2.10-3_amd64.deb"},
+		{EventType: audit.EventServeFetch, PkgType: "apt", PkgName: "dists/noble/InRelease"},
+		{EventType: audit.EventServeFetch, PkgType: "apt", PkgName: "dists/noble/main/binary-amd64/Packages"},
+		{EventType: audit.EventCreate, PkgType: "apt", PkgName: "hello"},
+	} {
+		if err := s.auditDB.Record(t.Context(), e); err != nil {
+			t.Fatalf("Record: %v", err)
+		}
+	}
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(ts.Close)
+	get := func(query string) (int, string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, ts.URL+"/api/v1/audit?"+query, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET /api/v1/audit?%s: %v", query, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+	decode := func(body string) map[string]string {
+		t.Helper()
+		var rows []map[string]any
+		if err := json.Unmarshal([]byte(body), &rows); err != nil {
+			t.Fatalf("decode %s: %v", body, err)
+		}
+		out := map[string]string{}
+		for _, r := range rows {
+			k, ok := r["Kind"].(string)
+			if !ok {
+				k = "(absent)"
+			}
+			out[r["EventType"].(string)+"/"+r["PkgName"].(string)] = k
+		}
+		return out
+	}
+
+	code, body := get("kind=package&limit=1")
+	if got := decode(body); code != http.StatusOK || len(got) != 1 || got["serve_fetch/hello"] != "package" {
+		t.Errorf("kind=package&limit=1 = %d %v, want only the package row, kind package", code, got)
+	}
+	code, body = get("kind=index")
+	if got := decode(body); code != http.StatusOK || len(got) != 2 ||
+		got["serve_fetch/dists/noble/InRelease"] != "index" || got["serve_fetch/dists/noble/main/binary-amd64/Packages"] != "index" {
+		t.Errorf("kind=index = %d %v, want the two index rows, kind index", code, got)
+	}
+	code, body = get("")
+	got := decode(body)
+	if code != http.StatusOK || len(got) != 4 || got["serve_fetch/hello"] != "package" || got["create/hello"] != "(absent)" {
+		t.Errorf("no kind = %d %v, want every row, Kind only on serve_fetch rows", code, got)
+	}
+	for _, bad := range []string{"packages", "all", "INDEX"} {
+		code, body := get("kind=" + bad)
+		if code != http.StatusBadRequest || !strings.Contains(body, "package") || !strings.Contains(body, "index") {
+			t.Errorf("kind=%s = %d %s, want 400 naming package and index", bad, code, body)
+		}
+	}
+}
+
 // A write-only sink still records. The refusal above is about reading back,
 // and a test that only asserted the 501 would pass against a sink that dropped
 // every event on the floor.

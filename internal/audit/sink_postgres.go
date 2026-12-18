@@ -177,6 +177,13 @@ func (s *postgresSink) QueryEvents(ctx context.Context, f Filter) ([]StoredEvent
 	if f.Identity != "" {
 		where = append(where, "identity = "+a.next(f.Identity))
 	}
+	kind, err := fetchKindWhere(f.Kind, a.next)
+	if err != nil {
+		return nil, err
+	}
+	if kind != "" {
+		where = append(where, kind)
+	}
 	if !f.Since.IsZero() {
 		where = append(where, "timestamp >= "+a.next(f.Since.UTC()))
 	}

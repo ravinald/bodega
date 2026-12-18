@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -353,5 +354,86 @@ func TestServeHostsFindsAptIndexReaders(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestQueryEventsKindBothSinks(t *testing.T) {
+	for name, mk := range map[string]func(*testing.T) statsStore{"sqlite": sqliteStatsStore, "postgres": postgresStatsStore} {
+		t.Run(name, func(t *testing.T) {
+			st := mk(t)
+			// Newest first: three index reads after the package, the way an
+			// apt update after an install leaves them.
+			for i, n := range []string{"dists/noble/InRelease", "dists/noble/main/binary-amd64/Packages", "dists/noble/main/i18n/Translation-en"} {
+				st.insert(t, statsSeedRow{at: statsNow.Add(time.Duration(-i) * time.Minute), eventType: EventServeFetch, pkgType: "apt", pkgName: n, identity: "web-01"})
+			}
+			st.insert(t, statsSeedRow{at: statsNow.Add(-time.Hour), eventType: EventServeFetch, pkgType: "apt", pkgName: "hello", objectKey: statsAptKey, identity: "web-01"})
+			st.insert(t, statsSeedRow{at: statsNow.Add(-2 * time.Hour), eventType: EventServeFetch, pkgType: "npm", pkgName: "left-pad", objectKey: "npm/left-pad/-/left-pad-1.3.0.tgz", identity: "web-01"})
+			// Not a serve_fetch, so not an index read even with no key.
+			st.insert(t, statsSeedRow{at: statsNow, eventType: EventDenied, pkgType: "apt", identity: "web-01", status: DenialDenyList})
+			ctx := context.Background()
+
+			names := func(f Filter) []string {
+				t.Helper()
+				got, err := st.reader.QueryEvents(ctx, f)
+				if err != nil {
+					t.Fatalf("QueryEvents(%+v): %v", f, err)
+				}
+				var out []string
+				for _, e := range got {
+					out = append(out, e.PkgName)
+				}
+				return out
+			}
+			eq := func(what string, got, want []string) {
+				t.Helper()
+				if strings.Join(got, ",") != strings.Join(want, ",") {
+					t.Errorf("%s = %v, want %v", what, got, want)
+				}
+			}
+			eq("package, limit 1", names(Filter{Identity: "web-01", Kind: FetchKindPackage, Limit: 1}), []string{"hello"})
+			eq("package", names(Filter{Identity: "web-01", Kind: FetchKindPackage}), []string{"hello", "left-pad"})
+			eq("index, limit 2", names(Filter{Identity: "web-01", Kind: FetchKindIndex, Limit: 2}),
+				[]string{"dists/noble/InRelease", "dists/noble/main/binary-amd64/Packages"})
+			eq("index", names(Filter{Identity: "web-01", Kind: FetchKindIndex}),
+				[]string{"dists/noble/InRelease", "dists/noble/main/binary-amd64/Packages", "dists/noble/main/i18n/Translation-en"})
+			eq("all serve_fetch, limit 1", names(Filter{EventType: EventServeFetch, Identity: "web-01", Limit: 1}), []string{"dists/noble/InRelease"})
+
+			_, err := st.reader.QueryEvents(ctx, Filter{Kind: "packages"})
+			if err == nil || !strings.Contains(err.Error(), `"package"`) || !strings.Contains(err.Error(), `"index"`) {
+				t.Errorf("unknown kind: err = %v, want a refusal naming package and index", err)
+			}
+		})
+	}
+}
+
+func TestQueryFillsFetchKind(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	for _, e := range []Event{
+		{EventType: EventServeFetch, PkgType: "apt", PkgName: "dists/noble/InRelease"},
+		{EventType: EventServeFetch, PkgType: "apt", PkgName: "hello", ObjectKey: statsAptKey},
+		{EventType: EventCreate, PkgType: "apt", PkgName: "hello"},
+	} {
+		if err := db.Record(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := db.Query(ctx, Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := map[string]string{}
+	for _, e := range got {
+		kinds[string(e.EventType)+"/"+e.PkgName] = e.Kind
+	}
+	want := map[string]string{"serve_fetch/dists/noble/InRelease": FetchKindIndex, "serve_fetch/hello": FetchKindPackage, "create/hello": ""}
+	for k, w := range want {
+		if kinds[k] != w {
+			t.Errorf("kind of %s = %q, want %q", k, kinds[k], w)
+		}
 	}
 }
