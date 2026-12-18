@@ -15578,6 +15578,9 @@ The pulls chart's y axis runs from 0 to the window's largest pull count, and its
 Active hosts counts distinct identities plus the client addresses that sent pulls with no identity.
 
 The **Hosts** table needs an admin sign-in, because `/api/v1/stats/hosts` is admin-gated; signed out, the page says so in place of the table.
+When the server refuses the read (HTTP 403), the table's place holds the cause the server gave and nothing else: an address outside `admin_permit_cidr`, with the address the server saw and `bodega acl admin add {cidr}` to run on the bodega host; a sign-in that no longer reaches the server, with a prompt to sign in again; or the scope the token lacks.
+A refusal naming none of these shows the server's text as it arrived.
+Behind a reverse proxy, `trusted_proxies` decides which address the server sees, and the server's log records it on the `admin endpoint blocked` line as `client_ip`.
 A host's name opens its drill-down, `/stats?host={identity}` (or `?client={addr}` for an address no binding names): its pulls and bytes per type, its last 100 fetches from `GET /api/v1/audit`, and a link to its inventory page.
 
 The fetch table's **Package** cell shows the name the row recorded, linked to the package's catalog entry when the catalog holds it and otherwise to the hosts that pulled it (`pkg:{type}/{name}`), with a copy icon that copies the name.
