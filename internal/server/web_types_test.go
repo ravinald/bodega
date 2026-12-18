@@ -2768,3 +2768,32 @@ func TestWebStatsEmptyFetchKindFromAuditAPI(t *testing.T) {
 		})
 	}
 }
+
+// The Hosts table labels a host with no last_seen "never" and one whose last
+// fetch precedes the window "not in this window", and prints any other
+// last_seen as sent (#450).
+func TestWebStatsHostsTableLabelsIdleHosts(t *testing.T) {
+	const probe = `
+process.stdout.write(statsHostsTableHtml([
+  {identity: 'idle-01', pulls: 0, bytes: 0, by_type: []},
+  {identity: 'quiet-01', pulls: 0, bytes: 0, by_type: [], last_seen: '2026-12-01T08:00:00Z'},
+  {identity: 'web-01', pulls: 2, bytes: 9, by_type: [{type: 'apt', pulls: 2, bytes: 9}], last_seen: '2026-12-11T12:00:00Z'},
+], 'Hosts', '2026-12-10T12:30:00Z'));
+`
+	out := string(runScript(t, probe))
+	rows := strings.Split(out, "<tr>")
+	cell := func(name string) string {
+		for _, r := range rows {
+			if strings.Contains(r, name) {
+				i := strings.LastIndex(r, "<td>")
+				return strings.TrimSuffix(strings.TrimSuffix(r[i+len("<td>"):], "</tbody></table></div>"), "</td></tr>")
+			}
+		}
+		return ""
+	}
+	for name, want := range map[string]string{"idle-01": "never", "quiet-01": "not in this window", "web-01": "2026-12-11T12:00:00Z"} {
+		if got := cell(name); got != want {
+			t.Errorf("%s Last seen cell = %q, want %q\n%s", name, got, want, out)
+		}
+	}
+}
