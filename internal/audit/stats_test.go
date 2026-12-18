@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -244,6 +245,161 @@ func TestServeHostsBothSinks(t *testing.T) {
 	}
 }
 
+// statsDBStore is a whole store over either sink, so DB.ServeHosts reads
+// bindings and inventory from the local handle and events from the sink.
+func statsDBStore(t *testing.T, sink string) (*DB, func(t *testing.T, r statsSeedRow)) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "audit.db")
+	var st statsStore
+	var db *DB
+	var err error
+	switch sink {
+	case "sqlite":
+		db, err = Open(path)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		s := db.sink.(*sqliteSink)
+		st = statsStore{insert: func(t *testing.T, r statsSeedRow) {
+			t.Helper()
+			if _, err := s.writer().Exec(`INSERT INTO events (timestamp, event_type, pkg_type, pkg_name, object_key, identity, client_ip, status, bytes, served_from)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, r.at.UTC().Format(sqliteEventTime), string(r.eventType), r.pkgType, r.pkgName,
+				nullIfEmpty(r.objectKey), r.identity, r.clientIP, r.status, nullInt64(r.bytes), nullIfEmpty(r.servedFrom)); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+		}}
+	default:
+		dsn := os.Getenv("BODEGA_TEST_POSTGRES_DSN")
+		if dsn == "" {
+			t.Skip("set BODEGA_TEST_POSTGRES_DSN to run the postgres sink against a live server")
+		}
+		db, err = OpenWithSink(path, SinkConfig{Kind: SinkPostgres, DSN: dsn})
+		if err != nil {
+			t.Fatalf("OpenWithSink: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		pg := db.sink.(*postgresSink)
+		if _, err := pg.db.Exec("DELETE FROM events"); err != nil {
+			t.Fatal(err)
+		}
+		st = statsStore{insert: func(t *testing.T, r statsSeedRow) {
+			t.Helper()
+			if _, err := pg.db.Exec(`INSERT INTO events (timestamp, event_type, pkg_type, pkg_name, object_key, identity, client_ip, status, bytes, served_from)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`, r.at.UTC(), string(r.eventType), r.pkgType, r.pkgName,
+				nullIfEmpty(r.objectKey), r.identity, r.clientIP, r.status, nullInt64(r.bytes), nullIfEmpty(r.servedFrom)); err != nil {
+				t.Fatalf("seed: %v", err)
+			}
+		}}
+	}
+	return db, st.insert
+}
+
+// Hosts that never fetched, or stopped before the window, are listed from the
+// bindings and the inventory mappings, ahead of the hosts that fetched (#450).
+func TestServeHostsListsIdleIdentitiesBothSinks(t *testing.T) {
+	for _, sink := range []string{"sqlite", "postgres"} {
+		t.Run(sink, func(t *testing.T) {
+			db, insert := statsDBStore(t, sink)
+			ctx := context.Background()
+			for _, r := range statsRows() {
+				insert(t, r)
+			}
+			w, _ := ParseStatsWindow("24h", statsNow)
+			quietAt := w.Since.Add(-48 * time.Hour)
+			insert(t, statsSeedRow{at: quietAt, eventType: EventServeFetch, pkgType: "apt", pkgName: "dists/noble/InRelease", identity: "gone-quiet", clientIP: "10.9.0.4"})
+			insert(t, statsSeedRow{at: quietAt.Add(-time.Hour), eventType: EventServeFetch, pkgType: "apt", pkgName: "dists/noble/InRelease", identity: "gone-quiet", clientIP: "10.9.0.4"})
+			insert(t, statsSeedRow{at: quietAt, eventType: EventServeFetch, pkgType: "pypi", pkgName: "requests", objectKey: "pypi/wheels/requests-2.32.3-py3-none-any.whl", clientIP: "10.0.0.77"})
+			for _, b := range []IdentityBinding{
+				{Kind: BindToken, Key: "tok-never", Identity: "idle-never"},
+				{Kind: BindCIDR, Key: "10.9.0.0/24", Identity: "gone-quiet"},
+				{Kind: BindToken, Key: "tok-web", Identity: "web-01"},
+			} {
+				if _, err := db.AddIdentityBinding(ctx, b); err != nil {
+					t.Fatalf("AddIdentityBinding %+v: %v", b, err)
+				}
+			}
+			for _, m := range [][2]string{{"x-inv", "inv-only"}, {"x-quiet", "gone-quiet"}} {
+				if _, err := db.BindInventoryHost(ctx, "fleet", m[0], m[1]); err != nil {
+					t.Fatalf("BindInventoryHost %v: %v", m, err)
+				}
+			}
+
+			hosts, err := db.ServeHosts(ctx, w, HostFilter{})
+			if err != nil {
+				t.Fatalf("ServeHosts: %v", err)
+			}
+			var names []string
+			for _, h := range hosts {
+				names = append(names, h.Identity+h.ClientIP)
+			}
+			want := []string{"idle-never", "inv-only", "gone-quiet", "web-01", "10.0.0.5", "10.0.0.6", "db-01"}
+			if strings.Join(names, ",") != strings.Join(want, ",") {
+				t.Fatalf("hosts = %v, want %v", names, want)
+			}
+			for _, h := range hosts[:3] {
+				if h.Pulls != 0 || h.Bytes != 0 || h.ByType == nil || len(h.ByType) != 0 {
+					t.Errorf("%s = %+v, want pulls 0, bytes 0 and an empty by_type", h.Identity, h)
+				}
+			}
+			if !hosts[0].LastSeen.IsZero() || !hosts[1].LastSeen.IsZero() {
+				t.Errorf("never-fetched last seen = %v, %v, want zero", hosts[0].LastSeen, hosts[1].LastSeen)
+			}
+			if !hosts[2].LastSeen.Equal(quietAt) {
+				t.Errorf("gone-quiet last seen = %v, want its latest row at %v", hosts[2].LastSeen, quietAt)
+			}
+
+			for _, tc := range []struct {
+				name string
+				f    HostFilter
+				want []string
+			}{
+				{"idle identity", HostFilter{Identity: "gone-quiet"}, []string{"gone-quiet"}},
+				{"never-fetched identity", HostFilter{Identity: "idle-never"}, []string{"idle-never"}},
+				{"active identity", HostFilter{Identity: "web-01"}, []string{"web-01"}},
+				{"client", HostFilter{ClientIP: "10.0.0.5"}, []string{"10.0.0.5"}},
+				{"old unbound client", HostFilter{ClientIP: "10.0.0.77"}, nil},
+				{"package type", HostFilter{PkgType: "npm"}, []string{"db-01"}},
+				{"package", HostFilter{PkgType: "apt", PkgName: "hello"}, []string{"web-01"}},
+			} {
+				hs, err := db.ServeHosts(ctx, w, tc.f)
+				if err != nil {
+					t.Fatalf("%s: %v", tc.name, err)
+				}
+				var got []string
+				for _, h := range hs {
+					got = append(got, h.Identity+h.ClientIP)
+				}
+				if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+					t.Errorf("%s: hosts %v, want %v", tc.name, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func TestSortHostsPutsIdleFirst(t *testing.T) {
+	since := statsNow.Add(-24 * time.Hour)
+	hs := []HostStats{
+		{Identity: "busy", Pulls: 9, LastSeen: statsNow},
+		{ClientIP: "10.0.0.9", Pulls: 1, LastSeen: statsNow},
+		{Identity: "b-quiet", LastSeen: since.Add(-time.Hour)},
+		{Identity: "z-never"},
+		{Identity: "a-quiet", LastSeen: since.Add(-time.Minute)},
+		{Identity: "a-never"},
+		{Identity: "edge", Pulls: 1, LastSeen: since},
+	}
+	sortHosts(hs, since)
+	var got []string
+	for _, h := range hs {
+		got = append(got, h.Identity+h.ClientIP)
+	}
+	want := "a-never,z-never,a-quiet,b-quiet,busy,10.0.0.9,edge"
+	if strings.Join(got, ",") != want {
+		t.Errorf("order = %v, want %s", got, want)
+	}
+}
+
 func TestServeStatsRefusedByWriteOnlySink(t *testing.T) {
 	db, err := OpenWithSink(filepath.Join(t.TempDir(), "audit.db"), SinkConfig{Kind: SinkJSONL, DSN: filepath.Join(t.TempDir(), "events.jsonl")})
 	if err != nil {
@@ -353,5 +509,86 @@ func TestServeHostsFindsAptIndexReaders(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestQueryEventsKindBothSinks(t *testing.T) {
+	for name, mk := range map[string]func(*testing.T) statsStore{"sqlite": sqliteStatsStore, "postgres": postgresStatsStore} {
+		t.Run(name, func(t *testing.T) {
+			st := mk(t)
+			// Newest first: three index reads after the package, the way an
+			// apt update after an install leaves them.
+			for i, n := range []string{"dists/noble/InRelease", "dists/noble/main/binary-amd64/Packages", "dists/noble/main/i18n/Translation-en"} {
+				st.insert(t, statsSeedRow{at: statsNow.Add(time.Duration(-i) * time.Minute), eventType: EventServeFetch, pkgType: "apt", pkgName: n, identity: "web-01"})
+			}
+			st.insert(t, statsSeedRow{at: statsNow.Add(-time.Hour), eventType: EventServeFetch, pkgType: "apt", pkgName: "hello", objectKey: statsAptKey, identity: "web-01"})
+			st.insert(t, statsSeedRow{at: statsNow.Add(-2 * time.Hour), eventType: EventServeFetch, pkgType: "npm", pkgName: "left-pad", objectKey: "npm/left-pad/-/left-pad-1.3.0.tgz", identity: "web-01"})
+			// Not a serve_fetch, so not an index read even with no key.
+			st.insert(t, statsSeedRow{at: statsNow, eventType: EventDenied, pkgType: "apt", identity: "web-01", status: DenialDenyList})
+			ctx := context.Background()
+
+			names := func(f Filter) []string {
+				t.Helper()
+				got, err := st.reader.QueryEvents(ctx, f)
+				if err != nil {
+					t.Fatalf("QueryEvents(%+v): %v", f, err)
+				}
+				var out []string
+				for _, e := range got {
+					out = append(out, e.PkgName)
+				}
+				return out
+			}
+			eq := func(what string, got, want []string) {
+				t.Helper()
+				if strings.Join(got, ",") != strings.Join(want, ",") {
+					t.Errorf("%s = %v, want %v", what, got, want)
+				}
+			}
+			eq("package, limit 1", names(Filter{Identity: "web-01", Kind: FetchKindPackage, Limit: 1}), []string{"hello"})
+			eq("package", names(Filter{Identity: "web-01", Kind: FetchKindPackage}), []string{"hello", "left-pad"})
+			eq("index, limit 2", names(Filter{Identity: "web-01", Kind: FetchKindIndex, Limit: 2}),
+				[]string{"dists/noble/InRelease", "dists/noble/main/binary-amd64/Packages"})
+			eq("index", names(Filter{Identity: "web-01", Kind: FetchKindIndex}),
+				[]string{"dists/noble/InRelease", "dists/noble/main/binary-amd64/Packages", "dists/noble/main/i18n/Translation-en"})
+			eq("all serve_fetch, limit 1", names(Filter{EventType: EventServeFetch, Identity: "web-01", Limit: 1}), []string{"dists/noble/InRelease"})
+
+			_, err := st.reader.QueryEvents(ctx, Filter{Kind: "packages"})
+			if err == nil || !strings.Contains(err.Error(), `"package"`) || !strings.Contains(err.Error(), `"index"`) {
+				t.Errorf("unknown kind: err = %v, want a refusal naming package and index", err)
+			}
+		})
+	}
+}
+
+func TestQueryFillsFetchKind(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	for _, e := range []Event{
+		{EventType: EventServeFetch, PkgType: "apt", PkgName: "dists/noble/InRelease"},
+		{EventType: EventServeFetch, PkgType: "apt", PkgName: "hello", ObjectKey: statsAptKey},
+		{EventType: EventCreate, PkgType: "apt", PkgName: "hello"},
+	} {
+		if err := db.Record(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := db.Query(ctx, Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := map[string]string{}
+	for _, e := range got {
+		kinds[string(e.EventType)+"/"+e.PkgName] = e.Kind
+	}
+	want := map[string]string{"serve_fetch/dists/noble/InRelease": FetchKindIndex, "serve_fetch/hello": FetchKindPackage, "create/hello": ""}
+	for k, w := range want {
+		if kinds[k] != w {
+			t.Errorf("kind of %s = %q, want %q", k, kinds[k], w)
+		}
 	}
 }

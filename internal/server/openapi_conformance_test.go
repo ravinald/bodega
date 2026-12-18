@@ -291,12 +291,16 @@ var schemaStructs = map[string]any{
 	"StorageUsage":      storage.UsageReport{},
 	"TypeUsage":         storage.TypeUsage{},
 	"UnmeasuredBackend": storage.UnmeasuredBackend{},
+
+	"NpmBulkAdvisory": policy.NpmBulkAdvisory{},
+	"NpmCVSS":         policy.NpmCVSS{},
 }
 
 var schemasWithoutStruct = map[string]string{
 	"Error":               "written as a map literal at each call site; no type carries it",
 	"PackagesResponse":    "a map keyed by package type, held to manifest.AllTypes by TestOpenAPITypeListsMatchAllTypes",
 	"OverrideVoteRequest": "decoded into an anonymous struct in voteOverride",
+	"NpmAuditUnavailable": "written as a map literal in handleNpmAuditBulk",
 }
 
 func TestOpenAPISchemaTableCoversTheDocument(t *testing.T) {
@@ -545,5 +549,29 @@ func TestReviewReleaseVersionPreservesPrerelease(t *testing.T) {
 		if (err != nil) != tc.refused {
 			t.Errorf("tag %q vs info.version %q: refused=%v, want %v (err=%v)", tc.tag, tc.spec, err != nil, tc.refused, err)
 		}
+	}
+}
+
+// GET /api/v1/audit documents kind= with the two values the handler accepts,
+// and AuditEvent the Kind each serve_fetch row carries (#522).
+func TestOpenAPIDocumentsAuditKind(t *testing.T) {
+	doc := loadSpec(t)
+	get, _ := doc.Paths["/api/v1/audit"]["get"].(map[string]any)
+	params, _ := get["parameters"].([]any)
+	var enum []string
+	for _, p := range params {
+		m, _ := p.(map[string]any)
+		if m["name"] != "kind" {
+			continue
+		}
+		schema, _ := m["schema"].(map[string]any)
+		vals, _ := schema["enum"].([]any)
+		for _, v := range vals {
+			enum = append(enum, fmt.Sprint(v))
+		}
+	}
+	assertSameSet(t, "/api/v1/audit kind enum", enum, []string{audit.FetchKindPackage, audit.FetchKindIndex})
+	if _, ok := doc.Components.Schemas["AuditEvent"].Properties["Kind"]; !ok {
+		t.Error("AuditEvent does not document Kind")
 	}
 }

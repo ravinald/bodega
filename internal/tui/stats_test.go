@@ -5,12 +5,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/stats"
 	"github.com/ravinald/bodega/internal/storage"
 )
 
@@ -68,7 +70,7 @@ func TestStatsPopupWindowsHostsSearchAndBack(t *testing.T) {
 	// web-01 pulled the most, so it is first under the cursor.
 	m = statsKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
 	view = m.popup.View(160, 50)
-	for _, want := range []string{"Traffic, 7d: host web-01", "2 pulls, 4.0 KiB served", "Last 20 fetches", "cache_hit", "cache_miss"} {
+	for _, want := range []string{"Traffic, 7d: host web-01", "2 pulls, 4.0 KiB served", "Last 20 package fetches", "cache_hit", "cache_miss"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("host view lacks %q:\n%s", want, view)
 		}
@@ -118,5 +120,116 @@ func TestReviewF135TUIShowsHeldTypesWithoutRecentTraffic(t *testing.T) {
 	view := m.popup.View(160, 50)
 	if !strings.Contains(view, "apt") || !strings.Contains(view, "10 B") {
 		t.Fatalf("u hides a stored type with no traffic in this window:\n%s", view)
+	}
+}
+
+// A host's fetch list shows package fetches first, so the index reads an apt
+// update writes cannot push the package out of it, and f cycles it through
+// index reads and every fetch, named in the help line (#522). Each row names
+// its kind in the KIND column.
+func TestStatsPopupHostFetchKind(t *testing.T) {
+	ctx := context.Background()
+	adb, err := audit.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = adb.Close() })
+	debKey := manifest.AptKey("pool/main/h/hello/hello_2.10_amd64.deb")
+	events := []audit.Event{{EventType: audit.EventServeFetch, PkgType: "apt", PkgName: "pool/main/h/hello/hello_2.10_amd64.deb", ObjectKey: debKey, Identity: "web-01"}}
+	for range 5 {
+		events = append(events, audit.Event{EventType: audit.EventServeFetch, PkgType: "apt", PkgName: "dists/noble/InRelease", Identity: "web-01"})
+	}
+	for _, ev := range events {
+		if err := adb.Record(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := newAppModel(&config.Config{}, nil, nil, storage.NewSingle(storage.NewMemory()), adb)
+	m = statsKey(t, m, runeKey('u'))
+	if strings.Contains(m.popup.View(160, 80), "[f]") {
+		t.Error("the overview offers f, which only a host's view has")
+	}
+	m = statsKey(t, m, tea.KeyMsg{Type: tea.KeyEnter})
+
+	fetchRows := func(view string) (pkg, idx int) {
+		for _, line := range strings.Split(view, "\n") {
+			f := strings.Fields(line)
+			if len(f) < 5 || !strings.HasPrefix(f[1], "20") {
+				continue
+			}
+			switch f[3] {
+			case "package":
+				pkg++
+			case "index":
+				idx++
+			}
+		}
+		return pkg, idx
+	}
+	for _, tc := range []struct {
+		heading  string
+		pkg, idx int
+	}{
+		{"Last 20 package fetches", 1, 0},
+		{"Last 20 index fetches", 0, 5},
+		{"Last 20 fetches", 1, 5},
+		{"Last 20 package fetches", 1, 0},
+	} {
+		view := m.popup.View(160, 80)
+		if !strings.Contains(view, tc.heading+" ") || !strings.Contains(view, "KIND") ||
+			!strings.Contains(view, "[f] packages/indexes/all") {
+			t.Errorf("want %q with a KIND column and the f key in the help line:\n%s", tc.heading, view)
+		}
+		if pkg, idx := fetchRows(view); pkg != tc.pkg || idx != tc.idx {
+			t.Errorf("%s: %d package rows and %d index rows, want %d and %d:\n%s", tc.heading, pkg, idx, tc.pkg, tc.idx, view)
+		}
+		m = statsKey(t, m, runeKey('f'))
+	}
+}
+
+// The hosts list names a bound host that never fetched "never" and marks one
+// whose fetches all predate the window, as `bodega stats` does (#450).
+func TestStatsPopupLabelsIdleHosts(t *testing.T) {
+	ctx := context.Background()
+	adb, err := audit.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = adb.Close() })
+	if err := adb.Record(ctx, audit.Event{EventType: audit.EventServeFetch, PkgType: "apt", PkgName: "dists/noble/InRelease", Identity: "web-01"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []audit.IdentityBinding{
+		{Kind: audit.BindToken, Key: "tok-web", Identity: "web-01"},
+		{Kind: audit.BindToken, Key: "tok-idle", Identity: "idle-01"},
+	} {
+		if _, err := adb.AddIdentityBinding(ctx, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	later := time.Now().Add(48 * time.Hour)
+	prev := stats.Now
+	stats.Now = func() time.Time { return later }
+	t.Cleanup(func() { stats.Now = prev })
+
+	m := newAppModel(&config.Config{}, nil, nil, storage.NewSingle(storage.NewMemory()), adb)
+	m = statsKey(t, m, runeKey('u'))
+	view := m.popup.View(160, 50)
+	line := func(name string) string {
+		for l := range strings.SplitSeq(view, "\n") {
+			if strings.Contains(l, name) {
+				return l
+			}
+		}
+		return ""
+	}
+	if l := line("idle-01"); !strings.Contains(l, " never ") {
+		t.Errorf("idle-01 row = %q, want LAST SEEN never:\n%s", l, view)
+	}
+	if l := line("web-01"); !strings.Contains(l, "(before window)") {
+		t.Errorf("web-01 row = %q, want its date before the window:\n%s", l, view)
+	}
+	if strings.Index(view, "idle-01") > strings.Index(view, "web-01") {
+		t.Errorf("never-fetched host is not listed first:\n%s", view)
 	}
 }

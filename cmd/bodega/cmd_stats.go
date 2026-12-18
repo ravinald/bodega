@@ -19,8 +19,8 @@ const statsRecentFetches = 20
 
 func newStatsCmd(gf *globalFlags) *cobra.Command {
 	var (
-		window, host, client, pkg string
-		asJSON                    bool
+		window, host, client, pkg, kind string
+		asJSON                          bool
 	)
 	cmd := &cobra.Command{
 		Use:   "stats",
@@ -32,6 +32,7 @@ answer with: --json prints the document the route returns.
   bodega stats                           # totals, per type, and every host, last 24h
   bodega stats --window 7d               # the same over 7 days
   bodega stats --host web-01             # one host's per-type pulls and its last 20 fetches
+  bodega stats --host web-01 --kind index  # its last 20 index reads instead of package fetches
   bodega stats --client 10.0.0.5         # the same for an address no identity binding names
   bodega stats --pkg apt/hello           # the hosts that pulled a package
   bodega stats --json                    # GET /api/v1/stats, byte for byte
@@ -49,6 +50,13 @@ only the storage table prints.`,
 			}
 			if set > 1 {
 				return errors.New("--host, --client and --pkg each select one view; give one of them")
+			}
+			if cmd.Flags().Changed("kind") && host == "" && client == "" {
+				return errors.New("--kind picks which of one host's fetches to list; give it with --host or --client")
+			}
+			fetchKind, err := statsFetchKind(kind)
+			if err != nil {
+				return err
 			}
 			win, err := stats.Window(window)
 			if err != nil {
@@ -81,7 +89,7 @@ only the storage table prints.`,
 			out := cmd.OutOrStdout()
 
 			if set > 0 {
-				return printHostStats(cmd, db, win, f, asJSON)
+				return printHostStats(cmd, db, win, f, fetchKind, asJSON)
 			}
 
 			var usage *storage.UsageReport
@@ -117,7 +125,7 @@ only the storage table prints.`,
 			if err != nil {
 				return fmt.Errorf("read serve statistics by host: %w", err)
 			}
-			printHostsTable(out, "Hosts", hosts.Hosts)
+			printHostsTable(out, "Hosts", hosts)
 			return nil
 		},
 	}
@@ -125,6 +133,7 @@ only the storage table prints.`,
 	cmd.Flags().StringVar(&host, "host", "", "One identity: its per-type pulls and its last fetches")
 	cmd.Flags().StringVar(&client, "client", "", "One client address: its per-type pulls and its last fetches")
 	cmd.Flags().StringVar(&pkg, "pkg", "", "One package as {type}/{name}: the hosts that pulled it")
+	cmd.Flags().StringVar(&kind, "kind", audit.FetchKindPackage, "With --host or --client, which fetches to list: package, index or all")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Print the API's JSON document instead of tables")
 	return cmd
 }
@@ -136,7 +145,27 @@ func unqueryableSinkNote(sink, what string) string {
 	return fmt.Sprintf("note: audit_sink %q keeps no table, so %s are unavailable\n", sink, what)
 }
 
-func printHostStats(cmd *cobra.Command, db *audit.DB, win audit.StatsWindow, f audit.HostFilter, asJSON bool) error {
+// statsFetchKind turns --kind into a Filter.Kind. "all" is the empty kind,
+// which --kind cannot otherwise spell because its default is package.
+func statsFetchKind(kind string) (string, error) {
+	if kind == "all" {
+		return "", nil
+	}
+	if err := audit.ValidateFetchKind(kind); err != nil || kind == "" {
+		return "", fmt.Errorf("--kind %q: use package, index or all", kind)
+	}
+	return kind, nil
+}
+
+// fetchKindNoun names the fetches a list of one kind holds.
+func fetchKindNoun(kind string) string {
+	if kind == "" {
+		return "fetches"
+	}
+	return kind + " fetches"
+}
+
+func printHostStats(cmd *cobra.Command, db *audit.DB, win audit.StatsWindow, f audit.HostFilter, kind string, asJSON bool) error {
 	ctx := backgroundCtx()
 	out := cmd.OutOrStdout()
 	rep, err := stats.Hosts(ctx, db, win, f)
@@ -158,7 +187,7 @@ func printHostStats(cmd *cobra.Command, db *audit.DB, win audit.StatsWindow, f a
 		return err
 	}
 	if f.PkgName != "" {
-		printHostsTable(out, fmt.Sprintf("Hosts that pulled %s/%s, %s", f.PkgType, f.PkgName, win.Name), rep.Hosts)
+		printHostsTable(out, fmt.Sprintf("Hosts that pulled %s/%s, %s", f.PkgType, f.PkgName, win.Name), rep)
 		return nil
 	}
 
@@ -190,12 +219,12 @@ func printHostStats(cmd *cobra.Command, db *audit.DB, win audit.StatsWindow, f a
 		fmt.Fprintln(out, "(nothing pulled in this window)")
 	}
 
-	events, err := db.Query(ctx, audit.Filter{EventType: audit.EventServeFetch, Identity: f.Identity, ClientIP: f.ClientIP, Limit: statsRecentFetches})
+	events, err := db.Query(ctx, audit.Filter{EventType: audit.EventServeFetch, Identity: f.Identity, ClientIP: f.ClientIP, Kind: kind, Limit: statsRecentFetches})
 	if err != nil {
 		return fmt.Errorf("read recent fetches: %w", err)
 	}
-	fmt.Fprintf(out, "\nLast %d fetches:\n", statsRecentFetches)
-	fmt.Fprintf(out, "%-20s %-8s %-48s %12s %s\n", "TIMESTAMP", "TYPE", "NAME", "BYTES", "FROM")
+	fmt.Fprintf(out, "\nLast %d %s:\n", statsRecentFetches, fetchKindNoun(kind))
+	fmt.Fprintf(out, "%-20s %-8s %-8s %-48s %12s %s\n", "TIMESTAMP", "KIND", "TYPE", "NAME", "BYTES", "FROM")
 	for _, ev := range events {
 		b := "unrecorded"
 		if ev.Bytes != nil {
@@ -207,9 +236,16 @@ func printHostStats(cmd *cobra.Command, db *audit.DB, win audit.StatsWindow, f a
 		} else if from == "" {
 			from = "index"
 		}
-		fmt.Fprintf(out, "%-20s %-8s %-48s %12s %s\n", ev.Timestamp.Format("2006-01-02 15:04:05"), ev.PkgType, truncate(ev.PkgName, 48), b, from)
+		fmt.Fprintf(out, "%-20s %-8s %-8s %-48s %12s %s\n", ev.Timestamp.Format("2006-01-02 15:04:05"), ev.Kind, ev.PkgType, truncate(ev.PkgName, 48), b, from)
 	}
-	fmt.Fprintf(out, "\nThe rest: bodega audit events --type serve_fetch %s %s --limit 1000\n", flag, who)
+	if len(events) == 0 {
+		fmt.Fprintf(out, "(no %s recorded)\n", fetchKindNoun(kind))
+	}
+	rest := ""
+	if kind != "" {
+		rest = " --kind " + kind
+	}
+	fmt.Fprintf(out, "\nThe rest: bodega audit events --type serve_fetch %s %s%s --limit 1000\n", flag, who, rest)
 	return nil
 }
 
@@ -264,7 +300,8 @@ func printStorageTable(out io.Writer, u *storage.UsageReport) {
 	}
 }
 
-func printHostsTable(out io.Writer, title string, hosts []audit.HostStats) {
+func printHostsTable(out io.Writer, title string, rep stats.HostsReport) {
+	hosts := rep.Hosts
 	fmt.Fprintf(out, "\n%s (%d)\n", title, len(hosts))
 	if len(hosts) == 0 {
 		fmt.Fprintln(out, "(none)")
@@ -280,6 +317,6 @@ func printHostsTable(out io.Writer, title string, hosts []audit.HostStats) {
 		for _, t := range h.ByType {
 			types = append(types, t.Type)
 		}
-		fmt.Fprintf(out, "%-32s %8d %12s %-24s %s\n", truncate(name, 32), h.Pulls, stats.HumanBytes(h.Bytes), truncate(strings.Join(types, ","), 24), h.LastSeen.Local().Format("2006-01-02 15:04"))
+		fmt.Fprintf(out, "%-32s %8d %12s %-24s %s\n", truncate(name, 32), h.Pulls, stats.HumanBytes(h.Bytes), truncate(strings.Join(types, ","), 24), stats.LastSeen(h.LastSeen, rep.Since))
 	}
 }

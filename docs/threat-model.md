@@ -330,6 +330,18 @@ The property still decides what a published object carries: under `aclinherit=pa
 On FreeBSD a filesystem that keeps no ACL at all, a UFS mounted without `acls` or `nfsv4acls`, gives that read-back nothing to confirm, so every replacement there fails before its body is written and leaves the previous object in place; a fresh object still lands.
 Keep a FreeBSD storage root on ZFS or on a UFS mounted with either option.
 
+### A lockfile sent to the npm registry by `npm audit`
+
+`npm audit`, and the audit step of `npm install`, post every name and version in the lockfile, internal packages included.
+bodega answers that request (`POST /npm/-/npm/v1/security/advisories/bulk`) from its own OSV data and never forwards it to `npm_upstream`, so nothing about a client's dependency tree reaches the npm registry.
+A name can leave bodega on this route only through `osv_api_fallback`: when it is on and the local npm database is missing or older than `osv_db_max_age`, each name and version is queried at api.osv.dev, as admission would query it.
+A name published to this server is never looked up, so it is never among them, with the fallback on or off.
+Leave `osv_api_fallback` off and keep the database synced, and the route reaches no network at all.
+
+The route is a `POST` that takes the read access `GET /npm/{package}` takes, with no publish token and no `admin_permit_cidr` check: it changes nothing, and what it reveals (which advisories cover which public versions) is OSV's public data.
+Every other `POST` under `/npm/` still answers `405`.
+The body is capped at 4 MiB before and after gzip, and each request writes an `npm_audit` audit row holding counts and advisory ids, never the names asked about.
+
 ### Opaque CI fetches
 
 A `bodega serve` instance is the single place to look when answering "what did our build pull from the internet?" The audit DB records every fetch event with client IP, package name, version, and outcome.

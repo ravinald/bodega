@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -16,11 +17,21 @@ import (
 // statsRecentFetches is how many fetches a host's view lists.
 const statsRecentFetches = 20
 
+// statsFetchKinds are the lists the f key cycles a host's view through, in
+// order: package fetches first, because after an apt update the index reads
+// would otherwise push the packages out of the last 20.
+var statsFetchKinds = []struct{ kind, noun string }{
+	{audit.FetchKindPackage, "package fetches"},
+	{audit.FetchKindIndex, "index fetches"},
+	{"", "fetches"},
+}
+
 // statsLevel is one screen of the u popup: the overview when filter is empty,
 // otherwise one host, one address, or the hosts that pulled one package.
 type statsLevel struct {
 	filter  audit.HostFilter
 	hosts   []audit.HostStats
+	since   time.Time
 	fetches []audit.StoredEvent
 	cursor  int
 	top     int
@@ -34,6 +45,8 @@ type statsView struct {
 	db     *audit.DB
 	usage  *storage.UsageReport
 	window int
+	// kind indexes statsFetchKinds.
+	kind   int
 	report stats.Report
 	levels []statsLevel
 
@@ -81,12 +94,12 @@ func (v *statsView) reload() {
 		v.status = "Could not read traffic by host: " + err.Error()
 		return
 	}
-	lv.hosts = hr.Hosts
+	lv.hosts, lv.since = hr.Hosts, hr.Since
 	lv.cursor = min(lv.cursor, max(len(lv.hosts)-1, 0))
 	lv.fetches = nil
 	if lv.filter.Identity != "" || lv.filter.ClientIP != "" {
 		lv.fetches, err = v.db.Query(ctx, audit.Filter{EventType: audit.EventServeFetch, Identity: lv.filter.Identity,
-			ClientIP: lv.filter.ClientIP, Limit: statsRecentFetches})
+			ClientIP: lv.filter.ClientIP, Kind: statsFetchKinds[v.kind].kind, Limit: statsRecentFetches})
 		if err != nil {
 			v.status = "Could not read recent fetches: " + err.Error()
 		}
@@ -145,6 +158,11 @@ func (v *statsView) handleKey(msg tea.KeyMsg) bool {
 	case "w":
 		v.window = (v.window + 1) % len(audit.StatsWindowNames())
 		v.reload()
+	case "f":
+		if v.isHostLevel() {
+			v.kind = (v.kind + 1) % len(statsFetchKinds)
+			v.reload()
+		}
 	case "/":
 		v.searching, v.query, v.status = true, "", ""
 	case "up", "k":
@@ -204,9 +222,12 @@ func (v *statsView) render(height int) string {
 		sb.WriteString("Search (host:{identity}  ip:{addr}  pkg:{type}/{name}): " + v.query + "_")
 		return sb.String()
 	}
-	if len(v.levels) == 1 {
+	switch {
+	case len(v.levels) == 1:
 		sb.WriteString("[w] window   [Enter] host   [/] search   [r] reload   [Esc] close")
-	} else {
+	case v.isHostLevel():
+		sb.WriteString("[w] window   [f] packages/indexes/all   [/] search   [Esc] back   [q] close")
+	default:
 		sb.WriteString("[w] window   [Enter] host   [/] search   [Esc] back   [q] close")
 	}
 	return sb.String()
@@ -287,7 +308,7 @@ func (v *statsView) renderHosts(sb *strings.Builder, height int) {
 			types = append(types, t.Type)
 		}
 		sb.WriteString(cursor + padRight(name, 32) + padRight(fmt.Sprint(h.Pulls), 9) + padRight(stats.HumanBytes(h.Bytes), 13) +
-			padRight(strings.Join(types, ","), 24) + h.LastSeen.Local().Format("2006-01-02 15:04") + "\n")
+			padRight(strings.Join(types, ","), 24) + stats.LastSeen(h.LastSeen, lv.since) + "\n")
 	}
 	if len(lv.hosts) > rows {
 		fmt.Fprintf(sb, "  (%d-%d of %d)\n", lv.top+1, end, len(lv.hosts))
@@ -322,7 +343,9 @@ func (v *statsView) renderHost(sb *strings.Builder, height int) {
 	if len(types) == 0 {
 		sb.WriteString("  Nothing pulled in this window.\n")
 	}
-	fmt.Fprintf(sb, "\n  Last %d fetches\n", statsRecentFetches)
+	noun := statsFetchKinds[v.kind].noun
+	fmt.Fprintf(sb, "\n  Last %d %s\n", statsRecentFetches, noun)
+	sb.WriteString("  " + padRight("TIME", 21) + padRight("KIND", 9) + padRight("TYPE", 9) + padRight("NAME", 48) + padRight("BYTES", 12) + "FROM\n")
 	rows := max(height-inventoryChrome-12-len(types), inventoryMinRows)
 	for i, ev := range lv.fetches {
 		if i >= rows {
@@ -340,10 +363,10 @@ func (v *statsView) renderHost(sb *strings.Builder, height int) {
 				from = "index"
 			}
 		}
-		sb.WriteString("  " + padRight(ev.Timestamp.Format("2006-01-02 15:04:05"), 21) + padRight(ev.PkgType, 9) +
+		sb.WriteString("  " + padRight(ev.Timestamp.Format("2006-01-02 15:04:05"), 21) + padRight(ev.Kind, 9) + padRight(ev.PkgType, 9) +
 			padRight(ev.PkgName, 48) + padRight(b, 12) + from + "\n")
 	}
 	if len(lv.fetches) == 0 {
-		sb.WriteString("  None recorded.\n")
+		sb.WriteString("  No " + noun + " recorded.\n")
 	}
 }

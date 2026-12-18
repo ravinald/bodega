@@ -115,6 +115,10 @@ const EventOverride EventType = "override"
 // EventGC is one `bodega gc` run: what it removed, or would have.
 const EventGC EventType = "gc"
 
+// EventNpmAudit is one npm bulk advisory request (`npm audit`, or the audit
+// step of `npm install`) and what bodega's OSV data answered it with.
+const EventNpmAudit EventType = "npm_audit"
+
 // EventTypes returns every EventType the package declares, so a caller
 // offering a choice of them (the TUI audit query form) lists a new type
 // without an edit of its own. TestEventTypesListsEveryConstant fails when a
@@ -128,6 +132,7 @@ func EventTypes() []EventType {
 		EventServeStart, EventServeStop,
 		EventServeFetch, EventCache,
 		EventDenied, EventOverride, EventInventory, EventQueue, EventGC,
+		EventNpmAudit,
 	}
 }
 
@@ -333,6 +338,57 @@ type StoredEvent struct {
 	ID        int64
 	Timestamp time.Time
 	Event
+	// Kind is FetchKindOf(Event), filled in by DB.Query and empty on every
+	// row that is not a serve_fetch.
+	Kind string `json:",omitempty"`
+}
+
+// The two kinds of serve_fetch row. A package fetch handed over a stored
+// object; an index read (an apt index, a packument, a simple page) did not.
+const (
+	FetchKindPackage = "package"
+	FetchKindIndex   = "index"
+)
+
+// FetchKindOf is the kind of a serve_fetch row, decided by its object key:
+// set means bodega handed over a stored object, empty means it answered with
+// metadata. Any other event type has no kind.
+func FetchKindOf(e Event) string {
+	switch {
+	case e.EventType != EventServeFetch:
+		return ""
+	case e.ObjectKey != "":
+		return FetchKindPackage
+	default:
+		return FetchKindIndex
+	}
+}
+
+// ValidateFetchKind refuses a Filter.Kind that is neither empty nor one of
+// the two kinds, naming the accepted values.
+func ValidateFetchKind(kind string) error {
+	switch kind {
+	case "", FetchKindPackage, FetchKindIndex:
+		return nil
+	}
+	return fmt.Errorf("unknown fetch kind %q: use %q or %q", kind, FetchKindPackage, FetchKindIndex)
+}
+
+// fetchKindWhere is the SQL predicate selecting rows of kind, with its value
+// bound through bind, or "" when kind is empty. A package row is any row
+// whose object key is set, which only serve_fetch writes; an index row is a
+// serve_fetch whose key is NULL, the same split QueryServeStats counts.
+func fetchKindWhere(kind string, bind func(any) string) (string, error) {
+	if err := ValidateFetchKind(kind); err != nil {
+		return "", err
+	}
+	switch kind {
+	case FetchKindPackage:
+		return "object_key IS NOT NULL", nil
+	case FetchKindIndex:
+		return "(event_type = " + bind(string(EventServeFetch)) + " AND object_key IS NULL)", nil
+	}
+	return "", nil
 }
 
 // Filter controls which events are returned by Query.
@@ -343,9 +399,12 @@ type Filter struct {
 	ClientIP  string    // empty = all
 	Actor     string    // empty = all
 	Identity  string    // empty = all
-	Since     time.Time // zero = no lower bound
-	Until     time.Time // zero = no upper bound
-	Limit     int       // 0 = default (1000)
+	// Kind is FetchKindPackage, FetchKindIndex or empty for every row. See
+	// FetchKindOf for how a row's kind is decided.
+	Kind  string
+	Since time.Time // zero = no lower bound
+	Until time.Time // zero = no upper bound
+	Limit int       // 0 = default (1000)
 	// AfterID, when set, returns only events whose ID is greater, oldest
 	// first, so a reader resumes from the last ID it saw. Nil keeps the
 	// newest-first order.
@@ -850,8 +909,9 @@ func (a *DB) Query(ctx context.Context, f Filter) ([]StoredEvent, error) {
 	if err != nil {
 		return nil, err
 	}
-	if a.location != nil {
-		for i := range events {
+	for i := range events {
+		events[i].Kind = FetchKindOf(events[i].Event)
+		if a.location != nil {
 			events[i].Timestamp = events[i].Timestamp.In(a.location)
 		}
 	}

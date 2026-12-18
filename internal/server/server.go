@@ -96,15 +96,18 @@ type Server struct {
 	// upstream publish times it decides by.
 	indexFilter  *policy.IndexFilter
 	publishTimes publishTimes
-	discoverMode string             // "" or "observe" — see internal/server/discovery.go
-	discovery    *DiscoveryRecorder // nil when discover_mode == "" or auditDB == nil
-	denyNets     []*net.IPNet
-	adminNets    []*net.IPNet // CIDRs allowed to reach the admin surface (admin_permit_cidr)
-	adminErr     error        // set when admin_permit_cidr parses to nothing; Start refuses on it
-	auditErr     error        // set when the configured audit sink will not record; Start refuses on it
-	pepperErr    error        // set when the pepper in force is unreadable; Start refuses on it
-	spool        *spoolLimiter
-	spoolErr     error // set when spool_dir cannot be created or written; Start refuses on it
+	// osvAPIEndpoint replaces api.osv.dev for the npm audit route's fallback
+	// queries; only a test sets it.
+	osvAPIEndpoint string
+	discoverMode   string             // "" or "observe" — see internal/server/discovery.go
+	discovery      *DiscoveryRecorder // nil when discover_mode == "" or auditDB == nil
+	denyNets       []*net.IPNet
+	adminNets      []*net.IPNet // CIDRs allowed to reach the admin surface (admin_permit_cidr)
+	adminErr       error        // set when admin_permit_cidr parses to nothing; Start refuses on it
+	auditErr       error        // set when the configured audit sink will not record; Start refuses on it
+	pepperErr      error        // set when the pepper in force is unreadable; Start refuses on it
+	spool          *spoolLimiter
+	spoolErr       error // set when spool_dir cannot be created or written; Start refuses on it
 	// inventory runs the configured inventory sources; inventoryErr is set
 	// when inventory_sources does not configure, and Start refuses on it.
 	inventory    *inventory.Frame
@@ -1322,6 +1325,7 @@ func (s *Server) registerRoutes() {
 
 	// npm registry
 	m.HandleFunc("GET /npm/{path...}", s.handleNpm)
+	m.HandleFunc("POST /npm/-/npm/v1/security/advisories/bulk", s.handleNpmAuditBulk)
 
 	// cargo sparse registry (sparse+https://bodega/cargo/)
 	m.HandleFunc("GET /cargo/{path...}", s.handleCargo)
@@ -2304,7 +2308,12 @@ func (s *Server) handleAPIAudit(w http.ResponseWriter, r *http.Request) {
 		PkgName:   q.Get("name"),
 		ClientIP:  q.Get("client"),
 		Identity:  q.Get("identity"),
+		Kind:      q.Get("kind"),
 		Limit:     50,
+	}
+	if err := audit.ValidateFetchKind(f.Kind); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "kind: " + err.Error()})
+		return
 	}
 	if since := q.Get("since"); since != "" {
 		if t, err := time.Parse("2006-01-02", since); err == nil {

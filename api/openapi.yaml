@@ -12,7 +12,7 @@ info:
     - **The TUI**, `bodega shell`, is the same local access as a full-screen interface, for browsing and editing by hand.
     - **This API** is for everything remote or automated. A few CLI commands are clients of it when given `--server`, `bodega pkg import --server` and `bodega login` among them, so what they can do from another machine is what these routes allow.
 
-    Package clients do not use this API. apt, pip, npm and the rest speak their own protocols at `/apt/`, `/pypi/`, `/npm/` and the other registry routes, which this document leaves out.
+    Package clients do not use this API. apt, pip, npm and the rest speak their own protocols at `/apt/`, `/pypi/`, `/npm/` and the other registry routes, which this document leaves out. The one exception is npm's bulk advisory route, which bodega answers from its own data rather than proxying, so its behavior is documented here.
 
     ## Base URL
 
@@ -195,6 +195,9 @@ tags:
   - name: policy
     description: |
       Re-running admission over versions already admitted. A threat feed calls the webhook when an advisory lands, and bodega re-vets the package at once. [Re-vet webhook](../docs/usage/commands.html#re-vet-webhook) explains the signature it requires.
+  - name: npm
+    description: |
+      The one npm registry route bodega answers from its own data rather than proxying: `npm audit`'s bulk advisory request, answered from the OSV database the npm admission gate reads. [npm audit](../docs/usage/publishing.html#npm-audit) explains the source and what never leaves bodega.
   - name: auth
     description: |
       Signing in without a stored secret: a CI job or a person trades an OIDC ID token for a short-lived bodega token. [CI token exchange](../docs/usage/authentication.html#ci-token-exchange) explains the provider rules that decide its scopes.
@@ -850,6 +853,18 @@ paths:
           schema:
             type: string
           description: "ISO date or RFC3339 timestamp"
+        - name: kind
+          in: query
+          schema:
+            type: string
+            enum: [package, index]
+          description: >
+            Only rows of one kind, selected in the query so limit counts
+            within it. package is every row whose ObjectKey is set (a
+            serve_fetch that handed over a stored artifact); index is every
+            serve_fetch whose ObjectKey is empty (an apt index, a packument, a
+            simple page). Absent returns every row. Any other value answers
+            400 naming the two.
         - name: limit
           in: query
           schema:
@@ -1142,6 +1157,88 @@ paths:
           description: No such profile
         "503":
           description: Audit database not configured
+
+  /npm/-/npm/v1/security/advisories/bulk:
+    post:
+      summary: Answer npm audit from bodega's OSV data
+      description: >
+        The request `npm audit`, and the audit step of `npm install`, send: a
+        JSON object of package name to the versions a lockfile holds, usually
+        gzipped (Content-Encoding: gzip). bodega matches each name and version
+        against the local OSV database `bodega policy osv sync` writes, or,
+        when that is missing or older than osv_db_max_age and
+        osv_api_fallback is on, against api.osv.dev. Nothing is forwarded to
+        the npm registry, and a name published to this server is never looked
+        up. The route takes the read access GET /npm/{package} takes and no
+        publish token; every other POST under /npm/ answers 405. Each request
+        writes one npm_audit audit event.
+      operationId: npmAuditBulk
+      tags: [npm]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties:
+                type: array
+                items:
+                  type: string
+            example:
+              minimist: ["1.2.5"]
+              lodash: ["4.17.20", "4.17.21"]
+      responses:
+        "200":
+          description: >
+            Each name with at least one advisory, mapped to its advisories. A
+            name no record covers is absent, and a lockfile with none is {}.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/NpmBulkAdvisory"
+              example:
+                minimist:
+                  - id: GHSA-xvch-5gv4-984h
+                    url: https://osv.dev/vulnerability/GHSA-xvch-5gv4-984h
+                    title: Prototype Pollution in minimist
+                    severity: critical
+                    vulnerable_versions: "<1.2.6"
+                    cwe: []
+                    cvss:
+                      score: 9.8
+                      vectorString: CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H
+        "400":
+          description: The body is not a JSON object of name to versions, or a gzip body does not decompress
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          description: The body is over 4 MiB, plain or after gzip
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "415":
+          description: A Content-Encoding other than gzip or identity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "503":
+          description: >
+            The npm OSV data cannot answer: no local database, or one older
+            than osv_db_max_age, with osv_api_fallback off, or a fallback
+            query that failed. Answering with no advisories would read as a
+            clean audit, so the request fails instead.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NpmAuditUnavailable"
 
   /client/plan:
     get:
@@ -2537,7 +2634,9 @@ paths:
     get:
       summary: Traffic per host
       description: |
-        Per identity, and per client address for requests no identity binding resolved, the pulls, bytes, per-type breakdown and last-seen time over a window, busiest first.
+        Per identity, and per client address for requests no identity binding resolved, the pulls, bytes, per-type breakdown and last-seen time over a window.
+        With no filter or an `identity` filter, every identity an identity binding or an inventory mapping names is listed, at zero pulls when it fetched nothing in the window; a client address no binding resolved is listed only for a window it fetched in. A `client`, `pkg_type` or `name` filter lists only the hosts that sent that traffic.
+        Hosts that never fetched come first, then hosts whose `last_seen` precedes the window's `since`, then the rest by pulls, most first; ties break by identity, then client address.
         Every filter matches exactly. `pkg_type` and `name` together give the hosts that pulled that package; an apt name matches the package the pool file holds as well as the recorded path.
         It names hosts, so it is an admin read behind `admin_permit_cidr`.
       operationId: getStatsHosts
@@ -2890,6 +2989,66 @@ components:
         error:
           type: string
       required: [error]
+
+    NpmAuditUnavailable:
+      type: object
+      properties:
+        error:
+          type: string
+          description: Why the npm OSV data cannot answer
+        fix:
+          type: string
+          description: The command that makes it answer
+          example: bodega policy osv sync npm
+      required: [error, fix]
+
+    NpmBulkAdvisory:
+      type: object
+      description: One advisory, in the form npm's audit report reads.
+      properties:
+        id:
+          type: string
+          description: The OSV record id
+          example: GHSA-xvch-5gv4-984h
+        url:
+          type: string
+          description: The record's osv.dev page
+        title:
+          type: string
+          description: >
+            The record's summary. For a record whose range holds a bound
+            semver cannot order, it says the range could not be evaluated,
+            and vulnerable_versions is "*".
+        severity:
+          type: string
+          enum: [low, moderate, high, critical]
+          description: >
+            The CVSS v3 band, else the database_specific rating; high when the
+            record carries neither, and critical for a malware record.
+        vulnerable_versions:
+          type: string
+          description: The record's affected ranges and versions for this package, as an npm semver range
+          example: ">=1.0.0 <1.2.6"
+        cwe:
+          type: array
+          items:
+            type: string
+          description: Always empty; the synced database does not keep CWE ids
+        cvss:
+          $ref: "#/components/schemas/NpmCVSS"
+      required: [id, url, title, severity, vulnerable_versions, cwe, cvss]
+
+    NpmCVSS:
+      type: object
+      properties:
+        score:
+          type: number
+          description: The highest CVSS v3 base score on the record, 0 when it has none
+        vectorString:
+          type: string
+          nullable: true
+          description: That score's vector, null when the record has none
+      required: [score, vectorString]
 
     AttestationKey:
       type: object
@@ -4271,6 +4430,12 @@ components:
           description: >-
             Lowercase hex SHA-256 bodega recorded for ObjectKey. Empty when
             ObjectKey is, or when nothing recorded a SHA-256 for the key.
+        Kind:
+          type: string
+          enum: [package, index]
+          description: >-
+            On a serve_fetch row, package when ObjectKey is set and index when
+            it is empty. Absent on every other event.
         Bytes:
           type: integer
           format: int64
@@ -4504,6 +4669,11 @@ components:
         last_seen:
           type: string
           format: date-time
+          description: >-
+            The host's latest serve_fetch at any time, not only in the window,
+            so it precedes the report's since for an identity that stopped
+            fetching before the window opened. Absent for an identity that has
+            never fetched.
         by_type:
           type: array
           items:
