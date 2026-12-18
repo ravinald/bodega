@@ -376,6 +376,7 @@ a.theme-btn { text-decoration: none; font-size: 12px; }
 .dash-section { margin-top: 16px; }
 .stats-controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 14px; }
 .stats-controls input { flex: 1; min-width: 220px; padding: 4px 6px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: 3px; font: inherit; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 .stats-chart { display: flex; gap: 4px; }
 .stats-y-axis { display: flex; flex-direction: column; justify-content: space-between; height: 80px; padding-right: 4px; border-right: 1px solid var(--border); font-size: 11px; color: var(--fg-dim); text-align: right; }
 .stats-plot { flex: 1; min-width: 0; }
@@ -1674,14 +1675,20 @@ function isStatsPath() { return /(^|\/)stats$/.test(location.pathname || ''); }
 // statsParams reads the view a /stats URL names.
 function statsParams() {
   var q = new URLSearchParams(location.search || '');
-  return {window: q.get('window') || '24h', host: q.get('host') || '', client: q.get('client') || '', pkg: q.get('pkg') || ''};
+  return {window: q.get('window') || '24h', host: q.get('host') || '', client: q.get('client') || '', pkg: q.get('pkg') || '', kind: statsKindOf(q.get('kind'))};
 }
+
+// A host's fetch list shows package fetches unless the view names indexes
+// or all: after an apt update the index reads would push the packages out.
+var statsKinds = [['package', 'Packages'], ['index', 'Indexes'], ['all', 'All']];
+function statsKindOf(k) { return k === 'index' || k === 'all' ? k : 'package'; }
 
 function statsURL(p) {
   var q = 'window=' + encodeURIComponent(p.window);
   if (p.host) q += '&host=' + encodeURIComponent(p.host);
   if (p.client) q += '&client=' + encodeURIComponent(p.client);
   if (p.pkg) q += '&pkg=' + encodeURIComponent(p.pkg);
+  if (p.host || p.client) q += '&kind=' + statsKindOf(p.kind);
   return pageBase() + 'stats?' + q;
 }
 
@@ -1725,6 +1732,19 @@ function statsHeader(p, title) {
   html += '</div>';
   if (statsSearchError) html += '<div class="detail-note">' + escapeHtml(statsSearchError) + '</div>';
   return html;
+}
+
+function statsKind(k) {
+  return showStats(Object.assign({}, statsCurrent, {kind: statsKindOf(k)}));
+}
+
+// statsFetchKindHtml is the icon ahead of a fetch row's name: a package for
+// a fetch that handed over a stored object, a page for an index read. The
+// glyph is hidden from screen readers, which read the word instead.
+function statsFetchKindHtml(e) {
+  var k = e.Kind || (e.ObjectKey ? 'package' : 'index');
+  var glyph = k === 'package' ? '\u{1F4E6}' : '\u{1F4C4}';
+  return '<span class="fetch-kind" title="' + k + '"><span aria-hidden="true">' + glyph + '</span><span class="sr-only">' + k + '</span></span> ';
 }
 
 function statsWindow(w, overview) {
@@ -1901,15 +1921,22 @@ async function statsHostHtml(p) {
   for (const t of names) html += '<tr><td>' + escapeHtml(t) + '</td><td>' + types[t].pulls + '</td><td>' + humanBytes(types[t].bytes) + '</td></tr>';
   if (!names.length) html += '<tr><td colspan="3">Nothing pulled in this window.</td></tr>';
   html += '</tbody></table></div>';
-  var ev = await statsFetch('/api/v1/audit?type=serve_fetch&limit=100&' + filter);
-  html += '<div class="dash-section"><h3>Last 100 fetches</h3>';
+  var kind = statsKindOf(p.kind);
+  var noun = kind === 'all' ? 'fetches' : kind + ' fetches';
+  var since = r.body.since ? '&since=' + encodeURIComponent(r.body.since) : '';
+  var ev = await statsFetch('/api/v1/audit?type=serve_fetch&limit=100&' + filter + (kind === 'all' ? '' : '&kind=' + kind) + since);
+  html += '<div class="dash-section"><h3>Last 100 ' + noun + '</h3><div class="stats-controls">';
+  for (const k of statsKinds) {
+    html += '<button class="tree-action-btn' + (k[0] === kind ? ' active' : '') + '" onclick="statsKind(\'' + k[0] + '\')">' + k[1] + '</button>';
+  }
+  html += '</div>';
   if (!ev.ok || !Array.isArray(ev.body)) return html + '<div class="detail-note">' + statsRefusal(ev) + '</div></div>';
   html += '<table class="advisories stats-fetches"><thead><tr><th>Time</th><th>Type</th><th>Package</th><th>Version</th><th>Bytes</th><th>From</th></tr></thead><tbody>';
   for (const e of ev.body) {
-    html += '<tr><td>' + escapeHtml(e.Timestamp) + '</td><td>' + escapeHtml(e.PkgType) + '</td><td>' + statsFetchPackageHtml(e) + '</td><td>' + escapeHtml(e.PkgVersion || '-') +
+    html += '<tr><td>' + escapeHtml(e.Timestamp) + '</td><td>' + escapeHtml(e.PkgType) + '</td><td>' + statsFetchKindHtml(e) + statsFetchPackageHtml(e) + '</td><td>' + escapeHtml(e.PkgVersion || '-') +
       '</td><td>' + (e.Bytes == null ? 'unrecorded' : humanBytes(e.Bytes)) + '</td><td>' + escapeHtml(e.ServedFrom || (e.ObjectKey ? 'catalog' : 'index')) + '</td></tr>';
   }
-  if (!ev.body.length) html += '<tr><td colspan="6">No fetches recorded.</td></tr>';
+  if (!ev.body.length) html += '<tr><td colspan="6">No ' + noun + ' recorded in this window.</td></tr>';
   return html + '</tbody></table></div>';
 }
 

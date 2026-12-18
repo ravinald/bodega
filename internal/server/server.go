@@ -2308,7 +2308,12 @@ func (s *Server) handleAPIAudit(w http.ResponseWriter, r *http.Request) {
 		PkgName:   q.Get("name"),
 		ClientIP:  q.Get("client"),
 		Identity:  q.Get("identity"),
+		Kind:      q.Get("kind"),
 		Limit:     50,
+	}
+	if err := audit.ValidateFetchKind(f.Kind); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "kind: " + err.Error()})
+		return
 	}
 	if since := q.Get("since"); since != "" {
 		if t, err := time.Parse("2006-01-02", since); err == nil {

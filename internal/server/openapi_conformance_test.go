@@ -551,3 +551,27 @@ func TestReviewReleaseVersionPreservesPrerelease(t *testing.T) {
 		}
 	}
 }
+
+// GET /api/v1/audit documents kind= with the two values the handler accepts,
+// and AuditEvent the Kind each serve_fetch row carries (#522).
+func TestOpenAPIDocumentsAuditKind(t *testing.T) {
+	doc := loadSpec(t)
+	get, _ := doc.Paths["/api/v1/audit"]["get"].(map[string]any)
+	params, _ := get["parameters"].([]any)
+	var enum []string
+	for _, p := range params {
+		m, _ := p.(map[string]any)
+		if m["name"] != "kind" {
+			continue
+		}
+		schema, _ := m["schema"].(map[string]any)
+		vals, _ := schema["enum"].([]any)
+		for _, v := range vals {
+			enum = append(enum, fmt.Sprint(v))
+		}
+	}
+	assertSameSet(t, "/api/v1/audit kind enum", enum, []string{audit.FetchKindPackage, audit.FetchKindIndex})
+	if _, ok := doc.Components.Schemas["AuditEvent"].Properties["Kind"]; !ok {
+		t.Error("AuditEvent does not document Kind")
+	}
+}

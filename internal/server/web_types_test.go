@@ -1983,6 +1983,7 @@ globalThis.fetch = async function(url) {
   for (const st of JSON.parse(process.env.STATS_STEPS || 'null') || []) {
     if (st.search !== undefined) await statsSearch(st.search);
     if (st.show) await showStats(st.show);
+    if (st.kind !== undefined) await statsKind(st.kind);
   }
   await new Promise(setImmediate);
   const d = document.getElementById('detail');
@@ -2177,7 +2178,7 @@ func TestWebStatsHostsRefusalNamesCause(t *testing.T) {
 	routes := statsRoutes(true)
 	routes["/api/v1/audit"] = statsRoute{http.StatusForbidden, acl}
 	got := runStatsPage(t, "/stats", "?window=7d&host=web-01", routes)
-	if !strings.Contains(got.HTML, "Last 100 fetches") || !strings.Contains(got.HTML, "192.0.2.9") {
+	if !strings.Contains(got.HTML, "Last 100 package fetches") || !strings.Contains(got.HTML, "192.0.2.9") {
 		t.Errorf("drill-down's refused audit read does not name the address the server saw:\n%s", got.HTML)
 	}
 }
@@ -2211,12 +2212,12 @@ func TestWebStatsDrillDown(t *testing.T) {
 	if len(got.asked("/api/v1/audit?type=serve_fetch&limit=100&identity=web-01")) != 1 {
 		t.Errorf("drill-down did not read the host's last 100 fetches: %v", got.Asked)
 	}
-	for _, want := range []string{"Last 100 fetches", "hello_2.10_amd64.deb", "cache_hit", "unrecorded", `data-inventory="web-01"`, `<div class="label">Last seen</div>`} {
+	for _, want := range []string{"Last 100 package fetches", "hello_2.10_amd64.deb", "cache_hit", "unrecorded", `data-inventory="web-01"`, `<div class="label">Last seen</div>`} {
 		if !strings.Contains(got.HTML, want) {
 			t.Errorf("drill-down lacks %q:\n%s", want, got.HTML)
 		}
 	}
-	if got.URL != "/stats?window=7d&host=web-01" {
+	if got.URL != "/stats?window=7d&host=web-01&kind=package" {
 		t.Errorf("address bar = %q", got.URL)
 	}
 
@@ -2229,14 +2230,88 @@ func TestWebStatsDrillDown(t *testing.T) {
 	}
 }
 
+// A host's fetch list shows package fetches by default and switches to
+// index reads or every fetch from controls above it, asking the audit route
+// for that kind within the window rather than filtering the rows it already
+// holds, so an apt update's index reads cannot push the packages out (#522).
+func TestWebStatsFetchKind(t *testing.T) {
+	routes := statsRoutes(true)
+	routes["/api/v1/stats/hosts"] = statsRoute{200, map[string]any{"window": "7d", "since": "2026-12-04T12:30:00Z", "hosts": []map[string]any{}}}
+	routes["/api/v1/audit"] = statsRoute{200, []map[string]any{
+		{"Timestamp": "2026-12-11T12:00:00Z", "PkgType": "apt", "PkgName": "pool/main/h/hello/hello_2.10_amd64.deb", "ObjectKey": "k", "Kind": "package"},
+		{"Timestamp": "2026-12-11T11:00:00Z", "PkgType": "apt", "PkgName": "dists/noble/InRelease", "Kind": "index"},
+	}}
+	const since = "&since=2026-12-04T12%3A30%3A00Z"
+
+	def := runStatsPage(t, "/stats", "?window=7d&host=web-01", routes)
+	if len(def.asked("/api/v1/audit?type=serve_fetch&limit=100&identity=web-01&kind=package"+since)) != 1 {
+		t.Errorf("default view did not ask for package fetches in the window: %v", def.Asked)
+	}
+	if def.URL != "/stats?window=7d&host=web-01&kind=package" {
+		t.Errorf("default address bar = %q, want kind=package in it", def.URL)
+	}
+	for _, want := range []string{
+		"Last 100 package fetches",
+		`<button class="tree-action-btn active" onclick="statsKind('package')">Packages</button>`,
+		`onclick="statsKind('index')">Indexes</button>`, `onclick="statsKind('all')">All</button>`,
+		`<span class="fetch-kind" title="package"><span aria-hidden="true">` + "\U0001F4E6" + `</span><span class="sr-only">package</span></span>`,
+		`<span class="fetch-kind" title="index"><span aria-hidden="true">` + "\U0001F4C4" + `</span><span class="sr-only">index</span></span>`,
+	} {
+		if !strings.Contains(def.HTML, want) {
+			t.Errorf("default view lacks %s:\n%s", want, def.HTML)
+		}
+	}
+	if strings.Index(def.HTML, `class="sr-only">package`) > strings.Index(def.HTML, "hello_2.10_amd64.deb") {
+		t.Error("the kind icon does not come ahead of the package name")
+	}
+
+	for _, tc := range []struct{ kind, asked, url, heading string }{
+		{"index", "&kind=index" + since, "&kind=index", "Last 100 index fetches"},
+		{"all", since, "&kind=all", "Last 100 fetches"},
+		{"package", "&kind=package" + since, "&kind=package", "Last 100 package fetches"},
+	} {
+		// Clicking the control from another kind's view.
+		from := "index"
+		if tc.kind == "index" {
+			from = "all"
+		}
+		got := runStatsPage(t, "/stats", "?window=7d&host=web-01&kind="+from, routes, map[string]any{"kind": tc.kind})
+		last := got.asked("/api/v1/audit")[len(got.asked("/api/v1/audit"))-1]
+		if last != "/api/v1/audit?type=serve_fetch&limit=100&identity=web-01"+tc.asked {
+			t.Errorf("%s control asked %q", tc.kind, last)
+		}
+		if got.URL != "/stats?window=7d&host=web-01"+tc.url {
+			t.Errorf("%s control put %q in the address bar", tc.kind, got.URL)
+		}
+		if !strings.Contains(got.HTML, "<h3>"+tc.heading+"</h3>") || !strings.Contains(got.HTML, `active" onclick="statsKind('`+tc.kind+`')`) {
+			t.Errorf("%s control: heading or active button wrong:\n%s", tc.kind, got.HTML)
+		}
+		// A reload of that address opens the same kind.
+		reload := runStatsPage(t, "/stats", strings.TrimPrefix(got.URL, "/stats"), routes)
+		if len(reload.asked("/api/v1/audit?type=serve_fetch&limit=100&identity=web-01"+tc.asked)) != 1 || reload.URL != got.URL {
+			t.Errorf("reloading %q asked %v and kept %q", got.URL, reload.Asked, reload.URL)
+		}
+	}
+
+	routes["/api/v1/audit"] = statsRoute{200, []map[string]any{}}
+	empty := runStatsPage(t, "/stats", "?window=7d&host=web-01", routes)
+	if !strings.Contains(empty.HTML, "No package fetches recorded in this window.") {
+		t.Errorf("empty package list does not name the kind and the window:\n%s", empty.HTML)
+	}
+	idx := runStatsPage(t, "/stats", "?window=7d&host=web-01&kind=index", routes)
+	if !strings.Contains(idx.HTML, "No index fetches recorded in this window.") {
+		t.Errorf("empty index list does not name the kind and the window:\n%s", idx.HTML)
+	}
+}
+
 // The search box takes host:, ip: and pkg:, each matched exactly; a package
 // opens the hosts that pulled it and links its catalog entry.
 func TestWebStatsSearchTerms(t *testing.T) {
 	for _, tc := range []struct {
 		term, url, asked string
 	}{
-		{"host:web-01", "/stats?window=24h&host=web-01", "/api/v1/stats/hosts?window=24h&identity=web-01"},
-		{"ip:10.0.0.5", "/stats?window=24h&client=10.0.0.5", "/api/v1/stats/hosts?window=24h&client=10.0.0.5"},
+		{"host:web-01", "/stats?window=24h&host=web-01&kind=package", "/api/v1/stats/hosts?window=24h&identity=web-01"},
+		{"ip:10.0.0.5", "/stats?window=24h&client=10.0.0.5&kind=package", "/api/v1/stats/hosts?window=24h&client=10.0.0.5"},
 		{"pkg:apt/hello", "/stats?window=24h&pkg=apt%2Fhello", "/api/v1/stats/hosts?window=24h&pkg_type=apt&name=hello"},
 	} {
 		got := runStatsPage(t, "/stats", "", statsRoutes(true), map[string]any{"search": tc.term})
@@ -2426,7 +2501,7 @@ func TestWebStatsStaysUnderPathPrefix(t *testing.T) {
 			if want := base + "stats?window=24h"; got.Opened != want {
 				t.Errorf("opening %sstats put %q in the address bar, want %q", base, got.Opened, want)
 			}
-			if want := []string{base + "stats?window=7d&host=web-01"}; !slices.Equal(got.Pushed, want) {
+			if want := []string{base + "stats?window=7d&host=web-01&kind=package"}; !slices.Equal(got.Pushed, want) {
 				t.Errorf("drilling into a host pushed %q, want %q", got.Pushed, want)
 			}
 			if want := []string{base}; !slices.Equal(got.Replaced, want) || got.Left != base {

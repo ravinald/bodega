@@ -167,7 +167,7 @@ func TestStatsTables(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bodega stats --host: %v\n%s", err, out)
 	}
-	for _, want := range []string{"web-01, 24h: 2 pulls", "Last 20 fetches:", "cache_hit", "cache_miss", "bodega audit events --type serve_fetch --identity web-01"} {
+	for _, want := range []string{"web-01, 24h: 2 pulls", "Last 20 package fetches:", "cache_hit", "cache_miss", "bodega audit events --type serve_fetch --identity web-01"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("bodega stats --host lacks %q:\n%s", want, out)
 		}
@@ -291,4 +291,45 @@ func TestUsageDocStatsRefusal(t *testing.T) {
 			t.Errorf("the Stats page section does not mention %s", term)
 		}
 	}
+}
+
+// TestUsageDocFetchKind holds the audit events, bodega stats and Stats page
+// sections to the two fetch kinds: how a row's kind is decided, the filters,
+// the defaults and the page's icon (#522).
+func TestUsageDocFetchKind(t *testing.T) {
+	usage := readDoc(t, "usage.md")
+	section := func(start, end string) string {
+		i := strings.Index(usage, start)
+		if i < 0 || !strings.Contains(usage[i:], end) {
+			t.Fatalf("docs/usage.md has no %q section ending before %q", start, end)
+		}
+		return usage[i : i+strings.Index(usage[i:], end)]
+	}
+	for name, tc := range map[string]struct {
+		text  string
+		terms []string
+	}{
+		"bodega audit events": {section("### `bodega audit events [flags]`", "### `bodega audit admissions"),
+			[]string{"| `--kind`", "`KIND` column", "`object_key` is set", "`package`", "`index`", "`--limit` counts only rows of that kind", "With no `--kind`, every row is listed"}},
+		"bodega stats": {section("### `bodega stats`", "### `bodega reset`"),
+			[]string{"| `--kind`   | package", "`all`", "package fetches by default", "names a stored object", "applied in the query", "`KIND` column"}},
+		"Stats page": {section("### Stats page", "## Manifest Integrity"),
+			[]string{"**Packages**, **Indexes** and **All**", "opens on package fetches", "`object_key` is set", "`kind=package`", "`kind=index`", "`kind=all`",
+				"**All** sends none", "**Last 100 package fetches**", "icon for its kind", "screen reader", "no fetches of that kind were recorded in the window"}},
+	} {
+		for _, term := range tc.terms {
+			if !strings.Contains(tc.text, term) {
+				t.Errorf("the %s section does not mention %s", name, term)
+			}
+		}
+	}
+	for _, line := range strings.Split(usage, "\n") {
+		if strings.HasPrefix(line, "| GET    | `/api/v1/audit` ") {
+			if !strings.Contains(line, "`kind=package`") || !strings.Contains(line, "400") || !strings.Contains(line, "`Kind`") {
+				t.Errorf("the /api/v1/audit row does not document kind=, its 400 and the per-row Kind:\n%s", line)
+			}
+			return
+		}
+	}
+	t.Error("docs/usage.md has no /api/v1/audit row")
 }

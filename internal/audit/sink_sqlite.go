@@ -145,6 +145,13 @@ func (s *sqliteSink) QueryEvents(ctx context.Context, f Filter) ([]StoredEvent, 
 		where = append(where, "identity = ?")
 		args = append(args, f.Identity)
 	}
+	kind, err := fetchKindWhere(f.Kind, func(v any) string { args = append(args, v); return "?" })
+	if err != nil {
+		return nil, err
+	}
+	if kind != "" {
+		where = append(where, kind)
+	}
 	if !f.Since.IsZero() {
 		where = append(where, "timestamp >= ?")
 		args = append(args, f.Since.UTC().Format(time.RFC3339Nano))

@@ -23,6 +23,7 @@ func newAuditEventsCmd(gf *globalFlags) *cobra.Command {
 		since     string
 		limit     int
 		identity  string
+		kind      string
 	)
 
 	cmd := &cobra.Command{
@@ -39,11 +40,20 @@ Examples:
   bodega audit events --client 10.0.0.5 --since 2026-04-07
   bodega audit events --identity build-07                # every request an identity binding attributed
   bodega audit events --type denied --limit 50           # requests the server refused
+  bodega audit events --identity web-01 --kind package   # the packages a host fetched, no index reads
 
 A "denied" event carries the gate that refused it in the STATUS column:
 deny_list, client_ip_unparsable, ip_not_permitted, no_tokens_configured,
-token_missing, token_invalid, token_expired, admin_only.`,
+token_missing, token_invalid, token_expired, admin_only.
+
+KIND is set on serve_fetch rows: "package" when bodega handed over a stored
+object (the row has an object key), "index" when it answered with metadata
+(an apt index, a packument, a simple page). --kind package or --kind index
+keeps one kind in the query itself, so --limit counts only that kind.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := audit.ValidateFetchKind(kind); err != nil {
+				return fmt.Errorf("--kind: %w", err)
+			}
 			db, err := openQueryableAuditDB(gf, "the audit events `audit events` queries")
 			if err != nil {
 				return err
@@ -57,6 +67,7 @@ token_missing, token_invalid, token_expired, admin_only.`,
 				ClientIP:  clientIP,
 				Actor:     actor,
 				Identity:  identity,
+				Kind:      kind,
 				Limit:     limit,
 			}
 
@@ -88,8 +99,8 @@ token_missing, token_invalid, token_expired, admin_only.`,
 			// nothing bound it; ACTOR is the CLI/TUI user. CLIENT and IDENTITY
 			// are printed together on purpose — the deny list matched on the
 			// address, and one identity holds several.
-			fmt.Printf("%-20s %-12s %-8s %-40s %-20s %-20s %-15s %-14s %-12s %s\n",
-				"TIMESTAMP", "EVENT", "TYPE", "NAME", "VERSION", "STATUS", "CLIENT", "IDENTITY", "ACTOR", "DURATION")
+			fmt.Printf("%-20s %-12s %-8s %-8s %-40s %-20s %-20s %-15s %-14s %-12s %s\n",
+				"TIMESTAMP", "EVENT", "KIND", "TYPE", "NAME", "VERSION", "STATUS", "CLIENT", "IDENTITY", "ACTOR", "DURATION")
 			fmt.Println("---")
 
 			for _, ev := range events {
@@ -97,9 +108,10 @@ token_missing, token_invalid, token_expired, admin_only.`,
 				if ev.DurationMs > 0 {
 					dur = fmt.Sprintf("%dms", ev.DurationMs)
 				}
-				fmt.Printf("%-20s %-12s %-8s %-40s %-20s %-20s %-15s %-14s %-12s %s\n",
+				fmt.Printf("%-20s %-12s %-8s %-8s %-40s %-20s %-20s %-15s %-14s %-12s %s\n",
 					ev.Timestamp.Format("2006-01-02 15:04:05"),
 					ev.EventType,
+					ev.Kind,
 					ev.PkgType,
 					truncate(ev.PkgName, 40),
 					truncate(ev.PkgVersion, 20),
@@ -129,6 +141,7 @@ token_missing, token_invalid, token_expired, admin_only.`,
 	cmd.Flags().StringVar(&identity, "identity", "", "Identity filter: a bound host name, or the issuer of an exchanged token")
 	cmd.Flags().StringVar(&since, "since", "", "Show events after this time (RFC3339 or YYYY-MM-DD)")
 	cmd.Flags().IntVar(&limit, "limit", 20, "Maximum number of events to show")
+	cmd.Flags().StringVar(&kind, "kind", "", "serve_fetch kind filter: package (handed over a stored object) or index (metadata)")
 
 	return cmd
 }

@@ -853,6 +853,18 @@ paths:
           schema:
             type: string
           description: "ISO date or RFC3339 timestamp"
+        - name: kind
+          in: query
+          schema:
+            type: string
+            enum: [package, index]
+          description: >
+            Only rows of one kind, selected in the query so limit counts
+            within it. package is every row whose ObjectKey is set (a
+            serve_fetch that handed over a stored artifact); index is every
+            serve_fetch whose ObjectKey is empty (an apt index, a packument, a
+            simple page). Absent returns every row. Any other value answers
+            400 naming the two.
         - name: limit
           in: query
           schema:
@@ -4416,6 +4428,12 @@ components:
           description: >-
             Lowercase hex SHA-256 bodega recorded for ObjectKey. Empty when
             ObjectKey is, or when nothing recorded a SHA-256 for the key.
+        Kind:
+          type: string
+          enum: [package, index]
+          description: >-
+            On a serve_fetch row, package when ObjectKey is set and index when
+            it is empty. Absent on every other event.
         Bytes:
           type: integer
           format: int64

@@ -1585,6 +1585,7 @@ See [Audit Trail](#audit-trail).
 | `--identity` |         | Identity filter: the host name an identity binding resolved the request to, or the issuer of an [exchanged token](#ci-token-exchange) |
 | `--actor`    |         | Actor filter: the OS user for CLI and TUI events, the ID token subject for a request carrying an exchanged token                      |
 | `--since`    |         | Show events after this time (RFC3339 or YYYY-MM-DD)                                                                                   |
+| `--kind`     |         | `package` or `index`: one kind of `serve_fetch` row, see below                                                                        |
 | `--limit`    | `20`    | Max events to show                                                                                                                    |
 
 `--type` takes one of `init`, `reset`, `status`, `fetch`, `build`, `package`, `upload`, `sync`, `create`, `delete`, `repair`, `refresh`, `hide`, `freeze`, `edit`, `show`, `policy`, `revet`, `checksum_database`, `override`, `queue`, `inventory`, `gc`, `npm_audit`, `serve_start`, `serve_stop`, `serve_fetch`, `cache` and `denied`.
@@ -1599,7 +1600,16 @@ bodega audit events --pkg-type gomod --since 2026-04-07
 bodega audit events --client 10.0.0.5
 bodega audit events --identity build-07                # every request one host made
 bodega audit events --actor repo:acme/web:ref:refs/heads/main   # every request one workflow made
+bodega audit events --identity web-01 --kind package   # the packages one host fetched, no index reads
 ```
+
+The `KIND` column names the kind of each `serve_fetch` row, decided by its object key, and is blank on every other event:
+
+- `package`: the row names the stored object bodega handed over (`object_key` is set), such as an apt pool `.deb`, an npm tarball or a wheel.
+- `index`: the row names no stored object, because bodega answered with metadata, such as an apt `InRelease`, `Packages`, `Translation-en` or `Components-amd64.yml`, an npm packument or a PyPI simple page.
+
+`--kind` keeps one kind in the query itself, so `--limit` counts only rows of that kind: after an `apt update`, `--kind package` still reaches the package a host installed before it.
+With no `--kind`, every row is listed; any value other than `package` or `index` is refused.
 
 The `VERSION` column is the version the row recorded, blank where the request named none.
 An apt `serve_fetch` row names the package and version a pool download delivered, or, for a by-hash request, the index the suite's last recorded `Release` lists under that digest in the requested directory, as `{suite}/{path}` without the compression suffix (`noble-security/universe/i18n/Translation-en`).
@@ -1691,15 +1701,18 @@ It calls the same functions `GET /api/v1/stats` and `GET /api/v1/stats/hosts` an
 | `--window` | `24h`   | `24h` (hourly series), `7d` or `30d` (daily series)                              |
 | `--host`   | none    | One identity: its pulls and bytes per type, and its last 20 fetches              |
 | `--client` | none    | The same for one client address, for a host no identity binding names            |
+| `--kind`   | package | With `--host` or `--client`, which fetches to list: `package`, `index` or `all`  |
 | `--pkg`    | none    | One package as `{type}/{name}`: the hosts that pulled it                         |
 | `--json`   | off     | Print the API's JSON (`/api/v1/stats`, or `/api/v1/stats/hosts` with a selector) |
 
 `--host`, `--client` and `--pkg` each select one view, so give at most one.
+`--kind` applies only to the fetch list `--host` and `--client` print, and is refused without one of them.
 
 ```bash
 bodega stats                      # totals, per type, and every host, last 24h
 bodega stats --window 7d          # the same over 7 days
-bodega stats --host web-01        # one host's per-type pulls and its last 20 fetches
+bodega stats --host web-01        # one host's per-type pulls and its last 20 package fetches
+bodega stats --host web-01 --kind index   # its last 20 index reads instead
 bodega stats --pkg apt/hello      # the hosts that pulled a package
 bodega stats --json               # GET /api/v1/stats
 ```
@@ -1709,6 +1722,11 @@ A pull is a `serve_fetch` row naming a stored object (`object_key`); an index re
 Bytes count what the response wrote to the client, from the row's `bytes` column, and `bytes_unrecorded` counts the rows written before bodega recorded bytes, so a total built from older rows says how much it is missing instead of reading low.
 The package view matches the row's name, and for apt, whose `serve_fetch` name is the pool path, the package name parsed from the object key.
 The hosts list is sorted by pulls, and a host with no identity binding is listed by client address.
+
+A host's fetch list holds package fetches by default, because one `apt update` writes dozens of index reads that would otherwise fill the last 20 and push out the package the host installed.
+A row's kind is decided as in [`bodega audit events`](#bodega-audit-events-flags): `package` when it names a stored object, `index` when it does not.
+The filter is applied in the query, so the 20 rows are 20 of that kind; `--kind index` lists index reads and `--kind all` both.
+The `KIND` column names each row's kind, and the line under the list gives the `bodega audit events` command, with the same `--kind`, that lists the rest.
 
 Storage is measured on each run by listing every type's prefix on every distinct backend and summing object sizes.
 A backend that cannot be listed (one with no listing support, or one that refuses the request) is named under the table, and its type's figures print as unknown rather than as zero.
@@ -12947,30 +12965,30 @@ It reads the whole catalog from storage in the background at start and again aft
 
 ### Read endpoints
 
-| Method | Path                                                   | Description                                                                                                                                                                             |
-| ------ | ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| GET    | `/api/v1/packages`                                     | All entries across all types; `summary=true` leaves out each version's `vetting.osv.severity`                                                                                           |
-| GET    | `/api/v1/advisories`                                   | OSV advisories across the catalog, ranked by priority then hosts; `limit` (default 50) caps the list                                                                                    |
-| GET    | `/api/v1/packages/{type}`                              | Entries for one type                                                                                                                                                                    |
-| GET    | `/api/v1/packages/{type}/{name}`                       | Single entry details, with `client_config`: what a client of the package installs. See [`client_config`](#client_config-on-get-apiv1packagestypename)                                   |
-| GET    | `/api/v1/packages/{type}/{name}/{version}`             | One version, as a manifest scoped to it. Carries the `vetting.osv.*` keys on `metadata`                                                                                                 |
-| GET    | `/api/v1/status`                                       | Health check with entry counts, one storage probe row per backend, and the apt client state                                                                                             |
-| GET    | `/api/v1/config`                                       | Non-sensitive config (bucket, region, manifest_dir)                                                                                                                                     |
-| GET    | `/api/v1/metrics`                                      | Package, version, frozen, hidden, dependency-edge and orphan counts, overall and per type, from the stored metrics or computed on demand                                                |
-| GET    | `/api/v1/stats`                                        | Served traffic over `?window=` (`24h`, `7d`, `30d`): totals, per type, a series, storage. Read scope, cached 60s; 501 under a write-only sink. See [`bodega stats`](#bodega-stats)      |
-| GET    | `/api/v1/stats/hosts`                                  | Pulls and bytes per host over `?window=`, narrowed by `identity`, `client`, or `pkg_type` and `name`. Admin-gated. See [`bodega stats`](#bodega-stats)                                  |
-| GET    | `/api/v1/packages/{type}/{name}/{version}/attestation` | The newest attestation bodega signed for the version, else the `attestation_uri` passthrough; `?source=upstream` forces the passthrough. See [Attestations](#fetching)                  |
-| GET    | `/api/v1/attestation/keys`                             | Every published attestation signing key, unauthenticated. See [Attestation signing key](#attestation-signing-key)                                                                       |
-| GET    | `/api/v1/audit`                                        | Query audit events (supports filters). `after_id` pages oldest first from a cursor; see [Reading the trail in pages](#reading-the-trail-in-pages)                                       |
-| GET    | `/api/v1/profiles/{name}/pins`                         | One profile's pins, with their reason, review date and OSV state. `?stale=true` narrows to the overdue ones. Admin-gated. See [Pins as recorded decisions](#pins-as-recorded-decisions) |
-| GET    | `/client/plan`, `/client/plan.txt`                     | Which client files the requesting host installs, from its identity and profile. See [Client plan and per-system files](#client-plan-and-per-system-files)                               |
-| GET    | `/client/setup.sh`                                     | The client setup script, behind the same admission as the plan. See [Setup script](#setup-script)                                                                                       |
-| GET    | `/client/{system}`                                     | One system's client file, rendered for the requesting host                                                                                                                              |
-| GET    | `/client/osquery-ship.sh`                              | The osquery result-log shipper. See [Mode B: the result-log shipper](#mode-b-the-result-log-shipper)                                                                                    |
-| GET    | `/healthz`                                             | Health probe (returns `ok`)                                                                                                                                                             |
-| GET    | `/api/v1/inventory`                                    | Every mapped host: sources, staleness, counts by class. Needs `admin`; see [Inventory](#inventory)                                                                                      |
-| GET    | `/api/v1/inventory/{identity}`                         | One host's classified current set. Needs `admin`; see [Inventory](#inventory)                                                                                                           |
-| GET    | `/api/v1/inventory/by-package/{type}/{name}`           | Each host and source whose latest report holds the package (`?version=` narrows it). Needs `admin`; see [Inventory](#inventory)                                                         |
+| Method | Path                                                   | Description                                                                                                                                                                                                                                                                                                                                                |
+| ------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/api/v1/packages`                                     | All entries across all types; `summary=true` leaves out each version's `vetting.osv.severity`                                                                                                                                                                                                                                                              |
+| GET    | `/api/v1/advisories`                                   | OSV advisories across the catalog, ranked by priority then hosts; `limit` (default 50) caps the list                                                                                                                                                                                                                                                       |
+| GET    | `/api/v1/packages/{type}`                              | Entries for one type                                                                                                                                                                                                                                                                                                                                       |
+| GET    | `/api/v1/packages/{type}/{name}`                       | Single entry details, with `client_config`: what a client of the package installs. See [`client_config`](#client_config-on-get-apiv1packagestypename)                                                                                                                                                                                                      |
+| GET    | `/api/v1/packages/{type}/{name}/{version}`             | One version, as a manifest scoped to it. Carries the `vetting.osv.*` keys on `metadata`                                                                                                                                                                                                                                                                    |
+| GET    | `/api/v1/status`                                       | Health check with entry counts, one storage probe row per backend, and the apt client state                                                                                                                                                                                                                                                                |
+| GET    | `/api/v1/config`                                       | Non-sensitive config (bucket, region, manifest_dir)                                                                                                                                                                                                                                                                                                        |
+| GET    | `/api/v1/metrics`                                      | Package, version, frozen, hidden, dependency-edge and orphan counts, overall and per type, from the stored metrics or computed on demand                                                                                                                                                                                                                   |
+| GET    | `/api/v1/stats`                                        | Served traffic over `?window=` (`24h`, `7d`, `30d`): totals, per type, a series, storage. Read scope, cached 60s; 501 under a write-only sink. See [`bodega stats`](#bodega-stats)                                                                                                                                                                         |
+| GET    | `/api/v1/stats/hosts`                                  | Pulls and bytes per host over `?window=`, narrowed by `identity`, `client`, or `pkg_type` and `name`. Admin-gated. See [`bodega stats`](#bodega-stats)                                                                                                                                                                                                     |
+| GET    | `/api/v1/packages/{type}/{name}/{version}/attestation` | The newest attestation bodega signed for the version, else the `attestation_uri` passthrough; `?source=upstream` forces the passthrough. See [Attestations](#fetching)                                                                                                                                                                                     |
+| GET    | `/api/v1/attestation/keys`                             | Every published attestation signing key, unauthenticated. See [Attestation signing key](#attestation-signing-key)                                                                                                                                                                                                                                          |
+| GET    | `/api/v1/audit`                                        | Query audit events (supports filters). `after_id` pages oldest first from a cursor; see [Reading the trail in pages](#reading-the-trail-in-pages). `kind=package` or `kind=index` keeps one kind of `serve_fetch` row, any other value answers 400, and each `serve_fetch` row carries its `Kind`; see [`bodega audit events`](#bodega-audit-events-flags) |
+| GET    | `/api/v1/profiles/{name}/pins`                         | One profile's pins, with their reason, review date and OSV state. `?stale=true` narrows to the overdue ones. Admin-gated. See [Pins as recorded decisions](#pins-as-recorded-decisions)                                                                                                                                                                    |
+| GET    | `/client/plan`, `/client/plan.txt`                     | Which client files the requesting host installs, from its identity and profile. See [Client plan and per-system files](#client-plan-and-per-system-files)                                                                                                                                                                                                  |
+| GET    | `/client/setup.sh`                                     | The client setup script, behind the same admission as the plan. See [Setup script](#setup-script)                                                                                                                                                                                                                                                          |
+| GET    | `/client/{system}`                                     | One system's client file, rendered for the requesting host                                                                                                                                                                                                                                                                                                 |
+| GET    | `/client/osquery-ship.sh`                              | The osquery result-log shipper. See [Mode B: the result-log shipper](#mode-b-the-result-log-shipper)                                                                                                                                                                                                                                                       |
+| GET    | `/healthz`                                             | Health probe (returns `ok`)                                                                                                                                                                                                                                                                                                                                |
+| GET    | `/api/v1/inventory`                                    | Every mapped host: sources, staleness, counts by class. Needs `admin`; see [Inventory](#inventory)                                                                                                                                                                                                                                                         |
+| GET    | `/api/v1/inventory/{identity}`                         | One host's classified current set. Needs `admin`; see [Inventory](#inventory)                                                                                                                                                                                                                                                                              |
+| GET    | `/api/v1/inventory/by-package/{type}/{name}`           | Each host and source whose latest report holds the package (`?version=` narrows it). Needs `admin`; see [Inventory](#inventory)                                                                                                                                                                                                                            |
 
 #### `version` on `/api/v1/status`
 
@@ -15608,7 +15626,13 @@ The **Hosts** table needs an admin sign-in, because `/api/v1/stats/hosts` is adm
 When the server refuses the read (HTTP 403), the table's place holds the cause the server gave and nothing else: an address outside `admin_permit_cidr`, with the address the server saw and `bodega acl admin add {cidr}` to run on the bodega host; a sign-in that no longer reaches the server, with a prompt to sign in again; or the scope the token lacks.
 A refusal naming none of these shows the server's text as it arrived.
 Behind a reverse proxy, `trusted_proxies` decides which address the server sees, and the server's log records it on the `admin endpoint blocked` line as `client_ip`.
-A host's name opens its drill-down, `/stats?host={identity}` (or `?client={addr}` for an address no binding names): its pulls and bytes per type, its last 100 fetches from `GET /api/v1/audit`, and a link to its inventory page.
+A host's name opens its drill-down, `/stats?host={identity}` (or `?client={addr}` for an address no binding names): its pulls and bytes per type, its last 100 fetches in the window from `GET /api/v1/audit`, and a link to its inventory page.
+
+The fetch list opens on package fetches, and the **Packages**, **Indexes** and **All** buttons above it switch the kind.
+A row is a package fetch when it names the stored object bodega handed over (`object_key` is set) and an index read when it does not (an apt `InRelease` or `Packages` file, an npm packument).
+The choice travels in the URL as `kind=package`, `kind=index` or `kind=all`, beside `window=`, so a reload or a shared link opens the same list.
+The page sends it to `GET /api/v1/audit` as `kind=` (**All** sends none), so the 100 rows are 100 of that kind rather than whatever an `apt update` left on top.
+The heading names the kind shown (**Last 100 package fetches**), each row starts with an icon for its kind, a package box or a page, read out as "package" or "index" by a screen reader, and an empty list says no fetches of that kind were recorded in the window.
 
 The fetch table's **Package** cell shows the name the row recorded, linked to the package's catalog entry when the catalog holds it and otherwise to the hosts that pulled it (`pkg:{type}/{name}`), with a copy icon that copies the name.
 An apt pool download reads as its package and version (`xxd`, `9.1.0016-1ubuntu7.22`), and a by-hash request as the index it delivered (`noble-security/universe/i18n/Translation-en`).
