@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +16,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ravinald/bodega/internal/audit"
+	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/manifest"
 	"github.com/ravinald/bodega/internal/policy"
 )
@@ -1968,7 +1971,7 @@ globalThis.fetch = async function(url) {
   for (const p of __prefixes) {
     if (url.startsWith(p)) {
       const r = __routes[p];
-      return {ok: r.status < 400, status: r.status, json: async () => r.body, text: async () => JSON.stringify(r.body)};
+      return {ok: r.status < 400, status: r.status, json: async () => r.body, text: async () => typeof r.body === 'string' ? r.body : JSON.stringify(r.body)};
     }
   }
   return {ok: false, status: 404, json: async () => null, text: async () => ''};
@@ -2099,6 +2102,100 @@ func TestWebStatsSignedOutHidesHosts(t *testing.T) {
 	}
 	if !strings.Contains(got.HTML, `<div class="label">Pulls</div>`) {
 		t.Error("signed-out page dropped the traffic it may see")
+	}
+}
+
+// hostsRefusals asks a real server for /api/v1/stats/hosts the three ways it
+// refuses an admin read, and returns each text/plain body as written: from an
+// address outside admin_permit_cidr, with no credential, and with a token
+// holding only read.
+func hostsRefusals(t *testing.T) (acl, noCredential, scope string) {
+	t.Helper()
+	s := newACLServer(t, &config.Config{AdminPermitCIDR: []string{"127.0.0.0/8", "10.0.0.0/8"}})
+	admin := adminReader(t, s)
+	const reader = "bodega_ak_stats_reader" //nolint:gosec // G101: test fixture, not a credential.
+	if err := s.auditDB.InsertScopedToken(context.Background(), "stats-reader", "stats-reader",
+		audit.HashToken(reader, s.pepper), "", audit.ScopeRead, "test", nil); err != nil {
+		t.Fatalf("insert read token: %v", err)
+	}
+	h := s.handler()
+	get := func(addr, token string) string {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/stats/hosts?window=24h", nil)
+		req.RemoteAddr = addr
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/plain") {
+			t.Fatalf("GET from %s = %d %s, want a text/plain 403", addr, rec.Code, rec.Header().Get("Content-Type"))
+		}
+		return rec.Body.String()
+	}
+	return get("192.0.2.9:4000", admin), get("127.0.0.1:4000", ""), get("127.0.0.1:4000", reader)
+}
+
+// A signed-in admin page refused the hosts read names the cause the server
+// gave, not one sentence for every 403: the address outside the admin ACL
+// with the address the server saw, a sign-in that no longer reaches the
+// server, or the scope the token lacks.
+func TestWebStatsHostsRefusalNamesCause(t *testing.T) {
+	acl, noCred, scope := hostsRefusals(t)
+	for _, tc := range []struct {
+		name, body string
+		want       []string
+		not        []string
+	}{
+		{"acl", acl,
+			[]string{"outside the admin ACL", "192.0.2.9", "bodega acl admin add {cidr}", "trusted_proxies"},
+			[]string{"Sign in again", "lacks the scope"}},
+		{"no credential", noCred,
+			[]string{"the sign-in is gone", "Sign in again"},
+			[]string{"admin_permit_cidr", "lacks the scope"}},
+		{"scope", scope,
+			[]string{"lacks the scope admin"},
+			[]string{"admin_permit_cidr", "Sign in again"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			routes := statsRoutes(true)
+			routes["/api/v1/stats/hosts"] = statsRoute{http.StatusForbidden, tc.body}
+			got := runStatsPage(t, "/stats", "?window=24h", routes)
+			for _, w := range tc.want {
+				if !strings.Contains(got.HTML, w) {
+					t.Errorf("refusal for %q lacks %q:\n%s", tc.body, w, got.HTML)
+				}
+			}
+			for _, n := range tc.not {
+				if strings.Contains(got.HTML, n) {
+					t.Errorf("refusal for %q states a cause it did not carry (%q):\n%s", tc.body, n, got.HTML)
+				}
+			}
+		})
+	}
+
+	// The drill-down's audit read goes through the same fetch and refusal.
+	routes := statsRoutes(true)
+	routes["/api/v1/audit"] = statsRoute{http.StatusForbidden, acl}
+	got := runStatsPage(t, "/stats", "?window=7d&host=web-01", routes)
+	if !strings.Contains(got.HTML, "Last 100 fetches") || !strings.Contains(got.HTML, "192.0.2.9") {
+		t.Errorf("drill-down's refused audit read does not name the address the server saw:\n%s", got.HTML)
+	}
+}
+
+// A 403 whose body names no cause the page knows shows the server's words,
+// escaped: a proxy's refusal page reaches the pane as text, never as markup.
+func TestWebStatsHostsRefusalEscapesBody(t *testing.T) {
+	routes := statsRoutes(true)
+	routes["/api/v1/stats/hosts"] = statsRoute{http.StatusForbidden, `Denied by edge <script>alert(1)</script>`}
+	got := runStatsPage(t, "/stats", "?window=24h", routes)
+	if strings.Contains(got.HTML, "<script>") {
+		t.Fatalf("refusal body rendered as markup:\n%s", got.HTML)
+	}
+	if !strings.Contains(got.HTML, "Denied by edge &lt;script&gt;alert(1)&lt;/script&gt;") {
+		t.Errorf("refusal does not show the server's text, escaped:\n%s", got.HTML)
+	}
+	if strings.Contains(got.HTML, "admin_permit_cidr") {
+		t.Errorf("refusal names admin_permit_cidr, which the body did not:\n%s", got.HTML)
 	}
 }
 
@@ -2254,7 +2351,7 @@ globalThis.fetch = async function(url) {
   for (const p of __prefixes) {
     if (url.startsWith(p)) {
       const r = __routes[p];
-      return {ok: r.status < 400, status: r.status, json: async () => r.body, text: async () => JSON.stringify(r.body)};
+      return {ok: r.status < 400, status: r.status, json: async () => r.body, text: async () => typeof r.body === 'string' ? r.body : JSON.stringify(r.body)};
     }
   }
   return {ok: false, status: 404, json: async () => null, text: async () => ''};
