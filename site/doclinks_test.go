@@ -205,12 +205,17 @@ func loadUsageIndex(t testing.TB) usageIndex {
 
 var keyRow = regexp.MustCompile("^\\|\\s*`([a-z0-9_]+)`\\s*\\|")
 
+var keyHeader = regexp.MustCompile(`^\|\s*Key\s*\|`)
+
 // keyDefinitions finds the usage.md sections with a table whose rows open on a
 // key, such as the Upstream hosts table: that section explains the key, so its
 // mentions there need no link elsewhere, and the row itself stays a bare key.
+// A plain-word row defines the key only in a table headed Key: the identity
+// kinds table opens a row on `token` too, and that row is a binding kind, not
+// the client credential setting.
 func keyDefinitions(src string) map[string]bool {
 	defines := map[string]bool{}
-	section, fence := "", false
+	section, header, fence := "", "", false
 	for _, line := range strings.Split(src, "\n") {
 		if strings.HasPrefix(strings.TrimSpace(line), "```") {
 			fence = !fence
@@ -221,7 +226,14 @@ func keyDefinitions(src string) map[string]bool {
 		if strings.HasPrefix(line, "## ") {
 			section = strings.TrimPrefix(line, "## ")
 		}
-		if m := keyRow.FindStringSubmatch(line); m != nil {
+		if !strings.HasPrefix(line, "|") {
+			header = ""
+			continue
+		}
+		if header == "" {
+			header = line
+		}
+		if m := keyRow.FindStringSubmatch(line); m != nil && (strings.Contains(m[1], "_") || keyHeader.MatchString(header)) {
 			defines[section+"\x00"+m[1]] = true
 		}
 	}
@@ -307,9 +319,11 @@ func spanRange(n ast.Node, src []byte) (int, int, string) {
 }
 
 var (
-	keyFollows = regexp.MustCompile(`^\s+(?:keys?|config)\b`)
-	saysConfig = regexp.MustCompile(`(?i)\bconfig`)
-	inlineCode = regexp.MustCompile("`([^`]+)`")
+	keyFollows  = regexp.MustCompile(`^\s+(?:keys?|config)\b`)
+	saysConfig  = regexp.MustCompile(`(?i)\bconfig`)
+	saysBackend = regexp.MustCompile(`(?i)\bbackends?\b`)
+	saysDriver  = regexp.MustCompile(`(?i)\b(?:s3|gcs)\b`)
+	inlineCode  = regexp.MustCompile("`([^`]+)`")
 )
 
 // namesConfigKey reports whether the code span at src[start:stop] names the
@@ -317,7 +331,9 @@ var (
 // as `token`, `checksums` or `endpoint` is also a JSON field, a plan field, a
 // table or a command, so it is the key only where its context says so: under
 // the Configuration heading, followed by "key" or "config", on a line (a table
-// row with its header) that says config, or listed beside an underscored key.
+// row with its header) that says config or names an s3 or gcs backend, whose
+// keys are config keys, or listed beside an underscored key. "Backend" alone is
+// not enough: design.md names the checksums table beside per-backend storage.
 // Published pages keep one sentence per line, so the line is the sentence.
 func namesConfigKey(src []byte, start, stop int, section string, keys map[string]string) bool {
 	code := strings.Trim(string(src[start:stop]), "`")
@@ -337,7 +353,7 @@ func namesConfigKey(src []byte, start, stop int, section string, keys map[string
 		}
 		ctx = lines[head] + "\n" + ctx
 	}
-	if saysConfig.MatchString(ctx) {
+	if saysConfig.MatchString(ctx) || saysBackend.MatchString(ctx) && saysDriver.MatchString(ctx) {
 		return true
 	}
 	for _, m := range inlineCode.FindAllStringSubmatch(ctx, -1) {
@@ -818,7 +834,7 @@ func TestAuditTrailLinksTimezoneConfiguration(t *testing.T) {
 // A plain-word config key is the key only where its context says so; the same
 // word as a JSON field, a plan field or a redaction suffix is not.
 func TestNamesConfigKeyByContext(t *testing.T) {
-	keys := map[string]string{"token": configAnchor, "endpoint": configAnchor, "timezone": configAnchor, "audit_events": configAnchor, "storage_path": configAnchor}
+	keys := map[string]string{"token": configAnchor, "endpoint": configAnchor, "checksums": configAnchor, "timezone": configAnchor, "audit_events": configAnchor, "storage_path": configAnchor}
 	for _, c := range []struct {
 		page, section, span string
 		want                bool
@@ -831,10 +847,30 @@ func TestNamesConfigKeyByContext(t *testing.T) {
 		{"Bodies redact `token`, `access_token` and `secret` by JSON key.\n", "Audit Trail", "`token`", false},
 		{"The plan carries `mode`, `endpoint` and `interval`.\n", "Osquery", "`endpoint`", false},
 		{"| Kind | Key |\n| --- | --- |\n| `token` | an id |\n", "Design", "`token`", false},
+		{"An `s3` backend whose `endpoint` is Cloud Storage.\n", "Commands", "`endpoint`", true},
+		{"`checksums` is keyed by object key, as per-backend storage would be.\n", "Design", "`checksums`", false},
 	} {
 		start := strings.Index(c.page, c.span)
 		if got := namesConfigKey([]byte(c.page), start, start+len(c.span), c.section, keys); got != c.want {
 			t.Errorf("%q in %q: namesConfigKey = %v, want %v", c.span, c.page, got, c.want)
+		}
+	}
+}
+
+func TestPlainConfigKeysLinkAtFirstCommandReference(t *testing.T) {
+	usage := string(readRepo(t, "docs/usage.md"))
+	remote := mdSection(t, usage, "#### Importing to a remote server")
+	wantLink(t, "remote import first token config key", remote, "`token`", "#configuration")
+	move := mdSection(t, usage, "### `bodega pkg move <type> <name>[@<version>] --to <backend>`")
+	wantLink(t, "package move first endpoint config key", move, "`endpoint`", "#configuration")
+}
+
+func TestKeyDefinitionsNeedAKeyHeaderForPlainWords(t *testing.T) {
+	src := "## Commands\n\n| Kind | Key |\n| --- | --- |\n| `token` | an id |\n| `audit_sink` | x |\n\n## Configuration\n\n| Key | Default |\n| --- | --- |\n| `token` | none |\n"
+	defs := keyDefinitions(src)
+	for k, want := range map[string]bool{"Commands\x00token": false, "Commands\x00audit_sink": true, "Configuration\x00token": true} {
+		if defs[k] != want {
+			t.Errorf("keyDefinitions[%q] = %v, want %v", strings.ReplaceAll(k, "\x00", " / "), defs[k], want)
 		}
 	}
 }

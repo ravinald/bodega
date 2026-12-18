@@ -903,7 +903,7 @@ BODEGA_SERVER=https://bodega.example bodega pkg import catalog.json
 ```
 
 The server URL resolves through the usual chain: `--server`, then `$BODEGA_SERVER`, then [`server_url`](#configuration) in the config file.
-The bearer token comes from `$BODEGA_TOKEN`, then the unexpired credential [`bodega login`](#bodega-login---server-url---provider-name---allow-plaintext) saved for that server, then `token` in the config file, so a token never has to be written to disk on the host being cataloged.
+The bearer token comes from `$BODEGA_TOKEN`, then the unexpired credential [`bodega login`](#bodega-login---server-url---provider-name---allow-plaintext) saved for that server, then [`token`](#configuration) in the config file, so a token never has to be written to disk on the host being cataloged.
 
 Plaintext `http` is refused.
 A bearer token on an unencrypted link is readable by anything on the path, so the combination fails rather than warning; `--allow-plaintext` is the deliberate override for a trusted link.
@@ -1490,7 +1490,7 @@ binary/example-tool-v2: backends "default" and "mirror" are the same location (f
 ```
 
 The comparison is by where a key lands, not by how the backend is spelled.
-A `gcs` backend and an `s3` backend whose `endpoint` is Cloud Storage's S3-compatible API (`storage.googleapis.com`, its mTLS and regional hosts, path-style or `<bucket>.storage.googleapis.com`) are the same location when they name the same bucket and `prefix`, in either direction, and two locations when the bucket or the prefix differs.
+A `gcs` backend and an `s3` backend whose [`endpoint`](#configuration) is Cloud Storage's S3-compatible API (`storage.googleapis.com`, its mTLS and regional hosts, path-style or `<bucket>.storage.googleapis.com`) are the same location when they name the same bucket and `prefix`, in either direction, and two locations when the bucket or the prefix differs.
 A Cloud Storage host reached under another name, a Private Service Connect endpoint or your own DNS alias, is not recognized: do not move between two backends that reach one bucket that way.
 
 Both names are in the message because the configuration is deliberate: two names for one place is a documented way to stage a migration, so the operator needs to know which half to repoint.
@@ -15500,7 +15500,7 @@ Edit them with [`bodega acl deny`](#bodega-acl-admindenyproxies-addremovelist-ci
 ### Details pane
 
 Two fields report where an entry's bytes are.
-**Stored** answers whether the probe found the primary artifact and names the backend it looked on (`yes (backend default)`); **Object** prints that object's URI, prefixed with the backend's own label — `file://<storage_path>` for a local backend, `gs://<bucket>` for a gcs one, `s3://<bucket>` for an s3 one on AWS and `s3+<scheme>://<host>/<bucket>` for one reached through an `endpoint` that is not AWS's own (see [how a label is derived](#storage-backends)).
+**Stored** answers whether the probe found the primary artifact and names the backend it looked on (`yes (backend default)`); **Object** prints that object's URI, prefixed with the backend's own label — `file://<storage_path>` for a local backend, `gs://<bucket>` for a gcs one, `s3://<bucket>` for an s3 one on AWS and `s3+<scheme>://<host>/<bucket>` for one reached through an [`endpoint`](#configuration) that is not AWS's own (see [how a label is derived](#storage-backends)).
 Both read the backend the manifest entry records, so a local-only install reports its own disk rather than a bucket it never configured.
 
 Neither field is derived from [`bucket`](#configuration): an install carrying a leftover `bucket` key alongside `"storage_backend": "local"` printed an `s3://` URI over bytes on its own disk through v1.
