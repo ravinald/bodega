@@ -437,8 +437,8 @@ bodega audit events --type serve_fetch --pkg-type binary --client 192.0.2.10   #
 - **A project `.npmrc`.** It overrides the user's file, and doctor does not read it.
   You see the project install from the registry it names, with no row.
 - **`npm audit` with no OSV data.** bodega answers npm's advisory query, `/npm/-/npm/v1/security/advisories/bulk`, from the OSV database the npm admission gate reads, and sends nothing to the npm registry; see [`npm audit`](usage.md#npm-audit).
-  When that database was never synced, or is older than `osv_db_max_age`, and `osv_api_fallback` is off, it answers `503` naming the cause rather than an empty report.
-  You see `npm audit` exit 1 with `audit endpoint returned an error` and print bodega's JSON body naming the cause, while `npm install` installs and prints no vulnerability count; run `bodega policy osv sync npm` on the server.
+  When that database was never synced, or is older than [`osv_db_max_age`](usage.md#configuration), and [`osv_api_fallback`](usage.md#configuration) is off, it answers `503` naming the cause rather than an empty report.
+  You see `npm audit` exit 1 with `audit endpoint returned an error` and print bodega's JSON body naming the cause, while `npm install` installs and prints no vulnerability count; run [`bodega policy osv sync npm`](usage.md#bodega-policy-osv-syncsetlistremoverescanmalware) on the server.
 
 ### Publishing
 

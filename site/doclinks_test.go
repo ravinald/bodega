@@ -51,8 +51,8 @@ const configAnchor = "configuration"
 
 // configKeys reads the keys of bodega's config file from the json tags of the
 // Config struct, so a key added there is held to the linking rule without a
-// list here to update. A tag with no underscore ("bucket", "token") is also an
-// ordinary word in prose, so only the underscored keys are matched.
+// list here to update. Every key is read, underscored or not; namesConfigKey
+// decides whether a plain-word key such as `token` is the key where it appears.
 func configKeys(t testing.TB) map[string]string {
 	t.Helper()
 	fset := token.NewFileSet()
@@ -71,7 +71,7 @@ func configKeys(t testing.TB) map[string]string {
 			if field.Tag == nil {
 				continue
 			}
-			if m := tag.FindStringSubmatch(field.Tag.Value); m != nil && strings.Contains(m[1], "_") {
+			if m := tag.FindStringSubmatch(field.Tag.Value); m != nil {
 				keys[m[1]] = configAnchor
 			}
 		}
@@ -306,6 +306,48 @@ func spanRange(n ast.Node, src []byte) (int, int, string) {
 	return start, stop, b.String()
 }
 
+var (
+	keyFollows = regexp.MustCompile(`^\s+(?:keys?|config)\b`)
+	saysConfig = regexp.MustCompile(`(?i)\bconfig`)
+	inlineCode = regexp.MustCompile("`([^`]+)`")
+)
+
+// namesConfigKey reports whether the code span at src[start:stop] names the
+// config key it spells. An underscored name is nothing else. A plain word such
+// as `token`, `checksums` or `endpoint` is also a JSON field, a plan field, a
+// table or a command, so it is the key only where its context says so: under
+// the Configuration heading, followed by "key" or "config", on a line (a table
+// row with its header) that says config, or listed beside an underscored key.
+// Published pages keep one sentence per line, so the line is the sentence.
+func namesConfigKey(src []byte, start, stop int, section string, keys map[string]string) bool {
+	code := strings.Trim(string(src[start:stop]), "`")
+	if strings.Contains(code, "_") || section == "Configuration" {
+		return true
+	}
+	if keyFollows.Match(src[stop:]) {
+		return true
+	}
+	lines := strings.Split(string(src), "\n")
+	at := strings.Count(string(src[:start]), "\n")
+	ctx := lines[at]
+	if strings.HasPrefix(ctx, "|") {
+		head := at
+		for head > 0 && strings.HasPrefix(lines[head-1], "|") {
+			head--
+		}
+		ctx = lines[head] + "\n" + ctx
+	}
+	if saysConfig.MatchString(ctx) {
+		return true
+	}
+	for _, m := range inlineCode.FindAllStringSubmatch(ctx, -1) {
+		if _, ok := keys[m[1]]; ok && strings.Contains(m[1], "_") {
+			return true
+		}
+	}
+	return false
+}
+
 // pageMentions lists every command, key and concept mention a page makes in
 // prose, tables and lists. Code blocks are not inline nodes, so they never
 // appear here.
@@ -336,7 +378,7 @@ func pageMentions(t testing.TB, name string, idx usageIndex) []mention {
 			m := mention{label: code, section: section, start: start, stop: stop, line: lineOf(start), linked: linked, dest: dest, inStep: step}
 			if cmd, id := idx.commandFor(code); id != "" {
 				m.kind, m.name, m.anchor = "command", cmd, id
-			} else if id, ok := idx.keys[code]; ok {
+			} else if id, ok := idx.keys[code]; ok && namesConfigKey(src, start, stop, section, idx.keys) {
 				m.kind, m.name, m.anchor = "key", code, id
 			} else {
 				return ast.WalkSkipChildren, nil
@@ -451,7 +493,7 @@ func TestDocsLinkFirstMentions(t *testing.T) {
 		t.Fatalf("read %d commands from usage.md's Commands section, want every ### `bodega ...` heading", len(idx.commands))
 	}
 	if len(idx.keys) < 60 {
-		t.Fatalf("read %d keys from the Config struct, want every underscored json tag", len(idx.keys))
+		t.Fatalf("read %d keys from the Config struct, want every json tag", len(idx.keys))
 	}
 	for k, id := range idx.keys {
 		if _, ok := idx.section[id]; !ok {
@@ -766,4 +808,33 @@ func TestConceptLinksRepeatInSectionsAndSteps(t *testing.T) {
 		}
 	}
 	wantLink(t, "token-minting step's token concept", step, "token", "usage.md#token")
+}
+
+func TestAuditTrailLinksTimezoneConfiguration(t *testing.T) {
+	trail := mdSection(t, string(readRepo(t, "docs/usage.md")), "## Audit Trail")
+	wantLink(t, "audit trail first timezone configuration key", trail, "`timezone`", "#configuration")
+}
+
+// A plain-word config key is the key only where its context says so; the same
+// word as a JSON field, a plan field or a redaction suffix is not.
+func TestNamesConfigKeyByContext(t *testing.T) {
+	keys := map[string]string{"token": configAnchor, "endpoint": configAnchor, "timezone": configAnchor, "audit_events": configAnchor, "storage_path": configAnchor}
+	for _, c := range []struct {
+		page, section, span string
+		want                bool
+	}{
+		{"`audit_events` and `timezone` apply to both handles.\n", "Audit Trail", "`timezone`", true},
+		{"It wins over `token` in the config file.\n", "Tokens", "`token`", true},
+		{"It carries a `timezone` key.\n", "Serving", "`timezone`", true},
+		{"| Variable | Config key |\n| --- | --- |\n| `X` | `endpoint` |\n", "Tests", "`endpoint`", true},
+		{"The `timezone` default is UTC.\n", "Configuration", "`timezone`", true},
+		{"Bodies redact `token`, `access_token` and `secret` by JSON key.\n", "Audit Trail", "`token`", false},
+		{"The plan carries `mode`, `endpoint` and `interval`.\n", "Osquery", "`endpoint`", false},
+		{"| Kind | Key |\n| --- | --- |\n| `token` | an id |\n", "Design", "`token`", false},
+	} {
+		start := strings.Index(c.page, c.span)
+		if got := namesConfigKey([]byte(c.page), start, start+len(c.span), c.section, keys); got != c.want {
+			t.Errorf("%q in %q: namesConfigKey = %v, want %v", c.span, c.page, got, c.want)
+		}
+	}
 }

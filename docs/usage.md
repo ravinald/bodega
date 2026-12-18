@@ -87,7 +87,7 @@ Separately, each ecosystem has an admission mode set by [`bodega policy mode`](#
 Creates and configures the bucket behind an `s3` or `gcs` backend: the default backend, or the [`storage_backends`](#configuration) entry named as the argument.
 A driver name stands for the one backend on that driver, so `bodega init gcs` prepares the `gcs` backend of an install that has one.
 On a `gcs` backend the controls, the roles and the output differ from what follows; see [GCS setup](#gcs-setup).
-It refuses a backend on the `local` driver, which needs no initialization, even when the config carries a `bucket` key.
+It refuses a backend on the `local` driver, which needs no initialization, even when the config carries a [`bucket`](#configuration) key.
 Idempotent: each step prints lowercase when the bucket was already correct and UPPERCASE when this run changed it.
 
 ```text
@@ -1419,7 +1419,7 @@ An operator reads this command to find out why a package landed where it did, so
 
 This is the write side.
 It says where the _next_ version goes and nothing about where versions already uploaded live; each of those records its own backend in `storage`, and the `STORED` column of `bodega show pkg <type> <name>` prints it.
-A version that records nothing reads `default`, which is the backend the global [`storage_backend`](#configuration) / [`storage_path`](#configuration) / `bucket` / `region` keys describe and the one every artifact uploaded before backends were named lives on.
+A version that records nothing reads `default`, which is the backend the global [`storage_backend`](#configuration) / [`storage_path`](#configuration) / `bucket` / [`region`](#configuration) keys describe and the one every artifact uploaded before backends were named lives on.
 
 ### `bodega pkg group [NAME]`
 
@@ -5915,7 +5915,7 @@ The allow-list rules on what it ruled on at admission: the package name for pypi
 A helm, binary, apt or distfiles version the proxy cached has no catalog entry to name that URL, so the allow-list is re-run against the upstream recorded when the object was cached, provided the object now in the store is the one that upstream supplied.
 
 A version with no recorded upstream, or whose cached object was written over since, records the allow-list as `not_evaluated`, its decision follows the other checks, and the outcome carries the note `allow-list not re-run: the upstream of the cached object is unknown`.
-An upstream recorded as `s3://<bucket>`, before an `s3` backend's `endpoint` was part of its location, is read back only while one configured backend can be the store that spelling meant.
+An upstream recorded as `s3://<bucket>`, before an `s3` backend's [`endpoint`](#configuration) was part of its location, is read back only while one configured backend can be the store that spelling meant.
 
 When two can (an AWS bucket and a compatible store's bucket of the same name, or two compatible stores), the record is credited to neither: the re-vet of that version ends with an error naming both backends, records no decision and takes no action, so the earlier decision stands until the object is cached again and its upstream is recorded under the backend that holds it.
 A `hosted` catalog entry was uploaded rather than fetched, so like its admission it records the allow-list as `not_evaluated` with `the entry names no upstream the allow-list can rule on`, and no note.
@@ -6220,7 +6220,7 @@ A mark whose time does not parse is cleared whatever `--older-than` says, since 
 ### `bodega integration <types|list|show|add|set|enable|disable|remove|secret|test>`
 
 Configures [integrations](#integrations), the external checks admission runs beside its own.
-Every edit goes through the validator `bodega serve` runs at load and rewrites only the `integrations` key of the config file.
+Every edit goes through the validator `bodega serve` runs at load and rewrites only the [`integrations`](#configuration) key of the config file.
 
 ```bash
 bodega integration types
@@ -12604,7 +12604,7 @@ Scopes come from the same rules a CI token's do, matched on the person's claims 
 
 The token is written to `credentials.json` in the user config directory (`$XDG_CONFIG_HOME/bodega`, `~/.config/bodega` on Linux, `~/Library/Application Support/bodega` on macOS), mode `0600` in a `0700` directory, keyed by server URL.
 [`bodega pkg import --server`](#bodega-pkg-import-file-file) and `bodega pin` use it for that server until it expires.
-`$BODEGA_TOKEN` still wins over it, and it wins over `token` in the config file.
+`$BODEGA_TOKEN` still wins over it, and it wins over [`token`](#configuration) in the config file.
 Run `bodega login` again once it expires.
 
 ### On-call approvers
@@ -12728,10 +12728,10 @@ bodega keeps the version object npm sends, less `dist` and the readme, and serve
 #### `npm audit`
 
 `npm audit`, and the audit step `npm install` runs by default, post the lockfile's names and versions to `POST /npm/-/npm/v1/security/advisories/bulk`.
-bodega answers that route itself, from the OSV data the npm admission gate reads, and never forwards it to `npm_upstream`: the request names every package in the lockfile, internal ones included.
+bodega answers that route itself, from the OSV data the npm admission gate reads, and never forwards it to [`npm_upstream`](#configuration): the request names every package in the lockfile, internal ones included.
 
-- **Source.** The local database `bodega policy osv sync` writes under `osv_db_dir`, while it is younger than `osv_db_max_age`.
-  When it is missing or older and `osv_api_fallback` is on, each name and version is queried at api.osv.dev instead.
+- **Source.** The local database [`bodega policy osv sync`](#bodega-policy-osv-syncsetlistremoverescanmalware) writes under [`osv_db_dir`](#configuration), while it is younger than [`osv_db_max_age`](#configuration).
+  When it is missing or older and [`osv_api_fallback`](#configuration) is on, each name and version is queried at api.osv.dev instead.
 - **Published names.** A name published to this server is not looked up at all, as admission does not look it up, so it is never sent to api.osv.dev and never reported against a public package of the same name.
 - **Answer.** npm's bulk advisory format: each affected name maps to a list of advisories with `id` (the OSV id), `url` (its osv.dev page), `title`, `severity`, `vulnerable_versions`, `cwe` and `cvss`.
   `severity` is the record's CVSS v3 band, or its `database_specific` rating when it has no vector, as npm's `low`, `moderate`, `high` or `critical`; a record with neither is `high`, which is what npm assumes for an advisory naming none, and a malware record is `critical`.
@@ -12749,7 +12749,7 @@ bodega answers that route itself, from the OSV data the npm admission gate reads
 | `503`  | The npm OSV data cannot answer: no local database, or one past `osv_db_max_age`, with `osv_api_fallback` off, or a fallback query that failed. The JSON body names the cause and `fix` |
 
 The `503` is deliberate: an answer built from no data would read as "found 0 vulnerabilities", so `npm audit` fails instead.
-Each request writes one `npm_audit` audit event with the client, the number of packages asked about and the advisory ids returned; `bodega audit events --type npm_audit` lists them, each followed by an indented line with the package count and the advisory ids, or the HTTP status and reason when the request failed.
+Each request writes one `npm_audit` audit event with the client, the number of packages asked about and the advisory ids returned; [`bodega audit events --type npm_audit`](#bodega-audit-events-flags) lists them, each followed by an indented line with the package count and the advisory ids, or the HTTP status and reason when the request failed.
 
 ### PyPI
 
@@ -14306,7 +14306,7 @@ The wait shares the 10-second ceiling the write already had, so a database wedge
 An allow-list refusal is a `cache` event with `status=policy_violation` rather than a `denied` row, and it is written wherever the refusal is decided: on the proxy path, and on the apt pool probe, which refuses a `.deb` before any fetch exists to record one.
 A refusal an active `allowlist` override or a baseline mark admits past is served, so it writes no `policy_violation` event and no queue row; the fill's admission row records the allow-list check `overridden`, naming the override, or `baseline`.
 
-[`audit_events`](#configuration) and `timezone` in `config.json` apply to both handles: the CLI's and the one `bodega serve` opens for itself.
+[`audit_events`](#configuration) and [`timezone`](#configuration) in `config.json` apply to both handles: the CLI's and the one `bodega serve` opens for itself.
 A filter that leaves out `denied` therefore throws away the record of every refusal the server makes, which is the one record that has no other home — the journal rotates and is not reachable through `/api/v1/audit`.
 `bodega serve` logs an error naming the key when it starts with such a filter.
 Leave `audit_events` empty unless you have a reason.
@@ -15067,7 +15067,7 @@ See [What each reader sees](#what-each-reader-sees).
 ## Integrations
 
 An integration is an external risk check that runs on every version admitted, beside the age, OSV, upstream provenance and name similarity checks.
-Each integration type is declared once, in a descriptor, and three surfaces are generated from it: the `integrations` key in the config file, the [`bodega integration`](#bodega-integration-typeslistshowaddsetenabledisableremovesecrettest) commands and the TUI's Integrations view.
+Each integration type is declared once, in a descriptor, and three surfaces are generated from it: the [`integrations`](#configuration) key in the config file, the [`bodega integration`](#bodega-integration-typeslistshowaddsetenabledisableremovesecrettest) commands and the TUI's Integrations view.
 All three run the same validator, so a setting one accepts the other two accept.
 
 Integrations are optional.
@@ -15484,7 +15484,7 @@ Editing a field pins its key even when you type back the value already shown: `b
 The log line names the keys that reached the file.
 
 `Ctrl+R` reaches the ten fields on the form and nothing else.
-Every other key in the file survives it: `token`, [`deny_list`](#bodega-acl-admindenyproxies-addremovelist-cidr), [`admin_permit_cidr`](#bodega-acl-admindenyproxies-addremovelist-cidr), [`audit_db`](#configuration), [`discover_mode`](#configuration), `apt_codename`, the upstream keys and the TLS pair.
+Every other key in the file survives it: [`token`](#configuration), [`deny_list`](#bodega-acl-admindenyproxies-addremovelist-cidr), [`admin_permit_cidr`](#bodega-acl-admindenyproxies-addremovelist-cidr), [`audit_db`](#configuration), [`discover_mode`](#configuration), `apt_codename`, the upstream keys and the TLS pair.
 Its log line names the keys it removed.
 Clearing an `admin_permit_cidr` you no longer want is [`bodega acl admin`](#bodega-acl-admindenyproxies-addremovelist-cidr), not a reset.
 
@@ -15503,7 +15503,7 @@ Two fields report where an entry's bytes are.
 **Stored** answers whether the probe found the primary artifact and names the backend it looked on (`yes (backend default)`); **Object** prints that object's URI, prefixed with the backend's own label — `file://<storage_path>` for a local backend, `gs://<bucket>` for a gcs one, `s3://<bucket>` for an s3 one on AWS and `s3+<scheme>://<host>/<bucket>` for one reached through an `endpoint` that is not AWS's own (see [how a label is derived](#storage-backends)).
 Both read the backend the manifest entry records, so a local-only install reports its own disk rather than a bucket it never configured.
 
-Neither field is derived from `bucket`: an install carrying a leftover `bucket` key alongside `"storage_backend": "local"` printed an `s3://` URI over bytes on its own disk through v1.
+Neither field is derived from [`bucket`](#configuration): an install carrying a leftover `bucket` key alongside `"storage_backend": "local"` printed an `s3://` URI over bytes on its own disk through v1.
 
 The last fields of an entry are its client configuration: the file a client of that type installs, as [Client configuration](#client-configuration) shows it, with a **Path** row under it naming where the file goes on each operating system.
 The label names the file rather than assuming a URL: **pip.conf**, **.npmrc**, **Cargo config**, **Go env**, **repositories.yaml** for helm, **Git config**, **make.conf**, **Sources** for apt, **Repository conf** for freebsd.
@@ -15853,9 +15853,9 @@ Credentials come from the AWS default chain, the same one the service reads.
 
 | Variable                           | Config key                     |
 | ---------------------------------- | ------------------------------ |
-| `BODEGA_S3_CONFORMANCE_ENDPOINT`   | `endpoint`                     |
+| `BODEGA_S3_CONFORMANCE_ENDPOINT`   | [`endpoint`](#configuration)   |
 | `BODEGA_S3_CONFORMANCE_PATH_STYLE` | [`path_style`](#configuration) |
-| `BODEGA_S3_CONFORMANCE_CHECKSUMS`  | `checksums`                    |
+| `BODEGA_S3_CONFORMANCE_CHECKSUMS`  | [`checksums`](#configuration)  |
 
 ```bash
 AWS_REGION=us-ord \

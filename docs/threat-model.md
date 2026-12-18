@@ -334,7 +334,7 @@ Keep a FreeBSD storage root on ZFS or on a UFS mounted with either option.
 
 `npm audit`, and the audit step of `npm install`, post every name and version in the lockfile, internal packages included.
 bodega answers that request (`POST /npm/-/npm/v1/security/advisories/bulk`) from its own OSV data and never forwards it to `npm_upstream`, so nothing about a client's dependency tree reaches the npm registry.
-A name can leave bodega on this route only through `osv_api_fallback`: when it is on and the local npm database is missing or older than `osv_db_max_age`, each name and version is queried at api.osv.dev, as admission would query it.
+A name can leave bodega on this route only through [`osv_api_fallback`](usage.md#configuration): when it is on and the local npm database is missing or older than [`osv_db_max_age`](usage.md#configuration), each name and version is queried at api.osv.dev, as admission would query it.
 A name published to this server is never looked up, so it is never among them, with the fallback on or off.
 Leave `osv_api_fallback` off and keep the database synced, and the route reaches no network at all.
 
@@ -885,7 +885,7 @@ The environment is the weakest of the three: it is inherited by every child the 
 No log line, error, `--json` output or TUI field prints a secret's value.
 
 **What the record shows.** Each admission row names every enabled instance as `integration:<instance>` with its action and the vendor's reason, and the policy digest covers the `integration_policy` rows.
-It does not cover the `integrations` config block: enabling, disabling or repointing an instance does not change the digest, so read which instances a row names, not the digest alone, to know which external checks a decision ran.
+It does not cover the [`integrations`](usage.md#configuration) config block: enabling, disabling or repointing an instance does not change the digest, so read which instances a row names, not the digest alone, to know which external checks a decision ran.
 
 ## Out-of-scope distribution formats
 
