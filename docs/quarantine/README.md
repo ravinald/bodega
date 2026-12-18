@@ -30,7 +30,7 @@ Each version carries lifecycle flags the mirror enforces at request time:
   The server 404s on tarball requests and scrubs the entry from the packument it hands to clients.
   Use it for "this specific build is poisoned; do not serve it."
 - **`frozen`** — the build pipeline won't touch the entry.
-  `bodega build fetch` skips it, `bodega pkg delete` refuses it, and `bodega pkg edit` rejects metadata changes.
+  [`bodega build fetch`](../usage.md#bodega-build-fetch-type-name-force) skips it, [`bodega pkg delete`](../usage.md#bodega-pkg-delete-type-name---remove-artifacts) refuses it, and [`bodega pkg edit`](../usage.md#bodega-pkg-edit-type-name-version) rejects metadata changes.
   Use it for "I've decided this is the version; don't let anyone's automation nudge it."
 - **`version_constraint`** — a package-level gate.
   Combined with a baseline version (`1.5.1` with `compatible`, for example), the server 403s on tarball requests below the baseline and strips below-baseline versions from packuments.
@@ -59,7 +59,7 @@ Three limits decide what else has to happen while you work:
   You tell it.
   Your advisory feed and the gates in [Where the signal comes from](#where-the-signal-comes-from) decide; bodega enforces the decision.
 - **Bodega does not rotate credentials.** If the bad version ran anywhere before you quarantined it, everything it could read is compromised.
-  Scan every host that could have installed it and rotate every token reachable from those hosts.
+  Scan every host that could have installed it and rotate every [token](../usage.md#token) reachable from those hosts.
   That is a separate job and a separate tool.
 - **Bodega does not retroactively unpoison.** A tombstone stops the bytes being served; it does not remove them.
   If the tarball is already in your cache, delete the object as well.
@@ -70,11 +70,11 @@ Three limits decide what else has to happen while you work:
 None of this starts until something tells you `1.5.0` is bad.
 Three things shorten that gap, and all three ship in the box:
 
-- **`bodega policy age`** sets a minimum publish age.
+- **[`bodega policy age`](../usage.md#bodega-policy-age-setlistremove)** sets a minimum publish age.
   A fresh install enforces a seven-day cooldown on npm and pypi in `warn` mode.
   Malicious versions are usually withdrawn within days, so a fetch that waits a week gets the withdrawal instead of the payload.
   `bodega policy age set npm 7d block` makes it refuse rather than report.
-- **`bodega policy osv`** matches advisories against what you mirror.
+- **[`bodega policy osv`](../usage.md#bodega-policy-osv-syncsetlistremoverescanmalware)** matches advisories against what you mirror.
   It is empty on a fresh install; `bodega policy osv set npm warn` starts it.
 - **Your own feed** is whatever your organization already subscribes to.
   Wire its output into whichever process decides what to `hide` and what to `freeze`.

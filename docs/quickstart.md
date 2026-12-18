@@ -12,7 +12,7 @@ These instructions describe the source revision you are reading; use the documen
 You need Git, GNU make, the Go version named in `go.mod`, Node.js with npm, and curl.
 Run the commands on Linux, FreeBSD, or macOS.
 Port 18080 must be free.
-Use a host without an existing bodega service or system keys: a separate config file does not isolate the keys and token pepper discovered under `/etc/bodega`.
+Use a host without an existing bodega service or system keys: a separate config file does not isolate the keys and [token](usage.md#token) [pepper](usage.md#pepper) discovered under `/etc/bodega`.
 
 Start a temporary shell for the trial:
 
@@ -100,7 +100,7 @@ npm install --prefix "$BODEGA_TRIAL/client" --cache "$BODEGA_TRIAL/npm-cache" --
 npm reports one installed package.
 The audit output shows successful requests from `127.0.0.1`.
 Open `http://127.0.0.1:18080/` to browse the same catalog.
-This trial has no identity binding, so the audit's identity column is empty.
+This trial has no [identity binding](usage.md#identity-binding), so the audit's identity column is empty.
 
 ## 5. Refuse the version, then undo it
 
@@ -153,14 +153,14 @@ exit
 
 Defaults help evaluation; choose the policy for your deployment before connecting a fleet.
 
-| Control             | Fresh-install behavior                                                                      | Operator action                                                                                                                |
-| ------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| Release age         | npm and PyPI versions younger than seven days warn and are admitted                         | Inspect `bodega policy age list`; choose `warn` or `block` by ecosystem                                                        |
-| OSV malware         | Blocks known malware when the local database can answer                                     | Run `bodega policy osv sync` and install the [scheduled sync](usage.md#scheduled-sync)                                         |
-| OSV advisories      | No advisory rule is configured                                                              | Add rules such as `bodega policy osv set npm warn`, then review findings before enforcing                                      |
-| Upstream provenance | Supported provenance checks default to `warn`                                               | Review [provenance policy](usage.md#bodega-policy-provenance-setlist) and configure the required publisher identity and action |
-| Name similarity     | Near matches to popular package names warn by default, subject to the documented exemptions | Inspect `bodega policy similarity list` and review [similarity policy](usage.md#bodega-policy-similarity-setlistload)          |
-| Source policy       | No source restriction until rules are added                                                 | Follow [rolling out enforcement](usage.md#rolling-out-enforcement)                                                             |
+| Control             | Fresh-install behavior                                                                      | Operator action                                                                                                                                                        |
+| ------------------- | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Release age         | npm and PyPI versions younger than seven days warn and are admitted                         | Inspect [`bodega policy age list`](usage.md#bodega-policy-age-setlistremove); choose `warn` or `block` by ecosystem                                                    |
+| OSV malware         | Blocks known malware when the local database can answer                                     | Run [`bodega policy osv sync`](usage.md#bodega-policy-osv-syncsetlistremoverescanmalware) and install the [scheduled sync](usage.md#scheduled-sync)                    |
+| OSV advisories      | No advisory rule is configured                                                              | Add rules such as `bodega policy osv set npm warn`, then review findings before enforcing                                                                              |
+| Upstream provenance | Supported provenance checks default to `warn`                                               | Review [provenance policy](usage.md#bodega-policy-provenance-setlist) and configure the required publisher identity and action                                         |
+| Name similarity     | Near matches to popular package names warn by default, subject to the documented exemptions | Inspect [`bodega policy similarity list`](usage.md#bodega-policy-similarity-setlistload) and review [similarity policy](usage.md#bodega-policy-similarity-setlistload) |
+| Source policy       | No source restriction until rules are added                                                 | Follow [rolling out enforcement](usage.md#rolling-out-enforcement)                                                                                                     |
 
 A missing or stale OSV database cannot establish that a version is clean.
 Read the warning and admission evidence.
@@ -176,23 +176,28 @@ See [age policy](usage.md#bodega-policy-age-setlistremove) for support and cache
 1. Use the [operations runbook](runbook.md) for storage, service installation, authentication, recovery, and upgrades.
    Keep trial state separate from the deployment.
 2. Configure the [native clients](clients.md) your hosts use, then verify a real install and its audit record.
-   For apt, install the client's CA bundle before replacing its upstream sources, configure repository signing, and verify the signing-key fingerprint independently.
+   For apt, install the client's [CA bundle](usage.md#tls) before replacing its upstream sources, configure [repository signing](usage.md#signing-the-apt-repository), and verify the signing-key fingerprint independently.
 3. Roll out [policy enforcement](usage.md#rolling-out-enforcement) with a baseline and observed requests.
-   Run `bodega doctor` to find client routes that still bypass the repository.
+   Run [`bodega doctor`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) to find client routes that still bypass the repository.
 4. Configure [Publishing](usage.md#publishing) for npm, PyPI, and Maven build output, or [OCI push](usage.md#oci-push) for images, Helm charts, and other artifacts.
-   Set the publisher's write scope and permitted source address.
-   OCI pushes need `oci_local_registry`; mirrored registries remain pull only.
+   Set the publisher's [write scope and permitted source address](usage.md#who-can-publish).
+   OCI pushes need [`oci_local_registry`](usage.md#oci-push); mirrored registries remain pull only.
 
 ### Configure a client with the setup script
 
-On the server, bind the client's actual source address to its host identity first.
-Replace this example address and name:
+`/client/` serves only a host bodega can identify, so give the client an [identity binding](usage.md#identity-binding) on the server first:
+
+- **By address**, with [`bodega identity bind cidr`](usage.md#bodega-identity-bindunbindlist) as below.
+  Behind a reverse proxy, it matches only once [`trusted_proxies`](usage.md#a-forwarded-address-needs-trusted_proxies-answered) is set.
+- **By token**: mint one with [`bodega token generate`](usage.md#bodega-token-generate-label-expiry-durationdatenever-comment---scope-scope), bind it with [`bodega identity bind token`](usage.md#bodega-identity-bindunbindlist), and present it as `BODEGA_TOKEN` to the setup script or with [`bodega doctor --write-credentials`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext).
+  [Naming the host in the audit trail](usage.md#naming-the-host-in-the-audit-trail) has the full recipe.
+
+For the address route, replace this example address and name with the client's actual source address and host identity:
 
 ```bash
 bodega identity bind cidr 192.0.2.10/32 devbox-3
 ```
 
-`/client/` serves only a host bodega can identify.
 Then, on that client, fetch the script over trusted TLS, read it, and compare its digest with `client_setup_sha256` in `GET /api/v1/status`:
 
 ```bash
