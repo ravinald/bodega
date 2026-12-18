@@ -73,9 +73,9 @@ Three things shorten that gap, and all three ship in the box:
 - **[`bodega policy age`](../usage.md#bodega-policy-age-setlistremove)** sets a minimum publish age.
   A fresh install enforces a seven-day cooldown on npm and pypi in `warn` mode.
   Malicious versions are usually withdrawn within days, so a fetch that waits a week gets the withdrawal instead of the payload.
-  `bodega policy age set npm 7d block` makes it refuse rather than report.
+  [`bodega policy age set npm 7d block`](../usage.md#bodega-policy-age-setlistremove) makes it refuse rather than report.
 - **[`bodega policy osv`](../usage.md#bodega-policy-osv-syncsetlistremoverescanmalware)** matches advisories against what you mirror.
-  It is empty on a fresh install; `bodega policy osv set npm warn` starts it.
+  It is empty on a fresh install; [`bodega policy osv set npm warn`](../usage.md#bodega-policy-osv-syncsetlistremoverescanmalware) starts it.
 - **Your own feed** is whatever your organization already subscribes to.
   Wire its output into whichever process decides what to `hide` and what to `freeze`.
 

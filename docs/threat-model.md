@@ -1,6 +1,6 @@
 # Threat model
 
-This document defines what bodega protects against, what it does not, and the distribution channels that bodega intentionally treats as out of scope.
+This document defines what bodega protects against, what it does not, and the distribution channels that bodega intentionally treats as out of [scope](usage.md#scope).
 It is the reference point for operator decisions about how to lock down a host that is supposed to fetch software exclusively through bodega.
 
 ## What bodega protects against
@@ -72,9 +72,9 @@ The per-package digest in a generated catalogue is bodega's own, taken over the 
 
 The digest that protects a distfile is pinned in the client's own ports tree: a port's `distinfo` records a SHA-256 and a size for each distfile, and `make checksum` refuses bytes that disagree, wherever they came from.
 The `distfiles` type admits a fetch against that same `distinfo`, read from a ports tree on the server, so bodega and the client check one digest from two copies of the tree; the poisoned-first-fetch entry below covers the admission.
-A distfile proxied through a `binary_upstreams` namespace instead is pinned on first fetch like any other binary, which says only that later fetches match the first.
+A distfile proxied through a [`binary_upstreams`](usage.md#configuration) namespace instead is pinned on first fetch like any other binary, which says only that later fetches match the first.
 
-What the check is worth is what the tree is worth: `ports.txz` served as a `binary` entry is pinned to the digest the release `MANIFEST` publishes, and a tree cloned through a `git_upstreams` mirror is as trustworthy as the forge it mirrors.
+What the check is worth is what the tree is worth: `ports.txz` served as a `binary` entry is pinned to the digest the release `MANIFEST` publishes, and a tree cloned through a [`git_upstreams`](usage.md#configuration) mirror is as trustworthy as the forge it mirrors.
 
 That makes three trust stories for one operating system, and a reader should not assume one covers another.
 A mirrored pkg repository carries FreeBSD's signature and bodega adds nothing to it.
@@ -121,7 +121,7 @@ Bodega must establish the client's environment before serving restricted distfil
 
 #### Declared inputs
 
-Bodega reads each port against `distfiles_environment_variables` and `distfiles_environment_files`.
+Bodega reads each port against [`distfiles_environment_variables`](usage.md#configuration) and [`distfiles_environment_files`](usage.md#configuration).
 It refuses a port that reads an undeclared path or variable.
 If the scan then cannot locate its `distinfo`, it refuses every distfile.
 The server's filesystem never substitutes for the client's: a path missing on the server may exist on the client.
@@ -203,7 +203,7 @@ An npm version published before the pinned one predates the project's adoption o
 For PyPI it is also a provenance object the index names that cannot be had (a 404 included) or that holds no attestation bundle at all, a provenance URL on a host other than the configured index, which is never requested, and a Trusted Publisher kind other than GitHub and GitLab, which bodega does not verify.
 So a PyPI outage warns under `warn`, refuses under `block`, and never refuses a version for good.
 
-It is also `unknown` when bodega has no Sigstore trusted root to check a bundle against: TUF unreachable, or a `sigstore_trusted_root` file that cannot be read or parsed.
+It is also `unknown` when bodega has no Sigstore trusted root to check a bundle against: TUF unreachable, or a [`sigstore_trusted_root`](usage.md#configuration) file that cannot be read or parsed.
 `bodega serve` refuses to start when `sigstore_trusted_root` names a file that is missing or does not parse, so a bad file yields `unknown` only on a CLI admission, or after the file breaks under a running server.
 Only a bundle checked against a root and failing is `invalid`.
 Nothing was verified, so it claims neither that provenance is absent nor that it failed, and unlike `invalid` an override may admit it.
@@ -276,7 +276,7 @@ https://user:secret@host/`), a schemeless `user:secret@host/x` and a secret that
 
 ### A secret an operator writes into configuration
 
-`gomod_upstream`, `npm_upstream`, `pypi_upstream`, `cargo_upstream`, `cargo_dl_upstream` and each `apt_upstreams` `url` accept userinfo, so a private index can be configured as `https://user:secret@pypi.internal`, and bodega fetches with it as written.
+[`gomod_upstream`](usage.md#configuration), [`npm_upstream`](usage.md#configuration), [`pypi_upstream`](usage.md#configuration), [`cargo_upstream`](usage.md#configuration), [`cargo_dl_upstream`](usage.md#configuration) and each [`apt_upstreams`](usage.md#configuration) `url` accept userinfo, so a private index can be configured as `https://user:secret@pypi.internal`, and bodega fetches with it as written.
 `git_upstreams` and `binary_upstreams` refuse userinfo, a query and a fragment when the config loads.
 The manifest `url` rule applies unchanged: a response a caller with no token can reach names a configured upstream only through `manifest.PublicURL`.
 One route quotes one today: a pypi wheel no manifest names answers 404 naming the simple index bodega would have read, cut, and logs the refusal with the index through `url.Redacted`, which masks the password and keeps the username.
@@ -294,7 +294,7 @@ What a caller sees depends on which of four boundaries the response sits behind,
 - **Admin range: an address and a token.** Inside `admin_permit_cidr` the `/api/v1/status` fields above are returned in full with no `Authorization` header.
   `/api/v1/audit` is gated by the address too and returns the before and after manifest JSON a mutation recorded, as written; `/api/v1/config`, `/api/v1/policies`, the three `/api/v1/inventory` reads, `/api/v1/profiles/{name}/pins` and `GET /api/v1/queue` share the gate and emit no version `url`.
 
-  Every one of those admin reads also needs a token or web session holding its scope, from every address including loopback on a loopback-only server, and answers `403` without one, because each can name a host and a caller on the bodega host has not authenticated either.
+  Every one of those admin reads also needs a token or web session holding its [scope](usage.md#scope), from every address including loopback on a loopback-only server, and answers `403` without one, because each can name a host and a caller on the bodega host has not authenticated either.
   `admin_permit_cidr` and the token together are the boundary for the stored credential on reads.
   The token list (`GET /api/v1/tokens`) is not among them: it needs a token holding `superadmin` as well as an address in the range, in either posture, and answers `401` to a request that presents none.
 
@@ -379,7 +379,7 @@ And it does not run on versions the proxy caches with no admission decision behi
 
 ### Helm charts, past the keyring
 
-A classic chart's `.prov` is verified against the keyring `helm_keyrings` names for the chart's URL, so a chart re-signed by a key the operator did not configure records `invalid`, and so does one whose bytes differ from the digest the `.prov` signed: refused under `block`, a warning under `warn`, and never admitted by an override.
+A classic chart's `.prov` is verified against the keyring [`helm_keyrings`](usage.md#configuration) names for the chart's URL, so a chart re-signed by a key the operator did not configure records `invalid`, and so does one whose bytes differ from the digest the `.prov` signed: refused under `block`, a warning under `warn`, and never admitted by an override.
 A build's fetch and a proxy fill each refuse a chart whose bytes differ from that signed digest under any action, so an upstream cannot serve the check one archive and the fetch another.
 
 What that leaves open: a repository that drops its `.prov` records `unavailable`, which only `block` refuses, so under `warn` an attacker who can replace a chart can delete its signature too and pass.
@@ -406,9 +406,9 @@ It blocks on an upgraded install as on a new one, because serving a package alre
 ### An advisory published after admission, until the next re-vet
 
 Admission checks a version once.
-An advisory or malware record published later changes nothing until a re-vet reads it: the schedule `revet_interval` sets in [`bodega serve`](usage.md#bodega-serve-flags), [`bodega policy revet`](usage.md#bodega-policy-revet---type-type---name-name---version-version---older-than-duration) run by hand, or a signed call to the re-vet webhook.
+An advisory or malware record published later changes nothing until a re-vet reads it: the schedule [`revet_interval`](usage.md#configuration) sets in [`bodega serve`](usage.md#bodega-serve-flags), [`bodega policy revet`](usage.md#bodega-policy-revet---type-type---name-name---version-version---older-than-duration) run by hand, or a signed call to the re-vet webhook.
 Until then the version is served as admitted and its newest attestation says `admitted`.
-On the schedule alone, the window is OSV's own publication lag, plus the wait for the next `bodega policy osv sync`, plus up to one `revet_interval`, plus the walk to that version at `revet_rate`.
+On the schedule alone, the window is OSV's own publication lag, plus the wait for the next `bodega policy osv sync`, plus up to one `revet_interval`, plus the walk to that version at [`revet_rate`](usage.md#configuration).
 `revet_interval` is off by default, so on a new install the window has no bound.
 
 Under `revet_on_block: report` the re-vet does not close it either: the version is reported and stays served until an operator hides it, and a frozen version is never hidden under either setting.
@@ -501,7 +501,7 @@ Bodega controls _which_ packages run; it does not sandbox what they do once they
 
 ### What a token's scopes limit, and what they do not
 
-Every token carries one or more of six [scopes](usage.md#scope): `read`, `write`, `admin`, `approve`, `superadmin` and `inventory`.
+Every [token](usage.md#token) carries one or more of six [scopes](usage.md#scope): `read`, `write`, `admin`, `approve`, `superadmin` and `inventory`.
 Only `read` and `write` take package types; the other four reach the same routes whatever the type.
 `inventory` combines with no other scope.
 
@@ -530,7 +530,7 @@ What scopes do not limit:
 - _The mapping an exchange applies._ An exchanged token is as narrow as the rule that matched.
   A rule matching `repository_owner` grants every repository in the organization, and one naming `repository` without `ref` grants every branch, including one any contributor can push.
 - _The identity provider after the exchange._ bodega verifies the ID token once, at the exchange.
-  A person removed from a group, or a workflow whose access is pulled, keeps the bodega token until `oidc_token_ttl` runs out or an operator runs [`bodega token revoke`](usage.md#bodega-token-revoke-idlabel).
+  A person removed from a group, or a workflow whose access is pulled, keeps the bodega token until [`oidc_token_ttl`](usage.md#configuration) runs out or an operator runs [`bodega token revoke`](usage.md#bodega-token-revoke-idlabel).
 - _A captured ID token._ It is a bearer credential until its own `exp`, and whoever holds it can exchange it.
   Its audience binds it to this server (the `aud` must name the provider's `audience` or `client_id`), not to the job that requested it.
 - _The issuer itself._ An issuer, or anyone holding its signing key, mints whatever claims it likes.
@@ -544,11 +544,11 @@ Both end in the same cookie session.
 - _The cookie._ `__Host-bodega_session`, `HttpOnly`, `Secure`, `SameSite=Lax`, `Path=/`, no `Domain`.
   The `__Host-` prefix makes a browser refuse the cookie unless those hold, so a sibling host cannot set or shadow it.
   The server stores a peppered HMAC of the session id, never the id itself.
-- _Its lifetime._ `web_session_ttl`, 8 hours by default, or sooner when the token behind the session expires.
+- _Its lifetime._ [`web_session_ttl`](usage.md#configuration), 8 hours by default, or sooner when the token behind the session expires.
   Every request joins the session to its token's row, so `bodega token revoke` ends the session on the next request.
 - _What it reaches._ Exactly what its token would: the same scope check, the same `admin_permit_cidr` on mutations and admin reads.
   An `Authorization` header wins over the cookie when both arrive.
-- _Cross-site requests._ A cookie-authorized `POST`, `DELETE` or `PATCH` must carry an `X-Bodega-CSRF` header matching the value issued with the session, and an `Origin` naming this server ([`public_url`](usage.md#public_url) or an entry of `web_origins`, or with `public_url` unset the scheme and host the request arrived on), or, with no `Origin`, `Sec-Fetch-Site: same-origin`.
+- _Cross-site requests._ A cookie-authorized `POST`, `DELETE` or `PATCH` must carry an `X-Bodega-CSRF` header matching the value issued with the session, and an `Origin` naming this server ([`public_url`](usage.md#public_url) or an entry of [`web_origins`](usage.md#configuration), or with `public_url` unset the scheme and host the request arrived on), or, with no `Origin`, `Sec-Fetch-Site: same-origin`.
   Anything else is a `403` and a `denied` row naming the refused origin.
   A listed `web_origins` entry is trusted as this server's page for sign-in and every cookie mutation, so only `https` origins, or `http` on a loopback host, may be listed: a plain-HTTP origin is one anyone on the network path can serve.
   Sign-in itself refuses a foreign `Origin`, so another site's page cannot sign a browser into a token its author holds, refuses plain HTTP from a non-loopback address, and refuses an address for a while after 10 failed sign-ins in 10 minutes.
@@ -560,7 +560,7 @@ Both end in the same cookie session.
 
 What a session does not limit:
 
-- _The provider after sign-in._ A request checks the session and its token, never `oidc_providers`.
+- _The provider after sign-in._ A request checks the session and its token, never [`oidc_providers`](usage.md#configuration).
   Removing a provider, or removing the person from the group a rule matched, leaves a live session until `web_session_ttl` runs out or an operator revokes its token, labeled `oidc-web:{provider}:{subject}` in [`bodega token list`](usage.md#bodega-token-list).
 - _A browser someone else controls._ The cookie is a bearer credential for its lifetime.
   `HttpOnly` keeps it from page scripts, not from anyone holding the browser profile.
@@ -604,7 +604,7 @@ Whoever runs that host learns what this instance asked for and when.
 For `freebsd` the `url` is a repository root with the ABI already in it, so a miss on `https://pkg.FreeBSD.org/FreeBSD:15:aarch64/base_release_1` discloses this instance's ABI, the repository name and the package path.
 What reaches upstream depends on the entry's mode:
 
-- A `proxy` entry fetches every miss, with or without `proxy_cache_enabled`: the catalogue on every `pkg update` once `metadata_ttl` lapses, and each package on first install.
+- A `proxy` entry fetches every miss, with or without [`proxy_cache_enabled`](usage.md#configuration): the catalogue on every `pkg update` once [`metadata_ttl`](usage.md#configuration) lapses, and each package on first install.
 - A hosted `freebsd` entry, mirrored or generated, never fetches the repository-root names pkg asks for by default.
   `meta.conf`, `data.pkg` and `packagesite.pkg` come from the store, or from the build for a generated entry, or answer 404, and so do the names pkg falls back to when they are missing (`meta.txz`, and `data` or `packagesite` under a `packing_format` extension).
   A `pkg update` that asks only for those names sends nothing upstream, finished mirror or not.
@@ -675,7 +675,7 @@ Reconciliation sits beside egress control rather than instead of it: it reports 
 #### Registry names in DNS
 
 A resolver policy that refuses the public registries' names to server subnets is a cheap layer beside the firewall.
-These are the hosts bodega's built-in upstreams fetch from: the defaults of `gomod_upstream`, `gomod_sumdb_url`, `npm_upstream`, `pypi_upstream`, `cargo_upstream`, `cargo_dl_upstream` and `distfiles_upstream`, plus `files.pythonhosted.org`, where PyPI's index sends every file download.
+These are the hosts bodega's built-in upstreams fetch from: the defaults of [`gomod_upstream`](usage.md#configuration), [`gomod_sumdb_url`](usage.md#configuration), [`npm_upstream`](usage.md#configuration), [`pypi_upstream`](usage.md#configuration), [`cargo_upstream`](usage.md#configuration), [`cargo_dl_upstream`](usage.md#configuration) and [`distfiles_upstream`](usage.md#configuration), plus `files.pythonhosted.org`, where PyPI's index sends every file download.
 `crates.io` publishes its index and its tarballs on separate subdomains, so it takes a wildcard.
 As an RPZ zone, where `CNAME .` answers NXDOMAIN:
 
@@ -705,9 +705,9 @@ distcache.FreeBSD.org
 
 Apply it to the client subnets and exempt bodega's own address, which still has to resolve every one of them.
 bodega proxies the checksum database under `/go/sumdb/sum.golang.org/` and answers the go command's `supported` probe, so a client with `GOPROXY` on bodega sends its `sum.golang.org` lookups there, and blocking the name costs it nothing.
-A client whose `GOPROXY` still lists `direct`, or a bodega with `proxy_cache_enabled` off, queries `sum.golang.org` itself, and the block shows up as a failed `go get`.
+A client whose `GOPROXY` still lists `direct`, or a bodega with [`proxy_cache_enabled`](usage.md#configuration) off, queries `sum.golang.org` itself, and the block shows up as a failed `go get`.
 
-Upstreams an operator adds are not on the list: `apt_upstreams`, `helm` repositories, FreeBSD `pkg` repositories, and any of the defaults above pointed at a mirror.
+Upstreams an operator adds are not on the list: [`apt_upstreams`](usage.md#configuration), `helm` repositories, FreeBSD `pkg` repositories, and any of the defaults above pointed at a mirror.
 Add their hosts by hand.
 Neither are the GitHub hosts git and binary entries fetch from (`github.com`, `objects.githubusercontent.com`, `api.github.com`).
 `github.com` cannot be blocked by name, because developers and CI on the same subnets push code and read issues on the same host that serves release assets and clones.
@@ -751,7 +751,7 @@ A `verified` outcome proves that these bytes are the ones the public log recorde
 
 It does not prove who published them, or that they are safe: the log records whatever a version's first fetch produced, so a malicious release its own author published verifies like any other.
 It also proves nothing about a statement signed after the **bodega host is compromised**.
-The key that signs is loaded by the serving process and read by `bodega attest backfill` and [`bodega build fetch`](usage.md#bodega-build-fetch-type-name-force) on the same host, so anyone who controls that host can sign a statement admitting anything, at any time, under any policy digest, and it verifies like every honest one.
+The key that signs is loaded by the serving process and read by [`bodega attest backfill`](usage.md#bodega-attest-keyverifybackfill) and [`bodega build fetch`](usage.md#bodega-build-fetch-type-name-force) on the same host, so anyone who controls that host can sign a statement admitting anything, at any time, under any policy digest, and it verifies like every honest one.
 
 Statements signed before the compromise stay meaningful only if the compromise could not reach them: on S3, keep `attestations/` under Object Lock (see [design.md](design.md#storage-layout)), so that an attacker who can sign new envelopes cannot also rewrite the old ones.
 Without it, a versioned bucket keeps the overwritten version as noncurrent, because [`bodega init`](usage.md#bodega-init-backend) sets no noncurrent expiry on `attestations/` and the runtime policy cannot delete versions; an auditor has to go looking for it.
@@ -764,8 +764,8 @@ An override admits one version past one failed check once identities other than 
 It replaces a y/N prompt that let one operator at a terminal admit past the allow-list with a row indistinguishable from any other create.
 What it adds is that one identity cannot do it alone, that every request names a reason and an expiry, and that the request, every vote and the admission it changed are recorded: the `overrides` and `override_votes` tables, an `override` event per action, and an admission row whose check says `overridden` with the override's id.
 
-Scopes keep the acts apart on the API.
-Requesting needs `write`, approving or rejecting needs `approve`, and minting tokens needs `superadmin`.
+[Scopes](usage.md#scope) keep the acts apart on the API.
+Requesting needs `write`, approving or rejecting needs `approve`, and minting [tokens](usage.md#token) needs `superadmin`.
 `admin` implies none of the other two, so the operator who sets policy does not approve exceptions to it.
 A CI job's exchanged `write` token can ask for an override and gets `403` naming `approve` when it tries to vote on one.
 The quorum counts identities holding `approve`: a requester counts only when its own token held `approve` at request time, so a write-only CI request needs two approvers under the default quorum of 2.
@@ -792,7 +792,7 @@ A token that is also bound with `bodega identity bind token` votes under the bin
 **The local CLI is attributable by convention only.** [`bodega override`](usage.md#bodega-override-requestapproverejectlist) run on the host acts with every scope, and its identity is the OS user, or `SUDO_USER` under sudo, which the caller sets: anyone who can run it against the audit database can vote under any name.
 Treat a CLI vote as a record of who claimed to cast it.
 
-**Root on the bodega host is outside the model.** Root can write the audit database directly, edit `oidc_providers`, and bind any token to any name.
+**Root on the bodega host is outside the model.** Root can write the audit database directly, edit [`oidc_providers`](usage.md#configuration), and bind any token to any name.
 The two-person rule is a control against one identity acting alone through the API, and against an exception nobody wrote down.
 It is not a control against the host's administrators or an attacker holding root.
 Keep `superadmin` and host access with fewer people than the quorum, bind each person their own token, and read [`bodega audit events --type override`](usage.md#bodega-audit-events-flags) the way you read token creation.
@@ -803,7 +803,7 @@ Every other check, the allow-list included, can be overridden for one version at
 
 An attestation of an overridden admission says `overridden` in that check's evaluation, with the override's id in its detail, and [`bodega attest verify`](usage.md#bodega-attest-keyverifybackfill) passes it, because it is not a `block`.
 A consumer that refuses overridden admissions has to read the evaluations itself.
-Expiry is enforced by whatever admits or re-vets next: an expired override changes nothing already admitted until a re-vet runs, so without `revet_interval` an overridden version stays served after its override expires.
+Expiry is enforced by whatever admits or re-vets next: an expired override changes nothing already admitted until a re-vet runs, so without [`revet_interval`](usage.md#configuration) an overridden version stays served after its override expires.
 
 ## Baseline marks and report mode
 
@@ -811,7 +811,7 @@ A version imported with [`bodega pkg import --baseline`](usage.md#bodega-pkg-imp
 An ecosystem switched to report mode with [`bodega policy enforce`](usage.md#bodega-policy-enforce-ecosystem-reportenforce) admits whatever its age, OSV, upstream provenance and name-similarity gates would have refused; every integration stays at its own action (see [usage.md](usage.md#rolling-out-enforcement)).
 Both are deliberate holes, sized to what hosts already run and to the time it takes to read a report.
 
-**The mark is set by the local CLI only.** It lives on the version entry in the manifest, where a build's fetch, a proxy fill and a re-vet read it, so every other write path drops a mark the store did not already hold: a bulk import or `POST /api/v1/packages` from a host token, `pkg edit`, and `pkg import` without the flag.
+**The mark is set by the local CLI only.** It lives on the version entry in the manifest, where a build's fetch, a proxy fill and a re-vet read it, so every other write path drops a mark the store did not already hold: a bulk import or `POST /api/v1/packages` from a host [token](usage.md#token), `pkg edit`, and `pkg import` without the flag.
 `--baseline` with `--server` is refused, so a host cannot exempt its own catalog.
 
 Whoever can run `bodega pkg import` on the bodega host can baseline anything, which is the same person who can already write the manifest store and the policy tables directly.
@@ -838,7 +838,7 @@ bodega refuses a list that is empty, not a JSON array or past 256 MiB, but it ca
 Use an `https` URL; an `http` one, which the validator accepts for a mirror on a trusted network, hands both powers to anyone on the path.
 
 **The on-disk list decides verdicts too.** `malware-list` keeps each list it downloads in `<log_dir>/integrations/<instance>/`, and every bodega process, [`bodega serve`](usage.md#bodega-serve-flags) and each one-shot command, answers from that file while it is younger than `refresh_interval`, and from it during an outage for three intervals.
-Anyone who can write `log_dir` can drop an entry and admit a known-malicious version, or add one and refuse any version under `block`: the same boundary as `audit.db` beside it.
+Anyone who can write [`log_dir`](usage.md#configuration) can drop an entry and admit a known-malicious version, or add one and refuse any version under `block`: the same boundary as `audit.db` beside it.
 The metadata file records the list's SHA-256, which catches a truncated or half-written copy, not a deliberate edit, since whoever rewrites the list can rewrite its metadata.
 
 The directory is `0700` and the files `0600`; keep `log_dir` owned by the bodega user.
@@ -862,7 +862,7 @@ Under `warn` an outage admits with a warning on every version.
 
 **Answers are cached per purl for `cache_ttl`.** A version a vendor starts flagging after it answered is admitted again from the cache until the entry expires.
 An admitted version is asked again on [re-vet](usage.md#bodega-policy-revet---type-type---name-name---version-version---older-than-duration) only by an instance whose `revet` field is on, the default for a `free` type and not for a metered one.
-Such an instance sends one query per covered admitted version on each sweep it has no cached answer for, so for a per-query API every `revet_interval` sends that vendor a dated inventory of the catalog.
+Such an instance sends one query per covered admitted version on each sweep it has no cached answer for, so for a per-query API every [`revet_interval`](usage.md#configuration) sends that vendor a dated inventory of the catalog.
 
 A re-vet asks about one version per request, so batching (E18) lowers admission's cost per purl and not a sweep's; it does not change what is sent.
 A lookup error on re-vet records `not_evaluated` rather than taking the action, so an outage or a rate limit never refuses or hides a version already admitted.
@@ -952,7 +952,7 @@ For a host that is supposed to fetch software exclusively through a bodega insta
   Exit 2 is a bypass, exit 1 a run that could not answer.
 
   It is detection after the fact, with the limits of [inventory
-  reconciliation](#host-inventory-reconciliation): the capture is the host's own word, a match is on name and version, and a serve to a request no identity binding resolved, or under a binding that has since changed, is counted as unattributable rather than reported.
+  reconciliation](#host-inventory-reconciliation): the capture is the host's own word, a match is on name and version, and a serve to a request no [identity binding](usage.md#identity-binding) resolved, or under a binding that has since changed, is counted as unattributable rather than reported.
   Bind every host before relying on it; an unbound host leaves only `never_served` as evidence.
 
 - **Declare the environment your ports clients build in** before serving distfiles from a stock tree; the empty declaration refuses all of them.
@@ -977,8 +977,8 @@ They report `N/A` on a client host with no install, and `SKIPPED` where this acc
   It lists as active policy and is read by nothing.
 - `policy-mode`: the ecosystems in open admission mode because they have no allow-list rules, not because anyone ran `policy mode set`.
   It reports OK and names them: open is how a type without rules has always behaved, so it is a decision to record rather than a defect.
-- `token-scope`: one warning for each unexpired token that holds `read`, `write` and `admin` on every package type, as every token minted before scopes does, or that holds `superadmin` with `approve`, so its holder can mint a token for a second identity and vote alongside it.
-  It also warns when fewer than `override_quorum` identities can reach `approve` over the API, so no override can ever be approved there.
+- `token-scope`: one warning for each unexpired [token](usage.md#token) that holds `read`, `write` and `admin` on every package type, as every token minted before [scopes](usage.md#scope) does, or that holds `superadmin` with `approve`, so its holder can mint a token for a second identity and vote alongside it.
+  It also warns when fewer than [`override_quorum`](usage.md#configuration) identities can reach `approve` over the API, so no override can ever be approved there.
 
 ## See also
 

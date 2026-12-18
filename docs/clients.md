@@ -3,7 +3,7 @@
 This page tells you, for each client a host runs, what to change so the client fetches through bodega, how to confirm it did, and what goes wrong.
 Every example uses `https://bodega.example` for your [`public_url`](usage.md#public_url).
 
-[`bodega doctor --configure`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) writes everything on this page for you, from the plan [`GET /client/plan`](usage.md#client-plan-and-per-system-files) returns for the host.
+[`bodega doctor --configure`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) writes everything on this page for you, from [the plan](usage.md#client-plan) [`GET /client/plan`](usage.md#client-plan-and-per-system-files) returns for the host.
 Its flags, the checks it runs and how it merges into files you already have are in the [`bodega doctor` reference](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext).
 A host with no `bodega` binary runs the [setup script](usage.md#setup-script) instead, which applies the same plan.
 Run either without `--apply` first: it prints a diff of each file and writes nothing.
@@ -17,13 +17,13 @@ A package a client downloaded is a `serve_fetch` row naming its type; a fetch th
 
 ## Prerequisites
 
-The server has to know a host before it serves that host a plan: every `/client/` request from a host with no [identity binding](usage.md#identity-binding) answers `403`.
+The server has to know a host before it serves that host [a plan](usage.md#client-plan): every `/client/` request from a host with no [identity binding](usage.md#identity-binding) answers `403`.
 Bind the host on the server first, in one of two ways.
 
 - **By address.** Run [`bodega identity bind cidr 192.0.2.10/32 web-01`](usage.md#bodega-identity-bindunbindlist) on the server.
   Behind a reverse proxy, a CIDR binding matches only once [`trusted_proxies`](usage.md#a-forwarded-address-needs-trusted_proxies-answered) is set, because until then bodega sees the proxy's address rather than the host's.
 - **By [token](usage.md#token).** A [token](usage.md#token) names the host wherever its address changes:
-  1. Mint a `read` token on the server with [`bodega token generate`](usage.md#bodega-token-generate-label-expiry-durationdatenever-comment---scope-scope).
+  1. Mint a `read` [token](usage.md#token) on the server with [`bodega token generate`](usage.md#bodega-token-generate-label-expiry-durationdatenever-comment---scope-scope).
   2. Bind it to the host's name on the server with [`bodega identity bind token`](usage.md#bodega-identity-bindunbindlist).
   3. Present it from the host: [`bodega doctor --write-credentials`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) writes it into the file each package manager reads, and the [setup script](usage.md#setup-script) reads it from `BODEGA_TOKEN`.
 
@@ -63,7 +63,7 @@ See [Upgrading hosts to the next Ubuntu release](usage.md#upgrading-hosts-to-the
 
 ### Vendor repositories
 
-A vendor repository is mirrored on the server as an `apt_upstreams` codename with `signing_key_url` and `signing_key_fingerprint`, which [Vendor archives](usage.md#vendor-archives) covers.
+A vendor repository is mirrored on the server as an [`apt_upstreams`](usage.md#configuration) codename with `signing_key_url` and `signing_key_fingerprint`, which [Vendor archives](usage.md#vendor-archives) covers.
 Grafana's, mirrored as `stable`, reaches a host with `--archive stable`:
 
 ```bash
@@ -143,7 +143,7 @@ yum on these releases is dnf under its old name, so the same file serves both.
 
 ### Files
 
-`/etc/yum.repos.d/bodega.repo` holds one section per repository the host's release reads and `rpm_upstreams` configures.
+`/etc/yum.repos.d/bodega.repo` holds one section per repository the host's release reads and [`rpm_upstreams`](usage.md#configuration) configures.
 For Rocky Linux 9, with `rocky-baseos`, `rocky-appstream` and `epel` configured:
 
 <!-- clientconf: rpm dnf repositories (rocky 9) -->
@@ -189,7 +189,7 @@ bodega audit events --type serve_fetch --pkg-type rpm --client 192.0.2.10
 
 ### Traps
 
-- **A release the table does not name.** The plan changes nothing and the skip names the `ID` and `VERSION_ID` the server read.
+- **A release the table does not name.** [The plan](usage.md#client-plan) changes nothing and the skip names the `ID` and `VERSION_ID` the server read.
   You see doctor refuse with `rpm (skip):` and that reason, nothing written, and the vendor repositories still enabled.
 - **A repository the table maps that `rpm_upstreams` lacks.** It is left out of `bodega.repo` and the host's own copy stays enabled.
   You see the plan's note naming it, and the `dnf-repos` row warning that it fetches around bodega.
@@ -325,7 +325,7 @@ A refusal is a `denied` row under the same type.
 
 ### Traps
 
-- **A server with no `distfiles_ports_tree`.** Every request answers `404`, and the port falls through to its own sites.
+- **A server with no [`distfiles_ports_tree`](usage.md#configuration).** Every request answers `404`, and the port falls through to its own sites.
   You see the fetch succeed from the upstream site on an open host, and no row.
 - **A restricted port.** A port that sets `RESTRICTED` or `NO_CDROM` withholds distribution.
   You see `451` from bodega and the fetch fall through to the port's own sites.
@@ -372,7 +372,7 @@ bodega audit events --type serve_fetch --pkg-type pypi --client 192.0.2.10
 
 ### Publishing
 
-`twine upload` sends to `https://bodega.example/pypi/legacy/`, with `__token__` as the username and a token holding `write` or `write:pypi` as the password, from `~/.pypirc` or `TWINE_REPOSITORY_URL`, `TWINE_USERNAME` and `TWINE_PASSWORD`.
+`twine upload` sends to `https://bodega.example/pypi/legacy/`, with `__token__` as the username and a [token](usage.md#token) holding `write` or `write:pypi` as the password, from `~/.pypirc` or `TWINE_REPOSITORY_URL`, `TWINE_USERNAME` and `TWINE_PASSWORD`.
 Each file uploads once: a wheel and an sdist of one version are two uploads, and a second upload of either is refused.
 [Publishing](usage.md#publishing) has the `.pypirc` form and the refusals.
 
@@ -406,9 +406,9 @@ On a host with no `npm` on `PATH`, a root run that names no systems skips npm an
 registry=https://bodega.example/npm/
 ```
 
-The trailing slash is what matches the `//bodega.example/npm/:_authToken=` line [`bodega doctor --write-credentials`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) adds, which carries the host's read credential: the `read` token that names the host in the audit trail.
+The trailing slash is what matches the `//bodega.example/npm/:_authToken=` line [`bodega doctor --write-credentials`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) adds, which carries the host's read credential: the `read` [token](usage.md#token) that names the host in the audit trail.
 
-`/etc/profile.d/bodega-node.sh`, written only when the server has a `binary_upstreams` namespace in `open` mode whose URL is `https://nodejs.org/`, sends node-gyp's header download for native modules through bodega:
+`/etc/profile.d/bodega-node.sh`, written only when the server has a [`binary_upstreams`](usage.md#configuration) namespace in `open` mode whose URL is `https://nodejs.org/`, sends node-gyp's header download for native modules through bodega:
 
 <!-- clientconf: npm node-gyp mirror -->
 
@@ -431,7 +431,7 @@ bodega audit events --type serve_fetch --pkg-type binary --client 192.0.2.10   #
 ### Traps
 
 - **node-gyp left on nodejs.org.** The registry line does not cover the headers a native build fetches.
-  You see node-gyp fail fetching headers from `nodejs.org` on a locked host, and the plan's note when the nodejs.org namespace is in `catalog` mode.
+  You see node-gyp fail fetching headers from `nodejs.org` on a locked host, and [the plan](usage.md#client-plan)'s note when the nodejs.org namespace is in `catalog` mode.
 - **A system service that builds native modules.** Neither file reaches a systemd unit.
   You see the same node-gyp failure in a CI runner that works in a login shell; add `Environment=NODEJS_ORG_MIRROR=https://bodega.example/binaries/nodejs/dist` to the unit.
 - **A project `.npmrc`.** It overrides the user's file, and doctor does not read it.
@@ -568,12 +568,12 @@ bodega audit events --type serve_fetch --pkg-type maven --client 192.0.2.10
 - **The Maven wrapper.** `mvnw` downloads Maven from `distributionUrl` before reading `settings.xml`.
   You see `mvnw` fail before the build starts on a locked host.
   Point `.mvn/wrapper/maven-wrapper.properties` at `https://bodega.example/maven/org/apache/maven/apache-maven/{version}/apache-maven-{version}-bin.zip`; doctor prints the line and does not edit project files.
-- **A repository bodega's upstream list does not cover.** `mirrorOf *` sends every repository to bodega, which asks `maven_upstreams` in order.
+- **A repository bodega's upstream list does not cover.** `mirrorOf *` sends every repository to bodega, which asks [`maven_upstreams`](usage.md#configuration) in order.
   You see `Could not find artifact` for one that lives only in a repository the server does not list.
 
 ### Publishing
 
-`mvn deploy` sends to `https://bodega.example/maven/` from the POM's `distributionManagement`, with a `server` in `settings.xml` whose `id` matches it and whose password is a token holding `write` or `write:maven`; the username can be anything.
+`mvn deploy` sends to `https://bodega.example/maven/` from the POM's `distributionManagement`, with a `server` in `settings.xml` whose `id` matches it and whose password is a [token](usage.md#token) holding `write` or `write:maven`; the username can be anything.
 The `mirrorOf *` mirror above does not cover deploys, so the repository is named in both places.
 bodega takes release versions only and refuses a `-SNAPSHOT` deploy.
 [Publishing](usage.md#publishing) has both files and the refusals.
@@ -659,13 +659,13 @@ bodega audit events --type serve_fetch --pkg-type maven --client 192.0.2.10
 
 - **The Gradle wrapper.** `gradlew` downloads Gradle from `distributionUrl` before any init script runs.
   You see `gradlew` fail downloading the distribution before the build starts.
-  With a `binary_upstreams` namespace `gradle-dist` in `open` mode on `https://services.gradle.org/`, set `distributionUrl=https\://bodega.example/binaries/gradle-dist/distributions/gradle-{version}-bin.zip` in `gradle/wrapper/gradle-wrapper.properties`.
+  With a [`binary_upstreams`](usage.md#configuration) namespace `gradle-dist` in `open` mode on `https://services.gradle.org/`, set `distributionUrl=https\://bodega.example/binaries/gradle-dist/distributions/gradle-{version}-bin.zip` in `gradle/wrapper/gradle-wrapper.properties`.
 - **Plugins from the Gradle Plugin Portal.** The init script sends them to bodega too.
-  You see `Plugin [id: '...'] was not found` unless `maven_upstreams` lists `https://plugins.gradle.org/m2`.
+  You see `Plugin [id: '...'] was not found` unless [`maven_upstreams`](usage.md#configuration) lists `https://plugins.gradle.org/m2`.
 
 ### Publishing
 
-The `maven-publish` plugin publishes to `https://bodega.example/maven/` with the token as the password of `credentials` on its repository, under the same rules as `mvn deploy`.
+The `maven-publish` plugin publishes to `https://bodega.example/maven/` with the [token](usage.md#token) as the password of `credentials` on its repository, under the same rules as `mvn deploy`.
 See [Publishing](usage.md#publishing).
 
 ## RubyGems and Bundler
@@ -899,13 +899,13 @@ Docker Engine sends no credential to a mirror, so `--identity` finds no row; use
 - **The store switch.** You see `docker ps -a` empty and every compose service gone after the restart.
   Recreate each project, or switch back.
 - **A `{host}_{port}_` directory beside a `{host}:{port}` one.** `dockerd` reads the first.
-  doctor refuses the plan, naming that directory, and writes nothing.
+  doctor refuses [the plan](usage.md#client-plan), naming that directory, and writes nothing.
 - **Docker Engine before 29.1.3.** It resolves `docker.io` once per pull even through the mirror and connects nowhere afterwards.
   You see that lookup in the resolver's log on a locked host while pulls succeed.
 
 ### Pushing
 
-With [`oci_local_registry`](usage.md#oci-push) set on the server, `docker push` reaches bodega at `{bodega host}/{oci_local_registry}/{repository}:{tag}`, with a token holding `write` or `write:oci` as the password:
+With [`oci_local_registry`](usage.md#oci-push) set on the server, `docker push` reaches bodega at `{bodega host}/{oci_local_registry}/{repository}:{tag}`, with a [token](usage.md#token) holding `write` or `write:oci` as the password:
 
 ```bash
 echo "$BODEGA_TOKEN" | docker login bodega.example:8080 --username ci --password-stdin
@@ -1029,7 +1029,7 @@ bodega audit events --type serve_fetch --pkg-type oci --client 192.0.2.10
 
 ### Pushing
 
-`podman push` takes the same reference and the same token:
+`podman push` takes the same reference and the same [token](usage.md#token):
 
 ```bash
 echo "$BODEGA_TOKEN" | podman login bodega.example:8080 --username ci --password-stdin --tls-verify=false
@@ -1072,7 +1072,7 @@ bodega audit events --type serve_fetch --pkg-type oci --name ghcr.io/homebrew/co
 
 ## git
 
-A `git_upstreams` namespace on the server gives every clone from its forge a route through bodega:
+A [`git_upstreams`](usage.md#configuration) namespace on the server gives every clone from its forge a route through bodega:
 
 ```bash
 bodega doctor --configure git --apply --url https://bodega.example
@@ -1225,7 +1225,7 @@ A host that has reported shows in [`bodega inventory hosts`](usage.md#bodega-inv
 
 - **A bodega binary root does not own.** `osqueryd` skips such an extension without loading it, so doctor refuses first.
   You see `osqueryd autoloads only an extension owned by root and writable by no one else`, with the `install` command that fixes it.
-- **A plaintext [`public_url`](usage.md#public_url).** osquery speaks only HTTPS to its tls plugins, so the plan skips osquery.
+- **A plaintext [`public_url`](usage.md#public_url).** osquery speaks only HTTPS to its tls plugins, so [the plan](usage.md#client-plan) skips osquery.
   You see the plan's `osquery` record skip with `osqueryd speaks only https to its server`.
 - **A private CA added only to osquery's own bundle.** `--tls_server_certs` names the system trust store.
   You see `osqueryd` log TLS handshake failures until the CA is added with `update-ca-certificates` or `certctl rehash`.
@@ -1234,7 +1234,7 @@ A host that has reported shows in [`bodega inventory hosts`](usage.md#bodega-inv
 
 ## Binary downloads
 
-A binary is downloaded by URL, not configured, so the plan has nothing to write:
+A binary is downloaded by URL, not configured, so [the plan](usage.md#client-plan) has nothing to write:
 
 ```bash
 bodega doctor --configure binary --apply --url https://bodega.example
@@ -1254,7 +1254,7 @@ A binary entry is served at a URL like this one, which the TUI and the web UI sh
 https://bodega.example/binaries/kubernetes/release/v1.34.2/bin/linux/amd64/kubectl
 ```
 
-A `binary_upstreams` namespace serves `/binaries/{namespace}/{path}` from `{url}{path}`, so an installer whose download URL names the upstream needs that URL rewritten by hand.
+A [`binary_upstreams`](usage.md#configuration) namespace serves `/binaries/{namespace}/{path}` from `{url}{path}`, so an installer whose download URL names the upstream needs that URL rewritten by hand.
 
 ### Check
 
@@ -1267,7 +1267,7 @@ bodega audit events --type serve_fetch --pkg-type binary --client 192.0.2.10
 ### Traps
 
 - **A namespace in `catalog` mode.** It answers only paths a manifest entry names.
-  You see `404` for every other download, and a `no_manifest` discovery row when `discover_mode` is `observe`.
+  You see `404` for every other download, and a `no_manifest` discovery row when [`discover_mode`](usage.md#configuration) is `observe`.
 - **A hardcoded upstream URL in an installer script.** Nothing on the host rewrites an HTTP download.
   You see the download succeed from upstream on an open host, and no row.
 
@@ -1309,7 +1309,7 @@ bodega pkg import updater.json
 ```
 
 The name is the namespace followed by `{owner}/{repo}` without `.git`.
-Opening the namespace instead, `"mode": "open"` on its `git_upstreams` entry, lets any client that reaches bodega make it mirror any repository on that forge; prefer it only for a forge whose publishing you already control.
+Opening the namespace instead, `"mode": "open"` on its [`git_upstreams`](usage.md#configuration) entry, lets any client that reaches bodega make it mirror any repository on that forge; prefer it only for a forge whose publishing you already control.
 See [`bodega pkg import`](usage.md#bodega-pkg-import-file-file) and [Git smart-HTTP](usage.md#git-smart-http).
 
 An updater that downloads a release asset over HTTP is a [binary download](#binary-downloads), and `insteadOf` does nothing for it.
