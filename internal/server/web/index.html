@@ -1648,13 +1648,20 @@ var statsWindows = ['24h', '7d', '30d'];
 var statsCurrent = {window: '24h', host: '', client: '', pkg: ''};
 var statsSearchError = '';
 
-// statsFetch answers {ok, status, body} for a stats or audit read.
+// statsFetch answers {ok, status, body, text} for a stats or audit read.
+// text is the response as the server wrote it: a refusal is text/plain naming
+// its cause, which body, parsed as JSON, cannot carry.
 async function statsFetch(path) {
   var res;
-  try { res = await fetch(path, { credentials: 'same-origin' }); } catch (e) { return {ok: false, status: 0, body: null}; }
-  var body = null;
-  try { body = await res.json(); } catch (e) { body = null; }
-  return {ok: !!res.ok, status: res.status || (res.ok ? 200 : 0), body: body};
+  try { res = await fetch(path, { credentials: 'same-origin' }); } catch (e) { return {ok: false, status: 0, body: null, text: ''}; }
+  var body = null, text = '';
+  if (res.text) {
+    text = await res.text().catch(function() { return ''; });
+    try { body = JSON.parse(text); } catch (e) { body = null; }
+  } else {
+    try { body = await res.json(); } catch (e) { body = null; }
+  }
+  return {ok: !!res.ok, status: res.status || (res.ok ? 200 : 0), body: body, text: text || ''};
 }
 
 // pageBase is the directory the page was loaded from: / at the root, /pkg/
@@ -1747,8 +1754,29 @@ function statsSignIn(what) {
 
 function statsRefusal(r) {
   if (r.status === 501 || r.status === 503) return statsSinkNote(r.body);
-  if (r.status === 403) return 'The server refused this admin read (HTTP 403). Outside admin_permit_cidr, every admin read is refused whatever the token.';
+  if (r.status === 403) return statsForbidden(String(r.text || '').trim());
   return 'Could not load the stats' + (r.status ? ' (HTTP ' + r.status + ')' : '') + '.';
+}
+
+// statsForbidden names the cause a 403 body gave, and only that. The server
+// refuses an admin read for one of three reasons, each a text/plain sentence:
+// the address is outside the admin ACL (requireAdmin, which names the address
+// it saw), no credential reached it, or the token lacks a scope (refuseScope).
+function statsForbidden(text) {
+  var m;
+  if (text.indexOf('outside admin_permit_cidr') >= 0) {
+    m = /^Forbidden: (\S+) is outside admin_permit_cidr/.exec(text);
+    return 'The server refused this admin read: ' + (m ? 'the address it saw, ' + escapeHtml(m[1]) + ', ' : 'this address ') +
+      'is outside the admin ACL (admin_permit_cidr), which every admin read requires whatever the token. ' +
+      'On the bodega host, bodega acl admin add {cidr} admits it. Where a proxy fronts this page, trusted_proxies decides which address the server sees.';
+  }
+  if (text.indexOf('needs a token holding admin') >= 0) {
+    return 'The server refused this admin read because no sign-in reached it: the sign-in is gone. Sign in again.';
+  }
+  if ((m = /lacks scope "([^"]+)"/.exec(text))) {
+    return 'The server refused this admin read: the signed-in token lacks the scope ' + escapeHtml(m[1]) + '.';
+  }
+  return 'The server refused this admin read (HTTP 403)' + (text ? ': ' + escapeHtml(text) : '.');
 }
 
 function storageHeld(storage, type) {
