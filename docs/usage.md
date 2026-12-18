@@ -1587,7 +1587,7 @@ See [Audit Trail](#audit-trail).
 | `--since`    |         | Show events after this time (RFC3339 or YYYY-MM-DD)                                                                                   |
 | `--limit`    | `20`    | Max events to show                                                                                                                    |
 
-`--type` takes one of `init`, `reset`, `status`, `fetch`, `build`, `package`, `upload`, `sync`, `create`, `delete`, `repair`, `refresh`, `hide`, `freeze`, `edit`, `show`, `policy`, `revet`, `checksum_database`, `override`, `queue`, `inventory`, `gc`, `serve_start`, `serve_stop`, `serve_fetch`, `cache` and `denied`.
+`--type` takes one of `init`, `reset`, `status`, `fetch`, `build`, `package`, `upload`, `sync`, `create`, `delete`, `repair`, `refresh`, `hide`, `freeze`, `edit`, `show`, `policy`, `revet`, `checksum_database`, `override`, `queue`, `inventory`, `gc`, `npm_audit`, `serve_start`, `serve_stop`, `serve_fetch`, `cache` and `denied`.
 `fetch` is one entry of a `bodega build fetch`; a client downloading a package is `serve_fetch`.
 See [Audit Trail](#audit-trail) for what each type records.
 
@@ -12646,6 +12646,32 @@ bodega keeps the version object npm sends, less `dist` and the readme, and serve
 
 `npm dist-tag` and `npm unpublish` are refused with `405`, and `npm deprecate`, which sends the whole packument back without a tarball, with `400`.
 
+#### `npm audit`
+
+`npm audit`, and the audit step `npm install` runs by default, post the lockfile's names and versions to `POST /npm/-/npm/v1/security/advisories/bulk`.
+bodega answers that route itself, from the OSV data the npm admission gate reads, and never forwards it to `npm_upstream`: the request names every package in the lockfile, internal ones included.
+
+- **Source.** The local database `bodega policy osv sync` writes under `osv_db_dir`, while it is younger than `osv_db_max_age`.
+  When it is missing or older and `osv_api_fallback` is on, each name and version is queried at api.osv.dev instead.
+- **Published names.** A name published to this server is not looked up at all, as admission does not look it up, so it is never sent to api.osv.dev and never reported against a public package of the same name.
+- **Answer.** npm's bulk advisory format: each affected name maps to a list of advisories with `id` (the OSV id), `url` (its osv.dev page), `title`, `severity`, `vulnerable_versions`, `cwe` and `cvss`.
+  `severity` is the record's CVSS v3 band, or its `database_specific` rating when it has no vector, as npm's `low`, `moderate`, `high` or `critical`; a record with neither is `high`, which is what npm assumes for an advisory naming none, and a malware record is `critical`.
+  `vulnerable_versions` is the record's affected ranges and enumerated versions for that package as an npm semver range.
+  `cwe` is always empty: the synced database does not keep it.
+  A withdrawn record is left out.
+  A record whose range holds a bound semver cannot order is reported against `*`, with a title that says its range could not be evaluated.
+- **Access.** The route takes the read access `GET /npm/{package}` takes, never the publish gate. Every other `POST` under `/npm/` is still `405`.
+
+| Status | When                                                                                                                                                                                    |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `200`  | The answer; `{}` when nothing in the lockfile has a record                                                                                                                              |
+| `400`  | The body is not a JSON object of name to versions, or a gzip body does not decompress                                                                                                   |
+| `413`  | The body is over 4 MiB, plain or after gzip; a 5,000-package lockfile is well under it                                                                                                  |
+| `503`  | The npm OSV data cannot answer: no local database, or one past `osv_db_max_age`, with `osv_api_fallback` off, or a fallback query that failed. The JSON body names the cause and `fix` |
+
+The `503` is deliberate: an answer built from no data would read as "found 0 vulnerabilities", so `npm audit` fails instead.
+Each request writes one `npm_audit` audit event with the client, the number of packages asked about and the advisory ids returned; `bodega audit events --type npm_audit` lists them.
+
 ### PyPI
 
 twine reads the repository from `~/.pypirc` or from the `TWINE_*` variables:
@@ -14037,6 +14063,7 @@ Batched, the drain stops being what limits either store: on `postgres`, observat
 | `cache`                                                           | Every proxy outcome: an artifact served from the cache, one fetched from upstream, and the refusals decided on the way                                       |
 | `denied`                                                          | A request the server refused                                                                                                                                 |
 | `gc`                                                              | One `bodega gc oci` run, dry or applied, with what it removed. See [`bodega gc oci`](#bodega-gc-oci---apply---grace-duration---json)                         |
+| `npm_audit`                                                       | An `npm audit` request: the client, how many packages it asked about, and the advisory ids returned. See [`npm audit`](#npm-audit)                           |
 | `serve_start`, `serve_stop`                                       | `bodega serve` bound its listener / shut down                                                                                                                |
 | `inventory`                                                       | An inventory report holding a refused or unknown component (`bypass`), or two sources disagreeing (`source_disagreement`); see [Audit events](#audit-events) |
 

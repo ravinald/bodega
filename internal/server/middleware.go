@@ -1032,7 +1032,7 @@ func mutationAuth(admin NetsFunc, tokens *tokenCache, auditDB *audit.DB, pepper 
 				next.ServeHTTP(w, r)
 				return
 			}
-			if r.Method != http.MethodPost && r.Method != http.MethodDelete && r.Method != http.MethodPatch || isGitUploadPack(r) || isOCIRoute(r.URL.Path) {
+			if r.Method != http.MethodPost && r.Method != http.MethodDelete && r.Method != http.MethodPatch || isGitUploadPack(r) || isNpmAuditBulk(r) || isOCIRoute(r.URL.Path) {
 				if isSuperadminRoute(r.URL.Path) {
 					if !AdminPermits(admin.nets(), net.ParseIP(ClientIP(r))) {
 						logger.Warn("admin endpoint blocked: IP not in admin_permit_cidr",
@@ -1348,7 +1348,7 @@ func routeScope(r *http.Request) (scopes []string, pkgType string) {
 	if typ := publishTypeOf(r); typ != "" {
 		return []string{audit.ScopeWrite}, typ
 	}
-	isRead := r.Method != http.MethodPost && r.Method != http.MethodDelete && r.Method != http.MethodPatch || isGitUploadPack(r) || isOCIRoute(p)
+	isRead := r.Method != http.MethodPost && r.Method != http.MethodDelete && r.Method != http.MethodPatch || isGitUploadPack(r) || isNpmAuditBulk(r) || isOCIRoute(p)
 	if isSuperadminRoute(p) {
 		return []string{audit.ScopeSuperadmin}, ""
 	}
