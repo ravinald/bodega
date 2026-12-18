@@ -115,6 +115,10 @@ const EventOverride EventType = "override"
 // EventGC is one `bodega gc` run: what it removed, or would have.
 const EventGC EventType = "gc"
 
+// EventNpmAudit is one npm bulk advisory request (`npm audit`, or the audit
+// step of `npm install`) and what bodega's OSV data answered it with.
+const EventNpmAudit EventType = "npm_audit"
+
 // EventTypes returns every EventType the package declares, so a caller
 // offering a choice of them (the TUI audit query form) lists a new type
 // without an edit of its own. TestEventTypesListsEveryConstant fails when a
@@ -128,6 +132,7 @@ func EventTypes() []EventType {
 		EventServeStart, EventServeStop,
 		EventServeFetch, EventCache,
 		EventDenied, EventOverride, EventInventory, EventQueue, EventGC,
+		EventNpmAudit,
 	}
 }
 

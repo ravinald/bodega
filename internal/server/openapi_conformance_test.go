@@ -291,12 +291,16 @@ var schemaStructs = map[string]any{
 	"StorageUsage":      storage.UsageReport{},
 	"TypeUsage":         storage.TypeUsage{},
 	"UnmeasuredBackend": storage.UnmeasuredBackend{},
+
+	"NpmBulkAdvisory": policy.NpmBulkAdvisory{},
+	"NpmCVSS":         policy.NpmCVSS{},
 }
 
 var schemasWithoutStruct = map[string]string{
 	"Error":               "written as a map literal at each call site; no type carries it",
 	"PackagesResponse":    "a map keyed by package type, held to manifest.AllTypes by TestOpenAPITypeListsMatchAllTypes",
 	"OverrideVoteRequest": "decoded into an anonymous struct in voteOverride",
+	"NpmAuditUnavailable": "written as a map literal in handleNpmAuditBulk",
 }
 
 func TestOpenAPISchemaTableCoversTheDocument(t *testing.T) {

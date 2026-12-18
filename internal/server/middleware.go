@@ -671,8 +671,10 @@ func AuditMiddleware(q *auditQueue) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			path := r.URL.Path
 
-			// Skip non-package routes.
-			if path == "/healthz" || strings.HasPrefix(path, "/api/") {
+			// Skip non-package routes. npm's bulk advisory POST records its
+			// own npm_audit event; as a fetch it would count an advisory
+			// query as an index read in package-serving stats.
+			if path == "/healthz" || strings.HasPrefix(path, "/api/") || isNpmAuditBulk(r) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -1105,7 +1107,7 @@ func mutationAuth(admin NetsFunc, tokens *tokenCache, auditDB *audit.DB, pepper 
 				next.ServeHTTP(w, r)
 				return
 			}
-			if r.Method != http.MethodPost && r.Method != http.MethodDelete && r.Method != http.MethodPatch || isGitUploadPack(r) || isOCIRoute(r.URL.Path) {
+			if r.Method != http.MethodPost && r.Method != http.MethodDelete && r.Method != http.MethodPatch || isGitUploadPack(r) || isNpmAuditBulk(r) || isOCIRoute(r.URL.Path) {
 				if isSuperadminRoute(r.URL.Path) {
 					if !AdminPermits(admin.nets(), net.ParseIP(ClientIP(r))) {
 						logger.Warn("admin endpoint blocked: IP not in admin_permit_cidr",
@@ -1421,7 +1423,7 @@ func routeScope(r *http.Request) (scopes []string, pkgType string) {
 	if typ := publishTypeOf(r); typ != "" {
 		return []string{audit.ScopeWrite}, typ
 	}
-	isRead := r.Method != http.MethodPost && r.Method != http.MethodDelete && r.Method != http.MethodPatch || isGitUploadPack(r) || isOCIRoute(p)
+	isRead := r.Method != http.MethodPost && r.Method != http.MethodDelete && r.Method != http.MethodPatch || isGitUploadPack(r) || isNpmAuditBulk(r) || isOCIRoute(p)
 	if isSuperadminRoute(p) {
 		return []string{audit.ScopeSuperadmin}, ""
 	}

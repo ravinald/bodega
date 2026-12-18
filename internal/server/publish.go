@@ -72,7 +72,7 @@ func isPackageWrite(r *http.Request) bool {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
 		return false
 	}
-	return publishPrefix(r.URL.Path) != ""
+	return publishPrefix(r.URL.Path) != "" && !isNpmAuditBulk(r)
 }
 
 func publishPrefix(p string) string {

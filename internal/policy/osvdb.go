@@ -494,6 +494,34 @@ func (d *OSVDatabase) Meta(ecosystem string) (OSVDBMeta, error) {
 // reports them instead, because a record naming this exact package that
 // nothing evaluated is what a pass would be hiding.
 func (d *OSVDatabase) Match(ecosystem, name, version string) (vulns []osvVuln, skipped []string, err error) {
+	hits, skips, err := d.matchRecords(ecosystem, name, version)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, rec := range hits {
+		vulns = append(vulns, rec.vuln())
+	}
+	for _, s := range skips {
+		skipped = append(skipped, fmt.Sprintf("%s (bound %q)", s.rec.ID, s.bound))
+	}
+	return vulns, skipped, nil
+}
+
+// skippedRecord is a record Match could not evaluate, and the first bound
+// that stopped it.
+type skippedRecord struct {
+	rec   *osvRecord
+	bound string
+}
+
+func (r *osvRecord) vuln() osvVuln {
+	return osvVuln{ID: r.ID, Summary: r.Summary, Severity: r.Severity, Malicious: r.Malicious, Rating: r.Rating}
+}
+
+// matchRecords is Match with the records themselves, affected ranges
+// included, for a caller that has to describe a record's range and not only
+// name it. Both are sorted by id.
+func (d *OSVDatabase) matchRecords(ecosystem, name, version string) (hitRecs []*osvRecord, skipped []skippedRecord, err error) {
 	if d == nil {
 		return nil, nil, ErrOSVDBMissing
 	}
@@ -539,24 +567,24 @@ func (d *OSVDatabase) Match(ecosystem, name, version string) (vulns []osvVuln, s
 		switch {
 		case hit && !hits[rec.ID]:
 			hits[rec.ID] = true
-			vulns = append(vulns, osvVuln{ID: rec.ID, Summary: rec.Summary, Severity: rec.Severity, Malicious: rec.Malicious, Rating: rec.Rating})
+			hitRecs = append(hitRecs, rec)
 		case !hit && unorderable != "" && !skips[rec.ID]:
 			skips[rec.ID] = true
-			skipped = append(skipped, fmt.Sprintf("%s (bound %q)", rec.ID, unorderable))
+			skipped = append(skipped, skippedRecord{rec: rec, bound: unorderable})
 		}
 	}
 	if len(skips) > 0 && len(hits) > 0 {
 		kept := skipped[:0]
 		for _, s := range skipped {
-			if id, _, _ := strings.Cut(s, " "); !hits[id] {
+			if !hits[s.rec.ID] {
 				kept = append(kept, s)
 			}
 		}
 		skipped = kept
 	}
-	sort.Slice(vulns, func(i, j int) bool { return vulns[i].ID < vulns[j].ID })
-	sort.Strings(skipped)
-	return vulns, skipped, nil
+	sort.Slice(hitRecs, func(i, j int) bool { return hitRecs[i].ID < hitRecs[j].ID })
+	sort.Slice(skipped, func(i, j int) bool { return skipped[i].rec.ID < skipped[j].rec.ID })
+	return hitRecs, skipped, nil
 }
 
 func (d *OSVDatabase) index(ecosystem string) (*osvIndex, error) {

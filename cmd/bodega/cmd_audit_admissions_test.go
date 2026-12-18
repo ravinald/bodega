@@ -377,3 +377,36 @@ func TestAuditAdmissionsTable(t *testing.T) {
 		t.Errorf("--json for no rows = %v, want []", rows)
 	}
 }
+
+func TestAuditEventsShowsNpmAuditResults(t *testing.T) {
+	dbPath := admissionInstall(t, false)
+	db, err := audit.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	err = db.Record(t.Context(), audit.Event{
+		EventType: audit.EventNpmAudit,
+		PkgType:   "npm",
+		ClientIP:  "192.0.2.44",
+		Status:    "success",
+		Details:   `{"packages":5000,"advisories":["GHSA-bdga-audt-fxtr"]}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var runErr error
+	output := captureStdout(t, func() {
+		cmd := newAuditEventsCmd(&globalFlags{})
+		cmd.SetArgs([]string{"--type", "npm_audit"})
+		runErr = cmd.Execute()
+	})
+	if runErr != nil {
+		t.Fatal(runErr)
+	}
+	for _, want := range []string{"192.0.2.44", "5000", "GHSA-bdga-audt-fxtr"} {
+		if !strings.Contains(output, want) {
+			t.Errorf("bodega audit events --type npm_audit omits %q:\n%s", want, output)
+		}
+	}
+}

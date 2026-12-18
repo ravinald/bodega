@@ -2,21 +2,28 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"path"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/ravinald/bodega/internal/admit"
+	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/builder"
 	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/policy"
 )
 
 func (s *Server) handleNpm(w http.ResponseWriter, r *http.Request) {
@@ -746,4 +753,150 @@ func publishedTime(ve manifest.VersionEntry) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return t.UTC(), true
+}
+
+// npmAuditBulkPath is where `npm audit`, and the audit step `npm install`
+// runs by default, posts the lockfile's names and versions.
+const npmAuditBulkPath = "/npm/-/npm/v1/security/advisories/bulk"
+
+// npmAuditBodyLimit caps the request body, before and after gzip. npm's body
+// is a JSON object of name to versions; a 5,000-package lockfile measures
+// well under 1 MiB uncompressed.
+const npmAuditBodyLimit = 4 << 20
+
+// isNpmAuditBulk reports npm's bulk advisory request. It is a POST that reads:
+// it changes nothing and answers from data every reader already reaches, so
+// it takes the read access a packument GET does, never the publish gate.
+func isNpmAuditBulk(r *http.Request) bool {
+	return r.Method == http.MethodPost && r.URL.Path == npmAuditBulkPath
+}
+
+// handleNpmAuditBulk answers npm's bulk advisory request from bodega's own
+// OSV data, the source the npm admission gate reads. The request is never
+// forwarded to the npm registry: it names every package in the lockfile,
+// internal ones included, and an upstream answer could disagree with the
+// gate. A name published to this server is not looked up at all, the same
+// rule admission applies to it, so it can never reach api.osv.dev either.
+func (s *Server) handleNpmAuditBulk(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	ev := audit.Event{
+		EventType: audit.EventNpmAudit, PkgType: manifest.TypeNpm,
+		ClientIP: ClientIP(r), Identity: Identity(r),
+		UserAgent: truncateField(r.UserAgent(), maxDetailField), Status: "success",
+	}
+	details := map[string]any{}
+	defer func() {
+		ev.DurationMs = time.Since(start).Milliseconds()
+		if b, err := json.Marshal(details); err == nil {
+			ev.Details = string(b)
+		}
+		s.recordNpmAudit(r, ev)
+	}()
+	fail := func(code int, body map[string]string) {
+		ev.Status = "failure"
+		details["http_status"] = code
+		details["reason"] = body["error"]
+		writeJSON(w, code, body)
+	}
+
+	raw, code, err := readNpmAuditBody(w, r)
+	if err != nil {
+		fail(code, map[string]string{"error": err.Error()})
+		return
+	}
+	var req map[string][]string
+	if err := json.Unmarshal(raw, &req); err != nil {
+		fail(http.StatusBadRequest, map[string]string{"error": "the body is not npm's bulk advisory request, a JSON object of package name to a list of versions: " + err.Error()})
+		return
+	}
+	details["packages"] = len(req)
+
+	ask := make(map[string][]string, len(req))
+	var published []string
+	for name, versions := range req {
+		if pm, _ := s.store.GetPackage(r.Context(), manifest.TypeNpm, name); holdsPublished(pm) {
+			published = append(published, name)
+			continue
+		}
+		ask[name] = versions
+	}
+	if len(published) > 0 {
+		details["published_skipped"] = len(published)
+	}
+
+	ck := admit.OSVChecker(s.cfg, s.auditDB)
+	if s.osvAPIEndpoint != "" {
+		ck.Endpoint = s.osvAPIEndpoint
+	}
+	out, err := ck.NpmBulkAdvisories(r.Context(), ask)
+	if err != nil {
+		var un *policy.OSVUnavailableError
+		if errors.As(err, &un) {
+			fail(http.StatusServiceUnavailable, map[string]string{
+				"error": "bodega cannot answer npm audit: " + un.Reason,
+				"fix":   policy.NpmOSVSyncCommand,
+			})
+			return
+		}
+		fail(http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	var ids []string
+	for _, advisories := range out {
+		for _, a := range advisories {
+			ids = append(ids, a.ID)
+		}
+	}
+	sort.Strings(ids)
+	details["advisories"] = ids
+	writeJSON(w, http.StatusOK, out)
+}
+
+// readNpmAuditBody reads the request under npmAuditBodyLimit, decompressing
+// it when npm sent it gzipped, which it does by default
+// (npm-registry-fetch's gzip option sets Content-Encoding: gzip). The cap
+// applies to the decompressed bytes as well, so a small gzip body cannot
+// expand without bound.
+func readNpmAuditBody(w http.ResponseWriter, r *http.Request) ([]byte, int, error) {
+	tooLarge := fmt.Errorf("the request body is over the %d MiB cap on an npm audit request", npmAuditBodyLimit>>20)
+	var body io.Reader = http.MaxBytesReader(w, r.Body, npmAuditBodyLimit)
+	switch enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding"))); enc {
+	case "", "identity":
+	case "gzip", "x-gzip":
+		zr, err := gzip.NewReader(body)
+		if err != nil {
+			var mbe *http.MaxBytesError
+			if errors.As(err, &mbe) {
+				return nil, http.StatusRequestEntityTooLarge, tooLarge
+			}
+			return nil, http.StatusBadRequest, fmt.Errorf("the gzip request body does not decompress: %w", err)
+		}
+		defer func() { _ = zr.Close() }()
+		body = zr
+	default:
+		return nil, http.StatusUnsupportedMediaType, fmt.Errorf("content encoding %q is not accepted; send the body plain or gzipped", enc)
+	}
+	raw, err := io.ReadAll(io.LimitReader(body, npmAuditBodyLimit+1))
+	var mbe *http.MaxBytesError
+	switch {
+	case errors.As(err, &mbe), err == nil && len(raw) > npmAuditBodyLimit:
+		return nil, http.StatusRequestEntityTooLarge, tooLarge
+	case err != nil:
+		return nil, http.StatusBadRequest, fmt.Errorf("read the request body: %w", err)
+	}
+	return raw, 0, nil
+}
+
+// recordNpmAudit writes the request's audit row. Nothing from the body but
+// counts and advisory ids goes in: the names a lockfile holds are the
+// client's, and the row is read by everyone with audit access.
+func (s *Server) recordNpmAudit(r *http.Request, ev audit.Event) {
+	if s.auditDB == nil || !s.auditDB.ShouldRecord(audit.EventNpmAudit) {
+		return
+	}
+	ctx, cancel := auditContext(r)
+	defer cancel()
+	if err := s.auditDB.Record(ctx, ev); err != nil {
+		s.logger.Error("npm audit row not written", "client_ip", ev.ClientIP, "error", err)
+	}
 }
