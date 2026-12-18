@@ -116,6 +116,35 @@ func TestStatsAPIScopeGate(t *testing.T) {
 	}
 }
 
+// A bound identity that never fetched is listed with no last_seen key at all,
+// rather than Go's zero time, so a client can tell "never" from a date.
+func TestStatsHostsNeverFetchedHasNoLastSeen(t *testing.T) {
+	s := newSinkServer(t, audit.SinkSQLite, "")
+	if s.auditErr != nil {
+		t.Fatalf("sqlite sink did not open: %v", s.auditErr)
+	}
+	admin := adminReader(t, s)
+	if _, err := s.auditDB.AddIdentityBinding(t.Context(), audit.IdentityBinding{Kind: audit.BindCIDR, Key: "10.20.0.0/24", Identity: "idle-01"}); err != nil {
+		t.Fatal(err)
+	}
+	code, body := statsGet(t, s, "/api/v1/stats/hosts", admin)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/v1/stats/hosts = %d %s, want 200", code, body)
+	}
+	var rep struct {
+		Hosts []map[string]json.RawMessage `json:"hosts"`
+	}
+	if err := json.Unmarshal(body, &rep); err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Hosts) != 1 || string(rep.Hosts[0]["identity"]) != `"idle-01"` || string(rep.Hosts[0]["pulls"]) != "0" {
+		t.Fatalf("hosts = %s, want idle-01 at zero pulls", body)
+	}
+	if v, ok := rep.Hosts[0]["last_seen"]; ok {
+		t.Errorf("never-fetched host carries last_seen %s, want no key", v)
+	}
+}
+
 func TestReviewF135StatsFindsCanonicalPypiPackage(t *testing.T) {
 	s := newDiscoveryServer(t)
 	const wheel = "typing_extensions-4.12.2-py3-none-any.whl"

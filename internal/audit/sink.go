@@ -75,6 +75,9 @@ type EventReader interface {
 	QueryServeHistory(ctx context.Context) (ServeHistory, error)
 	QueryServeStats(ctx context.Context, w StatsWindow) (ServeStats, error)
 	QueryServeHosts(ctx context.Context, w StatsWindow, f HostFilter) ([]HostStats, error)
+	// QueryLastServe returns each named identity's latest serve_fetch at any
+	// time; an identity that never fetched has no entry.
+	QueryLastServe(ctx context.Context, identities []string) (map[string]time.Time, error)
 	ListDiscovery(ctx context.Context, f DiscoveryFilter) ([]DiscoveryRow, error)
 	AggregateDiscovery(ctx context.Context, registryType string) ([]DiscoveryAggregate, error)
 	ClearDiscovery(ctx context.Context, registryType string) (int64, error)

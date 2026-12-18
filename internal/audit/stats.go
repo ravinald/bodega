@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
@@ -124,7 +125,9 @@ type HostTypeCounts struct {
 
 // HostStats is one host's traffic over a window. A host is an identity a
 // binding resolved, or, for requests nothing bound, a client address; exactly
-// one of Identity and ClientIP is set.
+// one of Identity and ClientIP is set. LastSeen is the host's latest fetch at
+// any time, so it precedes the window for a known identity that has gone
+// quiet, and is zero for one that never fetched.
 type HostStats struct {
 	Identity string `json:"identity,omitempty"`
 	ClientIP string `json:"client_ip,omitempty"`
@@ -133,7 +136,7 @@ type HostStats struct {
 	// filter names an index rather than a package; it is never part of Pulls.
 	IndexReads int64            `json:"index_reads,omitempty"`
 	Bytes      int64            `json:"bytes"`
-	LastSeen   time.Time        `json:"last_seen"`
+	LastSeen   time.Time        `json:"last_seen,omitzero"`
 	ByType     []HostTypeCounts `json:"by_type"`
 }
 
@@ -366,8 +369,77 @@ func pulledPackage(r hostServeRow, name string) bool {
 	return keyName != "" && manifest.CanonicalName(r.PkgType, keyName) == want
 }
 
-// aggregateHosts folds sink rows into one HostStats per host, busiest first.
-func aggregateHosts(rows []hostServeRow, f HostFilter) []HostStats {
+// queryLastServe is EventReader.QueryLastServe for either dialect. It reads in
+// chunks so a fleet's worth of identities stays under SQLite's bound-parameter
+// limit.
+func queryLastServe(ctx context.Context, db *sql.DB, d statsDialect, identities []string) (map[string]time.Time, error) {
+	const chunk = 500
+	out := map[string]time.Time{}
+	for len(identities) > 0 {
+		n := min(chunk, len(identities))
+		part := identities[:n]
+		identities = identities[n:]
+		args := []any{string(EventServeFetch)}
+		marks := make([]string, len(part))
+		for i, id := range part {
+			args = append(args, id)
+			marks[i] = d.ph(len(args))
+		}
+		//nolint:gosec // G202: the IN list is placeholders only; every value is bound.
+		q := `SELECT identity, MAX(timestamp) FROM events WHERE event_type = ` + d.ph(1) +
+			` AND identity IN (` + strings.Join(marks, ", ") + `) GROUP BY identity`
+		rows, err := db.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, fmt.Errorf("last serve: %w", err)
+		}
+		for rows.Next() {
+			var id string
+			var last any
+			if err := rows.Scan(&id, &last); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[id] = d.parseTime(last).UTC()
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// sortHosts puts the hosts an operator most needs to see first: those that
+// never fetched, then those whose last fetch precedes since, then the rest
+// busiest first. Ties break by identity, then client address.
+func sortHosts(hs []HostStats, since time.Time) {
+	rank := func(h HostStats) int {
+		switch {
+		case h.LastSeen.IsZero():
+			return 0
+		case h.LastSeen.Before(since):
+			return 1
+		}
+		return 2
+	}
+	slices.SortFunc(hs, func(a, b HostStats) int {
+		if c := cmp.Compare(rank(a), rank(b)); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(b.Pulls, a.Pulls); c != 0 {
+			return c
+		}
+		if c := strings.Compare(a.Identity, b.Identity); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ClientIP, b.ClientIP)
+	})
+}
+
+// aggregateHosts folds sink rows into one HostStats per host, in sortHosts
+// order.
+func aggregateHosts(rows []hostServeRow, f HostFilter, since time.Time) []HostStats {
 	type hostKey struct{ identity, addr string }
 	at := map[hostKey]*HostStats{}
 	var order []hostKey
@@ -407,18 +479,7 @@ func aggregateHosts(rows []hostServeRow, f HostFilter) []HostStats {
 		slices.SortFunc(h.ByType, func(a, b HostTypeCounts) int { return strings.Compare(a.Type, b.Type) })
 		out = append(out, *h)
 	}
-	slices.SortFunc(out, func(a, b HostStats) int {
-		if a.Pulls != b.Pulls {
-			if a.Pulls > b.Pulls {
-				return -1
-			}
-			return 1
-		}
-		if c := strings.Compare(a.Identity, b.Identity); c != 0 {
-			return c
-		}
-		return strings.Compare(a.ClientIP, b.ClientIP)
-	})
+	sortHosts(out, since)
 	return out
 }
 
@@ -431,7 +492,11 @@ func (s *sqliteSink) QueryServeHosts(ctx context.Context, w StatsWindow, f HostF
 	if err != nil {
 		return nil, err
 	}
-	return aggregateHosts(rows, f), nil
+	return aggregateHosts(rows, f, w.Since), nil
+}
+
+func (s *sqliteSink) QueryLastServe(ctx context.Context, identities []string) (map[string]time.Time, error) {
+	return queryLastServe(ctx, s.rdb, sqliteStats, identities)
 }
 
 func (s *postgresSink) QueryServeStats(ctx context.Context, w StatsWindow) (ServeStats, error) {
@@ -443,7 +508,11 @@ func (s *postgresSink) QueryServeHosts(ctx context.Context, w StatsWindow, f Hos
 	if err != nil {
 		return nil, err
 	}
-	return aggregateHosts(rows, f), nil
+	return aggregateHosts(rows, f, w.Since), nil
+}
+
+func (s *postgresSink) QueryLastServe(ctx context.Context, identities []string) (map[string]time.Time, error) {
+	return queryLastServe(ctx, s.db, postgresStats, identities)
 }
 
 // ServeStats answers what bodega served over w, per package type and in
@@ -460,11 +529,75 @@ func (a *DB) ServeStats(ctx context.Context, w StatsWindow) (ServeStats, error) 
 
 // ServeHosts answers, per identity and per unbound client address, what each
 // pulled over w, narrowed by f.
+//
+// With no filter, or one naming only an identity, it also lists every identity
+// a binding or an inventory mapping names, at zero pulls when it sent nothing
+// in w, because a host that stopped fetching is the one an operator most needs
+// to see. An unbound address has no name outside its own events, so it appears
+// only for a window it fetched in. A client or package filter asks who sent
+// that traffic, which an idle identity did not.
+//
+// The merge happens here rather than in the sink query: bindings and inventory
+// live in the local store, while events may live in Postgres.
 func (a *DB) ServeHosts(ctx context.Context, w StatsWindow, f HostFilter) ([]HostStats, error) {
 	a.awaitPending(ctx)
 	r, err := a.reader("serve statistics by host")
 	if err != nil {
 		return nil, err
 	}
-	return r.QueryServeHosts(ctx, w, f)
+	hosts, err := r.QueryServeHosts(ctx, w, f)
+	if err != nil || f.ClientIP != "" || f.PkgType != "" || f.PkgName != "" {
+		return hosts, err
+	}
+	known, err := a.knownIdentities(ctx)
+	if err != nil {
+		return nil, err
+	}
+	listed := map[string]bool{}
+	for _, h := range hosts {
+		if h.Identity != "" {
+			listed[h.Identity] = true
+		}
+	}
+	var idle []string
+	for _, id := range known {
+		if !listed[id] && (f.Identity == "" || f.Identity == id) {
+			idle = append(idle, id)
+		}
+	}
+	if len(idle) == 0 {
+		return hosts, nil
+	}
+	last, err := r.QueryLastServe(ctx, idle)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range idle {
+		hosts = append(hosts, HostStats{Identity: id, LastSeen: last[id], ByType: []HostTypeCounts{}})
+	}
+	sortHosts(hosts, w.Since)
+	return hosts, nil
+}
+
+// knownIdentities is every identity a binding or an inventory mapping names,
+// each once, sorted.
+func (a *DB) knownIdentities(ctx context.Context) ([]string, error) {
+	bindings, err := a.ListIdentityBindings(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("identity bindings: %w", err)
+	}
+	inv, err := a.ListInventoryHosts(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("inventory hosts: %w", err)
+	}
+	var out []string
+	for _, b := range bindings {
+		out = append(out, b.Identity)
+	}
+	for _, h := range inv {
+		out = append(out, h.Identity)
+	}
+	out = slices.DeleteFunc(out, func(id string) bool { return id == "" })
+	slices.Sort(out)
+	return slices.Compact(out), nil
 }

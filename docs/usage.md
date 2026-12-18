@@ -1721,7 +1721,12 @@ The window covers both ends: a row stamped at the window's start or at the momen
 A pull is a `serve_fetch` row naming a stored object (`object_key`); an index read is one that does not, such as an apt `Packages` file or an npm packument.
 Bytes count what the response wrote to the client, from the row's `bytes` column, and `bytes_unrecorded` counts the rows written before bodega recorded bytes, so a total built from older rows says how much it is missing instead of reading low.
 The package view matches the row's name, and for apt, whose `serve_fetch` name is the pool path, the package name parsed from the object key.
-The hosts list is sorted by pulls, and a host with no identity binding is listed by client address.
+
+The hosts list names every identity an [identity binding](#bodega-identity-bindunbindlist) or an inventory mapping names, whether or not it fetched in the window, plus the hosts that fetched in it.
+A client address no binding resolves has no name outside its own `serve_fetch` rows, so it is listed by address, and only for a window it fetched in.
+An identity with no fetch in the window is listed at 0 pulls, and its `LAST SEEN` is `never` when it has never fetched, or the date of its latest fetch marked `(before window)` when that fetch precedes the window.
+Hosts that never fetched come first, then the ones that stopped before the window, then the rest by pulls, most first; ties break by identity, then client address.
+`--host` on such an identity lists it the same way, and `--client` and `--pkg` list only the hosts that sent that traffic.
 
 A host's fetch list holds package fetches by default, because one `apt update` writes dozens of index reads that would otherwise fill the last 20 and push out the package the host installed.
 A row's kind is decided as in [`bodega audit events`](#bodega-audit-events-flags): `package` when it names a stored object, `index` when it does not.
@@ -15626,6 +15631,12 @@ The **Hosts** table needs an admin sign-in, because `/api/v1/stats/hosts` is adm
 When the server refuses the read (HTTP 403), the table's place holds the cause the server gave and nothing else: an address outside `admin_permit_cidr`, with the address the server saw and `bodega acl admin add {cidr}` to run on the bodega host; a sign-in that no longer reaches the server, with a prompt to sign in again; or the scope the token lacks.
 A refusal naming none of these shows the server's text as it arrived.
 Behind a reverse proxy, `trusted_proxies` decides which address the server sees, and the server's log records it on the `admin endpoint blocked` line as `client_ip`.
+
+The table lists every identity an identity binding or an inventory mapping names, plus the hosts that fetched in the window; a client address no binding resolves appears only for a window it fetched in.
+Its **Last seen** cell reads `never` for an identity that has never fetched, and `not in this window` for one whose latest fetch precedes the window, both at 0 pulls.
+Those two come first, in that order, then the rest by pulls, most first, so a host that stopped fetching is at the top rather than behind the 200-row cap.
+The table under a `pkg:` search lists only the hosts that pulled the package.
+
 A host's name opens its drill-down, `/stats?host={identity}` (or `?client={addr}` for an address no binding names): its pulls and bytes per type, its last 100 fetches in the window from `GET /api/v1/audit`, and a link to its inventory page.
 
 The fetch list opens on package fetches, and the **Packages**, **Indexes** and **All** buttons above it switch the kind.

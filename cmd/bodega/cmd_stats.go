@@ -125,7 +125,7 @@ only the storage table prints.`,
 			if err != nil {
 				return fmt.Errorf("read serve statistics by host: %w", err)
 			}
-			printHostsTable(out, "Hosts", hosts.Hosts)
+			printHostsTable(out, "Hosts", hosts)
 			return nil
 		},
 	}
@@ -187,7 +187,7 @@ func printHostStats(cmd *cobra.Command, db *audit.DB, win audit.StatsWindow, f a
 		return err
 	}
 	if f.PkgName != "" {
-		printHostsTable(out, fmt.Sprintf("Hosts that pulled %s/%s, %s", f.PkgType, f.PkgName, win.Name), rep.Hosts)
+		printHostsTable(out, fmt.Sprintf("Hosts that pulled %s/%s, %s", f.PkgType, f.PkgName, win.Name), rep)
 		return nil
 	}
 
@@ -300,7 +300,8 @@ func printStorageTable(out io.Writer, u *storage.UsageReport) {
 	}
 }
 
-func printHostsTable(out io.Writer, title string, hosts []audit.HostStats) {
+func printHostsTable(out io.Writer, title string, rep stats.HostsReport) {
+	hosts := rep.Hosts
 	fmt.Fprintf(out, "\n%s (%d)\n", title, len(hosts))
 	if len(hosts) == 0 {
 		fmt.Fprintln(out, "(none)")
@@ -316,6 +317,6 @@ func printHostsTable(out io.Writer, title string, hosts []audit.HostStats) {
 		for _, t := range h.ByType {
 			types = append(types, t.Type)
 		}
-		fmt.Fprintf(out, "%-32s %8d %12s %-24s %s\n", truncate(name, 32), h.Pulls, stats.HumanBytes(h.Bytes), truncate(strings.Join(types, ","), 24), h.LastSeen.Local().Format("2006-01-02 15:04"))
+		fmt.Fprintf(out, "%-32s %8d %12s %-24s %s\n", truncate(name, 32), h.Pulls, stats.HumanBytes(h.Bytes), truncate(strings.Join(types, ","), 24), stats.LastSeen(h.LastSeen, rep.Since))
 	}
 }
