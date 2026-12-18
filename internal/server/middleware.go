@@ -698,6 +698,10 @@ func AuditMiddleware(q *auditQueue) func(http.Handler) http.Handler {
 				// the path alone cannot see.
 				pkgName, pkgVersion = parseOCIPackagePath(path, r.URL.Query().Get("ns"))
 			}
+			var details string
+			if pkgType == manifest.TypeApt {
+				pkgName, pkgVersion, details = aptFetchRow(path, q.aptReleaseFile)
+			}
 
 			// What reached the client's connection, headers excluded: a
 			// client that hangs up mid-body is recorded with what it got.
@@ -717,6 +721,7 @@ func AuditMiddleware(q *auditQueue) func(http.Handler) http.Handler {
 				UserAgent:  r.UserAgent(),
 				Status:     "success",
 				DurationMs: duration.Milliseconds(),
+				Details:    details,
 				ObjectKey:  served.key,
 				Digest:     servedDigest(r.Context(), db, served),
 				Bytes:      &written,
@@ -812,11 +817,79 @@ func normalizeSHA256(d string) string {
 	return d
 }
 
+// aptFetchRow is the name, version and details an apt serve_fetch row
+// records for path. A pool file names its package and version. A by-hash
+// path names the file the suite's last recorded Release digests under that
+// SHA256, as {suite}/{path} without its compression suffix, and
+// {suite}/{directory}/by-hash when releaseFile names none: the digest alone
+// says nothing a reader can act on, and a name guessed from the directory
+// would claim an index the bytes may not be. Any other path is its own name.
+// details keeps the request, because the name alone no longer says which
+// URL the client asked for.
+func aptFetchRow(path string, releaseFile func(archive, codename, dir, sum string) string) (name, version, details string) {
+	rest := strings.TrimPrefix(path, "/apt/")
+	name = rest
+	d := aptFetchDetails{RequestPath: path}
+	archive, sub := "", rest
+	if !strings.HasPrefix(rest, "dists/") && !strings.HasPrefix(rest, "pool/") {
+		archive, sub, _ = strings.Cut(rest, "/")
+	}
+	if n, v := manifest.AptDebIdentity(rest[strings.LastIndexByte(rest, '/')+1:]); n != "" {
+		name, version = n, v
+	} else if codename, under, ok := strings.Cut(strings.TrimPrefix(sub, "dists/"), "/"); ok && strings.HasPrefix(sub, "dists/") && aptByHash(under) {
+		d.ByHash = true
+		name = aptByHashName(archive, codename, under, releaseFile)
+	}
+	b, _ := json.Marshal(d)
+	return name, version, string(b)
+}
+
+// aptFetchDetails is the details blob of an apt serve_fetch row.
+type aptFetchDetails struct {
+	RequestPath string `json:"request_path"`
+	ByHash      bool   `json:"by_hash,omitempty"`
+}
+
+// aptCompressionSuffixes are the extensions an archive publishes one index
+// under; the row names the index, whichever form apt chose.
+var aptCompressionSuffixes = []string{".gz", ".xz", ".bz2", ".lzma", ".lz4", ".zst"}
+
+// aptByHashName names the by-hash entry under (a path below dists/{codename}/)
+// by the file codename's last recorded Release digests under its SHA256, when
+// that file sits in the directory the request named.
+func aptByHashName(archive, codename, under string, releaseFile func(archive, codename, dir, sum string) string) string {
+	dir := ""
+	if i := strings.Index(under, "/by-hash"); i >= 0 {
+		dir = under[:i]
+	}
+	unresolved := codename + "/by-hash"
+	if dir != "" {
+		unresolved = codename + "/" + dir + "/by-hash"
+	}
+	hashed := strings.TrimPrefix(under[len(dir):], "/")
+	parts := strings.Split(hashed, "/")
+	if releaseFile == nil || len(parts) != 3 || parts[1] != "SHA256" {
+		return unresolved
+	}
+	rel := releaseFile(archive, codename, dir, parts[2])
+	if rel == "" {
+		return unresolved
+	}
+	for _, ext := range aptCompressionSuffixes {
+		if trimmed, ok := strings.CutSuffix(rel, ext); ok {
+			rel = trimmed
+			break
+		}
+	}
+	return codename + "/" + rel
+}
+
 // parsePackagePath extracts package type, name, and version from a request path.
 func parsePackagePath(path string) (pkgType, pkgName, pkgVersion string) {
 	switch {
 	case strings.HasPrefix(path, "/apt/"):
-		return "apt", strings.TrimPrefix(path, "/apt/"), ""
+		name, version, _ := aptFetchRow(path, nil)
+		return manifest.TypeApt, name, version
 	case strings.HasPrefix(path, "/pypi/wheels/"):
 		filename := strings.TrimPrefix(path, "/pypi/wheels/")
 		parts := strings.SplitN(filename, "-", 3)
