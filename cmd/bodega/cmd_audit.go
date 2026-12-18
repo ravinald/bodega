@@ -88,8 +88,8 @@ token_missing, token_invalid, token_expired, admin_only.`,
 			// nothing bound it; ACTOR is the CLI/TUI user. CLIENT and IDENTITY
 			// are printed together on purpose — the deny list matched on the
 			// address, and one identity holds several.
-			fmt.Printf("%-20s %-12s %-8s %-40s %-20s %-15s %-14s %-12s %s\n",
-				"TIMESTAMP", "EVENT", "TYPE", "NAME", "STATUS", "CLIENT", "IDENTITY", "ACTOR", "DURATION")
+			fmt.Printf("%-20s %-12s %-8s %-40s %-20s %-20s %-15s %-14s %-12s %s\n",
+				"TIMESTAMP", "EVENT", "TYPE", "NAME", "VERSION", "STATUS", "CLIENT", "IDENTITY", "ACTOR", "DURATION")
 			fmt.Println("---")
 
 			for _, ev := range events {
@@ -97,11 +97,12 @@ token_missing, token_invalid, token_expired, admin_only.`,
 				if ev.DurationMs > 0 {
 					dur = fmt.Sprintf("%dms", ev.DurationMs)
 				}
-				fmt.Printf("%-20s %-12s %-8s %-40s %-20s %-15s %-14s %-12s %s\n",
+				fmt.Printf("%-20s %-12s %-8s %-40s %-20s %-20s %-15s %-14s %-12s %s\n",
 					ev.Timestamp.Format("2006-01-02 15:04:05"),
 					ev.EventType,
 					ev.PkgType,
 					truncate(ev.PkgName, 40),
+					truncate(ev.PkgVersion, 20),
 					ev.Status,
 					ev.ClientIP,
 					ev.Identity,

@@ -126,12 +126,15 @@ type HostTypeCounts struct {
 // binding resolved, or, for requests nothing bound, a client address; exactly
 // one of Identity and ClientIP is set.
 type HostStats struct {
-	Identity string           `json:"identity,omitempty"`
-	ClientIP string           `json:"client_ip,omitempty"`
-	Pulls    int64            `json:"pulls"`
-	Bytes    int64            `json:"bytes"`
-	LastSeen time.Time        `json:"last_seen"`
-	ByType   []HostTypeCounts `json:"by_type"`
+	Identity string `json:"identity,omitempty"`
+	ClientIP string `json:"client_ip,omitempty"`
+	Pulls    int64  `json:"pulls"`
+	// IndexReads counts the apt index files a package filter names, when the
+	// filter names an index rather than a package; it is never part of Pulls.
+	IndexReads int64            `json:"index_reads,omitempty"`
+	Bytes      int64            `json:"bytes"`
+	LastSeen   time.Time        `json:"last_seen"`
+	ByType     []HostTypeCounts `json:"by_type"`
 }
 
 // hostServeRow is one group a sink returns for ServeHosts. Name and ObjectKey
@@ -139,7 +142,7 @@ type HostStats struct {
 // aggregation needs to see them.
 type hostServeRow struct {
 	Identity, ClientIP, PkgType, PkgName, ObjectKey string
-	Pulls, Bytes                                    int64
+	Pulls, IndexReads, Bytes                        int64
 	LastSeen                                        time.Time
 }
 
@@ -318,13 +321,17 @@ func queryServeHosts(ctx context.Context, db *sql.DB, d statsDialect, w StatsWin
 	if f.PkgName != "" {
 		// Only rows that handed over an object pulled the package. The name
 		// is matched after the read, against the key as well as the column.
-		where = append(where, "object_key IS NOT NULL")
+		// An apt index row carries no object, so it is read only by its exact
+		// recorded name; other types' metadata reads share a package's name
+		// and would list hosts that only browsed it.
+		where = append(where, "(object_key IS NOT NULL OR (pkg_type = "+bind("apt")+" AND pkg_name = "+bind(f.PkgName)+"))")
 		group += ", pkg_name, object_key"
-		cols = "pkg_name, object_key"
+		cols = "pkg_name, COALESCE(object_key, '')"
 	}
 	//nolint:gosec // G202: WHERE and GROUP BY are assembled from fixed fragments; every value is bound.
 	q := `SELECT identity, CASE WHEN identity = '' THEN client_ip ELSE '' END AS addr, pkg_type, ` + cols + `,
 	  CAST(COALESCE(SUM(CASE WHEN object_key IS NOT NULL THEN 1 ELSE 0 END), 0) AS BIGINT),
+	  CAST(COALESCE(SUM(CASE WHEN object_key IS NULL THEN 1 ELSE 0 END), 0) AS BIGINT),
 	  CAST(COALESCE(SUM(bytes), 0) AS BIGINT),
 	  MAX(timestamp)
 	  FROM events WHERE ` + strings.Join(where, " AND ") + ` GROUP BY ` + group
@@ -337,7 +344,7 @@ func queryServeHosts(ctx context.Context, db *sql.DB, d statsDialect, w StatsWin
 	for rows.Next() {
 		var r hostServeRow
 		var last any
-		if err := rows.Scan(&r.Identity, &r.ClientIP, &r.PkgType, &r.PkgName, &r.ObjectKey, &r.Pulls, &r.Bytes, &last); err != nil {
+		if err := rows.Scan(&r.Identity, &r.ClientIP, &r.PkgType, &r.PkgName, &r.ObjectKey, &r.Pulls, &r.IndexReads, &r.Bytes, &last); err != nil {
 			return nil, err
 		}
 		r.LastSeen = d.parseTime(last).UTC()
@@ -376,6 +383,9 @@ func aggregateHosts(rows []hostServeRow, f HostFilter) []HostStats {
 			order = append(order, k)
 		}
 		h.Pulls += r.Pulls
+		if f.PkgName != "" {
+			h.IndexReads += r.IndexReads
+		}
 		h.Bytes += r.Bytes
 		if r.LastSeen.After(h.LastSeen) {
 			h.LastSeen = r.LastSeen
@@ -391,7 +401,7 @@ func aggregateHosts(rows []hostServeRow, f HostFilter) []HostStats {
 	out := make([]HostStats, 0, len(order))
 	for _, k := range order {
 		h := at[k]
-		if f.PkgName != "" && h.Pulls == 0 {
+		if f.PkgName != "" && h.Pulls == 0 && h.IndexReads == 0 {
 			continue
 		}
 		slices.SortFunc(h.ByType, func(a, b HostTypeCounts) int { return strings.Compare(a.Type, b.Type) })

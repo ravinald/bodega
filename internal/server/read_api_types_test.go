@@ -605,7 +605,7 @@ func TestBinaryAliasNeverBecomesAStoredName(t *testing.T) {
 				http.Error(w, "bad credentials", http.StatusUnauthorized)
 				return
 			}
-			_, _ = w.Write([]byte(body))
+			_, _ = w.Write([]byte(body)) //nolint:gosec // G705: body is a string literal the test passes, never request data.
 		}))
 		t.Cleanup(up.Close)
 		return strings.TrimPrefix(up.URL, "http://")

@@ -1601,6 +1601,12 @@ bodega audit events --identity build-07                # every request one host 
 bodega audit events --actor repo:acme/web:ref:refs/heads/main   # every request one workflow made
 ```
 
+The `VERSION` column is the version the row recorded, blank where the request named none.
+An apt `serve_fetch` row names the package and version a pool download delivered, or, for a by-hash request, the index the suite's last recorded `Release` lists under that digest in the requested directory, as `{suite}/{path}` without the compression suffix (`noble-security/universe/i18n/Translation-en`).
+A digest no recorded `Release` lists reads as `{suite}/{directory}/by-hash`; bodega keeps the last `Release` per suite in memory, so the first by-hash requests after a restart, before a client reads `InRelease` again, read that way too.
+Any other apt path is named by the path itself (`dists/noble/InRelease`).
+Every apt row keeps the path the client requested in `details` as `{"request_path": "/apt/..."}`, with `"by_hash": true` on a by-hash request; rows written before bodega recorded this keep the request path as their name.
+
 The `CLIENT` and `IDENTITY` columns are printed together and neither substitutes for the other: the deny list matched on the address, and one identity holds several.
 `IDENTITY` is blank on a request no binding resolved, which is every request until `bodega identity bind` runs.
 
@@ -15595,10 +15601,17 @@ The dashboard carries a short form of it: a **Traffic, last 24h** row of pulls, 
 
 The page opens on the last 24 hours; the buttons above it switch to 7 or 30 days, and the window travels in the URL (`/stats?window=7d`).
 Below them sit cards for pulls, bytes served, the cache hit ratio, active hosts and unbound clients, then a bar per hour (or per day) of pulls, then a table per type of pulls, cache hits and misses, refusals, bytes served and bytes held in storage.
+The pulls chart's y axis runs from 0 to the window's largest pull count, and its x axis is labeled in UTC every 6 hours over 24h, every day over 7d and every 5 days over 30d; hovering a bar shows its start, pulls and bytes.
 Active hosts counts distinct identities plus the client addresses that sent pulls with no identity.
 
 The **Hosts** table needs an admin sign-in, because `/api/v1/stats/hosts` is admin-gated; signed out, the page says so in place of the table.
 A host's name opens its drill-down, `/stats?host={identity}` (or `?client={addr}` for an address no binding names): its pulls and bytes per type, its last 100 fetches from `GET /api/v1/audit`, and a link to its inventory page.
+
+The fetch table's **Package** cell shows the name the row recorded, linked to the package's catalog entry when the catalog holds it and otherwise to the hosts that pulled it (`pkg:{type}/{name}`), with a copy icon that copies the name.
+An apt pool download reads as its package and version (`xxd`, `9.1.0016-1ubuntu7.22`), and a by-hash request as the index it delivered (`noble-security/universe/i18n/Translation-en`).
+A by-hash row also carries a **by hash** marker, whose tooltip is the request path, and a second copy icon that copies that path (`/apt/dists/.../by-hash/SHA256/...`).
+An index name's link lists the hosts that fetched that index, with the fetches counted as index reads beside their pulls rather than in them.
+A row recorded before bodega kept the request path shows its name as it was recorded, with one copy icon and no link.
 
 The search box takes one term, matched exactly:
 
