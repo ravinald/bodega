@@ -12670,7 +12670,7 @@ bodega answers that route itself, from the OSV data the npm admission gate reads
 | `503`  | The npm OSV data cannot answer: no local database, or one past `osv_db_max_age`, with `osv_api_fallback` off, or a fallback query that failed. The JSON body names the cause and `fix` |
 
 The `503` is deliberate: an answer built from no data would read as "found 0 vulnerabilities", so `npm audit` fails instead.
-Each request writes one `npm_audit` audit event with the client, the number of packages asked about and the advisory ids returned; `bodega audit events --type npm_audit` lists them.
+Each request writes one `npm_audit` audit event with the client, the number of packages asked about and the advisory ids returned; `bodega audit events --type npm_audit` lists them, each followed by an indented line with the package count and the advisory ids, or the HTTP status and reason when the request failed.
 
 ### PyPI
 

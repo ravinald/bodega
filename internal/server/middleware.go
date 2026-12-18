@@ -671,8 +671,10 @@ func AuditMiddleware(q *auditQueue) func(http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			path := r.URL.Path
 
-			// Skip non-package routes.
-			if path == "/healthz" || strings.HasPrefix(path, "/api/") {
+			// Skip non-package routes. npm's bulk advisory POST records its
+			// own npm_audit event; as a fetch it would count an advisory
+			// query as an index read in package-serving stats.
+			if path == "/healthz" || strings.HasPrefix(path, "/api/") || isNpmAuditBulk(r) {
 				next.ServeHTTP(w, r)
 				return
 			}

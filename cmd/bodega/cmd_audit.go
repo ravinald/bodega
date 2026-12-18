@@ -108,6 +108,11 @@ token_missing, token_invalid, token_expired, admin_only.`,
 					ev.Actor,
 					dur,
 				)
+				if ev.EventType == audit.EventNpmAudit {
+					if line := npmAuditSummary(ev.Details); line != "" {
+						fmt.Printf("  %s\n", line)
+					}
+				}
 			}
 
 			fmt.Printf("\n%d event(s)\n", len(events))
@@ -125,6 +130,36 @@ token_missing, token_invalid, token_expired, admin_only.`,
 	cmd.Flags().IntVar(&limit, "limit", 20, "Maximum number of events to show")
 
 	return cmd
+}
+
+// npmAuditSummary renders what an npm_audit row stores in Details: the
+// package count and advisory ids are the result of the request, and the
+// table's fixed columns have no place for either.
+func npmAuditSummary(details string) string {
+	var d struct {
+		Packages         int      `json:"packages"`
+		Advisories       []string `json:"advisories"`
+		PublishedSkipped int      `json:"published_skipped"`
+		HTTPStatus       int      `json:"http_status"`
+		Reason           string   `json:"reason"`
+	}
+	if details == "" || json.Unmarshal([]byte(details), &d) != nil {
+		return ""
+	}
+	parts := []string{fmt.Sprintf("packages=%d", d.Packages)}
+	if d.PublishedSkipped > 0 {
+		parts = append(parts, fmt.Sprintf("published_skipped=%d", d.PublishedSkipped))
+	}
+	if d.HTTPStatus != 0 {
+		parts = append(parts, fmt.Sprintf("http_status=%d reason=%q", d.HTTPStatus, d.Reason))
+	} else {
+		advisories := "none"
+		if len(d.Advisories) > 0 {
+			advisories = strings.Join(d.Advisories, ",")
+		}
+		parts = append(parts, "advisories="+advisories)
+	}
+	return strings.Join(parts, " ")
 }
 
 func newAuditAdmissionsCmd(gf *globalFlags) *cobra.Command {

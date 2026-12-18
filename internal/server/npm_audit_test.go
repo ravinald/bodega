@@ -302,3 +302,22 @@ func TestNpmAuditOracle(t *testing.T) {
 		t.Errorf("npm install exited %d\nstdout: %s\nstderr: %s", code, out, stderr)
 	}
 }
+
+func TestNpmAuditBulkRecordsOnlyItsAuditEvent(t *testing.T) {
+	s, _ := publishServer(t)
+	syncNpmOSV(t, s)
+	rec := auditPost(s, "127.0.0.1:40000", []byte(`{"`+auditFixturePkg+`":["1.0.3"]}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body)
+	}
+	events, err := s.auditDB.Query(t.Context(), audit.Filter{PkgType: "npm"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range events {
+		t.Logf("event=%s package=%q details=%s", event.EventType, event.PkgName, event.Details)
+	}
+	if len(events) != 1 || events[0].EventType != audit.EventNpmAudit {
+		t.Fatalf("one bulk request wrote %d events; want exactly one npm_audit event", len(events))
+	}
+}
