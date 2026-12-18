@@ -1541,7 +1541,7 @@ func TestUsageWebDashboardNamesVersionAndRepoLink(t *testing.T) {
 		"The server leaves `version` and `commit` out for a caller outside `admin_permit_cidr`, so that reader sees no version at all.",
 		"[the bodega repository](https://github.com/ravinald/bodega) is shown to every reader and opens in a new tab",
 	} {
-		if !strings.Contains(paragraph, want) {
+		if !strings.Contains(paragraph, want) && !strings.Contains(docProse(paragraph), want) {
 			t.Errorf("the Web Dashboard version paragraph of usage.md does not say %q", want)
 		}
 	}

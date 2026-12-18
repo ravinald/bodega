@@ -105,6 +105,7 @@ var contents = []source{
 	{"Quarantine a release", "docs/quarantine/cli.md", ""},
 	{"Quarantine a release", "docs/quarantine/tui.md", ""},
 	{"Quarantine a release", "docs/quarantine/api.md", ""},
+	{"Reference", "docs/usage.md", "Concepts"},
 	{"Reference", "docs/usage.md", "Commands"},
 	{"Reference", "docs/usage.md", "Global Flags"},
 	{"Reference", "docs/usage.md", "REST API"},

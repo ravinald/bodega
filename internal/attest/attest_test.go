@@ -15,6 +15,7 @@ import (
 	"go/types"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -874,10 +875,15 @@ func readDoc(t *testing.T, name string) (raw, flat string) {
 	return string(b), strings.Join(strings.Fields(string(b)), " ")
 }
 
+var markdownLink = regexp.MustCompile(`\[([^\]]+)\]\([^)\s]+\)`)
+
+// requireAll matches the Markdown source or the prose a reader sees, so a
+// phrase still matches once a command in it links to its section.
 func requireAll(t *testing.T, page, text string, want ...string) {
 	t.Helper()
+	prose := markdownLink.ReplaceAllString(text, "$1")
 	for _, w := range want {
-		if !strings.Contains(text, w) {
+		if !strings.Contains(text, w) && !strings.Contains(prose, w) {
 			t.Errorf("%s does not say %q", page, w)
 		}
 	}

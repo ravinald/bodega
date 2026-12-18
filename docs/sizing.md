@@ -4,18 +4,18 @@ Almost all of the memory a bodega server uses goes to one structure: the apt poo
 How much RAM a host needs follows from how many paragraphs that is, so a server mirroring one Ubuntu release needs a fraction of what a server mirroring four distributions and a handful of vendor repos needs.
 This page says when that memory is spent, how much per paragraph, and how to set the limit bodega holds itself to.
 
-A server that serves no mirrored apt codenames (no `apt_upstreams`) builds no pool index and runs comfortably in 512 MB.
+A server that serves no mirrored apt codenames (no [`apt_upstreams`](usage.md#configuration)) builds no pool index and runs comfortably in 512 MB.
 
 ## When memory is used
 
-The pool index, one per apt archive, is built when bodega starts, once its first read of the mirrored upstreams for the `dists/` rewrite has finished, and rebuilt once `metadata_ttl` (default `1h`) has passed.
+The pool index, one per apt archive, is built when bodega starts, once its first read of the mirrored upstreams for the `dists/` rewrite has finished, and rebuilt once [`metadata_ttl`](usage.md#configuration) (default `1h`) has passed.
 The startup build waits for that read because both parse the same `Packages` files, so the cold peak below is one of them at a time.
 A server that hides a mirrored version peaks higher during that read than during the build; see [Hiding a mirrored version](#hiding-a-mirrored-version).
 Everything else bodega keeps in memory (manifests, the policy, the served `dists/` documents) is small beside it.
 
 ### Cold build
 
-The first build fetches the Release and every Packages file of each mirrored codename, for each architecture in `apt_architectures` (default `amd64` and `arm64`).
+The first build fetches the Release and every Packages file of each mirrored codename, for each architecture in [`apt_architectures`](usage.md#configuration) (default `amd64` and `arm64`).
 Each Packages file is decompressed and parsed as it streams, so no whole file is held in memory; what the build keeps is a few fields per paragraph: the source package, the version, the size, the SHA256 and the codename.
 The startup build reads one archive after another, and a pool request that arrives during its own archive's cold build waits for it.
 Two archives build at once only when a request reaches an archive before the startup build does; the cold peak is then the two archives' together, which is one base (about 100 MB) more than the formula below gives for all their paragraphs.
@@ -37,7 +37,7 @@ Size from the peaks, not from idle RSS.
 
 ## Measured figures
 
-These figures were measured on December 1, 2026, on bodega commit `f1d08384`, on a 16-core, 32 GB Linux host, with one cold bodega per case and the default `apt_architectures`.
+These figures were measured on December 1, 2026, on bodega commit `f1d08384`, on a 16-core, 32 GB Linux host, with one cold bodega per case and the default [`apt_architectures`](usage.md#configuration).
 Peaks are the process's `VmHWM`.
 The rebuild column is the hourly rebuild as it usually runs: no Packages file had changed since the cold build, so the rebuild kept every paragraph it held.
 Build times include fetching every Packages file from its upstream, and vary by 10% or more from run to run with the mirrors.
@@ -89,14 +89,14 @@ The following sizes use the rebuild bound, so they hold through a rebuild after 
 
 The 4 GB figure leaves about 230 MB between the measured rebuild peak and an 85% limit (3,651 MB), which is why the limit exists: a rebuild that reaches it slows down rather than restarting the server.
 Give that server 6 GB when the host also runs other services.
-Adding an architecture to `apt_architectures` adds its paragraphs to every suite that publishes it, so recount before sizing.
+Adding an architecture to [`apt_architectures`](usage.md#configuration) adds its paragraphs to every suite that publishes it, so recount before sizing.
 
 ## Hiding a mirrored version
 
 A server that hides a version of a mirrored apt package rewrites and re-signs that codename's group at startup, and that first rewrite raises the cold peak well above the figures above.
 The startup build waits for the rewrite, so the peak is the rewrite's own.
 
-These figures were measured on December 12, 2026, on bodega commit `e256db2`, on a 16-core, 32 GB Linux host, with the default `apt_architectures` and one hidden version (`hello 2.10-3build1` in noble).
+These figures were measured on December 12, 2026, on bodega commit `e256db2`, on a 16-core, 32 GB Linux host, with the default [`apt_architectures`](usage.md#configuration) and one hidden version (`hello 2.10-3build1` in noble).
 The no-hide column also counts runs on `2943de1` and `a977f49`, which differ from it only in when the pool index is built.
 Each figure averages two or more cold runs, and the peak is the process's `VmHWM` once the rewrite has published and one `.deb` has been served.
 The last column is the same server on `a977f49`, which started the build alongside the rewrite.
@@ -113,7 +113,7 @@ Size a server that hides a mirrored version from the hide column, not from the f
 
 ## Memory limit
 
-bodega sets a Go memory limit for itself at startup, from the `memory_limit` key:
+bodega sets a Go memory limit for itself at startup, from the [`memory_limit`](usage.md#configuration) key:
 
 - **Unset** is `85%`.
 - **A percentage** from `1%` to `100%` is of the `memory.max` of bodega's own cgroup v2 group when that holds a number, as it does under a systemd `MemoryMax=` or a container memory limit, and of `MemTotal` in `/proc/meminfo` otherwise.
@@ -157,15 +157,15 @@ bodega listening on https://[::]:443
 ```
 
 The source is `config` for a size, `env` for `GOMEMLIMIT`, `cgroup` or `physical` for a percentage of `memory.max` or `MemTotal`, and `none` for no limit.
-The same line is logged at `INFO`, and `GET /api/v1/status` carries it as `memory` (`limit_bytes`, `source`, `basis_bytes`) for a caller inside `admin_permit_cidr`.
+The same line is logged at `INFO`, and `GET /api/v1/status` carries it as `memory` (`limit_bytes`, `source`, `basis_bytes`) for a caller inside [`admin_permit_cidr`](usage.md#bodega-acl-admindenyproxies-addremovelist-cidr).
 
 After each pool index build bodega collects once and compares the live heap with the limit.
-Past 90% it logs a `WARN` naming `memory_limit`, the limit, the live heap and the paragraph count: the limit sits below what the index needs, and the fix is a larger `memory_limit` or a larger host, not a smaller `metadata_ttl`.
+Past 90% it logs a `WARN` naming `memory_limit`, the limit, the live heap and the paragraph count: the limit sits below what the index needs, and the fix is a larger `memory_limit` or a larger host, not a smaller [`metadata_ttl`](usage.md#configuration).
 
 ## The OSV sync
 
-`bodega policy osv sync`, which [`bodega-osv-sync.service`](bodega-osv-sync.service) runs daily before `bodega policy osv rescan`, is a process of its own.
-`memory_limit` does not cover it, and its peak lands on the host beside whatever the server holds.
+[`bodega policy osv sync`](usage.md#bodega-policy-osv-syncsetlistremoverescanmalware), which [`bodega-osv-sync.service`](bodega-osv-sync.service) runs daily before [`bodega policy osv rescan`](usage.md#bodega-policy-osv-syncsetlistremoverescanmalware), is a process of its own.
+[`memory_limit`](usage.md#configuration) does not cover it, and its peak lands on the host beside whatever the server holds.
 
 The sync distills one export at a time and writes each index a package at a time, so its peak is the largest export's distilled index and the collector's headroom over it.
 The aggregate `Ubuntu` export, which every Ubuntu release in the apt set is read out of, is the largest by far.
@@ -190,6 +190,6 @@ On a host that small, lower `memory_limit` by the sync's peak.
   The rebuild figures in this page are from the earlier commit and bound it from above.
 - A rebuild under a memory limit.
   The capped runs measured the cold build only.
-- Servers whose `apt_architectures` names more than two architectures.
+- Servers whose [`apt_architectures`](usage.md#configuration) names more than two architectures.
 - An OSV sync whose apt set names more than one release, or a Debian release.
 - The rewrite for a hidden mirrored version under a memory limit, with more than one hidden version, or with Debian or vendor repos mirrored.

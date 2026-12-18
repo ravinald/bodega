@@ -514,7 +514,7 @@ func TestDocsDescribeWebOrigins(t *testing.T) {
 		"trusted as this server's page for sign-in and every cookie mutation",
 		"only `https` origins, or `http` on a loopback host, may be listed",
 	} {
-		if !strings.Contains(cross, want) {
+		if !strings.Contains(cross, want) && !strings.Contains(docProse(cross), want) {
 			t.Errorf("the cross-site paragraph of threat-model.md does not say %q", want)
 		}
 	}
