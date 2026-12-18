@@ -2720,3 +2720,51 @@ func TestWebStatsIndexViewShowsReads(t *testing.T) {
 		t.Errorf("the index view reports no hosts:\n%s", got.HTML)
 	}
 }
+
+func TestWebStatsEmptyFetchKindFromAuditAPI(t *testing.T) {
+	s := newSinkServer(t, audit.SinkSQLite, "")
+	if s.auditErr != nil {
+		t.Fatal(s.auditErr)
+	}
+	token := adminReader(t, s)
+	for _, ev := range []audit.Event{
+		{EventType: audit.EventServeFetch, PkgType: "apt", PkgName: "dists/noble/InRelease", Identity: "index-only"},
+		{EventType: audit.EventServeFetch, PkgType: "apt", PkgName: "hello", ObjectKey: "packages/apt/pool/main/h/hello/hello_2.10_amd64.deb", Identity: "package-only"},
+	} {
+		if err := s.auditDB.Record(t.Context(), ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	handler := s.Handler()
+	get := func(path string) statsRoute {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d %s", path, rec.Code, rec.Body.String())
+		}
+		return statsRoute{rec.Code, rec.Body.String()}
+	}
+	for _, tc := range []struct{ kind, host, want string }{
+		{"package", "index-only", "No package fetches recorded in this window."},
+		{"index", "package-only", "No index fetches recorded in this window."},
+		{"all", "unknown", "No fetches recorded in this window."},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			query := "/api/v1/audit?type=serve_fetch&limit=100&identity=" + tc.host
+			if tc.kind != "all" {
+				query += "&kind=" + tc.kind
+			}
+			routes := statsRoutes(true)
+			routes["/api/v1/stats/hosts"] = get("/api/v1/stats/hosts?window=7d&identity=" + tc.host)
+			routes["/api/v1/audit"] = get(query)
+			got := runStatsPage(t, "/stats", "?window=7d&host="+tc.host+"&kind="+tc.kind, routes)
+			if !strings.Contains(got.HTML, tc.want) {
+				t.Errorf("audit API body %q; want %q in page:\n%s", routes["/api/v1/audit"].Body, tc.want, got.HTML)
+			}
+		})
+	}
+}

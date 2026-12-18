@@ -1930,6 +1930,9 @@ async function statsHostHtml(p) {
     html += '<button class="tree-action-btn' + (k[0] === kind ? ' active' : '') + '" onclick="statsKind(\'' + k[0] + '\')">' + k[1] + '</button>';
   }
   html += '</div>';
+  // The audit API encodes zero matching rows as JSON null; a body that failed
+  // to parse is also null here, so only the literal text counts as empty.
+  if (ev.ok && ev.body === null && ev.text.trim() === 'null') ev.body = [];
   if (!ev.ok || !Array.isArray(ev.body)) return html + '<div class="detail-note">' + statsRefusal(ev) + '</div></div>';
   html += '<table class="advisories stats-fetches"><thead><tr><th>Time</th><th>Type</th><th>Package</th><th>Version</th><th>Bytes</th><th>From</th></tr></thead><tbody>';
   for (const e of ev.body) {
