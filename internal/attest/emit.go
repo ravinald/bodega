@@ -13,6 +13,7 @@ import (
 	"github.com/ravinald/bodega/internal/attestsign"
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/provenance"
 	"github.com/ravinald/bodega/internal/storage"
 )
 
@@ -198,24 +199,24 @@ func newStatement(p Pin, row audit.Admission, platformID string, ingestedAt time
 	if alg, hex, ok := strings.Cut(row.PolicyDigest, ":"); ok && hex != "" {
 		pe.PolicyDigest[alg] = hex
 	}
-	upstream := AvailabilityOf(row.Checks)
+	sha := strings.ToLower(p.SHA256)
 	return Statement{
 		Type: StatementType,
 		Subject: []ResourceDescriptor{{
 			Name:        PURL(p.Type, p.Name, p.Version, p.ObjectKey),
-			Digest:      map[string]string{"sha256": strings.ToLower(p.SHA256)},
+			Digest:      map[string]string{"sha256": sha},
 			Annotations: map[string]string{ObjectKeyAnnotation: p.ObjectKey},
 		}},
 		PredicateType: PredicateType,
 		Predicate: Predicate{
-			IngestionPlatform:  Platform{ID: platformID},
-			IngestedAt:         ingestedAt.UTC(),
-			PolicyEvaluations:  pe,
-			ResolvedFrom:       resolvedFromOf(refs),
-			RequiredBy:         refs,
-			UpstreamProvenance: upstream,
-			PublisherSignature: PublisherSignatureOf(upstream),
-			Integrity:          Integrity{Method: IntegrityMethodHash, Result: ResultVerified},
+			IngestionPlatform:    Platform{ID: platformID},
+			IngestedAt:           ingestedAt.UTC(),
+			PolicyEvaluations:    pe,
+			ResolvedFrom:         resolvedFromOf(refs),
+			RequiredBy:           refs,
+			UpstreamAttestations: UpstreamAttestationsOf(p.Type, row.Checks),
+			PublisherSignature:   PublisherSignatureOf(AvailabilityOf(row.Checks)),
+			Integrity:            Integrity{Method: IntegrityMethodHash, Result: ResultVerified, Expected: map[string]string{"sha256": sha}},
 		},
 	}
 }
@@ -330,9 +331,9 @@ func wellFormedName(typ, name string) bool {
 }
 
 // AvailabilityOf maps the upstream_provenance check of a row onto the
-// draft's upstreamProvenance verdict. A row without one, a check that did not
-// run, and an outcome this table does not name all say not-attempted: an
-// outcome nobody evaluated is never reported as verified.
+// draft's verdict vocabulary. A row without one, a check that did not run,
+// and an outcome this table does not name all say not-attempted: an outcome
+// nobody evaluated is never reported as verified.
 //
 // mismatch carries two cases. A bundle that verified but was signed from a
 // repository or builder other than the pinned one names its identity, and is
@@ -340,29 +341,85 @@ func wellFormedName(typ, name string) bool {
 // after a pinned version that did names none, and is unavailable. Either way
 // the pin disagreement is the upstream_provenance entry of policyEvaluations,
 // not this field.
+//
+// A verified result names its method and key: gpg and the signer's
+// fingerprint for a Helm .prov signature, which is the only check that
+// records one, and sigstore and the certificate's source repository for
+// everything else.
 func AvailabilityOf(checks []audit.AdmissionCheck) Availability {
-	for _, c := range checks {
-		if c.Check != audit.CheckUpstreamProvenance || c.Status == audit.CheckNotEvaluated || c.Provenance == nil || c.Provenance.Outcome == "" {
-			continue
+	p := upstreamOf(checks)
+	switch {
+	case p == nil:
+		return Availability{Result: ResultNotAttempted}
+	case p.Outcome == audit.ProvenanceVerified,
+		p.Outcome == audit.ProvenanceMismatch && p.SourceRepositoryURI != "":
+		a := Availability{Result: ResultVerified, SourceRepositoryURI: p.SourceRepositoryURI, WorkflowRef: p.WorkflowRef, BuilderID: p.BuilderID,
+			Method: SignatureMethodSigstore, KeyID: p.SourceRepositoryURI}
+		if p.SignerFingerprint != "" {
+			a.Method, a.KeyID = SignatureMethodGPG, p.SignerFingerprint
 		}
-		p := c.Provenance
-		switch {
-		case p.Outcome == audit.ProvenanceVerified,
-			p.Outcome == audit.ProvenanceMismatch && p.SourceRepositoryURI != "":
-			a := Availability{Result: ResultVerified, SourceRepositoryURI: p.SourceRepositoryURI, WorkflowRef: p.WorkflowRef, BuilderID: p.BuilderID}
-			if alg, hex, ok := strings.Cut(p.BundleDigest, ":"); ok && hex != "" {
-				a.BundleDigest = map[string]string{alg: hex}
-			}
-			return a
-		case p.Outcome == audit.ProvenanceMismatch, p.Outcome == audit.ProvenanceUnavailable:
-			return Availability{Availability: AvailabilityUnavailable}
-		case p.Outcome == audit.ProvenanceInvalid:
-			return Availability{Result: ResultFailed}
-		default:
-			return Availability{Result: ResultNotAttempted}
+		if alg, hex, ok := strings.Cut(p.BundleDigest, ":"); ok && hex != "" {
+			a.BundleDigest = map[string]string{alg: hex}
+		}
+		return a
+	case p.Outcome == audit.ProvenanceMismatch, p.Outcome == audit.ProvenanceUnavailable:
+		return Availability{Availability: AvailabilityUnavailable}
+	case p.Outcome == audit.ProvenanceInvalid:
+		return Availability{Result: ResultFailed}
+	default:
+		return Availability{Result: ResultNotAttempted}
+	}
+}
+
+// upstreamOf is the provenance of the row's first upstream_provenance check
+// that ran and recorded an outcome, or nil.
+func upstreamOf(checks []audit.AdmissionCheck) *audit.UpstreamProvenance {
+	for _, c := range checks {
+		if c.Check == audit.CheckUpstreamProvenance && c.Status != audit.CheckNotEvaluated && c.Provenance != nil && c.Provenance.Outcome != "" {
+			return c.Provenance
 		}
 	}
-	return Availability{Result: ResultNotAttempted}
+	return nil
+}
+
+// upstreamPredicateTypes are the package types whose upstream statement
+// bodega reads, each with the predicate type an entry names when the row
+// recorded none: npm and GitHub release assets (binary, and git release
+// archives) publish SLSA provenance, and PyPI its publish attestation.
+var upstreamPredicateTypes = map[string]string{
+	manifest.TypeNpm:    provenance.SLSAProvenanceV1,
+	manifest.TypeBinary: provenance.SLSAProvenanceV1,
+	manifest.TypeGit:    provenance.SLSAProvenanceV1,
+	manifest.TypePypi:   provenance.PyPIPublishV1,
+}
+
+// UpstreamAttestationsOf is the draft's upstreamAttestations for a pin of
+// pkgType: one entry for a type whose upstream statement bodega reads, none
+// for any other. The entry carries the same verdict AvailabilityOf reaches,
+// and ref only when the row recorded the digest of the bundle it read. A
+// bundle that failed to verify is never recorded, so a failed entry has none.
+func UpstreamAttestationsOf(pkgType string, checks []audit.AdmissionCheck) []UpstreamAttestation {
+	predicateType, ok := upstreamPredicateTypes[pkgType]
+	if !ok {
+		return nil
+	}
+	e := UpstreamAttestation{PredicateType: predicateType}
+	p := upstreamOf(checks)
+	if p != nil && p.PredicateType != "" {
+		e.PredicateType = p.PredicateType
+	}
+	a := AvailabilityOf(checks)
+	if a.Availability != "" {
+		e.Availability = a.Availability
+		return []UpstreamAttestation{e}
+	}
+	e.Verification = &Verification{Result: a.Result}
+	if p != nil {
+		if hex, ok := strings.CutPrefix(p.BundleDigest, "sha256:"); ok && hex != "" {
+			e.Ref = "sha256:" + hex
+		}
+	}
+	return []UpstreamAttestation{e}
 }
 
 // PublisherSignatureOf is upstream as publisherSignature spells it: the draft

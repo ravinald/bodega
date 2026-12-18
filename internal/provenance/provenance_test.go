@@ -169,6 +169,9 @@ func TestNpmValidBundleVerifies(t *testing.T) {
 	if !strings.HasPrefix(ev.BundleDigest, "sha256:") || len(ev.BundleDigest) != len("sha256:")+64 {
 		t.Errorf("bundle digest %q is not sha256:<hex>", ev.BundleDigest)
 	}
+	if ev.PredicateType != SLSAProvenanceV1 {
+		t.Errorf("predicate type %q, want %s", ev.PredicateType, SLSAProvenanceV1)
+	}
 }
 
 func TestNpmTamperedSubjectDigestIsInvalid(t *testing.T) {
@@ -275,6 +278,9 @@ func TestGitHubReleaseAssetAttestationVerifies(t *testing.T) {
 	}
 	if res.Provenance.BuilderID != "https://github.com/cli/cli/.github/workflows/deployment.yml@refs/heads/trunk" {
 		t.Errorf("builder %q", res.Provenance.BuilderID)
+	}
+	if res.Provenance.PredicateType != SLSAProvenanceV1 {
+		t.Errorf("predicate type %q, want %s", res.Provenance.PredicateType, SLSAProvenanceV1)
 	}
 	if res.Action != policy.ActionPass {
 		t.Errorf("action %s, want pass", res.Action)
@@ -1059,6 +1065,9 @@ func TestPypiAttestationVerifies(t *testing.T) {
 	sum := sha256.Sum256(fixture(t, "pypi-sampleproject-4.0.0-py3-none-any.whl.provenance.json"))
 	if want := "sha256:" + hex.EncodeToString(sum[:]); ev.BundleDigest != want {
 		t.Errorf("bundle digest %q, want %q over the provenance object as fetched", ev.BundleDigest, want)
+	}
+	if ev.PredicateType != PyPIPublishV1 {
+		t.Errorf("predicate type %q, want %s", ev.PredicateType, PyPIPublishV1)
 	}
 }
 

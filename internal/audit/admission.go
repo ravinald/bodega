@@ -133,6 +133,10 @@ type UpstreamProvenance struct {
 	BuilderID           string `json:"builder_id,omitempty"`
 	// BundleDigest is "sha256:<hex>" over the Sigstore bundle as fetched.
 	BundleDigest string `json:"bundle_digest,omitempty"`
+	// PredicateType is the in-toto predicate type of the statement that
+	// verified, so an attestation can name which kind of upstream statement
+	// it rests on. Rows written before it was recorded leave it empty.
+	PredicateType string `json:"predicate_type,omitempty"`
 	// SignerFingerprint is the complete primary key fingerprint of the
 	// OpenPGP key that made a verified Helm .prov signature, in uppercase hex:
 	// 40 digits for a version 4 key and 64 for a version 6 key. It is never

@@ -312,6 +312,7 @@ func (v *Verifier) pypiFile(ctx context.Context, index, page *url.URL, filename,
 					filename, j, id.SourceRepositoryURI, id.WorkflowRef, pub.Kind, pub.Repository, strings.TrimPrefix(workflow, "/")), nil
 			}
 			id.Outcome = audit.ProvenanceVerified
+			id.PredicateType = st.PredicateType
 			id.BundleDigest = "sha256:" + hex.EncodeToString(sum[:])
 			signers = append(signers, id)
 			if verified == nil {

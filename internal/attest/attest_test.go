@@ -178,12 +178,14 @@ func TestEmitSignsWhatTheRowSaysAndVerifies(t *testing.T) {
 	if pr.IngestionPlatform.ID != "https://bodega.example" || pr.PolicyEvaluations.PolicyDigest["sha256"] != strings.Repeat("ab", 32) ||
 		pr.ResolvedFrom != nil || len(pr.RequiredBy) != 1 || pr.RequiredBy[0].Ref != "widget" ||
 		pr.RequiredBy[0].Unavailable != noChecksumTable || pr.RequiredBy[0].Digest != nil ||
-		pr.UpstreamProvenance.Result != ResultNotAttempted || pr.PublisherSignature.Result != ResultUnverified {
+		len(pr.UpstreamAttestations) != 1 || pr.UpstreamAttestations[0].Verification == nil ||
+		pr.UpstreamAttestations[0].Verification.Result != ResultNotAttempted || pr.PublisherSignature.Result != ResultUnverified {
 		t.Errorf("predicate = %+v", pr)
 	}
 	raw := rawPredicate(t, env)
-	if got, _ := json.Marshal(raw["integrity"]); string(got) != `{"method":"hash","result":"verified"}` {
-		t.Errorf("integrity = %s, want {\"method\":\"hash\",\"result\":\"verified\"}", got)
+	wantIntegrity := `{"expected":{"sha256":"` + st.Subject[0].Digest["sha256"] + `"},"method":"hash","result":"verified"}`
+	if got, _ := json.Marshal(raw["integrity"]); string(got) != wantIntegrity || st.Subject[0].Digest["sha256"] != digest {
+		t.Errorf("integrity = %s, want %s", got, wantIntegrity)
 	}
 	// The row lacks OSV and upstream provenance entries, so the statement
 	// says so rather than leaving them out.
@@ -382,19 +384,23 @@ func rawPredicate(t *testing.T, env *Envelope) map[string]any {
 // publisherSignature) whatever its entry holds.
 func TestEmitCarriesTheUpstreamProvenanceOfTheRow(t *testing.T) {
 	ctx := context.Background()
+	bundle := strings.Repeat("cd", 32)
 	verified := audit.UpstreamProvenance{
 		Outcome:             audit.ProvenanceVerified,
 		SourceRepositoryURI: "https://github.com/lodash/lodash",
 		WorkflowRef:         "https://github.com/lodash/lodash/.github/workflows/release.yml@refs/tags/4.17.21",
 		BuilderID:           "https://github.com/actions/runner/github-hosted",
-		BundleDigest:        "sha256:" + strings.Repeat("cd", 32),
+		BundleDigest:        "sha256:" + bundle,
 	}
 	mismatched := verified
 	mismatched.Outcome = audit.ProvenanceMismatch
 	mismatched.SourceRepositoryURI = "https://github.com/someone-else/lodash"
+	recorded := verified
+	recorded.PredicateType = "https://slsa.dev/provenance/v0.2"
 	identity := map[string]any{
 		"sourceRepositoryUri": verified.SourceRepositoryURI, "workflowRef": verified.WorkflowRef,
-		"builderId": verified.BuilderID, "bundleDigest": map[string]any{"sha256": strings.Repeat("cd", 32)},
+		"builderId": verified.BuilderID, "bundleDigest": map[string]any{"sha256": bundle},
+		"method": "sigstore", "keyId": verified.SourceRepositoryURI,
 	}
 	with := func(base map[string]any, id map[string]any) map[string]any {
 		out := map[string]any{}
@@ -406,34 +412,63 @@ func TestEmitCarriesTheUpstreamProvenanceOfTheRow(t *testing.T) {
 		}
 		return out
 	}
+	const slsa = "https://slsa.dev/provenance/v1"
+	result := func(predicateType, r, ref string) map[string]any {
+		out := map[string]any{"predicateType": predicateType, "verification": map[string]any{"result": r}}
+		if ref != "" {
+			out["ref"] = ref
+		}
+		return out
+	}
+	unavailable := map[string]any{"predicateType": slsa, "availability": "unavailable"}
 	prov := func(outcome string) *audit.UpstreamProvenance { return &audit.UpstreamProvenance{Outcome: outcome} }
 	entry := func(status string, p *audit.UpstreamProvenance) []audit.AdmissionCheck {
 		return []audit.AdmissionCheck{{Check: audit.CheckUpstreamProvenance, Action: "warn", Status: status, Provenance: p}}
 	}
-	mismatchID := with(identity, map[string]any{"sourceRepositoryUri": mismatched.SourceRepositoryURI})
+	mismatchID := with(identity, map[string]any{"sourceRepositoryUri": mismatched.SourceRepositoryURI, "keyId": mismatched.SourceRepositoryURI})
 	cases := []struct {
-		name                string
-		checks              []audit.AdmissionCheck
-		upstream, publisher map[string]any
+		name      string
+		checks    []audit.AdmissionCheck
+		upstream  map[string]any
+		publisher map[string]any
 	}{
 		{"verified", entry(audit.CheckPass, &verified),
-			with(map[string]any{"result": "verified"}, identity), with(map[string]any{"result": "verified"}, identity)},
+			result(slsa, "verified", "sha256:"+bundle), with(map[string]any{"result": "verified"}, identity)},
+		{"verified with a recorded predicate type", entry(audit.CheckPass, &recorded),
+			result(recorded.PredicateType, "verified", "sha256:"+bundle), with(map[string]any{"result": "verified"}, identity)},
 		{"invalid", entry(audit.CheckWarn, prov(audit.ProvenanceInvalid)),
-			map[string]any{"result": "failed"}, map[string]any{"result": "failed"}},
+			result(slsa, "failed", ""), map[string]any{"result": "failed"}},
 		{"unavailable", entry(audit.CheckWarn, prov(audit.ProvenanceUnavailable)),
-			map[string]any{"availability": "unavailable"}, map[string]any{"availability": "unavailable"}},
+			unavailable, map[string]any{"availability": "unavailable"}},
 		{"unknown", entry(audit.CheckWarn, prov(audit.ProvenanceUnknown)),
-			map[string]any{"result": "not-attempted"}, map[string]any{"result": "unverified"}},
+			result(slsa, "not-attempted", ""), map[string]any{"result": "unverified"}},
 		{"mismatch with a verified bundle", entry(audit.CheckWarn, &mismatched),
-			with(map[string]any{"result": "verified"}, mismatchID), with(map[string]any{"result": "verified"}, mismatchID)},
+			result(slsa, "verified", "sha256:"+bundle), with(map[string]any{"result": "verified"}, mismatchID)},
 		{"npm mismatch with no bundle", entry(audit.CheckWarn, prov(audit.ProvenanceMismatch)),
-			map[string]any{"availability": "unavailable"}, map[string]any{"availability": "unavailable"}},
+			unavailable, map[string]any{"availability": "unavailable"}},
 		{"not evaluated", entry(audit.CheckNotEvaluated, &verified),
-			map[string]any{"result": "not-attempted"}, map[string]any{"result": "unverified"}},
+			result(slsa, "not-attempted", ""), map[string]any{"result": "unverified"}},
 		{"no entry", nil,
-			map[string]any{"result": "not-attempted"}, map[string]any{"result": "unverified"}},
+			result(slsa, "not-attempted", ""), map[string]any{"result": "unverified"}},
 		{"unrecognized outcome", entry(audit.CheckWarn, prov("missing")),
-			map[string]any{"result": "not-attempted"}, map[string]any{"result": "unverified"}},
+			result(slsa, "not-attempted", ""), map[string]any{"result": "unverified"}},
+	}
+	check := func(name string, raw map[string]any, upstream, publisher map[string]any) {
+		t.Helper()
+		if _, has := raw["upstreamProvenance"]; has {
+			t.Errorf("%s: the predicate carries upstreamProvenance: %v", name, raw["upstreamProvenance"])
+		}
+		var wantUpstream any
+		if upstream != nil {
+			wantUpstream = []any{upstream}
+		}
+		for field, want := range map[string]any{"upstreamAttestations": wantUpstream, "publisherSignature": publisher} {
+			got, _ := json.Marshal(raw[field])
+			exp, _ := json.Marshal(want)
+			if string(got) != string(exp) {
+				t.Errorf("%s: %s = %s, want %s", name, field, got, exp)
+			}
+		}
 	}
 	for i, tc := range cases {
 		db := openAudit(t)
@@ -450,14 +485,42 @@ func TestEmitCarriesTheUpstreamProvenanceOfTheRow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		raw := rawPredicate(t, env)
-		for field, want := range map[string]map[string]any{"upstreamProvenance": tc.upstream, "publisherSignature": tc.publisher} {
-			got, _ := json.Marshal(raw[field])
-			exp, _ := json.Marshal(want)
-			if string(got) != string(exp) {
-				t.Errorf("%s: %s = %s, want %s", tc.name, field, got, exp)
-			}
+		check(tc.name, rawPredicate(t, env), tc.upstream, tc.publisher)
+	}
+
+	// The entry's default predicate type follows the pin's type, a Helm
+	// signature names its OpenPGP key, and a type whose upstream statement
+	// bodega does not read carries no entry.
+	const fingerprint = "0123456789ABCDEF0123456789ABCDEF01234567"
+	helm := audit.UpstreamProvenance{Outcome: audit.ProvenanceVerified, SignerFingerprint: fingerprint, SubjectDigest: "sha256:" + digest}
+	pypi := verified
+	pypi.SourceRepositoryURI = "https://github.com/pypa/sampleproject"
+	pypiID := with(identity, map[string]any{"sourceRepositoryUri": pypi.SourceRepositoryURI, "keyId": pypi.SourceRepositoryURI})
+	for _, tc := range []struct {
+		name, typ           string
+		checks              []audit.AdmissionCheck
+		upstream, publisher map[string]any
+	}{
+		{"pypi", manifest.TypePypi, entry(audit.CheckPass, &pypi),
+			result("https://docs.pypi.org/attestations/publish/v1", "verified", "sha256:"+bundle), with(map[string]any{"result": "verified"}, pypiID)},
+		{"github release binary", manifest.TypeBinary, entry(audit.CheckWarn, prov(audit.ProvenanceUnavailable)),
+			unavailable, map[string]any{"availability": "unavailable"}},
+		{"helm with a fingerprint", manifest.TypeHelm, entry(audit.CheckPass, &helm),
+			nil, map[string]any{"result": "verified", "method": "gpg", "keyId": fingerprint}},
+		{"apt", manifest.TypeApt, entry(audit.CheckWarn, prov(audit.ProvenanceUnavailable)),
+			nil, map[string]any{"availability": "unavailable"}},
+	} {
+		st := NewStatement(Pin{Type: tc.typ, Name: "widget", Version: "1.0.0", ObjectKey: "k", SHA256: digest},
+			audit.Admission{Decision: audit.AdmissionAdmitted, Checks: tc.checks}, "https://bodega.example", time.Now())
+		data, err := Sign(newSigner(t), st)
+		if err != nil {
+			t.Fatal(err)
 		}
+		env, _, err := ParseEnvelope(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(tc.name, rawPredicate(t, env), tc.upstream, tc.publisher)
 	}
 }
 
@@ -479,10 +542,17 @@ func TestEmitNeverWritesALegacyStatus(t *testing.T) {
 			t.Fatal(err)
 		}
 		raw := rawPredicate(t, env)
-		for _, field := range []string{"upstreamProvenance", "publisherSignature"} {
-			obj, ok := raw[field].(map[string]any)
+		if _, has := raw["upstreamProvenance"]; has {
+			t.Errorf("outcome %q: the predicate carries upstreamProvenance", outcome)
+		}
+		entries, _ := raw["upstreamAttestations"].([]any)
+		if len(entries) != 1 {
+			t.Fatalf("outcome %q: upstreamAttestations = %v, want one entry", outcome, raw["upstreamAttestations"])
+		}
+		for field, v := range map[string]any{"upstreamAttestations[0]": entries[0], "publisherSignature": raw["publisherSignature"]} {
+			obj, ok := v.(map[string]any)
 			if !ok {
-				t.Fatalf("outcome %q: %s is not an object: %v", outcome, field, raw[field])
+				t.Fatalf("outcome %q: %s is not an object: %v", outcome, field, v)
 			}
 			if _, has := obj["status"]; has {
 				t.Errorf("outcome %q: %s carries a status key: %v", outcome, field, obj)
@@ -768,6 +838,62 @@ func TestPreE27EnvelopeStillVerifies(t *testing.T) {
 	}
 }
 
+// mainPayload is a statement in the form bodega signed before the draft
+// renamed upstreamProvenance to upstreamAttestations and added
+// integrity.expected and the publisher signature's method and keyId.
+const mainPayload = `{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"pkg:npm/lodash@4.17.21",` +
+	`"digest":{"sha256":"` + digest + `"},"annotations":{"bodega.objectKey":"npm/lodash/-/lodash-4.17.21.tgz"}}],` +
+	`"predicateType":"https://slsa.dev/dependency/v1","predicate":{"ingestionPlatform":{"id":"https://bodega.example"},` +
+	`"ingestedAt":"2026-12-01T12:00:00Z","policyEvaluations":{"policyDigest":{"sha256":"` + digest + `"},"decision":"admitted",` +
+	`"decidedAt":"2026-12-01T12:00:00Z","actor":"ci","evaluations":[{"check":"allowlist","action":"block","status":"pass"},` +
+	`{"check":"upstream_provenance","action":"warn","status":"pass"}]},` +
+	`"upstreamProvenance":{"result":"verified","sourceRepositoryUri":"https://github.com/lodash/lodash",` +
+	`"builderId":"https://github.com/actions/runner/github-hosted","bundleDigest":{"sha256":"` + digest + `"}},` +
+	`"publisherSignature":{"result":"verified","sourceRepositoryUri":"https://github.com/lodash/lodash",` +
+	`"builderId":"https://github.com/actions/runner/github-hosted","bundleDigest":{"sha256":"` + digest + `"}},` +
+	`"integrity":{"method":"hash","result":"verified"}}}`
+
+// An envelope signed with upstreamProvenance, before the draft renamed it,
+// passes every check and keeps the object readable, and re-signing what was
+// parsed never puts it back on the wire.
+func TestUpstreamProvenanceEnvelopeStillVerifies(t *testing.T) {
+	s := newSigner(t)
+	sig, err := s.Sign(rand.Reader, PAE(PayloadType, []byte(mainPayload)), crypto.Hash(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(Envelope{PayloadType: PayloadType, Payload: base64.StdEncoding.EncodeToString([]byte(mainPayload)),
+		Signatures: []Signature{{KeyID: s.KeyID(), Sig: base64.StdEncoding.EncodeToString(sig)}}})
+	pe, st, err := ParseEnvelope(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.Predicate.UpstreamProvenance; got.Result != ResultVerified || got.SourceRepositoryURI != "https://github.com/lodash/lodash" ||
+		len(st.Predicate.UpstreamAttestations) != 0 {
+		t.Errorf("upstreamProvenance = %+v, upstreamAttestations = %+v", got, st.Predicate.UpstreamAttestations)
+	}
+	results := Verify(pe, st, VerifyInput{Trusted: trusted(t, s), ArtifactSHA256: digest, WantPURL: "pkg:npm/lodash@4.17.21"})
+	if len(results) == 0 {
+		t.Fatal("Verify returned no results")
+	}
+	for _, r := range results {
+		if !r.OK {
+			t.Errorf("%s failed: expected %s, observed %s", r.Check, r.Expected, r.Observed)
+		}
+	}
+	resigned, err := Sign(s, *st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renv, _, err := ParseEnvelope(resigned)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw := rawPredicate(t, renv); raw["upstreamProvenance"] != nil {
+		t.Errorf("re-signed statement carries upstreamProvenance %v", raw["upstreamProvenance"])
+	}
+}
+
 func TestE27LegacyStatusIsDecodeOnly(t *testing.T) {
 	for _, status := range []string{"mismatch", "invalid"} {
 		payload := `{"predicate":{"upstreamProvenance":{"status":"` + status + `"},"publisherSignature":{"status":"` + status + `"}}}`
@@ -791,14 +917,15 @@ func TestE27LegacyStatusIsDecodeOnly(t *testing.T) {
 			t.Fatal(err)
 		}
 		raw := rawPredicate(t, env)
-		for _, field := range []string{"upstreamProvenance", "publisherSignature"} {
-			object, ok := raw[field].(map[string]any)
-			if !ok {
-				t.Fatalf("%s is not an object", field)
-			}
-			if value, exists := object["status"]; exists {
-				t.Errorf("%s re-emitted decode-only status %q", field, value)
-			}
+		if value, exists := raw["upstreamProvenance"]; exists {
+			t.Errorf("re-signing kept decode-only upstreamProvenance %v", value)
+		}
+		object, ok := raw["publisherSignature"].(map[string]any)
+		if !ok {
+			t.Fatal("publisherSignature is not an object")
+		}
+		if value, exists := object["status"]; exists {
+			t.Errorf("publisherSignature re-emitted decode-only status %q", value)
 		}
 	}
 }
@@ -890,16 +1017,18 @@ func TestE27DesignDocumentsTheDraftVocabulary(t *testing.T) {
 		"(https://slsa.dev/spec/draft/dependency-provenance)",
 		DraftRevision, "4d3f9d44", "read on 2026-11-02",
 		"`availability: unavailable` when the publisher published nothing",
-		"`integrity`, always `{\"method\": \"hash\", \"result\": \"verified\"}`",
+		"`integrity` is always `{\"method\": \"hash\", \"result\": \"verified\", \"expected\": {\"sha256\": \"{hex}\"}}`",
+		"a `failed` entry has no `ref`",
 		"`mismatch` therefore shows in the `upstream_provenance` entry of `policyEvaluations`")
+	verified := "`result: verified`, with the identity fields, `method` and `keyId`"
 	rows := map[string][2]string{
-		"`verified`":                         {"`result: verified`, with the identity fields", "`result: verified`, with the identity fields"},
-		"`invalid`":                          {"`result: failed`", "`result: failed`"},
+		"`verified`":                         {"`verification.result: verified`, with `ref`", verified},
+		"`invalid`":                          {"`verification.result: failed`", "`result: failed`"},
 		"`unavailable`":                      {"`availability: unavailable`", "`availability: unavailable`"},
-		"`unknown`":                          {"`result: not-attempted`", "`result: unverified`"},
-		"`mismatch`, a bundle that verified": {"`result: verified`, with the identity fields", "`result: verified`, with the identity fields"},
+		"`unknown`":                          {"`verification.result: not-attempted`", "`result: unverified`"},
+		"`mismatch`, a bundle that verified": {"`verification.result: verified`, with `ref`", verified},
 		"`mismatch`, no bundle after a pinned one":        {"`availability: unavailable`", "`availability: unavailable`"},
-		"`not_evaluated`, no entry, or any other outcome": {"`result: not-attempted`", "`result: unverified`"},
+		"`not_evaluated`, no entry, or any other outcome": {"`verification.result: not-attempted`", "`result: unverified`"},
 	}
 	found := map[string]bool{}
 	for _, line := range strings.Split(raw, "\n") {

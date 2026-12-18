@@ -169,12 +169,87 @@ func TestAttestVerifyPreE27Envelope(t *testing.T) {
 	}
 	var line string
 	for _, l := range strings.Split(out, "\n") {
-		if strings.HasPrefix(l, "info  upstream-provenance") {
+		if strings.HasPrefix(l, "info  upstream-") {
 			line = l
 		}
 	}
-	if line != "info  upstream-provenance verified" || strings.Contains(out, "pre-E27") {
-		t.Errorf("fresh envelope: upstream-provenance line %q\n%s", line, out)
+	if line != "info  upstream-attestation https://slsa.dev/provenance/v1 verified" || strings.Contains(out, "pre-E27") {
+		t.Errorf("fresh envelope: upstream line %q\n%s", line, out)
+	}
+}
+
+// mainPayload is a statement about npm lodash@4.17.21 over sum in the form
+// bodega signed before the draft renamed upstreamProvenance to
+// upstreamAttestations and added the publisher signature's method and keyId.
+func mainPayload(sum string) string {
+	return `{"_type":"https://in-toto.io/Statement/v1","subject":[{"name":"pkg:npm/lodash@4.17.21",` +
+		`"digest":{"sha256":"` + sum + `"},"annotations":{"bodega.objectKey":"npm/lodash/-/lodash-4.17.21.tgz"}}],` +
+		`"predicateType":"https://slsa.dev/dependency/v1","predicate":{"ingestionPlatform":{"id":"https://bodega.example"},` +
+		`"ingestedAt":"2026-12-01T12:00:00Z","policyEvaluations":{"policyDigest":{"sha256":"` + sum + `"},"decision":"admitted",` +
+		`"decidedAt":"2026-12-01T12:00:00Z","actor":"ci","evaluations":[{"check":"allowlist","action":"block","status":"pass"},` +
+		`{"check":"upstream_provenance","action":"warn","status":"pass"}]},` +
+		`"upstreamProvenance":{"result":"verified","sourceRepositoryUri":"https://github.com/lodash/lodash",` +
+		`"builderId":"https://github.com/actions/runner/github-hosted","bundleDigest":{"sha256":"` + sum + `"}},` +
+		`"publisherSignature":{"result":"verified","sourceRepositoryUri":"https://github.com/lodash/lodash",` +
+		`"builderId":"https://github.com/actions/runner/github-hosted","bundleDigest":{"sha256":"` + sum + `"}},` +
+		`"integrity":{"method":"hash","result":"verified"}}}`
+}
+
+// A fresh envelope prints one upstream-attestation line per entry and the
+// publisher signature's method and key; one signed with upstreamProvenance
+// still verifies and prints that object as upstream-provenance.
+func TestAttestVerifyPrintsUpstreamAttestations(t *testing.T) {
+	_, ring := attestInstall(t)
+	id := ring.Signer().KeyID()
+	artifact := []byte("lodash tarball")
+	_, art, pub := signedFixture(t, ring, "4.17.21", artifact)
+	sum := sha256.Sum256(artifact)
+	hexSum := hex.EncodeToString(sum[:])
+	bundle := strings.Repeat("cd", 32)
+
+	st := attest.NewStatement(attest.Pin{Type: manifest.TypeNpm, Name: "lodash", Version: "4.17.21", ObjectKey: manifest.NpmTarballKey("lodash", "4.17.21"), SHA256: hexSum},
+		audit.Admission{Decision: audit.AdmissionAdmitted, DecidedAt: time.Now(), Checks: []audit.AdmissionCheck{
+			{Check: audit.CheckAllowList, Action: "block", Status: audit.CheckPass},
+			{Check: audit.CheckUpstreamProvenance, Action: "warn", Status: audit.CheckPass, Provenance: &audit.UpstreamProvenance{
+				Outcome: audit.ProvenanceVerified, SourceRepositoryURI: "https://github.com/lodash/lodash",
+				BuilderID: "https://github.com/actions/runner/github-hosted", BundleDigest: "sha256:" + bundle}},
+		}}, "https://bodega.example", time.Now())
+	env, err := attest.Sign(ring.Signer(), st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := filepath.Join(t.TempDir(), "fresh.json")
+	_ = os.WriteFile(fresh, env, 0o600)
+	out, err := runAttest(t, "verify", fresh, "--package", "npm/lodash/4.17.21", "--artifact", art, "--public-key", pub, "--key", id)
+	if err != nil {
+		t.Fatalf("fresh envelope: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"info  upstream-attestation https://slsa.dev/provenance/v1 verified\n                      ref sha256:" + bundle + "\n",
+		"info  publisher-signature verified\n",
+		"                      method sigstore\n                      keyId https://github.com/lodash/lodash\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("fresh envelope does not print %q\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "upstream-provenance") {
+		t.Errorf("fresh envelope prints an upstream-provenance line\n%s", out)
+	}
+
+	legacy := writeSignedPayload(t, ring, mainPayload(hexSum))
+	out, err = runAttest(t, "verify", legacy, "--package", "npm/lodash/4.17.21", "--artifact", art, "--public-key", pub, "--key", id)
+	if err != nil {
+		t.Fatalf("upstreamProvenance envelope: %v\n%s", err, out)
+	}
+	for _, c := range []string{attest.CheckSignature, attest.CheckPredicateType, attest.CheckSubjectDigest, attest.CheckSubjectName, attest.CheckPolicy} {
+		if !strings.Contains(out, fmt.Sprintf("ok    %-15s", c)) {
+			t.Errorf("upstreamProvenance envelope: no ok line for %s\n%s", c, out)
+		}
+	}
+	if !strings.Contains(out, "info  upstream-provenance verified\n") || strings.Contains(out, "upstream-attestation") ||
+		strings.Contains(out, "method ") {
+		t.Errorf("upstreamProvenance envelope output\n%s", out)
 	}
 }
 
@@ -485,16 +560,24 @@ func TestE27UsageSampleMatchesPrinter(t *testing.T) {
 	if !ok {
 		t.Fatal("attestation output sample not closed")
 	}
-	verdict := attest.Availability{
-		Result:              attest.ResultVerified,
-		SourceRepositoryURI: "https://github.com/sigstore/sigstore-js",
-		WorkflowRef:         "https://github.com/sigstore/sigstore-js/.github/workflows/release.yml@refs/heads/main",
-		BuilderID:           "https://github.com/actions/runner/github-hosted",
-		BundleDigest:        map[string]string{"sha256": "5b0c..."},
+	pred := attest.Predicate{
+		UpstreamAttestations: []attest.UpstreamAttestation{{
+			PredicateType: "https://slsa.dev/provenance/v1",
+			Ref:           "sha256:5b0c...",
+			Verification:  &attest.Verification{Result: attest.ResultVerified},
+		}},
+		PublisherSignature: attest.Availability{
+			Result:              attest.ResultVerified,
+			SourceRepositoryURI: "https://github.com/sigstore/sigstore-js",
+			WorkflowRef:         "https://github.com/sigstore/sigstore-js/.github/workflows/release.yml@refs/heads/main",
+			BuilderID:           "https://github.com/actions/runner/github-hosted",
+			Method:              attest.SignatureMethodSigstore,
+			KeyID:               "https://github.com/sigstore/sigstore-js",
+			BundleDigest:        map[string]string{"sha256": "5b0c..."},
+		},
 	}
 	var actual bytes.Buffer
-	printAvailability(&actual, "upstream-provenance", verdict)
-	printAvailability(&actual, "publisher-signature", verdict)
+	printUpstream(&actual, pred)
 	if sample != actual.String() {
 		t.Errorf("usage sample does not match verified output\nwant:\n%s\ngot:\n%s", actual.String(), sample)
 	}
