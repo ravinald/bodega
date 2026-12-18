@@ -185,6 +185,20 @@ func ParseSearch(term string) (audit.HostFilter, error) {
 	return audit.HostFilter{}, fmt.Errorf("search %q: use host:{identity}, ip:{addr} or pkg:{type}/{name}", term)
 }
 
+// LastSeen renders a host's last fetch for a window opening at since: "never"
+// for a host that has not fetched, and the date marked "(before window)" for
+// one that stopped before it, as the page's Hosts table labels them.
+func LastSeen(last, since time.Time) string {
+	if last.IsZero() {
+		return "never"
+	}
+	at := last.Local().Format("2006-01-02 15:04")
+	if last.Before(since) {
+		return at + " (before window)"
+	}
+	return at
+}
+
 // HumanBytes renders a byte count the way the page's humanBytes does.
 func HumanBytes(b int64) string {
 	switch {

@@ -5,12 +5,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/config"
 	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/stats"
 	"github.com/ravinald/bodega/internal/storage"
 )
 
@@ -182,5 +184,52 @@ func TestStatsPopupHostFetchKind(t *testing.T) {
 			t.Errorf("%s: %d package rows and %d index rows, want %d and %d:\n%s", tc.heading, pkg, idx, tc.pkg, tc.idx, view)
 		}
 		m = statsKey(t, m, runeKey('f'))
+	}
+}
+
+// The hosts list names a bound host that never fetched "never" and marks one
+// whose fetches all predate the window, as `bodega stats` does (#450).
+func TestStatsPopupLabelsIdleHosts(t *testing.T) {
+	ctx := context.Background()
+	adb, err := audit.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = adb.Close() })
+	if err := adb.Record(ctx, audit.Event{EventType: audit.EventServeFetch, PkgType: "apt", PkgName: "dists/noble/InRelease", Identity: "web-01"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []audit.IdentityBinding{
+		{Kind: audit.BindToken, Key: "tok-web", Identity: "web-01"},
+		{Kind: audit.BindToken, Key: "tok-idle", Identity: "idle-01"},
+	} {
+		if _, err := adb.AddIdentityBinding(ctx, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	later := time.Now().Add(48 * time.Hour)
+	prev := stats.Now
+	stats.Now = func() time.Time { return later }
+	t.Cleanup(func() { stats.Now = prev })
+
+	m := newAppModel(&config.Config{}, nil, nil, storage.NewSingle(storage.NewMemory()), adb)
+	m = statsKey(t, m, runeKey('u'))
+	view := m.popup.View(160, 50)
+	line := func(name string) string {
+		for l := range strings.SplitSeq(view, "\n") {
+			if strings.Contains(l, name) {
+				return l
+			}
+		}
+		return ""
+	}
+	if l := line("idle-01"); !strings.Contains(l, " never ") {
+		t.Errorf("idle-01 row = %q, want LAST SEEN never:\n%s", l, view)
+	}
+	if l := line("web-01"); !strings.Contains(l, "(before window)") {
+		t.Errorf("web-01 row = %q, want its date before the window:\n%s", l, view)
+	}
+	if strings.Index(view, "idle-01") > strings.Index(view, "web-01") {
+		t.Errorf("never-fetched host is not listed first:\n%s", view)
 	}
 }

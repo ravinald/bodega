@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -30,6 +31,7 @@ var statsFetchKinds = []struct{ kind, noun string }{
 type statsLevel struct {
 	filter  audit.HostFilter
 	hosts   []audit.HostStats
+	since   time.Time
 	fetches []audit.StoredEvent
 	cursor  int
 	top     int
@@ -92,7 +94,7 @@ func (v *statsView) reload() {
 		v.status = "Could not read traffic by host: " + err.Error()
 		return
 	}
-	lv.hosts = hr.Hosts
+	lv.hosts, lv.since = hr.Hosts, hr.Since
 	lv.cursor = min(lv.cursor, max(len(lv.hosts)-1, 0))
 	lv.fetches = nil
 	if lv.filter.Identity != "" || lv.filter.ClientIP != "" {
@@ -306,7 +308,7 @@ func (v *statsView) renderHosts(sb *strings.Builder, height int) {
 			types = append(types, t.Type)
 		}
 		sb.WriteString(cursor + padRight(name, 32) + padRight(fmt.Sprint(h.Pulls), 9) + padRight(stats.HumanBytes(h.Bytes), 13) +
-			padRight(strings.Join(types, ","), 24) + h.LastSeen.Local().Format("2006-01-02 15:04") + "\n")
+			padRight(strings.Join(types, ","), 24) + stats.LastSeen(h.LastSeen, lv.since) + "\n")
 	}
 	if len(lv.hosts) > rows {
 		fmt.Fprintf(sb, "  (%d-%d of %d)\n", lv.top+1, end, len(lv.hosts))

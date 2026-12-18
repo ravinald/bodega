@@ -2634,7 +2634,9 @@ paths:
     get:
       summary: Traffic per host
       description: |
-        Per identity, and per client address for requests no identity binding resolved, the pulls, bytes, per-type breakdown and last-seen time over a window, busiest first.
+        Per identity, and per client address for requests no identity binding resolved, the pulls, bytes, per-type breakdown and last-seen time over a window.
+        With no filter or an `identity` filter, every identity an identity binding or an inventory mapping names is listed, at zero pulls when it fetched nothing in the window; a client address no binding resolved is listed only for a window it fetched in. A `client`, `pkg_type` or `name` filter lists only the hosts that sent that traffic.
+        Hosts that never fetched come first, then hosts whose `last_seen` precedes the window's `since`, then the rest by pulls, most first; ties break by identity, then client address.
         Every filter matches exactly. `pkg_type` and `name` together give the hosts that pulled that package; an apt name matches the package the pool file holds as well as the recorded path.
         It names hosts, so it is an admin read behind `admin_permit_cidr`.
       operationId: getStatsHosts
@@ -4667,6 +4669,11 @@ components:
         last_seen:
           type: string
           format: date-time
+          description: >-
+            The host's latest serve_fetch at any time, not only in the window,
+            so it precedes the report's since for an identity that stopped
+            fetching before the window opened. Absent for an identity that has
+            never fetched.
         by_type:
           type: array
           items:
