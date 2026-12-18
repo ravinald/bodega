@@ -88,11 +88,11 @@ GitHub describes that as Build Level 2; the reusable workflow, which isolates si
 
 GoReleaser creates each release as a draft, and `release.yml` publishes it only after `scripts/verify-release.sh` has passed against that draft: both signature formats on the checksum file, every listed file's SHA-256, and every file's attestation.
 `release-verify.yml` re-checks the newest published release daily, so an asset replaced or an attestation lost after publishing fails a run.
+The build job runs in the `release` environment, which requires a reviewer's approval before the job starts and admits deployments from `v*` tags only.
 
 What is not yet proven, tracked in [#278](https://github.com/ravinald/bodega/issues/278):
 
 - **No release has been cut,** so the provenance has never been produced or verified outside a snapshot build.
-- **The `release` environment carries no protection rule yet.** The build job names it, and GitHub creates an environment with no required reviewer the first time a job does.
 
 [Verifying a release](../SECURITY.md#verifying-a-release) shows the commands.
 

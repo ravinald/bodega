@@ -552,9 +552,14 @@ case_start "R19: docs/slsa.md describes the gate and keeps its open items"
 slsa=$(md_section "$ROOT/docs/slsa.md" "bodega's own releases")
 for phrase in "draft" "\`release.yml\` publishes it only after \`scripts/verify-release.sh\` has passed" \
 	"\`release-verify.yml\` re-checks the newest published release daily" \
-	"- **No release has been cut,**" "- **The \`release\` environment carries no protection rule yet.**"; do
+	"- **No release has been cut,**" \
+	"The build job runs in the \`release\` environment, which requires a reviewer's approval" \
+	"admits deployments from \`v*\` tags only"; do
 	check "bodega's own releases mentions '$phrase'" grep -qF -- "$phrase" <<<"$slsa"
 done
+check "bodega's own releases no longer says the environment is unprotected" lacks "carries no protection rule" "$slsa"
+check "the environment's protection is stated before the open items, not in them" \
+	before "requires a reviewer's approval" "What is not yet proven" "$slsa"
 
 case_start "R10: make harness lints and runs both release scripts"
 mk=$(awk '/^harness:$/ { on = 1; next } on && !/^\t/ { exit } on { print }' "$ROOT/Makefile")
