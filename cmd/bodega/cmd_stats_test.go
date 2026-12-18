@@ -267,3 +267,28 @@ func TestUsageDocStatsFetchNames(t *testing.T) {
 		}
 	}
 }
+
+// TestUsageDocStatsRefusal holds the Stats page section to what the page shows
+// when the server refuses the hosts read, and to where the operator finds the
+// address the server saw. Mentions elsewhere in usage.md do not count.
+func TestUsageDocStatsRefusal(t *testing.T) {
+	usage := readDoc(t, "usage.md")
+	start := strings.Index(usage, "### Stats page")
+	if start < 0 {
+		t.Fatal("docs/usage.md has no Stats page section")
+	}
+	end := strings.Index(usage[start:], "\n## ")
+	if end < 0 {
+		t.Fatal("docs/usage.md Stats page section has no following section")
+	}
+	page := usage[start : start+end]
+	for _, term := range []string{
+		"HTTP 403", "`admin_permit_cidr`", "the address the server saw", "`bodega acl admin add {cidr}`",
+		"sign in again", "the scope the token lacks", "shows the server's text",
+		"`trusted_proxies`", "`admin endpoint blocked`", "`client_ip`",
+	} {
+		if !strings.Contains(page, term) {
+			t.Errorf("the Stats page section does not mention %s", term)
+		}
+	}
+}
