@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -2531,7 +2532,7 @@ func TestUsageDocumentsArchiveClients(t *testing.T) {
 	} {
 		got := section(sec.heading)
 		for _, want := range sec.wants {
-			if !strings.Contains(got, want) {
+			if !strings.Contains(got, want) && !strings.Contains(docProse(got), want) {
 				t.Errorf("usage.md %q lacks %q", sec.heading, want)
 			}
 		}
@@ -2974,3 +2975,9 @@ func TestUsageDocNamesTheSourcesFilePerRelease(t *testing.T) {
 		t.Error("docs/usage.md still says the upgrader rewrites bodega.sources on every release")
 	}
 }
+
+var docLink = regexp.MustCompile(`\[([^\]]+)\]\([^)\s]+\)`)
+
+// docProse is a doc's Markdown with each link reduced to its text, so a phrase
+// a test asserts still matches once a command in it links to its section.
+func docProse(md string) string { return docLink.ReplaceAllString(md, "$1") }

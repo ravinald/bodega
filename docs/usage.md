@@ -4,6 +4,7 @@ Comprehensive documentation for the bodega package repository manager.
 
 ## Table of Contents
 
+- [Concepts](#concepts)
 - [Commands](#commands)
 - [Global Flags](#global-flags)
 - [Configuration](#configuration)
@@ -30,14 +31,63 @@ Comprehensive documentation for the bodega package repository manager.
 
 ---
 
+## Concepts
+
+These nouns recur across the docs.
+Each is defined here once, with a link to the section that covers it in full.
+
+### Token
+
+A token is a bearer secret that [`bodega token generate`](#bodega-token-generate-label-expiry-durationdatenever-comment---scope-scope) mints and prints once; the server stores only a peppered hash of it.
+A host presents it in the credentials file each package manager reads, which [`bodega doctor --write-credentials`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) writes, or as `BODEGA_TOKEN` for the setup script and the CLI.
+Its scopes decide what it may do, and an identity binding decides which host the audit trail says it is.
+[`bodega token generate`](#bodega-token-generate-label-expiry-durationdatenever-comment---scope-scope) covers minting and expiry, and [`bodega token revoke`](#bodega-token-revoke-idlabel) revocation.
+
+### Scope
+
+A scope is one thing a token may do: `read`, `write`, `admin`, `approve`, `superadmin` or `inventory`, with `read` and `write` narrowable to a package type as `read:npm`.
+No scope includes another, so an operator who also browses needs `read,admin`.
+[Token scopes](#token-scopes) lists the routes each one reaches, and [Who can publish](#who-can-publish) adds the source-address check a publish must also pass.
+
+### Identity binding
+
+An identity binding gives the host behind a request a name: by source address, with [`bodega identity bind cidr`](#bodega-identity-bindunbindlist), or by token, with `bodega identity bind token`.
+Audit rows, inventory and profiles key on that name, and `/client/` serves a plan only to a host that resolves to one.
+Behind a reverse proxy, an address binding matches only once [`trusted_proxies`](#a-forwarded-address-needs-trusted_proxies-answered) is set.
+[`bodega identity`](#bodega-identity-bindunbindlist) covers both forms, and [Naming the host in the audit trail](#naming-the-host-in-the-audit-trail) walks through the token route.
+
+### Client plan
+
+The client plan is the server's answer to what a host should become: which package managers to point at bodega, and the file each one gets.
+`GET /client/plan` builds it from the host's identity binding, the profile bound to that identity, and what this server serves; `bodega doctor --configure` and the setup script both apply it.
+[Client plan and per-system files](#client-plan-and-per-system-files) documents the endpoints and their parameters.
+
+### Pepper
+
+The pepper is a secret file, `/etc/bodega/pepper` or `~/.config/bodega/pepper`, that the server mixes into every token before hashing it, so a copy of the audit database cannot be used to forge a token.
+It is created when the server first starts or a token is first minted, or ahead of both by `bodega token pepper`, and replacing or losing it invalidates every token, web session and published download alias.
+[`bodega token generate`](#bodega-token-generate-label-expiry-durationdatenever-comment---scope-scope) says where it is written and which account may read it.
+
+### `public_url`
+
+`public_url` is the base URL clients reach the server at, such as `https://bodega.example`.
+It decides the scheme and host of every client file, snippet and banner bodega emits, so behind a reverse proxy it names the proxy rather than bodega's own listener.
+`--public-url` and `BODEGA_PUBLIC_URL` override it, and [Configuration](#configuration) covers how it resolves when unset.
+
+### Namespace mode
+
+A [`git_upstreams`](#configuration) or [`binary_upstreams`](#configuration) namespace runs in `catalog` mode by default, answering only paths a manifest entry names and 404 for the rest, or in `open` mode, fetching whatever path a client asks for.
+Separately, each ecosystem has an admission mode set by [`bodega policy mode`](#bodega-policy-mode-setunsetlist): `listed` admits only names an allow-list rule matches, and `open` admits any name whose versions pass the gates.
+[Git smart-HTTP](#git-smart-http) and [Upstream hosts](#upstream-hosts) cover the namespaces, and [`bodega policy mode`](#bodega-policy-mode-setunsetlist) the admission modes.
+
 ## Commands
 
 ### `bodega init [BACKEND]`
 
-Creates and configures the bucket behind an `s3` or `gcs` backend: the default backend, or the `storage_backends` entry named as the argument.
+Creates and configures the bucket behind an `s3` or `gcs` backend: the default backend, or the [`storage_backends`](#configuration) entry named as the argument.
 A driver name stands for the one backend on that driver, so `bodega init gcs` prepares the `gcs` backend of an install that has one.
 On a `gcs` backend the controls, the roles and the output differ from what follows; see [GCS setup](#gcs-setup).
-It refuses a backend on the `local` driver, which needs no initialization, even when the config carries a `bucket` key.
+It refuses a backend on the `local` driver, which needs no initialization, even when the config carries a [`bucket`](#configuration) key.
 Idempotent: each step prints lowercase when the bucket was already correct and UPPERCASE when this run changed it.
 
 ```text
@@ -599,7 +649,7 @@ bodega pkg hide apt libssl3                # unhide (toggle)
 
 #### Mirrored apt versions
 
-An apt package bodega serves only from a mirrored codename (one in `apt_upstreams`) has no manifest entry to flag.
+An apt package bodega serves only from a mirrored codename (one in [`apt_upstreams`](#configuration)) has no manifest entry to flag.
 For one of those, `VERSION` is required, and `pkg hide` records a server-wide hide on that binary package and version instead of answering "not found":
 
 ```bash
@@ -609,7 +659,7 @@ sudo bodega pkg hide apt php8.5-fpm 8.5.4-0ubuntu1   # remove the hide (toggle)
 
 Before it records anything, the command reads each mirrored codename's upstream `Packages` and refuses a version none of them lists, naming the codenames it searched.
 A typo in the version is refused there rather than recorded as a hide that drops nothing.
-The hide lives in the audit store (`audit_db`, or `audit.db` under `log_dir`), and the server reads it at startup, at every reload and at every index rebuild, so it survives a restart.
+The hide lives in the audit store ([`audit_db`](#configuration), or `audit.db` under [`log_dir`](#configuration)), and the server reads it at startup, at every reload and at every index rebuild, so it survives a restart.
 The command signals the running server, and the two halves of the hide land at different times:
 
 - The pool refuses the hidden version as soon as the server has taken the reload, before any index is rebuilt.
@@ -777,7 +827,7 @@ With `--merge`, new versions are added to the existing package.
 A merge matches an incoming entry to a stored one by version, and an entry whose version is already stored adds only its origins, plus its apt `capture_suite` and `source_package` when the stored entry records none.
 A stored release is kept, so the first capture to name one decides it.
 
-Without the fill, a version first cataloged with no release keeps none, and the [OSV gate](#apt) can only look it up under the server's own `apt_codename`, which has no advisory feed.
+Without the fill, a version first cataloged with no release keeps none, and the [OSV gate](#apt) can only look it up under the server's own [`apt_codename`](#configuration), which has no advisory feed.
 apt is the exception: an apt entry with a `url` that no stored entry of the same version carries, and no URL-less stored entry of that version can take, is added as its own entry, with its own `url` and `checksum`.
 That is how a second architecture of one version is merged in: osquery publishes `5.23.1-1` as `osquery_5.23.1-1.linux_amd64.deb` and `osquery_5.23.1-1.linux_arm64.deb`, and merging the arm64 entry onto a stored amd64 one keeps both.
 
@@ -852,8 +902,8 @@ bodega pkg import --server https://bodega.example catalog.json
 BODEGA_SERVER=https://bodega.example bodega pkg import catalog.json
 ```
 
-The server URL resolves through the usual chain: `--server`, then `$BODEGA_SERVER`, then `server_url` in the config file.
-The bearer token comes from `$BODEGA_TOKEN`, then the unexpired credential [`bodega login`](#bodega-login---server-url---provider-name---allow-plaintext) saved for that server, then `token` in the config file, so a token never has to be written to disk on the host being cataloged.
+The server URL resolves through the usual chain: `--server`, then `$BODEGA_SERVER`, then [`server_url`](#configuration) in the config file.
+The bearer token comes from `$BODEGA_TOKEN`, then the unexpired credential [`bodega login`](#bodega-login---server-url---provider-name---allow-plaintext) saved for that server, then [`token`](#configuration) in the config file, so a token never has to be written to disk on the host being cataloged.
 
 Plaintext `http` is refused.
 A bearer token on an unencrypted link is readable by anything on the path, so the combination fails rather than warning; `--allow-plaintext` is the deliberate override for a trusted link.
@@ -935,7 +985,7 @@ apt: no release recorded on these entries: no --suite, and /etc/os-release names
 | `rpm`      | `rpm -qa --qf '%{NAME}\t%{EPOCH}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\n'`                                                     |
 
 **`git` and `binary` have no importer.** Nothing on a host records a `git clone` or a downloaded binary, so there is no inventory to read.
-Catalog those with `bodega pkg create`, or run the server with `discover_mode` set to `"observe"` and promote what clients reach for.
+Catalog those with `bodega pkg create`, or run the server with [`discover_mode`](#configuration) set to `"observe"` and promote what clients reach for.
 
 **`rubygems` skips default gems.** `gem list --local` marks the gems Ruby ships with as `default:`; no registry download put them there, so they are counted in a warning rather than cataloged.
 A platform build listed as `nokogiri (1.16.7 x86_64-linux)` is recorded at `1.16.7-x86_64-linux`, the version its gem file names, and a gem installed at several versions becomes one package with each of them.
@@ -973,7 +1023,7 @@ Both are accepted.
   A four-field capture taken before bodega asked still parses unchanged; re-capture with the fifth field to give the gate something to query.
 
 - **pypi, npm, gomod and cargo** entries carry a name and a version and import as `proxy`.
-  The registry is already known from `pypi_upstream` and its siblings, so nothing else is needed.
+  The registry is already known from [`pypi_upstream`](#configuration) and its siblings, so nothing else is needed.
   Flip an entry to `hosted` and run the pipeline to pre-fetch the artifact.
 - **helm** entries import with **no URL**.
   A helm release records the chart it came from (`nginx-18.2.4`) but not the repository, and bodega resolves helm upstreams per version.
@@ -988,7 +1038,7 @@ Both are accepted.
   `proxy` because `hosted` would mirror a whole FreeBSD repository per host imported.
   Noarch packages (ABI `FreeBSD:15:*`) add no version, since no client requests that ABI, and packages built from ports (`unknown-repository`) are skipped.
 
-- **rpm** entries carry the name and `epoch:version-release`, a zero or `(none)` epoch left off, import as `proxy`, and have no URL: a package is served from whichever `rpm_upstreams` repository the host asks for it under.
+- **rpm** entries carry the name and `epoch:version-release`, a zero or `(none)` epoch left off, import as `proxy`, and have no URL: a package is served from whichever [`rpm_upstreams`](#configuration) repository the host asks for it under.
   `gpg-pubkey` rows are keys, not packages, and are skipped.
 - **Removed packages are skipped.** `dpkg-query -W` reports a package removed without `--purge` as `deinstall ok config-files`, and it looks installed in every other column.
   On one Ubuntu 22.04 server that is 139 of 774 rows, mostly superseded kernel images.
@@ -1096,7 +1146,7 @@ A mark the lockfile could carry is not read, since only `pkg import --baseline` 
 
 A new package is recorded in `proxy` mode, as `bodega pkg convert` records a registry inventory, so a client's first request is served through the proxy and checked against the pin this run took.
 A version added to an existing package takes that package's mode.
-npm and gomod entries name `npm_upstream` and `gomod_upstream`; cargo fetches from `cargo_dl_upstream`, rubygems from `rubygems_upstream`, and maven from `maven_upstreams`.
+npm and gomod entries name [`npm_upstream`](#configuration) and [`gomod_upstream`](#configuration); cargo fetches from [`cargo_dl_upstream`](#configuration), rubygems from [`rubygems_upstream`](#configuration), and maven from [`maven_upstreams`](#configuration).
 
 A maven classifier the lockfile names is added to the version even when the package already holds it, so a later `dependency:list` resolving a `sources` jar fetches it beside the main one.
 pypi resolves its whole closure in one `bodega build fetch pypi` pass, which needs the same pip and index setup a build does.
@@ -1230,7 +1280,7 @@ Generated suites and mirrored codenames answer alike: bodega serves both under `
 - An **`Architecture: all` package is found inside `binary-<arch>`**, because that is where every archive publishes one.
   Nothing publishes `binary-all`, and looking for it there is how a naive match loses every architecture-independent package on the host: 158 of the 635 above.
 
-Which bodega answers, in order: `--server`, `$BODEGA_SERVER`, `server_url`, `public_url`, then this host's own listener from `listen_addr`.
+Which bodega answers, in order: `--server`, `$BODEGA_SERVER`, `server_url`, [`public_url`](#public_url), then this host's own listener from [`listen_addr`](#configuration).
 The last one is for running the command on the bodega host itself.
 A loopback target is read over plaintext `http` without `--allow-plaintext`, because the refusal exists to keep a bearer token off a network others can read and there is no such network on `127.0.0.1`.
 The token comes from `$BODEGA_TOKEN`, then the unexpired credential `bodega login` saved for that server, then `token` in the config file.
@@ -1369,7 +1419,7 @@ An operator reads this command to find out why a package landed where it did, so
 
 This is the write side.
 It says where the _next_ version goes and nothing about where versions already uploaded live; each of those records its own backend in `storage`, and the `STORED` column of `bodega show pkg <type> <name>` prints it.
-A version that records nothing reads `default`, which is the backend the global `storage_backend` / `storage_path` / `bucket` / `region` keys describe and the one every artifact uploaded before backends were named lives on.
+A version that records nothing reads `default`, which is the backend the global [`storage_backend`](#configuration) / [`storage_path`](#configuration) / `bucket` / [`region`](#configuration) keys describe and the one every artifact uploaded before backends were named lives on.
 
 ### `bodega pkg group [NAME]`
 
@@ -1422,7 +1472,7 @@ Order is the design:
 
 1. Resolve the source from the recorded `storage`, refusing a version already on the destination.
 2. Refuse the whole command if any selected version is frozen, mirroring `pkg delete`.
-3. Copy each object through a temp file under `build_root`, never through RAM: a bundle can be larger than the host has.
+3. Copy each object through a temp file under [`build_root`](#configuration), never through RAM: a bundle can be larger than the host has.
 4. Verify at the destination with `Head` against `artifact_size`, and stream the bytes back to check `checksum` when one is recorded.
 5. Write the manifest.
 6. Only then consider the source.
@@ -1440,7 +1490,7 @@ binary/example-tool-v2: backends "default" and "mirror" are the same location (f
 ```
 
 The comparison is by where a key lands, not by how the backend is spelled.
-A `gcs` backend and an `s3` backend whose `endpoint` is Cloud Storage's S3-compatible API (`storage.googleapis.com`, its mTLS and regional hosts, path-style or `<bucket>.storage.googleapis.com`) are the same location when they name the same bucket and `prefix`, in either direction, and two locations when the bucket or the prefix differs.
+A `gcs` backend and an `s3` backend whose [`endpoint`](#configuration) is Cloud Storage's S3-compatible API (`storage.googleapis.com`, its mTLS and regional hosts, path-style or `<bucket>.storage.googleapis.com`) are the same location when they name the same bucket and `prefix`, in either direction, and two locations when the bucket or the prefix differs.
 A Cloud Storage host reached under another name, a Private Service Connect endpoint or your own DNS alias, is not recognized: do not move between two backends that reach one bucket that way.
 
 Both names are in the message because the configuration is deliberate: two names for one place is a documented way to stage a migration, so the operator needs to know which half to repoint.
@@ -1554,14 +1604,14 @@ This reads the config hierarchy on one side and the manifest record on the other
 
 Starts the HTTP(S) package server.
 
-| Flag                | Default | Purpose                                                                              |
-| ------------------- | ------- | ------------------------------------------------------------------------------------ |
-| `--addr`            | `:8080` | TCP address to listen on; overrides `listen_addr` and `BODEGA_LISTEN_ADDR`           |
-| `--tls-cert`        |         | Path to TLS certificate PEM file                                                     |
-| `--tls-key`         |         | Path to TLS private key PEM file                                                     |
-| `--allow-plaintext` | `false` | Serve without TLS; required when `tls_cert`/`tls_key` are unset                      |
-| `--public-url`      |         | Base URL clients reach the server at; overrides `public_url` and `BODEGA_PUBLIC_URL` |
-| `--quiet`           | `false` | Suppress the startup banner on stderr. `log_level` output is unaffected              |
+| Flag                | Default | Purpose                                                                                   |
+| ------------------- | ------- | ----------------------------------------------------------------------------------------- |
+| `--addr`            | `:8080` | TCP address to listen on; overrides `listen_addr` and `BODEGA_LISTEN_ADDR`                |
+| `--tls-cert`        |         | Path to TLS certificate PEM file                                                          |
+| `--tls-key`         |         | Path to TLS private key PEM file                                                          |
+| `--allow-plaintext` | `false` | Serve without TLS; required when [`tls_cert`](#tls)/[`tls_key`](#tls) are unset           |
+| `--public-url`      |         | Base URL clients reach the server at; overrides `public_url` and `BODEGA_PUBLIC_URL`      |
+| `--quiet`           | `false` | Suppress the startup banner on stderr. [`log_level`](#configuration) output is unaffected |
 
 The server handles graceful shutdown on SIGTERM/SIGINT, giving in-flight requests up to 30 seconds to complete.
 
@@ -1687,7 +1737,7 @@ bodega status apt      # apt alone
 ```
 
 Every configured backend is probed, `local` and `s3` alike.
-Under an `audit_sink` that keeps no table (`syslog`, `jsonl`) the activity line cannot be counted, and a note on stderr says so rather than printing zeros.
+Under an [`audit_sink`](#configuration) that keeps no table (`syslog`, `jsonl`) the activity line cannot be counted, and a note on stderr says so rather than printing zeros.
 Its coverage figures come from the same walk as [`bodega build status`](#bodega-build-status-type), so it also reads the manifests concurrently, lists each backend's apt pool once, and shows a progress line on stderr only when stderr is a terminal.
 `bodega build status` is the per-entry table this summarizes.
 
@@ -1749,7 +1799,7 @@ Anything else aborts with nothing removed.
 
 What it removes:
 
-- the manifest directory (`manifest_dir`)
+- the manifest directory ([`manifest_dir`](#configuration))
 - when the config names a `bucket`, every object under `manifests/` on the default backend
 - every build path a package type writes, under that type's `*_root` override when one is set and under `build_root` otherwise (see the table below)
 - the audit database, only when you answered yes.
@@ -1758,23 +1808,23 @@ What it removes:
 What it keeps: the config file, and every artifact in storage.
 Stored artifacts with no manifest left are unreachable until re-imported; `bodega pkg delete --remove-artifacts` before the reset is the way to remove them.
 
-| Type        | Root key         | Paths cleared under that root                                                                                              |
-| ----------- | ---------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `binary`    | `binary_root`    | `binaries`                                                                                                                 |
-| `git`       | `git_root`       | `repos`, `sources`, `bundles`                                                                                              |
-| `apt`       | `apt_root`       | `sources`, `apt-repo`                                                                                                      |
-| `pypi`      | `pypi_root`      | `wheels`, `wheelhouse`, `build-venv`, `combined-requirements.txt`, `combined-constraints.txt`, `resolved-requirements.txt` |
-| `gomod`     | `gomod_root`     | `gomod`                                                                                                                    |
-| `helm`      | `helm_root`      | `charts`                                                                                                                   |
-| `npm`       | `npm_root`       | `npm`                                                                                                                      |
-| `cargo`     | `cargo_root`     | `cargo`                                                                                                                    |
-| `maven`     | `maven_root`     | `maven`                                                                                                                    |
-| `rubygems`  | `rubygems_root`  | `rubygems`                                                                                                                 |
-| `composer`  | `composer_root`  | `composer`                                                                                                                 |
-| `oci`       | `oci_root`       | `oci`                                                                                                                      |
-| `rpm`       | `rpm_root`       | `rpm`                                                                                                                      |
-| `freebsd`   | `freebsd_root`   | `freebsd`                                                                                                                  |
-| `distfiles` | `distfiles_root` | `distfiles`, every environment digest under it                                                                             |
+| Type        | Root key                           | Paths cleared under that root                                                                                              |
+| ----------- | ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `binary`    | [`binary_root`](#configuration)    | `binaries`                                                                                                                 |
+| `git`       | [`git_root`](#configuration)       | `repos`, `sources`, `bundles`                                                                                              |
+| `apt`       | [`apt_root`](#configuration)       | `sources`, `apt-repo`                                                                                                      |
+| `pypi`      | [`pypi_root`](#configuration)      | `wheels`, `wheelhouse`, `build-venv`, `combined-requirements.txt`, `combined-constraints.txt`, `resolved-requirements.txt` |
+| `gomod`     | [`gomod_root`](#configuration)     | `gomod`                                                                                                                    |
+| `helm`      | [`helm_root`](#configuration)      | `charts`                                                                                                                   |
+| `npm`       | [`npm_root`](#configuration)       | `npm`                                                                                                                      |
+| `cargo`     | [`cargo_root`](#configuration)     | `cargo`                                                                                                                    |
+| `maven`     | [`maven_root`](#configuration)     | `maven`                                                                                                                    |
+| `rubygems`  | [`rubygems_root`](#configuration)  | `rubygems`                                                                                                                 |
+| `composer`  | [`composer_root`](#configuration)  | `composer`                                                                                                                 |
+| `oci`       | [`oci_root`](#configuration)       | `oci`                                                                                                                      |
+| `rpm`       | [`rpm_root`](#configuration)       | `rpm`                                                                                                                      |
+| `freebsd`   | [`freebsd_root`](#configuration)   | `freebsd`                                                                                                                  |
+| `distfiles` | [`distfiles_root`](#configuration) | `distfiles`, every environment digest under it                                                                             |
 
 Every type also clears `attestations` under its root, where a fetch leaves the attestation envelopes it writes before upload.
 
@@ -1793,8 +1843,8 @@ A manifest is live when a tag names it, when an `oci` entry's `ref` pins it, whe
 Every other manifest older than `--grace` (default `24h`) is removed with its media type record, its referrer indexes, the tag resolutions and chart records kept against it, and its descriptor in its subject's referrers index on every backend, so `oras discover` stops naming it.
 
 Then every blob no remaining manifest names and older than `--grace` is removed.
-Blobs are shared by every registry, so the manifests bodega cached from upstreams count as well as those pushed under `oci_local_registry`: a layer a cached pull names is kept.
-Upload sessions idle past `oci_upload_ttl` are removed from `<spool_dir>/oci-uploads/` too.
+Blobs are shared by every registry, so the manifests bodega cached from upstreams count as well as those pushed under [`oci_local_registry`](#oci-push): a layer a cached pull names is kept.
+Upload sessions idle past [`oci_upload_ttl`](#configuration) are removed from `<spool_dir>/oci-uploads/` too.
 
 Without `--apply` nothing is deleted and each line names what would be.
 Nothing written after the run started is removed by it.
@@ -1993,7 +2043,7 @@ A closing line on stderr counts the tokens still holding `read`, `write` and `ad
 
 ### `bodega login [--server URL] [--provider NAME] [--allow-plaintext]`
 
-Signs in through one of the server's `oidc_providers` with the OAuth device flow and stores the short-lived bodega token the server issues.
+Signs in through one of the server's [`oidc_providers`](#configuration) with the OAuth device flow and stores the short-lived bodega token the server issues.
 Without `--server` it signs in to `$BODEGA_SERVER`, then `server_url` from the config file, and fails naming all three when none is set.
 `--provider` picks the provider when the server offers more than one.
 An `http://` server is refused unless `--allow-plaintext` is passed, because the token would travel in the clear.
@@ -2003,7 +2053,7 @@ See [Device sign-in](#device-sign-in).
 
 The web page signs in with a bodega token rather than a username and password.
 Paste a token into the **bodega token** field at the top right and press **sign in**: the page sends it to `POST /api/v1/auth/session`, and bodega answers with a session cookie that stands in for the token.
-The session ends at the first of three events, each checked on every request: `web_session_ttl` passes (default `8h`), the token expires, or `bodega token revoke` removes the token.
+The session ends at the first of three events, each checked on every request: [`web_session_ttl`](#configuration) passes (default `8h`), the token expires, or `bodega token revoke` removes the token.
 **sign out** calls `DELETE /api/v1/auth/session`, which ends the session and clears the cookie.
 A pasted token stays valid, because a script may hold it too.
 
@@ -2032,7 +2082,7 @@ A session reaches exactly what its token reaches as `Authorization: Bearer`, and
 - Audit rows name the token the way a bearer request's rows do: its `bodega identity bind token` identity, or for an [exchanged token](#ci-token-exchange) its subject and issuer.
 - A request carrying both a cookie and an `Authorization` header is decided by the header alone.
 
-A `POST`, `PATCH` or `DELETE` authorized by the cookie must also come from this server's own origin and carry the session's CSRF value: an `Origin` header matching `public_url` or an entry of `web_origins`, with the scheme's default port ignored as a browser ignores it (or, with `public_url` unset, the scheme and host the request arrived on), or `Sec-Fetch-Site: same-origin` when the browser sent no `Origin`, plus an `X-Bodega-CSRF` header equal to the `csrf` field above.
+A `POST`, `PATCH` or `DELETE` authorized by the cookie must also come from this server's own origin and carry the session's CSRF value: an `Origin` header matching `public_url` or an entry of [`web_origins`](#configuration), with the scheme's default port ignored as a browser ignores it (or, with `public_url` unset, the scheme and host the request arrived on), or `Sec-Fetch-Site: same-origin` when the browser sent no `Origin`, plus an `X-Bodega-CSRF` header equal to the `csrf` field above.
 Without both, the request gets `403` and a `denied` row with status `session_csrf`.
 
 When a reverse proxy publishes the page on another origin, for example at `https://admin.example.com/pkg/` in front of a bodega whose `public_url` is `https://bodega.example.com`, the browser sends that proxy's origin, and both sign-in and every cookie-authorized mutation are refused until `web_origins` names it:
@@ -2066,7 +2116,7 @@ Sign-in is refused:
 | `401`  | The token matches no token on this server, which includes a revoked one, or it has expired                                                                                                                                                                                                                                                                                |
 | `403`  | The token holds only `inventory`. That is a host's push credential, and it does not sign in                                                                                                                                                                                                                                                                               |
 | `403`  | The request arrived over plain HTTP from an address that is not loopback. Serve bodega over TLS (`tls_cert` and `tls_key`), or behind a TLS proxy listed in `trusted_proxies` that sends `X-Forwarded-Proto: https`, with `public_url` set to its `https://` URL. An `https://` `public_url` alone does not count: the backend may still answer plain HTTP on the network |
-| `403`  | The request carries an `Origin` naming another site, one that is neither `public_url` nor listed in `web_origins`: a page elsewhere is trying to sign this browser into a token of its choosing. A script that sends no `Origin` is unaffected                                                                                                                           |
+| `403`  | The request carries an `Origin` naming another site, one that is neither `public_url` nor listed in `web_origins`: a page elsewhere is trying to sign this browser into a token of its choosing. A script that sends no `Origin` is unaffected                                                                                                                            |
 | `429`  | Ten sign-ins from this address were refused in the last 10 minutes. `Retry-After` says when the oldest leaves the window. The count is kept in memory, so a restart clears it                                                                                                                                                                                             |
 
 The cookie is `__Host-bodega_session`, set `HttpOnly`, `Secure`, `SameSite=Lax` and `Path=/`.
@@ -2484,7 +2534,7 @@ A `git` entry is the namespace, or the namespace followed by the repository's pa
 | Entry                | Admits                                                                             |
 | -------------------- | ---------------------------------------------------------------------------------- |
 | `<namespace>/<path>` | that one repository, e.g. `github/louislam/uptime-kuma` or `freebsd/freebsd-ports` |
-| `<namespace>`        | every repository the `git_upstreams` namespace serves                              |
+| `<namespace>`        | every repository the [`git_upstreams`](#configuration) namespace serves            |
 
 The path is whatever follows the namespace in the clone URL.
 How deep it runs depends on the namespace's `url`: under `"github": { "url": "https://github.com/" }` a repository is `<owner>/<repo>`, so `github/louislam` is refused as too short, while under `"freebsd": { "url": "https://github.com/freebsd/" }` the URL already names the owner and the clone `/git/freebsd/freebsd-ports.git` is listed as `freebsd/freebsd-ports`.
@@ -2938,7 +2988,7 @@ web apt: membership=closed version_default=floating expansion=block
 ```
 
 `--base` names a codename in `apt_upstreams`, and the derived codename is always `<base>-<profile>`.
-It must not collide with anything in `apt_suites` or `apt_upstreams`; `set` and `create --from-file` both refuse at the write rather than leaving one ERROR line an hour later in the server's log, and a refused document writes no profile row.
+It must not collide with anything in [`apt_suites`](#configuration) or `apt_upstreams`; `set` and `create --from-file` both refuse at the write rather than leaving one ERROR line an hour later in the server's log, and a refused document writes no profile row.
 Two profiles over different bases can still derive one codename (`security-web` over `noble` and `web` over `noble-security` both give `noble-security-web`), which `set` cannot see because it holds one profile at a time.
 
 The rebuild serves neither and names both profiles in the log.
@@ -3107,7 +3157,7 @@ Two limits, stated rather than left to be found:
 
 Filtered codenames appear in the startup banner and in `GET /api/v1/status` under `apt.filtered`, with a rendered stanza each in `apt.sources`.
 Nothing in the config file names them, so those are the two places to read them off.
-They are regenerated on the hourly index rebuild and on every `bodega profile` write, and the upstream indexes they are built from are cached behind `metadata_ttl`.
+They are regenerated on the hourly index rebuild and on every `bodega profile` write, and the upstream indexes they are built from are cached behind [`metadata_ttl`](#configuration).
 
 A rebuild that cannot read or parse the upstream `Packages` withdraws the codename rather than serving the part of it that arrived, so `apt update` fails on a source line naming the instance; a truncated index would instead report every package past the break as kept back.
 An architecture the base's `Release` names and the archive answers 404 for is the exception: it is dropped from the filtered `Release` and the rest is served, because `archive.ubuntu.com` declares all seven and carries two, and the codename is withdrawn only when none survives.
@@ -3142,14 +3192,14 @@ A failed build is logged once, with the profile, repository, file and upstream e
 A build runs apart from the request that started it, so a client hanging up does not cancel it, and every request for the same profile and upstream checksums shares the one build.
 A governed host's request for `repomd.xml`, its `.asc` or a filtered file that meets a running build waits for it in one of two ways.
 
-When bodega still holds a previous build for the profile that filtered the same set of `primary`, `filelists` and `other` the current upstream names, and every file of it is still in the store, the request is answered within 4 seconds, counted across everything it waits on: refreshing the upstream `repomd.xml` (inside `stale_grace`), the running build (up to 3 seconds of it) and the store; a build still running past that leaves the request served the previous build.
+When bodega still holds a previous build for the profile that filtered the same set of `primary`, `filelists` and `other` the current upstream names, and every file of it is still in the store, the request is answered within 4 seconds, counted across everything it waits on: refreshing the upstream `repomd.xml` (inside [`stale_grace`](#configuration)), the running build (up to 3 seconds of it) and the store; a build still running past that leaves the request served the previous build.
 
 A previous build made under an earlier version of the profile stands in during a rebuild only when the edit widened the set: the same type rule, every earlier entry kept as it was, and any added entry naming a package a closed `block` set used to refuse.
 So the host keeps the previous listing while a `bodega profile add` rebuilds, and sees the added package once the build is stored, with the hold an upstream refresh gets: a host handed the previous listing keeps it, and its signature, until 30 seconds pass without its asking for `repomd.xml`.
 
 An edit that removes a package, changes a constraint or changes the type rule never serves the earlier build.
 
-When no previous build can stand in, which is the case for the first build after any such edit and for one whose stored files are gone, the request waits for the build up to `rpm_profile_cold_wait` (default `25s`, counted from the request's arrival) and is answered from it when it finishes inside that window; the store read after the build gets the rest of that window too, so a filtered file is not refused for outliving the 4 seconds.
+When no previous build can stand in, which is the case for the first build after any such edit and for one whose stored files are gone, the request waits for the build up to [`rpm_profile_cold_wait`](#configuration) (default `25s`, counted from the request's arrival) and is answered from it when it finishes inside that window; the store read after the build gets the rest of that window too, so a filtered file is not refused for outliving the 4 seconds.
 
 dnf does not honor `Retry-After` on `repomd.xml` and drops a transfer that moves under 1000 bytes/s for 30 seconds, so a `503` fails the install and a longer wait answers a client that has gone: Load refuses `rpm_profile_cold_wait` above `28s`, or one that does not parse or is not positive.
 
@@ -3157,7 +3207,7 @@ A build still running past the cold wait answers `503` with `Retry-After: 10`, a
 It is never served the unfiltered document.
 
 A filtered file the host's `repomd.xml` names that bodega no longer holds waits the same cold wait while the profile's build for that repository runs, since a rebuild of the same upstream files writes it back under the same name, answers `503` with `Retry-After` if the build is still running after it, and `404` once no build is running.
-`rpm_profile_build_timeout` (default `15m`) bounds one build, the upstream reads, the filtering and the writes to the store together.
+[`rpm_profile_build_timeout`](#configuration) (default `15m`) bounds one build, the upstream reads, the filtering and the writes to the store together.
 
 A build that runs past it is logged as failed and published nothing the moment the timeout passes, even when a store backend is stuck in a call that ignores the deadline, and the next request starts a new build.
 
@@ -3419,7 +3469,7 @@ A mirror counts as bodega's when its host is the one in `--url`, or `public_url`
 
   Which image store `dockerd` keeps decides what else the row reads, ported from `determineImageStoreChoice` in moby's `daemon/image_store_choice.go` at `docker-v29.5.3`: `features.containerd-snapshotter` where `daemon.json` sets it, and otherwise the containerd image store unless `data-root` holds a non-empty directory of a graphdriver other than `vfs` or `storage-driver` names a graphdriver.
   doctor runs neither `dockerd` nor `docker` to learn it, so `DOCKER_DRIVER` in the service's environment is not read.
-  On the containerd image store the row judges every `oci_upstreams` registry by the configuration `dockerd` resolves for it, ported from `RegistryHosts` and `mergeLegacyConfig` in moby's `daemon/hosts.go` at `docker-v29.5.3` over `ConfigureHosts` in containerd v2.2.4.
+  On the containerd image store the row judges every [`oci_upstreams`](#configuration) registry by the configuration `dockerd` resolves for it, ported from `RegistryHosts` and `mergeLegacyConfig` in moby's `daemon/hosts.go` at `docker-v29.5.3` over `ConfigureHosts` in containerd v2.2.4.
 
   That is the directory under `/etc/docker/certs.d` `dockerd` selects (`registry.example_5000_` before `registry.example:5000`, then `_default`), that directory's `hosts.toml`, or its `*.crt` and `*.cert` files where it holds none or one containerd discards, and, for a registry resolving one host, `registry-mirrors` (Docker Hub only) and `insecure-registries`.
   The row is `OK` only when each registry's first host that may pull is bodega with `pull` and `resolve`, names the registries routed through bodega, and warns naming each registry whose configuration is missing, sends pulls elsewhere first, or names a certificate file `dockerd` cannot load, which fails every pull of that registry.
@@ -4488,8 +4538,8 @@ Next step: ask an operator to run `bodega policy add npm left-pad` if it should 
 | `policy`      | 403    | the same routes, when a version check with no word of its own blocks; the reason names the check                                                                                                                               |
 | `profile`     | 403    | any package route on a host whose profile governs the type                                                                                                                                                                     |
 | `constraint`  | 403    | an npm, gomod, maven, rubygems, composer, oci, rpm or cargo version outside the entry's `version_constraint`                                                                                                                   |
-| `dist-host`   | 403    | a Composer archive whose dist URL is on a host `composer_dist_hosts` does not list; the reason names the host                                                                                                                  |
-| `token-host`  | 502    | an OCI pull whose registry names a token realm on a host neither its own nor on `oci_token_hosts`; the reason names the host                                                                                                   |
+| `dist-host`   | 403    | a Composer archive whose dist URL is on a host [`composer_dist_hosts`](#configuration) does not list; the reason names the host                                                                                                |
+| `token-host`  | 502    | an OCI pull whose registry names a token realm on a host neither its own nor on [`oci_token_hosts`](#configuration); the reason names the host                                                                                 |
 | `schema`      | 404    | an OCI manifest the registry serves only as Docker schema 1                                                                                                                                                                    |
 | `hidden`      | 404    | a hidden package or version; 404 because hiding withdraws it rather than refusing it                                                                                                                                           |
 | `frozen`      | 403    | `DELETE /api/v1/packages/{type}/{name}` on a frozen entry                                                                                                                                                                      |
@@ -4718,7 +4768,7 @@ bodega policy osv malware set pypi ignore --reason "internal index, vetted by se
 ```
 
 `sync` is the only OSV subcommand that reaches the network.
-Admission reads the synced directory and nothing else, unless `osv_api_fallback` is on.
+Admission reads the synced directory and nothing else, unless [`osv_api_fallback`](#configuration) is on.
 
 #### Severity floor
 
@@ -5277,7 +5327,7 @@ A walk that saved nothing sends nothing, and a walk that saved some packages bef
 
 Nothing inside bodega schedules a rescan, and `sync` without one leaves the gate current for imports that have not happened yet and stale for everything already served.
 Run the two together; [Scheduled sync](#scheduled-sync) has the units.
-To act on what a refreshed mirror says rather than only record it, [`bodega policy revet`](#bodega-policy-revet---type-type---name-name---version-version---older-than-duration) re-runs admission and applies `revet_on_block`, and `revet_interval` schedules it inside `bodega serve`.
+To act on what a refreshed mirror says rather than only record it, [`bodega policy revet`](#bodega-policy-revet---type-type---name-name---version-version---older-than-duration) re-runs admission and applies [`revet_on_block`](#configuration), and [`revet_interval`](#configuration) schedules it inside `bodega serve`.
 
 Results surface where an operator already looks.
 `bodega show pkg <type> <name>` carries an `OSV` and a `CHECKED` column per version and names the flagged ids underneath:
@@ -5463,7 +5513,7 @@ An upstream that is reachable but has no timestamp for the version warns rather 
 The gate runs at import (`bodega pkg import`, `bodega pkg create`, `POST /api/v1/packages`) and on every proxy cache miss for a versioned npm, pypi, gomod, cargo, rubygems, maven, composer or rpm artifact or a mirrored apt `.deb`, before bodega fetches it.
 A miss under a gate set to `block` answers the client with an `age` refusal (see [What a refused client sees](#what-a-refused-client-sees)); one under `warn` is fetched and served, and writes a `cache` / `policy_warn` audit row.
 
-A miss costs one request to the registry in the table above, which is the public one whatever upstream bodega proxies from, except for rubygems, maven and composer: a gem is dated at `rubygems_upstream`, a Maven artifact at the first of `maven_upstreams` that answers for its POM (a 404 passes to the next), and a Composer archive at `composer_upstream`, the hosts they are fetched from or described by, through the proxy's own upstream client, so `upstream_connect_timeout` bounds the read.
+A miss costs one request to the registry in the table above, which is the public one whatever upstream bodega proxies from, except for rubygems, maven and composer: a gem is dated at `rubygems_upstream`, a Maven artifact at the first of `maven_upstreams` that answers for its POM (a 404 passes to the next), and a Composer archive at [`composer_upstream`](#configuration), the hosts they are fetched from or described by, through the proxy's own upstream client, so [`upstream_connect_timeout`](#configuration) bounds the read.
 
 A registry bodega cannot reach makes every miss warn rather than block, and so does a gem version or platform build the versions API does not list, a Maven POM that is missing or answers with no `Last-Modified`, and a Composer version Packagist's metadata does not list or lists with no `time`.
 A cache hit is not checked again.
@@ -5560,7 +5610,7 @@ A build's fetch then refuses and deletes a chart whose bytes hash to anything ot
 An `unknown` result records that the check could not establish a verdict:
 
 - The lookup failed or returned unparseable data, the registry no longer lists the version, or required publish times or pins are missing.
-- Bodega has no Sigstore trusted root because TUF is unreachable or `sigstore_trusted_root` cannot be read or parsed.
+- Bodega has no Sigstore trusted root because TUF is unreachable or [`sigstore_trusted_root`](#configuration) cannot be read or parsed.
   The refusal names the trusted-root fix.
 - For PyPI, the page lists no file for the version or provides no SHA-256 for a file.
 - A PyPI provenance object cannot be fetched, including a 404 for an object the index named; exceeds 8 MiB; does not parse; is not version 1; or holds no attestation bundle.
@@ -5865,7 +5915,7 @@ The allow-list rules on what it ruled on at admission: the package name for pypi
 A helm, binary, apt or distfiles version the proxy cached has no catalog entry to name that URL, so the allow-list is re-run against the upstream recorded when the object was cached, provided the object now in the store is the one that upstream supplied.
 
 A version with no recorded upstream, or whose cached object was written over since, records the allow-list as `not_evaluated`, its decision follows the other checks, and the outcome carries the note `allow-list not re-run: the upstream of the cached object is unknown`.
-An upstream recorded as `s3://<bucket>`, before an `s3` backend's `endpoint` was part of its location, is read back only while one configured backend can be the store that spelling meant.
+An upstream recorded as `s3://<bucket>`, before an `s3` backend's [`endpoint`](#configuration) was part of its location, is read back only while one configured backend can be the store that spelling meant.
 
 When two can (an AWS bucket and a compatible store's bucket of the same name, or two compatible stores), the record is credited to neither: the re-vet of that version ends with an error naming both backends, records no decision and takes no action, so the earlier decision stands until the object is cached again and its upstream is recorded under the backend that holds it.
 A `hosted` catalog entry was uploaded rather than fetched, so like its admission it records the allow-list as `not_evaluated` with `the entry names no upstream the allow-list can rule on`, and no note.
@@ -5979,7 +6029,7 @@ With no audit store open, the schedule logs a WARN and stays off.
 A webhook call and a running sweep never re-vet two versions at the same time: the call waits for the version the sweep is on, then runs.
 
 The route is exempt from `admin_permit_cidr` and takes no bearer token.
-It is authenticated by an HMAC-SHA256 over the raw body, keyed by `revet_webhook_secret`, sent as `X-Bodega-Signature: sha256=<hex>`.
+It is authenticated by an HMAC-SHA256 over the raw body, keyed by [`revet_webhook_secret`](#configuration), sent as `X-Bodega-Signature: sha256=<hex>`.
 The body carries a `timestamp` in Unix seconds, inside the signature, and the server refuses a body more than 5 minutes from its own clock in either direction.
 A body is accepted once; sending the same body again inside the window is refused.
 
@@ -6170,7 +6220,7 @@ A mark whose time does not parse is cleared whatever `--older-than` says, since 
 ### `bodega integration <types|list|show|add|set|enable|disable|remove|secret|test>`
 
 Configures [integrations](#integrations), the external checks admission runs beside its own.
-Every edit goes through the validator `bodega serve` runs at load and rewrites only the `integrations` key of the config file.
+Every edit goes through the validator `bodega serve` runs at load and rewrites only the [`integrations`](#configuration) key of the config file.
 
 ```bash
 bodega integration types
@@ -6223,7 +6273,7 @@ The version is the one the admission row records: the version, or the ref for a 
 A pypi name matches in its PEP 503 form, so `Foo_Bar` and `foo-bar` are the same request.
 
 `--expires` is a duration from the request, `7d` or `72h`.
-It is required, and capped by `override_max_ttl`:
+It is required, and capped by [`override_max_ttl`](#configuration):
 
 | Key                | Default | Effect                                                                                                                                                             |
 | ------------------ | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -6454,7 +6504,7 @@ Set `discover_mode` in config.json and restart:
 
 `discover_mode` decides whether a row is written.
 It decides nothing else.
-The allow-list, `catalog` mode on `git_upstreams` and `binary_upstreams`, hidden versions, version constraints, the CIDR access lists and the mutation gate all behave identically at both values, and a request the allow-list rejects gets its 403 either way.
+The allow-list, `catalog` mode on `git_upstreams` and [`binary_upstreams`](#configuration), hidden versions, version constraints, the CIDR access lists and the mutation gate all behave identically at both values, and a request the allow-list rejects gets its 403 either way.
 `observe` is safe to leave on permanently, and there is no mode that turns enforcement off.
 
 For most types it is also not the way to bootstrap a catalog.
@@ -6502,7 +6552,7 @@ Nothing is deleted, and nothing writes `would_deny` again.
 | git       | `/git/{namespace}/...`                                                 | one row per clone under an `open` namespace, with an empty version. A clone is two requests, an `info/refs` GET and a `git-upload-pack` POST, and both pass the allow-list; only the `info/refs` leg is recorded, so a git count means the same thing as every other type's. `no_manifest` on an uncataloged repository under a `catalog` one; `no_namespace` on a first segment naming no `git_upstreams` entry, with the namespace as both the package and the pattern                                                                                                                                                                                                                                              |
 | binary    | `/binaries/{namespace}/...`                                            | every request under an `open` namespace; `no_manifest` on an uncataloged path under a `catalog` one; `no_namespace` on a first segment naming neither a `binary_upstreams` entry nor a hosted binary entry, once any entry exists                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | freebsd   | `/freebsd/{abi}/{repo}/...`                                            | every request bodega answers from the cache or proxies to upstream. A row names the repository and the path under it (`latest/meta.conf`, `latest/All/Hashed/<file>.pkg`) with the ABI as its version, so one `pkg update` and `pkg install` leave a row per metadata file and package fetched. The upstream host is the row's pattern, which is what `discover list` aggregates on and what `promote` writes: the allow-list keys this type on the host, as it does apt. A repository no entry names is a 404 with no row, because the entry is what supplies the upstream URL and there is none to record                                                                                                           |
-| distfiles | `/distfiles/{name}`, `/distfiles/@{digest}/{name}`                     | every request served from storage, and every upstream fetch the allow-list admits or refuses. A row carries the `distinfo` name, subdirectory included, as the package and no version, and the `distfiles_upstream` host as its pattern; a hit lands on the row its fetch wrote. A request refused before the upstream leg records no row (a name no `distinfo` pins, a client environment that does not match, a `RESTRICTED` or `NO_CDROM` port)                                                                                                                                                                                                                                                                    |
+| distfiles | `/distfiles/{name}`, `/distfiles/@{digest}/{name}`                     | every request served from storage, and every upstream fetch the allow-list admits or refuses. A row carries the `distinfo` name, subdirectory included, as the package and no version, and the [`distfiles_upstream`](#configuration) host as its pattern; a hit lands on the row its fetch wrote. A request refused before the upstream leg records no row (a name no `distinfo` pins, a client environment that does not match, a `RESTRICTED` or `NO_CDROM` port)                                                                                                                                                                                                                                                  |
 
 #### Gaps
 
@@ -6580,7 +6630,7 @@ bodega discover promote pypi requests --inventory web-01
 bodega discover promote apt htop --inventory web-01
 ```
 
-A `pypi`, `npm`, `gomod` or `cargo` entry is written the way a `no_manifest` row is, in `proxy` mode with the configured `pypi_upstream`, `npm_upstream`, `gomod_upstream` or `cargo_upstream` as the URL.
+A `pypi`, `npm`, `gomod` or `cargo` entry is written the way a `no_manifest` row is, in `proxy` mode with the configured `pypi_upstream`, `npm_upstream`, `gomod_upstream` or [`cargo_upstream`](#configuration) as the URL.
 An `apt` entry carries no URL and resolves through `apt-get download`, the form `bodega pkg convert apt` writes.
 Other types have no single upstream to proxy and are refused with the `bodega pkg create` command to run instead.
 A name the host holds in another class (already `served`, or `refused`) is refused, and the error names the class.
@@ -6750,12 +6800,12 @@ A config bodega cannot write fails loudly, naming the path, rather than quietly 
 Failed to save config: write config /etc/bodega/config.json: permission denied
 ```
 
-`bodega serve` prints the file it read in every startup diagnostic (`config=…`), and the TUI's save confirmation names the file `Save` wrote, not a guess at it.
+[`bodega serve`](#bodega-serve-flags) prints the file it read in every startup diagnostic (`config=…`), and the TUI's save confirmation names the file `Save` wrote, not a guess at it.
 
 ### Unreadable or unparsable
 
 Both are fatal.
-Falling back to built-in defaults means `tls_cert`/`tls_key` empty, so a server that served TLS yesterday now refuses to start rather than answering unencrypted (see [Serving without TLS](#serving-without-tls)), and `deny_list` empty, so nothing is denied.
+Falling back to built-in defaults means [`tls_cert`](#tls)/[`tls_key`](#tls) empty, so a server that served TLS yesterday now refuses to start rather than answering unencrypted (see [Serving without TLS](#serving-without-tls)), and [`deny_list`](#bodega-acl-admindenyproxies-addremovelist-cidr) empty, so nothing is denied.
 The error names the file and, where the JSON decoder can say it, the key:
 
 ```console
@@ -6777,7 +6827,7 @@ Two consequences worth knowing:
 - **A flag is not a setting.** `bodega --manifest-dir /tmp/x shell` followed by a config save leaves `manifest_dir` in the file exactly as it was.
   The same holds for `--build-root`, `--bucket`, `--region`, `--log-level` and `-v`, and for every built-in default `Load` filled in: `audit_db`, `metadata_ttl` and `apt_codename` stay empty in the file if that is how you left them, so a later release changing one of those defaults still reaches this host.
 - **Clearing a field clears the key.** Emptying a TUI field removes its key from the file; it does not leave the previous value behind.
-  Clearing `tls_cert` and `tls_key` removes both, and `bodega serve` then refuses to start unless `allow_plaintext` is set — see [Serving without TLS](#serving-without-tls).
+  Clearing `tls_cert` and `tls_key` removes both, and `bodega serve` then refuses to start unless [`allow_plaintext`](#serving-without-tls) is set — see [Serving without TLS](#serving-without-tls).
 
 Editing the file by hand is still supported and is what the comments are there for.
 A save writes every untouched key back byte for byte, blank lines and all, so a save that changed one setting changes one line.
@@ -6884,13 +6934,13 @@ All fields are optional.
 `server_url` and `token` are read only on a host that pushes to a bodega server rather than running one; keep the token in `BODEGA_TOKEN` where you can, so it is never written to disk.
 The OSV keys are described under [`bodega policy osv`](#bodega-policy-osv-syncsetlistremoverescanmalware), the `revet_*` keys under [`bodega policy revet`](#bodega-policy-revet---type-type---name-name---version-version---older-than-duration), `storage_by_group` under [Named backends](#named-backends-and-per-type-placement), and `apt_signing_name` and `apt_signing_email` under [Signing the apt repository](#signing-the-apt-repository).
 
-`deny_list`, `admin_permit_cidr` and `trusted_proxies` are bootstrap values.
+`deny_list`, [`admin_permit_cidr`](#bodega-acl-admindenyproxies-addremovelist-cidr) and [`trusted_proxies`](#a-forwarded-address-needs-trusted_proxies-answered) are bootstrap values.
 bodega copies each one into the audit database the first time it starts against a database that does not hold it, logging `acl source list=<name> source=database detail="copied from config file on this start"`.
-From then on the database decides and the file's entry is inert; a start where the two disagree logs a `WARN` naming both values and the `bodega acl` command that shows the live one.
+From then on the database decides and the file's entry is inert; a start where the two disagree logs a `WARN` naming both values and the [`bodega acl`](#bodega-acl-admindenyproxies-addremovelist-cidr) command that shows the live one.
 Edit them with `bodega acl`, not with the file.
 
 The copy happens once rather than the file being read as a fallback on every start.
-A fallback would make `bodega acl admin remove` unable to remove anything the file still named, which is the lockout guard wearing the opposite sign.
+A fallback would make [`bodega acl admin remove`](#bodega-acl-admindenyproxies-addremovelist-cidr) unable to remove anything the file still named, which is the lockout guard wearing the opposite sign.
 
 `trusted_proxies` keeps its tri-state across the move.
 The database records "this list is mine" separately from its entries, so an operator's `[]` still means trust nobody and an absent key still means the built-in loopback + RFC 1918 default.
@@ -6931,7 +6981,7 @@ Mirror under the upstream's real codename and name the generated suite something
 
 Both suites are then served by one instance and apt resolves dependencies across the two, which is how a locally built package can depend on a distro one.
 
-`public_url` is the base URL clients reach the server at, and it decides the scheme and host of every client snippet bodega emits: the `bodega serve` startup banner, the TUI details pane, the web UI, and `GET /api/v1/status`.
+[`public_url`](#public_url) is the base URL clients reach the server at, and it decides the scheme and host of every client snippet bodega emits: the `bodega serve` startup banner, the TUI details pane, the web UI, and `GET /api/v1/status`.
 Resolution is `--public-url` > `$BODEGA_PUBLIC_URL` > `public_url`, with no built-in default.
 
 Set it whenever a reverse proxy terminates TLS or publishes a different hostname.
@@ -6946,7 +6996,7 @@ Check it first when npm resolves a version and then 404s or times out fetching t
 `attestation_platform_id` is the `ingestionPlatform.id` every attestation this instance signs carries.
 Empty means `public_url` (resolved the same way, so `--public-url` and `$BODEGA_PUBLIC_URL` count), and with that empty too, `bodega://<hostname>`.
 Set it when a verifier needs a stable name for the instance that does not change with its URL.
-`attestation_keyids` is the list of attestation key IDs `bodega attest verify` trusts when no `--key` is given; see [Verifying](#verifying).
+`attestation_keyids` is the list of attestation key IDs [`bodega attest verify`](#bodega-attest-keyverifybackfill) trusts when no `--key` is given; see [Verifying](#verifying).
 
 `sigstore_trusted_root` names a Sigstore `trusted_root.json` the [upstream provenance check](#bodega-policy-provenance-setlist) verifies bundles against.
 Empty means bodega fetches the trusted root through Sigstore's TUF repository (`tuf-repo-cdn.sigstore.dev`) the first time a version that publishes provenance is admitted, and again a day later.
@@ -6954,7 +7004,7 @@ The TUF metadata is held in memory, so nothing is written under the home directo
 Set it on a host that cannot reach TUF; see [Air-gapped hosts](#air-gapped-hosts).
 
 When it names a file that is missing or does not parse as a trusted root, `bodega serve` refuses to start and names the file and the reason.
-A CLI admission (`bodega pkg import`, `bodega build fetch`) reads the file each time it verifies a bundle, and records a version that publishes provenance as `unknown` when the file cannot be read; an override can admit it, and the refusal names the fix.
+A CLI admission ([`bodega pkg import`](#bodega-pkg-import-file-file), [`bodega build fetch`](#bodega-build-fetch-type-name-force)) reads the file each time it verifies a bundle, and records a version that publishes provenance as `unknown` when the file cannot be read; an override can admit it, and the refusal names the fix.
 
 `helm_keyrings` maps a chart repository URL prefix to the OpenPGP public keyring a chart's `.prov` beside it is verified against; see [`bodega policy provenance`](#bodega-policy-provenance-setlist).
 It is a config-file key only, with no CLI flag and no TUI field, like `sigstore_trusted_root`:
@@ -6981,7 +7031,7 @@ A CLI admission (`bodega pkg import`, `bodega build fetch`) reads the keyring ea
 
 `discover_mode` turns the upstream-observation log on, and does nothing else: enforcement does not move with it.
 Valid values are `""` (off) and `"observe"`; anything else is rejected at load.
-`"learn"` was removed and is refused by name, with the error pointing at `observe` and `bodega pkg convert` — it suppressed the allow-list and recorded nothing `observe` does not.
+`"learn"` was removed and is refused by name, with the error pointing at `observe` and [`bodega pkg convert`](#bodega-pkg-convert-type-file-) — it suppressed the allow-list and recorded nothing `observe` does not.
 See [`bodega discover ...`](#bodega-discover-) for what gets logged and what to do with it.
 
 `spool_dir`, `spool_max_artifact_bytes` and `spool_max_total_bytes` bound the disk the proxy spends copying upstream artifacts.
@@ -7070,7 +7120,7 @@ bodega supports three storage backends:
   It is the only backend that carries per-object access state, and the only one on which a `chmod`, a `chgrp` or a `setfacl` you applied to a single artifact survives the next refill.
   See [Publication and access](#publication-and-access).
 - **`s3`**: Stores artifacts in an S3 bucket.
-  Set `bucket` and `region`, then run `bodega init` to create the bucket with encryption, versioning and lifecycle rules.
+  Set `bucket` and `region`, then run [`bodega init`](#bodega-init-backend) to create the bucket with encryption, versioning and lifecycle rules.
   Versioning is what a rewritten manifest's previous version survives in, so do not switch it off as a cost; the lifecycle rules already bound what it costs.
   See [S3 setup](#s3-setup).
 - **`gcs`**: Stores artifacts in a Google Cloud Storage bucket, through Google's own client and Application Default Credentials.
@@ -7553,7 +7603,7 @@ storage_by_type["apt"] names undefined storage backend "archive" (defined: defau
 
 Two entries resolving to one bucket or directory is neither rejected nor warned about.
 It is a supported way to stage a migration, and the identity that decides sameness is the backend's resolved label: comparing the configured strings at load would miss a symlink, a trailing slash or a relative path, and fire on a `path` two different drivers happen to share.
-`bodega pkg move` is the one command the collision can destroy anything through, and it refuses before the first copy: by label, and for two `s3` backends also by the URL their requests reach.
+[`bodega pkg move`](#bodega-pkg-move-type-nameversion---to-backend) is the one command the collision can destroy anything through, and it refuses before the first copy: by label, and for two `s3` backends also by the URL their requests reach.
 
 The resolved label is resolved because the `local` driver is made to resolve it, not because a driver was ever guaranteed to.
 Until [#136](https://github.com/ravinald/bodega/issues/136), `storage_path` reached the label verbatim: a second backend pointing at a symlink of the first root produced two labels for one directory, the refusal did not fire, and `--delete-source` removed the only copy.
@@ -7604,7 +7654,7 @@ The most specific rule wins.
 A package policy that lost to a type rule would be a trap: it is set precisely for the package that must not go where the rest of its type goes, and adding a type rule later would silently move it.
 The group level sits above the type rule for the same reason at set scale, and below the package policy so that the one package singled out by name still wins.
 
-`bodega pkg storage <type> <name>` prints the resolved backend and which level decided it.
+[`bodega pkg storage <type> <name>`](#bodega-pkg-storage-type-name) prints the resolved backend and which level decided it.
 Naming the winning level is what makes a four-level hierarchy debuggable — `bulk` on its own does not say whether a package policy took effect, a group the package joined, or a forgotten type rule.
 
 `pypi` is the one type neither the package level nor the group level is consulted for.
@@ -7634,11 +7684,11 @@ A group is a name in `storage_by_group` pointing at a backend, and a package joi
 
 The mapping is in the config and the membership is in the manifest, on purpose.
 Moving a whole set is then one config edit instead of one manifest edit per package, and a package still declares what it belongs to beside everything else it declares.
-Setting either moves nothing already uploaded; `bodega pkg drift` reports the versions a group rule now disagrees with and `bodega pkg move` moves them.
+Setting either moves nothing already uploaded; [`bodega pkg drift`](#bodega-pkg-drift-type) reports the versions a group rule now disagrees with and `bodega pkg move` moves them.
 
 A package may name more than one group, because operators group by more than one axis and the sets overlap.
 Resolution is by **group name in sort order, first with a rule winning** — not by the order the manifest lists them, which a re-serialization could change under you.
-Two groups pointing at two different backends is refused at the edit that creates it, by `bodega pkg edit`, `bodega pkg import` and `POST /api/v1/packages` alike:
+Two groups pointing at two different backends is refused at the edit that creates it, by [`bodega pkg edit`](#bodega-pkg-edit-type-name-version), `bodega pkg import` and `POST /api/v1/packages` alike:
 
 ```text
 storage_groups: groups resolve to more than one backend (alpha -> "bulk"; omega -> "cold"); a package is written to one backend, and "alpha" would win by group name — drop a group, or point them at the same backend in storage_by_group
@@ -7654,7 +7704,7 @@ A group name no `storage_by_group` key defines is refused outright, on the same 
 Setting a policy moves nothing; `bodega pkg move` does that.
 One name for both would mislead every future reader of a manifest.
 
-`bodega pkg create --storage`, `bodega pkg edit` and `bodega pkg import` all record a `storage_policy` on a `pypi` package and warn that it will not be read.
+[`bodega pkg create --storage`](#bodega-pkg-create-type-name), `bodega pkg edit` and `bodega pkg import` all record a `storage_policy` on a `pypi` package and warn that it will not be read.
 The field is recorded rather than rejected so that an existing manifest stays importable and the value survives a round trip through `pkg edit`.
 
 Editing `storage` is checked against the backends, not only against the config.
@@ -7756,7 +7806,7 @@ A row's `healthy` is true when its probe answered, an empty pool included, so `p
 The failing row's `error` carries the failure verbatim for a caller inside `admin_permit_cidr` alone, because a `local` backend's failure names a directory under `storage_path` and an `s3` backend's names the bucket; from any other host every row reads `"error": ""`, and `healthy` and `backend` still say which one failed.
 
 An empty `error` on an unhealthy row means the caller was not an admin, not that the probe never ran: read it from an admin host or from the server log, which records every probe failure as `object store probe failed`.
-`bodega build status` and the `bodega status` dashboard follow the same policy — the dashboard's `By Backend` table exists because one volume filling up is invisible in a combined byte count.
+[`bodega build status`](#bodega-build-status-type) and the [`bodega status`](#bodega-status-type) dashboard follow the same policy — the dashboard's `By Backend` table exists because one volume filling up is invisible in a combined byte count.
 
 Every row names its backend in `backend` and reports the probe under `key` and `present`.
 Nothing in the row names a driver: the same backend name is a local directory on one install and a bucket on the next, and a client acting on this endpoint acts on whether the objects are there and on which backend failed.
@@ -7790,7 +7840,7 @@ One key per type, empty meaning `build_root`:
 | `freebsd_root`   | freebsd   | `<root>/freebsd`                                                                 |
 | `distfiles_root` | distfiles | `<root>/distfiles`, with the DISTDIR at `<root>/distfiles/@<environment digest>` |
 
-Every command that reads or writes an artifact resolves through the same root: `bodega build run`, `fetch`, `package`, `upload`, `sync`, `repair` and the TUI.
+Every command that reads or writes an artifact resolves through the same root: [`bodega build run`](#bodega-build-run-type-name), `fetch`, `package`, `upload`, `sync`, `repair` and the TUI.
 An upload that finds nothing names the directory it walked, so a root one command resolved differently from the build is visible in the skip line rather than reported as an empty build:
 
 ```text
@@ -7817,7 +7867,7 @@ Or clear the key and keep everything under `build_root`.
 
 `custom_paths` used to sit in front of all of this and gated nothing: the build path reads each root directly through `builder.rootFor`, so a root left in the file stayed in force after the flag was turned off, and the TUI stopped showing the value that was still deciding where artifacts land.
 The key is gone.
-Nothing moves as a result, because the behavior it claimed to gate is the behavior that was already running; a file that still carries it loads unchanged and `bodega doctor` names it under `retired-config-keys`.
+Nothing moves as a result, because the behavior it claimed to gate is the behavior that was already running; a file that still carries it loads unchanged and [`bodega doctor`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) names it under `retired-config-keys`.
 
 **Gap:** the TUI's config form shows four of the fifteen roots (`apt_root`, `git_root`, `pypi_root`, `binary_root`), so `gomod_root`, `helm_root`, `npm_root`, `cargo_root`, `maven_root`, `rubygems_root`, `composer_root`, `oci_root`, `rpm_root`, `freebsd_root` and `distfiles_root` can only be set by editing the file.
 Ctrl+R clears the same four.
@@ -7865,7 +7915,7 @@ Settings resolve in priority order: CLI flags, then environment variables, then 
 | `BODEGA_LISTEN_ADDR`                                                     | HTTP listen address for `bodega serve` (default `:8080`). Overridden by `--addr`.                                                                                                                                                                                           |
 | `BODEGA_PUBLIC_URL`                                                      | Base URL clients reach the server at. Overrides `public_url`; overridden by `bodega serve --public-url`                                                                                                                                                                     |
 | `BODEGA_SERVER`                                                          | The bodega server a host that is not the server pushes to (`pkg import`, `pin`). Overrides `server_url`; overridden by `--server`                                                                                                                                           |
-| `BODEGA_TOKEN`                                                           | Bearer token for that server. Read before a token `bodega login` stored and before `token` in the config file, so a token never has to be written to disk on a host being cataloged                                                                                         |
+| `BODEGA_TOKEN`                                                           | Bearer token for that server. Read before a token [`bodega login`](#bodega-login---server-url---provider-name---allow-plaintext) stored and before `token` in the config file, so a token never has to be written to disk on a host being cataloged                         |
 | `BODEGA_SERVICE_USER`                                                    | The account the server runs as, for placing the token pepper where that account can read it. Overrides the `User=` read from the systemd unit, and is the only way to declare the account on a host with no unit                                                            |
 
 ---
@@ -7876,20 +7926,20 @@ bodega treats Linux and FreeBSD as peers.
 Both run the server, both are clients of it, and each package type serves the same way whichever operating system the server runs on.
 They differ in how bodega ships to them in one place, the distribution package, and the following table states where each stands today:
 
-|                                                 | Linux                                                                                                                 | FreeBSD                                                                                                                         |
-| ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| Run the server                                  | yes                                                                                                                   | yes                                                                                                                             |
-| Storage permissions and extended attributes     | POSIX ACLs, carried in extended attributes                                                                            | NFSv4 ACLs on ZFS, POSIX.1e ACLs on UFS mounted with `acls`, and `extattr`                                                      |
-| Client of the server                            | apt, dnf on the RHEL family, Docker, containerd and podman, and every language client                                 | `pkg`, ports distfiles (`make fetch`), and every language client                                                                |
-| Client configuration written by `bodega doctor` | `--configure` for apt, rpm, oci and each language client; credentials                                                 | `--configure` for `pkg`, ports distfiles and each language client; credentials                                                  |
-| Host checks in `bodega doctor`                  | apt sources, dnf repositories, container runtimes, snap, flatpak, pip, npm, cargo, rubygems, maven, composer, GOPROXY | pkg repositories, `make.conf`, pip, npm, cargo, rubygems, maven, composer, GOPROXY                                              |
-| Profile rules                                   | per package; apt hosts read a filtered codename                                                                       | per package; pkg hosts read a filtered catalog signed by bodega ([#54](https://github.com/ravinald/bodega/issues/54))           |
-| Release archive                                 | amd64, arm64                                                                                                          | amd64, arm64                                                                                                                    |
-| Distribution package                            | `.deb` and `.rpm`, with the systemd unit                                                                              | not yet                                                                                                                         |
-| Service definition                              | [bodega.service](bodega.service) (systemd)                                                                            | [bodega.rc](bodega.rc) (rc.d, supervised by `daemon(8)`)                                                                        |
-| `make cross` default targets                    | amd64, arm64                                                                                                          | amd64, arm64                                                                                                                    |
-| CI                                              | builds, vets, lints and runs every unit test                                                                          | runs every unit test on amd64 in a FreeBSD 15.1 VM (`test-freebsd`), and compiles arm64                                         |
-| End-to-end suite                                | a server and a client guest                                                                                           | a client guest (`pkg`, ports, distfiles) and a server guest that runs `internal/storage`'s FreeBSD syscall tests on ZFS and UFS |
+|                                                                                                                                                                                                                                                                                                                                                                                                                      | Linux                                                                                                                 | FreeBSD                                                                                                                         |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| Run the server                                                                                                                                                                                                                                                                                                                                                                                                       | yes                                                                                                                   | yes                                                                                                                             |
+| Storage permissions and extended attributes                                                                                                                                                                                                                                                                                                                                                                          | POSIX ACLs, carried in extended attributes                                                                            | NFSv4 ACLs on ZFS, POSIX.1e ACLs on UFS mounted with `acls`, and `extattr`                                                      |
+| Client of the server                                                                                                                                                                                                                                                                                                                                                                                                 | apt, dnf on the RHEL family, Docker, containerd and podman, and every language client                                 | `pkg`, ports distfiles (`make fetch`), and every language client                                                                |
+| Client configuration written by [`bodega doctor`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) | `--configure` for apt, rpm, oci and each language client; credentials                                                 | `--configure` for `pkg`, ports distfiles and each language client; credentials                                                  |
+| Host checks in `bodega doctor`                                                                                                                                                                                                                                                                                                                                                                                       | apt sources, dnf repositories, container runtimes, snap, flatpak, pip, npm, cargo, rubygems, maven, composer, GOPROXY | pkg repositories, `make.conf`, pip, npm, cargo, rubygems, maven, composer, GOPROXY                                              |
+| Profile rules                                                                                                                                                                                                                                                                                                                                                                                                        | per package; apt hosts read a filtered codename                                                                       | per package; pkg hosts read a filtered catalog signed by bodega ([#54](https://github.com/ravinald/bodega/issues/54))           |
+| Release archive                                                                                                                                                                                                                                                                                                                                                                                                      | amd64, arm64                                                                                                          | amd64, arm64                                                                                                                    |
+| Distribution package                                                                                                                                                                                                                                                                                                                                                                                                 | `.deb` and `.rpm`, with the systemd unit                                                                              | not yet                                                                                                                         |
+| Service definition                                                                                                                                                                                                                                                                                                                                                                                                   | [bodega.service](bodega.service) (systemd)                                                                            | [bodega.rc](bodega.rc) (rc.d, supervised by `daemon(8)`)                                                                        |
+| `make cross` default targets                                                                                                                                                                                                                                                                                                                                                                                         | amd64, arm64                                                                                                          | amd64, arm64                                                                                                                    |
+| CI                                                                                                                                                                                                                                                                                                                                                                                                                   | builds, vets, lints and runs every unit test                                                                          | runs every unit test on amd64 in a FreeBSD 15.1 VM (`test-freebsd`), and compiles arm64                                         |
+| End-to-end suite                                                                                                                                                                                                                                                                                                                                                                                                     | a server and a client guest                                                                                           | a client guest (`pkg`, ports, distfiles) and a server guest that runs `internal/storage`'s FreeBSD syscall tests on ZFS and UFS |
 
 macOS builds and has release archives for amd64 and arm64.
 It is supported for development and for running the CLI against a remote server, and has no service definition.
@@ -7901,10 +7951,10 @@ The FreeBSD gaps, stated so none of them is discovered by surprise:
   [Running under rc.d](#running-under-rcd) covers the rest.
 - **CI tests one FreeBSD architecture.** `test-freebsd` runs amd64, unprivileged, on whatever filesystem its VM image carries; arm64 is compiled and never tested in CI.
   The storage layer's ACL and extended-attribute paths on both ZFS and UFS, as root, run only in the end-to-end suite, by hand.
-- **`bodega pkg convert freebsd` records no repository URL.** `pkg query` names the repository each package came from and not its address, so every converted entry needs its URL filled in from `pkg -vv` before the import: see [What convert does and does not resolve](#what-convert-does-and-does-not-resolve).
+- **[`bodega pkg convert freebsd`](#bodega-pkg-convert-type-file-) records no repository URL.** `pkg query` names the repository each package came from and not its address, so every converted entry needs its URL filled in from `pkg -vv` before the import: see [What convert does and does not resolve](#what-convert-does-and-does-not-resolve).
 - **Profile rules are per package, and cost FreeBSD's signature** ([#54](https://github.com/ravinald/bodega/issues/54)).
   A bound host reads a catalog filtered for its profile, the way apt hosts read a filtered codename, and it is signed by bodega's pkg key rather than FreeBSD's, so the host trusts bodega's fingerprint for it.
-  `bodega profile check` does not resolve freebsd entries against a repository's catalog.
+  [`bodega profile check`](#bodega-profile-createlistshowbindunbindsetaddremovedeletepinpinsunpindiffcheck) does not resolve freebsd entries against a repository's catalog.
   See [pkg under a profile](#pkg-under-a-profile).
 
 The build requires the Go version `go.mod` names on either system.
@@ -7945,7 +7995,7 @@ This local-storage example expects a certificate and key for your server's hostn
 
 Replace the hostname and install your TLS files before starting.
 The service account must be able to read them; keep the private key restricted to root and the service group.
-For TLS termination at a reverse proxy, use `"listen_addr": "127.0.0.1:8080"` and `"allow_plaintext": true`, omit the TLS pair, and set `public_url` to the proxy's HTTPS URL.
+For TLS termination at a reverse proxy, use `"listen_addr": "127.0.0.1:8080"` and `"allow_plaintext": true`, omit the TLS pair, and set [`public_url`](#public_url) to the proxy's HTTPS URL.
 Configure [trusted proxies](#behind-a-reverse-proxy) for that deployment.
 
 The shipped unit requires an apt signing credential even if the first client uses another ecosystem.
@@ -7973,7 +8023,7 @@ Follow the [client guide](clients.md) for CA trust and apt signing-key verificat
 [S3 setup](#s3-setup) covers bucket initialization and service credentials; [the operations runbook](runbook.md) covers the remaining rollout and recovery checks.
 
 The unit sets `PrivateTmp=true` and `ProtectHome=true`, so the server gets its own empty `/tmp` and `/var/tmp` and cannot read `/home`.
-A `distfiles_ports_tree` kept under one of them reads as missing, `/distfiles/` answers 503, and the journal logs the failed read as a warning naming this cause.
+A [`distfiles_ports_tree`](#configuration) kept under one of them reads as missing, `/distfiles/` answers 503, and the journal logs the failed read as a warning naming this cause.
 Move the tree to `/usr/ports` or `/srv`, or run `sudo systemctl edit bodega`, add `BindReadOnlyPaths=` for the tree under `[Service]`, and restart the service.
 Under `/home` the bind also needs `ProtectHome=tmpfs`, because `ProtectHome=true` leaves `/home` a directory the service account cannot enter:
 
@@ -8023,7 +8073,7 @@ Bodega does not self-daemonize: systemd, launchd, and supervisord all want the s
 ## Running under rc.d
 
 A FreeBSD rc.d script ships at [bodega.rc](bodega.rc), in every release archive beside the systemd unit.
-It runs `bodega serve` in the foreground under `daemon(8)`, which restarts the server when it exits and writes its output to a log file.
+It runs [`bodega serve`](#bodega-serve-flags) in the foreground under `daemon(8)`, which restarts the server when it exits and writes its output to a log file.
 The script's header maps every directive in the systemd unit to what stands in for it on FreeBSD, and names the ones with no equivalent: `ProtectSystem`, `ProtectHome` and `ReadWritePaths` have none outside a jail, and there is no readiness notification.
 
 ### Installing the script
@@ -8087,7 +8137,7 @@ The script reads these from `/etc/rc.conf`; set them with `sysrc`:
 | `bodega_user`          | `bodega`                  | The account the server runs as. Name it in `BODEGA_SERVICE_USER` when minting tokens.   |
 | `bodega_config`        | `/etc/bodega/config.json` | Exported to the server as `BODEGA_CONFIG_FILE`.                                         |
 | `bodega_flags`         | empty                     | Appended to `bodega serve`, for example `--allow-plaintext=false`.                      |
-| `bodega_chdir`         | `/var/lib/bodega`         | Working directory. A relative `manifest_dir` resolves against it.                       |
+| `bodega_chdir`         | `/var/lib/bodega`         | Working directory. A relative [`manifest_dir`](#configuration) resolves against it.     |
 | `bodega_logfile`       | `/var/log/bodega.log`     | Where the server's stdout and stderr go. Every directory above it must be root's alone. |
 | `bodega_restart_delay` | `5`                       | Seconds `daemon(8)` waits before restarting a server that exited.                       |
 | `bodega_env`           | unset                     | `VAR=value` pairs for the server's environment, set inline in `rc.conf`.                |
@@ -8165,20 +8215,20 @@ Each package is stored as a JSON file at `{manifest_dir}/{type}/{safeName}/manif
 
 ### Package-level fields
 
-| Field            | Type   | Purpose                                                                                                                                                                           |
-| ---------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `name`           | string | Canonical package name. `/` is written as `--` in the path, so a name always occupies exactly one directory level. `.` and `..` are refused: see [Package names](#package-names)  |
-| `type`           | string | Package ecosystem                                                                                                                                                                 |
-| `description`    | string | Short human-readable summary                                                                                                                                                      |
-| `dep_policy`     | string | `none`, `direct`, or `transitive`                                                                                                                                                 |
-| `storage_policy` | string | Backend this package's _next_ version is written to, overriding `storage_by_type`. Absent means the type rule decides; see [the placement hierarchy](#the-placement-hierarchy)    |
-| `storage_groups` | array  | Storage groups this package belongs to, resolved to a backend by `storage_by_group`. Outranks `storage_by_type`, loses to `storage_policy`; see [Storage groups](#storage-groups) |
+| Field            | Type   | Purpose                                                                                                                                                                                             |
+| ---------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`           | string | Canonical package name. `/` is written as `--` in the path, so a name always occupies exactly one directory level. `.` and `..` are refused: see [Package names](#package-names)                    |
+| `type`           | string | Package ecosystem                                                                                                                                                                                   |
+| `description`    | string | Short human-readable summary                                                                                                                                                                        |
+| `dep_policy`     | string | `none`, `direct`, or `transitive`                                                                                                                                                                   |
+| `storage_policy` | string | Backend this package's _next_ version is written to, overriding [`storage_by_type`](#configuration). Absent means the type rule decides; see [the placement hierarchy](#the-placement-hierarchy)    |
+| `storage_groups` | array  | Storage groups this package belongs to, resolved to a backend by [`storage_by_group`](#configuration). Outranks `storage_by_type`, loses to `storage_policy`; see [Storage groups](#storage-groups) |
 
 #### Package names
 
 A name is stored as one path segment, with `/` written as `--`, so `@example-corp/widget-cli` becomes `@example-corp--widget-cli` and no name can add a directory level.
 
-`.` and `..` are refused, by `bodega pkg create`, `bodega pkg import`, `POST /api/v1/packages/{type}` and `POST /api/v1/packages/import` alike:
+`.` and `..` are refused, by [`bodega pkg create`](#bodega-pkg-create-type-name), [`bodega pkg import`](#bodega-pkg-import-file-file), `POST /api/v1/packages/{type}` and `POST /api/v1/packages/import` alike:
 
 ```text
 invalid package name "..": it is path syntax, not a name — ".." resolves to a manifest path outside its own type directory
@@ -8252,7 +8302,7 @@ A version the type's ordering cannot place is refused under every constraint but
 On the routes that answer 403, the body says the version "could not be ordered as a `<type>` version" and names both versions, and the `denied` row carries the same text under `reason`, which tells a version bodega cannot compare apart from one outside the range.
 The npm packument and the cargo sparse index drop an unorderable version the way they drop one outside the range, with no 403 and no `denied` row.
 
-`build_env` is written by the build, never by the operator, and `bodega show pkg <type> <name> all` prints it:
+`build_env` is written by the build, never by the operator, and [`bodega show pkg <type> <name> all`](#bodega-show-pkg-type-package-versionall) prints it:
 
 | Key          | Meaning                                                                                                                                                                                                                      |
 | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -8306,9 +8356,9 @@ The whole object is rewritten each time a fetch succeeds, so an entry built befo
 - **source_package**: the Debian source package this binary was built from, as `dpkg-query -W -f='${source:Package}'` reports it.
   Read by the OSV gate and by nothing else, because USN and DSA are keyed on it.
   Absent means no capture recorded one, which is not the same as equal to the name: see [apt](#apt) under the OSV gate for what the gate does with the difference.
-- **capture_suite**: the release the host this version was captured on was running, from `bodega pkg convert apt --suite` or the converting machine's `/etc/os-release`.
+- **capture_suite**: the release the host this version was captured on was running, from [`bodega pkg convert apt --suite`](#bodega-pkg-convert-type-file-) or the converting machine's `/etc/os-release`.
   Read by the OSV gate, which keys a distro advisory on the release because Ubuntu and Debian backport a fix without moving the upstream version.
-  Ignored by the index generator: **suites** below decides where the `.deb` is published, and on a server whose `apt_codename` is a name of your own the two fields hold different values.
+  Ignored by the index generator: **suites** below decides where the `.deb` is published, and on a server whose [`apt_codename`](#configuration) is a name of your own the two fields hold different values.
 - **build_cmd**: shell command to produce .deb
 - **ref**: on an entry with both `url` and `build_cmd`, the git ref the source is checked out at before `build_cmd` runs: a tag, a branch or a full commit SHA.
   This decides what is built, and the first build packaged for a `version` is published under it whatever the ref holds.
@@ -8354,13 +8404,13 @@ The whole object is rewritten each time a fetch succeeds, so an entry built befo
   The fetch joins it into the build root and the upload joins it into the object key, so a parent reference or an absolute path would move a write.
   Every manifest write refuses one that breaks the rule (`pkg create`, `pkg edit`, `pkg import`, the mutation API, and a write the builder makes after a fetch), and so does the fetch.
 
-  A manifest already carrying one, written before the check or edited by hand, still loads: `bodega serve` starts and the package's other versions serve as before.
+  A manifest already carrying one, written before the check or edited by hand, still loads: [`bodega serve`](#bodega-serve-flags) starts and the package's other versions serve as before.
   That version's fetch fails with an error naming the filename, its upload is skipped, its download alias answers 404, and `pkg delete --remove-artifacts` and `pkg move` stop at it rather than derive an object key whose `..` could land on another package's object.
 
   Plain `pkg delete` derives no key and still removes the manifest, which is one way to clear such an entry; its artifacts, if any were uploaded, are then left for you to remove by hand.
   `repair keys` repairs gomod keys only and does not read a binary filename, so it neither refuses nor fixes one.
   Any write of the manifest is refused until the filename is corrected or removed, including the checksum a fetch of a sibling version records.
-  Run `bodega pkg verify` after upgrading to list them before a fetch finds them.
+  Run [`bodega pkg verify`](#bodega-pkg-verify) after upgrading to list them before a fetch finds them.
 
   It checks every binary manifest in the store, including one the index does not list, and reports one it cannot parse as `UNCHECKED` rather than skipping it.
 
@@ -8371,11 +8421,11 @@ The whole object is rewritten each time a fetch succeeds, so an entry built befo
 
 - **sha256**: expected hex digest
 
-A `binary_upstreams` namespace caches every path forever by default, which is right for a release asset and wrong for a pointer that moves under a fixed name.
+A [`binary_upstreams`](#configuration) namespace caches every path forever by default, which is right for a release asset and wrong for a pointer that moves under a fixed name.
 `revalidate` lists the paths that move, as `path.Match` patterns matched against the path after `/binaries/<namespace>/`.
-A matching path follows `metadata_ttl` the way a package index does; every other path is still cached forever.
+A matching path follows [`metadata_ttl`](#configuration) the way a package index does; every other path is still cached forever.
 `*` does not cross a `/`.
-Load refuses a malformed pattern and refuses the key on a `git_upstreams` entry, naming the namespace.
+Load refuses a malformed pattern and refuses the key on a [`git_upstreams`](#configuration) entry, naming the namespace.
 
 rustup is the case it exists for.
 `dist/channel-rust-stable.toml`, its `.sha256` and `.asc`, and `rustup/release-stable.toml` change every release, while the dated trees under `dist/YYYY-MM-DD/` and `rustup/archive/<version>/` never do:
@@ -8445,7 +8495,7 @@ bodega policy add helm docker.io/bitnamicharts/
 ```
 
 A helm entry naming a classic chart (`redis`) keeps its meaning and does not reach the OCI chart, which is another name.
-`bodega profile add` takes either form for `helm` and refuses anything else, naming both.
+[`bodega profile add`](#bodega-profile-createlistshowbindunbindsetaddremovedeletepinpinsunpindiffcheck) takes either form for `helm` and refuses anything else, naming both.
 The chart's manifest and blobs are stored under the `oci/` keys, as an image's are.
 No entry is needed: the first pull fetches and records it, as an image pull does.
 
@@ -8463,7 +8513,7 @@ No entry is needed: the first pull fetches and records it, as an image pull does
   The string form of `bin` is recorded as one command named for the package's unscoped basename (`@acme/cli` with `"bin": "./cli.js"` records `cli`); the object form is kept as written.
 
   An entry whose command name contains `/` or `\`, or whose path is absolute or contains a `..` segment, is dropped with a warning naming the package, version and entry, and the rest are kept.
-  A version fetched before the field existed is filled from its stored tarball on the next `bodega build fetch`; a recorded map is never overwritten.
+  A version fetched before the field existed is filled from its stored tarball on the next [`bodega build fetch`](#bodega-build-fetch-type-name-force); a recorded map is never overwritten.
 
 ### Maven-specific fields
 
@@ -8539,10 +8589,10 @@ The build pipeline runs four stages, each a `bodega build` subcommand, processed
 fetch > run > package > upload
 ```
 
-`bodega build sync` pushes whatever local artifacts exist to the storage backend without running any stage, and `bodega build status` compares the manifests against the backends that hold their artifacts.
+[`bodega build sync`](#bodega-build-sync-type-nameversion) pushes whatever local artifacts exist to the storage backend without running any stage, and [`bodega build status`](#bodega-build-status-type) compares the manifests against the backends that hold their artifacts.
 
 **Stage cascading:** Each stage automatically runs its prerequisites if outputs are missing.
-Running `bodega build upload` on a fresh system will cascade through fetch and build stages first.
+Running [`bodega build upload`](#bodega-build-upload-type-nameversion) on a fresh system will cascade through fetch and build stages first.
 
 **Build order:** `binary, git, apt, pypi, gomod, helm, npm, cargo, maven, rubygems, composer, oci, rpm, freebsd, distfiles`.
 This order reflects dependencies (e.g., pypi may reference git-cloned repos for its base requirements).
@@ -8555,13 +8605,13 @@ A non-zero exit code is returned if any entry failed.
 
 ## HTTP Server
 
-`bodega serve` starts a package server that clients use directly.
+[`bodega serve`](#bodega-serve-flags) starts a package server that clients use directly.
 
 ### Client configuration
 
 Each client reads its own configuration file.
 bodega composes every one of them for the host that asks and serves a script that installs them, so a host needs `sh`, `curl` or `fetch(1)`, `sha256sum` or `sha256(1)`, `awk`, `diff` and `cmp`, and nothing else.
-The rest of this section shows each file as bodega renders it, with `https://bodega-host:8080` standing in for your `public_url`.
+The rest of this section shows each file as bodega renders it, with `https://bodega-host:8080` standing in for your [`public_url`](#public_url).
 
 #### Setup script
 
@@ -8570,7 +8620,7 @@ It fetches this host's [plan](#client-plan-and-per-system-files), then each file
 Every per-host decision (which systems, which paths, what content) is the server's and arrives in the plan; the script makes none, which is what lets one published digest cover every host.
 
 The host has to be identified first.
-Every `/client/` route answers 403 to a host no binding names, the script included, and the refusal names the command that admits it: `bodega identity bind cidr <addr>/32 <name>` on the server, or a token bound with `bodega identity bind token`.
+Every `/client/` route answers 403 to a host no binding names, the script included, and the refusal names the command that admits it: [`bodega identity bind cidr <addr>/32 <name>`](#bodega-identity-bindunbindlist) on the server, or a token bound with `bodega identity bind token`.
 
 1. Fetch the script and read it.
    Its source is [`internal/server/client_setup.sh`](../internal/server/client_setup.sh).
@@ -8611,7 +8661,7 @@ Every `/client/` route answers 403 to a host no binding names, the script includ
    apt reads every file in `sources.list.d/` and prints a notice for the backup's unknown extension on each `apt update` until you delete it.
 
    The script adds `bodega.sources` beside the host's own sources and changes none of them.
-   apt fetches from every enabled source, so the dry run prints a `note apt` line for each enabled source that does not read bodega, and the command that disables them: `sudo bodega doctor --configure apt --apply`, which records each edit so `--restore-apt-sources` can undo it.
+   apt fetches from every enabled source, so the dry run prints a `note apt` line for each enabled source that does not read bodega, and the command that disables them: [`sudo bodega doctor --configure apt --apply`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext), which records each edit so `--restore-apt-sources` can undo it.
 
 `--systems pypi,npm` narrows the run.
 A name the plan does not list is an error that prints the plan's list, and so is a named system the plan refuses or skips, with the server's reason.
@@ -8632,7 +8682,7 @@ It points the host at an [`osquery` source](#the-osquery-source) in `server` mod
 The dry run lists each step it would take, shows the flags diff, and says a secret will be written without printing it.
 A step already done is skipped, so a second run with nothing changed restarts nothing.
 Once the secret file exists the variable may be left unset, and the file is kept; with neither, `--apply` refuses before writing anything.
-Mint the secret on the server with `bodega osquery secret create <instance> <identity>`, then on the host, as root:
+Mint the secret on the server with [`bodega osquery secret create <instance> <identity>`](#bodega-osquery-secret-createlistrevoke-bodega-osquery-extension), then on the host, as root:
 
 ```sh
 read -r BODEGA_OSQUERY_SECRET && export BODEGA_OSQUERY_SECRET   # paste it; it never reaches a process listing
@@ -8729,7 +8779,7 @@ sudo curl -fsSL https://bodega-host:8080/apt/bodega-archive-keyring.gpg \
 The deb822 `.sources` form is preferred over the one-line `.list` form because `Signed-By:` there is a path rather than a bracket option, and one stanza can carry several suites.
 The one-line equivalent is `deb [signed-by=/etc/apt/keyrings/bodega-archive-keyring.gpg] https://bodega-host:8080/apt/ noble main`.
 
-The suite (`noble` above) is any entry in `apt_suites`.
+The suite (`noble` above) is any entry in [`apt_suites`](#configuration).
 One instance serves several: list them on the `Suites:` line, or give each its own sources line in the one-line format.
 A `.deb` listed in two suites is stored once in the shared `pool/` and appears in both `Packages` indexes with the same `Filename:`.
 
@@ -8778,12 +8828,12 @@ doctor resolves the value the way the go command does: a non-empty `GOPROXY` in 
 A file doctor cannot read is reported `SKIPPED` rather than as a fallback it did not observe.
 
 The checksum database comes through the same `GOPROXY`, so a host whose egress reaches only bodega leaves `GOSUMDB` at its default.
-The go command asks `<GOPROXY>/sumdb/sum.golang.org/supported` before its first lookup; bodega answers 200 without contacting anything, and every `lookup/`, `tile/` and `latest` request after that goes to bodega, which fetches it from `gomod_sumdb_url` (default `https://sum.golang.org`) and serves the bytes unchanged.
+The go command asks `<GOPROXY>/sumdb/sum.golang.org/supported` before its first lookup; bodega answers 200 without contacting anything, and every `lookup/`, `tile/` and `latest` request after that goes to bodega, which fetches it from [`gomod_sumdb_url`](#configuration) (default `https://sum.golang.org`) and serves the bytes unchanged.
 
 The go command verifies each signed tree head and record against the `sum.golang.org` key compiled into it, so the relay cannot vouch for a hash the database did not sign.
-`latest` and `lookup/` documents follow `metadata_ttl`, since the tree head they carry moves; a full tile is cached forever and a partial tile (`.p/<width>`) follows `metadata_ttl`, because it grows under one name.
+`latest` and `lookup/` documents follow [`metadata_ttl`](#configuration), since the tree head they carry moves; a full tile is cached forever and a partial tile (`.p/<width>`) follows `metadata_ttl`, because it grows under one name.
 
-Any other database name under `/go/sumdb/` is a 404, and with `proxy_cache_enabled` off `supported` is a 404 too, which sends the go command to the database directly as before.
+Any other database name under `/go/sumdb/` is a 404, and with [`proxy_cache_enabled`](#configuration) off `supported` is a 404 too, which sends the go command to the database directly as before.
 `/go/<module>/@latest` is proxied as a mutable document, with the hidden-package refusal and profile filter `@v/list` gets; a profile that would drop the version `@latest` names answers 404 rather than another version.
 
 With `gomod_sumdb_url` unreachable, bodega answers from what it has cached, and which checksum-database requests still succeed depends on what that is:
@@ -8806,7 +8856,7 @@ The prefix is never written back under its own name.
 
 So to keep `go` verifying through an outage, let clients run their builds through bodega while the upstream is reachable; a host with an empty `GOPATH` then needs only the tiles those builds touched, at their widths or wider.
 
-bodega also checks every Go module version against the checksum database itself, at admission, as the `checksum_database` check: an import, `bodega pkg create`, a builder fetch and a proxy fill of a `.info`, `.mod` or `.zip` all look up `<module> <version>` and `<module> <version>/go.mod` at `gomod_sumdb_url` and verify both lines against a signed tree head with `gomod_sumdb_key`, through `golang.org/x/mod/sumdb`.
+bodega also checks every Go module version against the checksum database itself, at admission, as the `checksum_database` check: an import, [`bodega pkg create`](#bodega-pkg-create-type-name), a builder fetch and a proxy fill of a `.info`, `.mod` or `.zip` all look up `<module> <version>` and `<module> <version>/go.mod` at `gomod_sumdb_url` and verify both lines against a signed tree head with [`gomod_sumdb_key`](#configuration), through `golang.org/x/mod/sumdb`.
 Only gomod rows carry the entry, ordered after `upstream_provenance`, and it records one of four outcomes:
 
 | Outcome       | Status  | What happens                                                                                                                                                                                                                                                                                                                                                                                                                                  |
@@ -8814,12 +8864,12 @@ Only gomod rows carry the entry, ordered after `upstream_provenance`, and it rec
 | `verified`    | `pass`  | Both lines verified against a signed tree head. The row records the tree size and hash and both `h1:` hashes, and the bytes that arrive are held to them: the builder hashes the `.zip` and `.mod` before the version is listed or stamped, and the proxy hashes a `.zip` or `.mod` fill after the SHA-256 pin check and before anything is cached. A disagreement is refused whatever any policy says, and no override lifts it (see below). |
 | `invalid`     | `block` | The database served something its own key does not vouch for: a bad signature, a record outside the tree, or a tree inconsistent with the stored head. No override admits it. Compare the stored tree head with `<gomod_sumdb_url>/latest` before admitting anything from that database.                                                                                                                                                      |
 | `unknown`     | `block` | The database could not be read, timed out, answered a status other than 200 (404 and 410 included), or holds no line for the version. An override may admit it, and the version is then fetched with no comparison.                                                                                                                                                                                                                           |
-| `unavailable` | `pass`  | The module matches a `gomod_nosumdb` pattern, so no lookup was made and the fetched bytes are not compared. The detail names the pattern.                                                                                                                                                                                                                                                                                                     |
+| `unavailable` | `pass`  | The module matches a [`gomod_nosumdb`](#configuration) pattern, so no lookup was made and the fetched bytes are not compared. The detail names the pattern.                                                                                                                                                                                                                                                                                   |
 
 The check fails closed, and its action is fixed rather than read from a policy table: gomod's `upstream_provenance` row governs a check that is `unavailable` on every version, so setting it to `block` would block every module.
 The go command refuses a module it cannot verify, and a host whose egress reaches only bodega reaches the database only through the relay, so a version bodega admitted unverified is one no client behind it could verify either.
 
-To admit one `unknown` version, `bodega override request gomod <module> <version> --check checksum_database` and its approval; to stop looking a private module up at all, name it in `gomod_nosumdb`, which every row it affects records.
+To admit one `unknown` version, [`bodega override request gomod <module> <version> --check checksum_database`](#bodega-override-requestapproverejectlist) and its approval; to stop looking a private module up at all, name it in `gomod_nosumdb`, which every row it affects records.
 `upstream_provenance` stays `unavailable` for gomod: the database proves every client is served the same bytes for a version, not who published them, and its signature is the log operator's.
 
 On a disagreement at the fetch, the builder removes the version's `.info`, `.mod` and `.zip` from the build root, so nothing is uploaded, and fails the entry with an error naming the module and version, the file, the database's hash, the computed hash and an incident ID.
@@ -8829,7 +8879,7 @@ A `.info` fill is not compared, because the database holds no hash for it.
 
 The latest verified tree head is stored in the audit database's `checksum_database_tree` table, one row per database name, and replaced only by a compare-and-swap on the head it replaces, so a log rewritten while bodega was stopped is refused at the first lookup after it starts.
 A misbehaving database is logged at ERROR and recorded as a `checksum_database` audit event at `status=security_error`; the process keeps serving.
-`bodega policy simulate` reads the stored head and writes none.
+[`bodega policy simulate`](#bodega-policy-simulate) reads the stored head and writes none.
 Objects cached or fetched before this check existed are not re-checked, and the nightly re-vet does not run it.
 
 Every name bodega shows or accepts for a module is the go.mod spelling: `github.com/BurntSushi/toml`, never the proxy protocol's escaped form `github.com/!burnt!sushi/toml`.
@@ -8837,12 +8887,12 @@ The go command sends the escaped form, and bodega decodes it once at the edge, s
 A request path that does not decode answers 400 naming the path.
 
 Only the upstream URL and the storage key keep the escaped form, which is what the upstream serves and what the cache already holds.
-`bodega profile add`, `bodega pkg import` and `bodega pkg hide` refuse a gomod name containing `!` and print the go.mod spelling to use instead.
+[`bodega profile add`](#bodega-profile-createlistshowbindunbindsetaddremovedeletepinpinsunpindiffcheck), [`bodega pkg import`](#bodega-pkg-import-file-file) and [`bodega pkg hide`](#bodega-pkg-hide-type-name-version) refuse a gomod name containing `!` and print the go.mod spelling to use instead.
 
 An install upgraded from a release that matched only the escaped form may hold manifests, profile entries and overrides named that way.
 `bodega serve` renames each gomod manifest to the go.mod spelling before it binds, and every read-write open of the audit database renames the profile entries and overrides.
-Where the go.mod spelling is already taken (a manifest under both names, or a profile listing both), neither is moved and the start logs the pair at error level: merge the manifests by hand, or `bodega profile remove` one entry.
-`bodega repair check` lists any escaped manifest that remains.
+Where the go.mod spelling is already taken (a manifest under both names, or a profile listing both), neither is moved and the start logs the pair at error level: merge the manifests by hand, or [`bodega profile remove`](#bodega-profile-createlistshowbindunbindsetaddremovedeletepinpinsunpindiffcheck) one entry.
+[`bodega repair check`](#bodega-repair-check) lists any escaped manifest that remains.
 
 Go toolchains are modules (`golang.org/toolchain`), so a `go.mod` naming a newer `toolchain` line resolves through the proxy and the checksum database above with no further configuration.
 
@@ -8890,7 +8940,7 @@ For one command, `npm install --registry https://bodega-host:8080/npm/ <package>
 
 A package that builds a native module runs node-gyp, which fetches Node's headers (`<mirror>/v<node>/node-v<node>-headers.tar.gz` and `SHASUMS256.txt`) from `https://nodejs.org/dist` unless the `NODEJS_ORG_MIRROR` environment variable names another base.
 The registry line does not cover that fetch, so a host locked to bodega fails the build, and a host that is not locked reaches nodejs.org behind bodega's back.
-When the server's config has a `binary_upstreams` namespace whose `url` is `https://nodejs.org/` (under any key) in `open` mode, the plan gains a second file that sets the variable:
+When the server's config has a [`binary_upstreams`](#configuration) namespace whose `url` is `https://nodejs.org/` (under any key) in `open` mode, the plan gains a second file that sets the variable:
 
 ```json
 "binary_upstreams": {
@@ -8946,7 +8996,7 @@ The entry decides this, not the mode it records: a `proxy`-mode entry is answere
 
 Only a package no entry names is proxied.
 
-Each version's `dependencies` come from `package/package.json` inside the tarball, read once when `bodega build fetch` downloaded it and recorded on the version entry.
+Each version's `dependencies` come from `package/package.json` inside the tarball, read once when [`bodega build fetch`](#bodega-build-fetch-type-name-force) downloaded it and recorded on the version entry.
 A packument lists every version, so reading each stored tarball to answer one metadata request would be O(versions x size) on the route every `npm install` starts with.
 An entry fetched before bodega recorded any omits the key rather than publishing an empty object: npm reads `{}` as "needs nothing", and only the absent key is honest about a version nobody has re-fetched.
 
@@ -9064,7 +9114,7 @@ Each of those and `maven-metadata.xml` may carry a `.sha1`, `.md5`, `.sha256`, `
 The groupId is written with dots: `org/apache/commons/commons-lang3/3.14.0/commons-lang3-3.14.0.jar` is `org.apache.commons:commons-lang3` at `3.14.0`.
 
 Every file of one version is judged and recorded under that identity, so a resolver's jar, POM, Gradle module and checksums land on one discovery row rather than six.
-The allow-list rules on it: `bodega policy add maven org.slf4j:slf4j-api` admits one artifact and `bodega policy add maven org.springframework.boot:*` every artifact of that groupId, and no groupId nested under it.
+The allow-list rules on it: [`bodega policy add maven org.slf4j:slf4j-api`](#bodega-policy-add-type-pattern-comment) admits one artifact and `bodega policy add maven org.springframework.boot:*` every artifact of that groupId, and no groupId nested under it.
 A hidden version, a hidden package and an entry's `version_constraint` refuse the request before the upstream is asked, as they do for npm.
 `maven-metadata.xml` keeps a copy through an outage on the same terms as every mutable document: see [During an upstream outage](#proxycache).
 
@@ -9073,7 +9123,7 @@ A 404 passes to the next; the first to answer 2xx is served and cached under the
 When none answers 2xx the client gets a 404 if every repository answered 404, and otherwise the first failure that was not a 404 (a 502), so an outage at one repository is not reported as a missing artifact.
 
 The default is Maven Central, then the Gradle Plugin Portal (`https://plugins.gradle.org/m2`), which is where every community Gradle plugin's marker artifact (`<id>:<id>.gradle.plugin`) lives.
-A config file an earlier release wrote names `maven_upstream` as Central alone, which Load reads as a one-entry list; replace that line with `maven_upstreams` to reach the Portal.
+A config file an earlier release wrote names [`maven_upstream`](#configuration) as Central alone, which Load reads as a one-entry list; replace that line with `maven_upstreams` to reach the Portal.
 An Android shop adds Google's repository:
 
 ```json
@@ -9099,7 +9149,7 @@ The artifact reading passes as any coordinate does.
 The group-level reading passes on any rule or profile entry under that one groupId, `org.apache.maven.plugins:*` or `org.apache.maven.plugins:maven-dependency-plugin` alike, so a host allowed one plugin can resolve it by prefix.
 Admitting on either reading exposes a list of versions or of plugin prefixes, never a file a resolver installs.
 A request neither reading admits is refused with both identities and the path named: 403 for the allow-list, 404 for a profile.
-Discovery, the review queue and a profile's reach row record one reading, so `bodega discover promote` and an approval propose a rule for something that exists.
+Discovery, the review queue and a profile's reach row record one reading, so [`bodega discover promote`](#bodega-discover-) and an approval propose a rule for something that exists.
 
 When only one reading is admitted, that one is recorded, with its own allow-list verdict as the row's decision.
 When both are admitted (open mode, for one) or neither, the artifact reading is recorded if some request has asked for one of that artifact's versions, its jar, POM, module or a classifier, as seen by this process or in the discovery table; otherwise the group-level reading is recorded as `<groupId>:*`.
@@ -9128,7 +9178,7 @@ bodega build upload maven
 
 `bodega build fetch maven` reads each version's POM from the first of [`maven_upstreams`](#upstream-hosts) that publishes it (a 404 or an unreachable repository passes to the next; a POM whose checksum fails ends the fetch), then, from that same repository, the main artifact its `<packaging>` names (a jar for `jar`, `bundle`, `maven-plugin` and the rest, the `.war` or `.aar` for those, nothing more for `pom`), the Gradle `.module` when the upstream publishes one, and every classifier the entry lists.
 
-Each file is checked against the upstream's `.sha256`, or its `.sha1` where it publishes no SHA-256, as Central does for older artifacts; a file with neither, or whose bytes disagree, is refused, and nothing of that version is kept in `maven_root` for an upload to publish.
+Each file is checked against the upstream's `.sha256`, or its `.sha1` where it publishes no SHA-256, as Central does for older artifacts; a file with neither, or whose bytes disagree, is refused, and nothing of that version is kept in [`maven_root`](#configuration) for an upload to publish.
 The files land in `maven_root` in the repository layout with a `.sha1`, `.md5`, `.sha256` and `.sha512` beside each, computed from the verified bytes, since Maven asks for the first two and Gradle for the others.
 
 The main file's sha256 is recorded on the version entry, and every file's is pinned under its own key (`maven/<repository path>`), the key the route reads; a later fetch whose bytes disagree with a pin is refused.
@@ -9137,7 +9187,7 @@ A `-SNAPSHOT` version is refused, since its files are redeployed under one name,
 `maven-metadata.xml` stays the upstream's, proxied: a build naming fixed versions never reads it, while a version range or a plugin prefix still does.
 
 `--lockfile` reads a `gradle.lockfile` or `dependency:list` output, as [`bodega pkg prefetch`](#bodega-pkg-prefetch-lockfile-lockfile) describes.
-New entries are recorded in `proxy` mode; switch one to `hosted` with `bodega pkg edit` to serve it from storage alone.
+New entries are recorded in `proxy` mode; switch one to `hosted` with [`bodega pkg edit`](#bodega-pkg-edit-type-name-version) to serve it from storage alone.
 
 Attestations and SBOMs name a version `pkg:maven/<groupId>/<artifactId>@<version>`, and a file other than a version's jar adds the qualifiers that say which: `pkg:maven/io.netty/netty-transport-native-epoll@4.1.110.Final?classifier=linux-x86_64`, `pkg:maven/org.springframework.boot/spring-boot-dependencies@3.3.0?type=pom`.
 A CycloneDX document pushed to the [`cyclonedx` inventory source](#the-cyclonedx-source) reports a `pkg:maven` component under `maven`, named `<groupId>:<artifactId>` as the catalog names it.
@@ -9187,7 +9237,7 @@ bodega serves the registry under `/rubygems/`, proxied from [`rubygems_upstream`
 | `api/v1/dependencies?gems=<a>,<b>`                               | The dependency API older Bundler versions query              | mutable, one copy per gem list          |
 
 Any other path under `/rubygems/` is a 404, and no upstream request is made for it.
-A cached `versions` or `info/<gem>` outlives an upstream outage as every mutable document does: within `stale_grace` the client gets the cached copy.
+A cached `versions` or `info/<gem>` outlives an upstream outage as every mutable document does: within [`stale_grace`](#configuration) the client gets the cached copy.
 
 Bundler updates `versions` by asking for the bytes past the copy it holds, with `If-None-Match` on the ETag it was last given, and checks the joined file against `Repr-Digest`.
 bodega answers `Range` and `If-None-Match` itself, from the whole document it fetched and cached.
@@ -9210,7 +9260,7 @@ bodega build fetch rubygems                     # or: bodega build fetch rubygem
 bodega build upload rubygems
 ```
 
-`bodega build fetch rubygems` downloads `<registry>/gems/<name>-<version>.gem` for every version of every entry, from the entry's `url` when it names a registry root and from `rubygems_upstream` otherwise, into `rubygems_root`.
+`bodega build fetch rubygems` downloads `<registry>/gems/<name>-<version>.gem` for every version of every entry, from the entry's `url` when it names a registry root and from `rubygems_upstream` otherwise, into [`rubygems_root`](#configuration).
 A platform build is its own version (`1.16.7-x86_64-linux`), so each build a fleet runs is listed and fetched separately; its `platform` is recorded as that build.
 The gem's sha256 is recorded on the version entry and pinned under `rubygems/gems/<name>-<version>.gem`, the key the route reads.
 
@@ -9308,7 +9358,7 @@ An archive passes the same gates as a gem file: the [upstream allow-list](#upstr
 A metadata request is judged by the allow-list on the package name with no version, and a hidden package's metadata answers 404.
 A constraint orders versions as semver with an optional leading `v`, so a branch version is refused under every constraint but `latest (*)`.
 
-A composer entry records the dist reference in `ref`, which is what names the archive it holds under `composer/dist/` and `composer_root`; an entry with no `ref` is a statement about versions alone, enough for hiding and constraints.
+A composer entry records the dist reference in `ref`, which is what names the archive it holds under `composer/dist/` and [`composer_root`](#configuration); an entry with no `ref` is a statement about versions alone, enough for hiding and constraints.
 Nothing fetches an archive ahead of a client: `bodega build fetch composer` has nothing to do, and an archive arrives in storage when a client first requests it.
 
 **Gaps.** A version with no `dist` (a source-only release) is passed through unchanged, so Composer clones it from its `source` URL, around bodega.
@@ -9374,7 +9424,7 @@ A plaintext bodega also needs the host in Docker's `insecure-registries`, an `ht
 
 A manifest carries the `Content-Type` and `Docker-Content-Digest` the registry sent, from the cache as on the first fetch: the type is recorded beside the manifest when it is fetched, because a Docker manifest need not repeat it in its body.
 A refusal written before a request reaches the registry routes, by the deny list or by a token whose scopes do not reach `oci`, carries the same JSON body.
-`POST`, `PUT`, `PATCH` and `DELETE` on any name outside `oci_local_registry` answer `405` with code `UNSUPPORTED`, naming that key: every mirrored registry is pull only, and [OCI push](#oci-push) describes the local namespace.
+`POST`, `PUT`, `PATCH` and `DELETE` on any name outside [`oci_local_registry`](#oci-push) answer `405` with code `UNSUPPORTED`, naming that key: every mirrored registry is pull only, and [OCI push](#oci-push) describes the local namespace.
 
 Every error under `/v2/` is the spec's JSON body, `{"errors":[{"code":"DENIED","message":"..."}]}`, with bodega's refusal in `message`, because Docker and containerd print the message and nothing else.
 A read is never answered `401`, so a client is never asked for credentials, with one exception: with [`oci_local_registry`](#oci-push) set, the `GET /v2/` ping without a credential answers the Bearer challenge [Who can push](#who-can-push) describes, and every client that pings takes the anonymous bearer it offers and pulls as before.
@@ -9415,7 +9465,7 @@ A blob is stored once per digest, so every image built on one base layer shares 
 
 Every fetched manifest and blob is verified against its digest before it is stored; bytes that hash to anything else are a `502` naming both digests, and nothing is stored.
 A tag's manifest is checked against the `Docker-Content-Digest` the registry sent with it the same way.
-A blob larger than `spool_max_artifact_bytes` is refused with that key named.
+A blob larger than [`spool_max_artifact_bytes`](#configuration) is refused with that key named.
 
 A Docker schema 1 manifest is refused with `404` and a `schema` refusal saying so, by tag or by digest, and is told by its body when the registry names it with a generic `Content-Type` or none; nothing of it is stored: Docker Hub stopped serving them in 2024 and no current client asks for one.
 
@@ -9436,7 +9486,7 @@ A tag moves, so it is judged on every request, cache hit or not:
   The tag `any` is judged like any other tag.
 
   See [`bodega policy age`](#bodega-policy-age-setlistremove) for which child of an index is read and the epoch rule.
-  `bodega policy age set oci 7d block` turns it on.
+  [`bodega policy age set oci 7d block`](#bodega-policy-age-setlistremove) turns it on.
 
 - **OSV** does not run, because OSV has no container image ecosystem.
   The row's `osv` check is `not_evaluated` with that reason rather than a pass.
@@ -9502,7 +9552,7 @@ The fetched manifest is the copy served, so an admitted pull still reaches the r
 
 See [Helm-specific fields](#helm-specific-fields) for the client side.
 
-An oci entry records the manifest digest in `ref`, which is what names the manifest it holds under `oci/manifests/` and `oci_root`; an entry with no `ref` is a statement about tags alone, enough for hiding and constraints.
+An oci entry records the manifest digest in `ref`, which is what names the manifest it holds under `oci/manifests/` and [`oci_root`](#configuration); an entry with no `ref` is a statement about tags alone, enough for hiding and constraints.
 Nothing fetches an image ahead of a client: `bodega build fetch oci` has nothing to do.
 
 **Gaps.** Push is taken only under `oci_local_registry` ([OCI push](#oci-push)); every mirrored registry stays pull only.
@@ -9592,7 +9642,7 @@ A host whose `ID` and `VERSION_ID` the table does not name, or a host on which d
 `rpm` named on a host with no `dnf` on `PATH` is an error, and nothing is written.
 The setup script states no `ID`, so it skips `rpm`.
 
-**Cataloging a host's packages.** `bodega pkg convert rpm` reads `rpm -qa` with a fixed format and writes rpm entries, keyed as `primary` keys a package: the name, and `epoch:version-release` with a zero or `(none)` epoch left off.
+**Cataloging a host's packages.** [`bodega pkg convert rpm`](#bodega-pkg-convert-type-file-) reads `rpm -qa` with a fixed format and writes rpm entries, keyed as `primary` keys a package: the name, and `epoch:version-release` with a zero or `(none)` epoch left off.
 The `gpg-pubkey` headers `rpm --import` writes are skipped, and a package installed for two architectures (`glibc.x86_64` and `glibc.i686`) is one entry:
 
 ```bash
@@ -9615,7 +9665,7 @@ A metadata file `repomd.xml` does not name, and an href `primary` does not list,
 **Signing.** The default RHEL-family repository files set `gpgcheck=1` and `repo_gpgcheck=0`: each package carries its vendor's signature in its header, and the metadata is trusted on TLS alone.
 bodega turns the second check on with its own key rather than passing the vendor's `repomd.xml.asc` through, for two reasons: most vendors (Rocky and Alma among them) publish no `repomd.xml` signature to pass through, and a profile's filtered `primary` changes `repomd.xml`, which no vendor signature would cover.
 
-The signature is the apt signing key's (`bodega apt key generate`), made with `aptsign.KeyRing.DetachSign` and verified by dnf against the key at `/rpm/bodega.gpg`; a server with no key loaded answers `404` for both, and a host must then set `repo_gpgcheck=0`.
+The signature is the apt signing key's ([`bodega apt key generate`](#bodega-apt-key-generateshowexportretire)), made with `aptsign.KeyRing.DetachSign` and verified by dnf against the key at `/rpm/bodega.gpg`; a server with no key loaded answers `404` for both, and a host must then set `repo_gpgcheck=0`.
 One signature covers the tree: `repomd.xml` carries the checksum of every metadata file and `primary` carries the checksum of every package.
 Packages are never rewritten, so `gpgcheck=1` still verifies each one against the vendor's key, which the host names in `gpgkey` beside bodega's, and `rpm -K` on the host still reports the vendor's signature.
 
@@ -9636,7 +9686,7 @@ A client with nothing on record (its `repomd.xml` came from another bodega proce
 **Caching and verification.** `repomd.xml` is mutable: held for `metadata_ttl` and served stale within `stale_grace` while the upstream does not answer, as every other index is.
 Every file it names is fetched, verified against the `<checksum>` `repomd.xml` gives it, and only then cached, under that checksum, so a new `primary` is a new object and the old one is never overwritten.
 
-Every package is verified against the `<checksum>` `primary` gives it before it is cached, and a cached package is served only once its bytes hash to the checksum the current `primary` gives it: a repository that republishes a version with other bytes gets a `502` `checksum` refusal naming both digests until an operator runs `bodega pkg remove rpm <name>`, and bodega never serves the copy the old `primary` vouched for.
+Every package is verified against the `<checksum>` `primary` gives it before it is cached, and a cached package is served only once its bytes hash to the checksum the current `primary` gives it: a repository that republishes a version with other bytes gets a `502` `checksum` refusal naming both digests until an operator runs [`bodega pkg remove rpm <name>`](#bodega-pkg-remove-type-name), and bodega never serves the copy the old `primary` vouched for.
 The hash is taken once per stored object and checksum and remembered in memory, so a warm package is not re-read on every request.
 
 Bytes that hash to anything else answer `502` with a `checksum` refusal naming both digests, and nothing is stored.
@@ -9647,11 +9697,11 @@ Requests go upstream with `Accept-Encoding: identity`, and an upstream that comp
 `modules.yaml` is served unfiltered, so a profile that withholds a package an enabled EL9 module stream needs can leave that stream uninstallable; admit the package.
 
 A change to a profile's rpm rules starts a build for every repository tree its hosts have requested since the server started, without waiting for a request.
-A host that asks while a build with nothing older to stand in for it runs (the first build after a profile edit, or for a tree no host has asked for) waits for it up to `rpm_profile_cold_wait` and is answered from it, because dnf does not retry a `503` on `repomd.xml`; during a later build it gets the previous one within 4 seconds when it filtered the same metadata types.
+A host that asks while a build with nothing older to stand in for it runs (the first build after a profile edit, or for a tree no host has asked for) waits for it up to [`rpm_profile_cold_wait`](#configuration) and is answered from it, because dnf does not retry a `503` on `repomd.xml`; during a later build it gets the previous one within 4 seconds when it filtered the same metadata types.
 
 A build still running past the wait answers `503` with `Retry-After`.
 Each build logs `rpm profile build started` and `rpm profile build ended` at info with its `duration` and `outcome`, and each `503` it causes logs at warn with `build_running_for`; see [rpm under a profile](#rpm-under-a-profile).
-`rpm_profile_build_timeout` bounds each build: a Go duration, `15m` by default, refused at load when it does not parse or is not positive.
+[`rpm_profile_build_timeout`](#configuration) bounds each build: a Go duration, `15m` by default, refused at load when it does not parse or is not positive.
 `rpm_profile_cold_wait` is a Go duration, `25s` by default, refused at load when it does not parse, is not positive, or is above `28s`, under dnf's 30-second low-speed cutoff.
 
 bodega parses `primary` (and, for a profile, `filelists` and `other`) and nothing else: the package request is judged under the name and version `primary` gives the href.
@@ -9666,7 +9716,7 @@ A `primary` package whose location carries `xml:base`, or whose href is absolute
 | parsed `primary`                         | in memory, per repository, release and architecture                               | rebuilt when `repomd.xml` names a new checksum           |
 | filtered `primary`, `filelists`, `other` | `rpm/<repo>/<releasever>/<basearch>/repodata/<checksum>/<checksum>-<type>.xml.gz` | immutable, built once per profile and upstream checksums |
 
-A package is keyed by its name and version rather than its href, so the audit trail, discovery and `bodega pkg delete rpm <name> --remove-artifacts` name the package; delete removes every cached copy of the version, under every repository, release and architecture it was pulled through.
+A package is keyed by its name and version rather than its href, so the audit trail, discovery and [`bodega pkg delete rpm <name> --remove-artifacts`](#bodega-pkg-delete-type-name---remove-artifacts) name the package; delete removes every cached copy of the version, under every repository, release and architecture it was pulled through.
 
 **Policy.** The package identity is the RPM name, and the version is `epoch:version-release` with a zero epoch left off, the form `rpm -q --qf '%{EPOCH}:%{VERSION}-%{RELEASE}'` prints (`2:1.20.1-20.el9`, `2.4.57-5.el9`).
 Architecture is part of the object, not the identity, so one hide covers every architecture.
@@ -9710,12 +9760,12 @@ A repository on any other host belongs to none, unless its entry names one with 
 EPEL is checked against nothing: OSV carries no advisory feed for it, and Fedora's advisories cover Fedora's builds, not EPEL's.
 Each EPEL package's admission row records the OSV check as `not_evaluated`, naming the repository, rather than a pass nobody earned.
 Versions compare as rpm compares them (`rpmvercmp`: the epoch, then the version, then the release, segment by segment, with `~` before anything and `^` after the end), never as semver.
-`bodega policy osv sync rpm` fetches one export per vendor `rpm_upstreams` resolves to.
+[`bodega policy osv sync rpm`](#bodega-policy-osv-syncsetlistremoverescanmalware) fetches one export per vendor `rpm_upstreams` resolves to.
 
 A vendor's export carries every release (`Rocky Linux:9` beside `Rocky Linux:10`), and a sync keeps them apart.
 A package is checked only against the advisories filed for the major release of the `$releasever` it was requested under, so `/rpm/rocky-baseos/9.4/x86_64/...` is judged by `Rocky Linux:9` and never by a range filed for 10.
 For Red Hat that is the stock `enterprise_linux` stream; EUS, AUS, E4S and layered-product advisories describe builds a stock host does not install and are not consulted.
-With `osv_api_fallback` on, api.osv.dev is asked under the vendor and only the records whose own entries for that release cover the version are kept.
+With [`osv_api_fallback`](#configuration) on, api.osv.dev is asked under the vendor and only the records whose own entries for that release cover the version are kept.
 
 An index synced by an earlier build, which kept no release, warns and names `bodega policy osv sync rpm` rather than answer.
 
@@ -9738,7 +9788,7 @@ RHEL's repository ids in the client table are the ones subscription-manager writ
 The age and OSV gates refuse a package at its href but do not withhold it from `primary`: the [index filter](#bodega-policy-filter-setlist) does not cover rpm, so dnf can still resolve to a version bodega then refuses.
 EPEL and every add-on repository without a vendor's advisories go unchecked by OSV.
 
-**git** (`~/.gitconfig`), one `insteadOf` per [`git_upstreams`](design.md#git-upstreams) namespace:
+**git** (`~/.gitconfig`), one `insteadOf` per [`git_upstreams`](#configuration) namespace ([Git upstreams](design.md#git-upstreams) explains the mapping):
 
 ```ini
 [url "https://bodega-host:8080/git/github/"]
@@ -9980,7 +10030,7 @@ A host bound to a profile that governs freebsd gets the stanza for that profile'
 An apt codename in a named archive ([`apt_archives`](#apt_archives)) is configured at that archive's root, `/apt/<archive>/`, and a codename in no archive at `/apt/`.
 A choice whose suites differ in root or in `Components:` is written as one stanza per root and component list, in one file.
 apt reads a stanza's one `URIs:` and one `Components:` line for every suite on it, and stops `apt-get update` on a component a suite does not publish.
-For `codename=trixie`, with all three codenames in the `debian` archive and `trixie-security`'s `apt_upstreams` entry listing only `main`:
+For `codename=trixie`, with all three codenames in the `debian` archive and `trixie-security`'s [`apt_upstreams`](#configuration) entry listing only `main`:
 
 ```text
 Types: deb
@@ -10085,13 +10135,13 @@ The `osquery` record in both encodings is the flags file for the one `server` in
 The deny list answers first, before any identity is resolved.
 The identity check comes next, ahead of the mutation gate and the router: a host no binding names gets the `403` below on every `/client/` path and method whatever else is wrong with the request, including a path the router would redirect or not find and a method it would refuse, so an unknown address learns the command that admits it and not which `os` values, system names or methods this server takes.
 
-| Status | When                                                                                                        | Body                                                                                                                                                                  |
-| ------ | ----------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `400`  | `os` is missing or not `linux`/`freebsd`, or `abi`/`codename` is malformed                                  | the accepted values                                                                                                                                                   |
-| `403`  | the host's address is on the deny list (`bodega acl deny`), on every `/client/` path                        | the deny entry that matched, `bodega acl deny remove <cidr>`, and the `bodega identity bind` command for the address                                                  |
-| `403`  | no identity binding names the host, on every `/client/` path and method, before any check but the deny list | the `bodega identity bind` command for its address, and `bodega acl proxies add` first when the address came from a forwarded header this server does not yet believe |
-| `403`  | `GET /client/{system}` for a system the host's profile excludes                                             | the profile's reason, the same text as the plan's `refuse` record                                                                                                     |
-| `404`  | `GET /client/{system}` for a system that is a `skip` here, or a name that is not one of the eleven          | the skip's reason, or the eleven names                                                                                                                                |
+| Status | When                                                                                                                                    | Body                                                                                                                                                                                                                     |
+| ------ | --------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `400`  | `os` is missing or not `linux`/`freebsd`, or `abi`/`codename` is malformed                                                              | the accepted values                                                                                                                                                                                                      |
+| `403`  | the host's address is on the deny list ([`bodega acl deny`](#bodega-acl-admindenyproxies-addremovelist-cidr)), on every `/client/` path | the deny entry that matched, [`bodega acl deny remove <cidr>`](#bodega-acl-admindenyproxies-addremovelist-cidr), and the `bodega identity bind` command for the address                                                  |
+| `403`  | no identity binding names the host, on every `/client/` path and method, before any check but the deny list                             | the `bodega identity bind` command for its address, and [`bodega acl proxies add`](#bodega-acl-admindenyproxies-addremovelist-cidr) first when the address came from a forwarded header this server does not yet believe |
+| `403`  | `GET /client/{system}` for a system the host's profile excludes                                                                         | the profile's reason, the same text as the plan's `refuse` record                                                                                                                                                        |
+| `404`  | `GET /client/{system}` for a system that is a `skip` here, or a name that is not one of the eleven                                      | the skip's reason, or the eleven names                                                                                                                                                                                   |
 
 ```text
 $ curl -s "https://bodega-host:8080/client/plan?os=linux"
@@ -10104,7 +10154,7 @@ this host (192.0.2.1) resolves to no identity, and /client/ configures only a ho
 An unidentified host is refused rather than handed the unprofiled plan, because the plan names the profile and every path the fleet writes.
 
 **Audit.** Every `/client/` response writes one row.
-A served plan or file is a `serve_fetch` row with type `client`, the name `plan`, `plan.txt` or the system, and the stated `os` in the version column, so `bodega audit events --type serve_fetch` answers which hosts pulled which plan.
+A served plan or file is a `serve_fetch` row with type `client`, the name `plan`, `plan.txt` or the system, and the stated `os` in the version column, so [`bodega audit events --type serve_fetch`](#bodega-audit-events-flags) answers which hosts pulled which plan.
 A `403` is a `denied` row, `client_unidentified` or `client_excluded`, or `profile_membership` for a vendor archive the profile does not list.
 A `400` or `404` is a `serve_fetch` row with status `failure` and the reason in `details`.
 
@@ -10147,7 +10197,7 @@ A mismatch is a forge migration, a host swap or a typo correction, so the mirror
 Budget for the transfer: repointing a namespace with fifty mirrors under it re-clones all fifty, one per first request after the change.
 
 `open` and `catalog` behave here as they do everywhere: a `catalog` namespace never clones a repository no manifest entry names, and answers 404 instead.
-With `discover_mode` set to `"observe"` the 404 also records a `no_manifest` discovery row, and `bodega discover promote git <pattern> --as manifest` turns that row into the entry, after which the same clone succeeds.
+With [`discover_mode`](#configuration) set to `"observe"` the 404 also records a `no_manifest` discovery row, and `bodega discover promote git <pattern> --as manifest` turns that row into the entry, after which the same clone succeeds.
 With discovery off the 404 records nothing.
 The pattern is the upstream host and the first segment of its path (`github.com/freebsd/` for a namespace pointing there), not the `<org>/<repo>` the entry is named for; `bodega discover list git` prints it.
 
@@ -10194,7 +10244,7 @@ A `service` naming anything other than `git-upload-pack` is a 403.
 - **`git-http-backend` must be installed.** It ships with git, in `libexec` rather than on `PATH`.
   bodega resolves it once at startup, through `git --exec-path` and then a fixed list of distribution locations.
 - **When it is missing**, bodega logs an `ERROR` at startup naming every path it searched, and does not register the smart-HTTP route.
-  `ERROR` because the route is gone: the shipped `log_level` prints nothing below it, so a lower level would announce a disabled feature to nobody.
+  `ERROR` because the route is gone: the shipped [`log_level`](#configuration) prints nothing below it, so a lower level would announce a disabled feature to nobody.
   A clone then gets a 404 on `info/refs` and a 405 on `git-upload-pack`.
   The legacy bundle route keeps working; nothing else about the server changes.
 - **The bodega user must own `{storage_path}/git`.** The mirror clone, the periodic refresh and the CGI child all run as the server's user.
@@ -10297,8 +10347,8 @@ bodega apt key export                # armored public key
 bodega apt key export --keyring      # dearmored, for /etc/apt/keyrings/
 ```
 
-`apt_signing_name` and `apt_signing_email` in `config.json` supply the UID; `--name` and `--email` override them.
-Every `bodega apt key` subcommand takes `--path` to write or read one named file instead of searching the paths above, which is how a key is generated on a workstation for delivery through `LoadCredential=` rather than on the server.
+[`apt_signing_name`](#configuration) and [`apt_signing_email`](#configuration) in `config.json` supply the UID; `--name` and `--email` override them.
+Every [`bodega apt key`](#bodega-apt-key-generateshowexportretire) subcommand takes `--path` to write or read one named file instead of searching the paths above, which is how a key is generated on a workstation for delivery through `LoadCredential=` rather than on the server.
 A new key takes effect on `systemctl reload bodega` (`SIGHUP`), which re-reads the key file, re-renders the served keyring and re-signs the index in one step.
 The rotation runbook below depends on that.
 
@@ -10390,13 +10440,13 @@ bodega apt key show                                                             
 gpg --show-keys --with-fingerprint /etc/apt/keyrings/bodega-archive-keyring.gpg  # on the client
 ```
 
-Or skip the network entirely: `bodega apt key export --keyring` writes the same bytes to stdout for delivery through whatever channel you already trust with the rest of the host's configuration.
+Or skip the network entirely: [`bodega apt key export --keyring`](#bodega-apt-key-generateshowexportretire) writes the same bytes to stdout for delivery through whatever channel you already trust with the rest of the host's configuration.
 
 ### Attestation signing key
 
 bodega holds a third key, separate from the apt and pkg keys, whose only job is signing attestations about what it admitted (see [Attestations](#attestations)).
 Keeping it separate means a stolen attestation key cannot sign an `InRelease` or a pkg catalogue, and a stolen apt or pkg key cannot vouch for a dependency.
-The server loads the key, signs with it and publishes its public half; `bodega build fetch` and `bodega attest backfill` read the same file.
+The server loads the key, signs with it and publishes its public half; `bodega build fetch` and [`bodega attest backfill`](#bodega-attest-keyverifybackfill) read the same file.
 
 As with the other two keys, the server only ever **loads** it.
 Generation is a CLI operation.
@@ -10477,7 +10527,7 @@ To stop trusting a key, a verifier drops its key ID.
 The keys route is authenticated by TLS and by nothing else.
 A verifier that takes its key ID from that route trusts whoever controls the server's certificate, not the key.
 
-So a consumer pins a key ID it learned through a separate channel: `bodega attest key show` on the server, copied into a CI configuration repository, an onboarding doc, or a policy file a reviewer signs off.
+So a consumer pins a key ID it learned through a separate channel: [`bodega attest key show`](#bodega-attest-keyverifybackfill) on the server, copied into a CI configuration repository, an onboarding doc, or a policy file a reviewer signs off.
 At verification time the consumer fetches `/api/v1/attestation/keys`, takes the entry whose `keyid` matches the pinned value, recomputes the SHA-256 of that entry's public key and checks that it matches, then verifies the signature with that key.
 A key the route lists but the consumer has not pinned is ignored.
 
@@ -10629,7 +10679,7 @@ A host keeping its own sources line points it at the archive's root and keeps it
 deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://bodega-host:8080/apt/tailscale noble main
 ```
 
-Every command and query that names a mirrored codename takes `{archive}/{codename}` too: `bodega profile set --base` and `--archives`, `bodega doctor --suite` and `--archive`, and the `codename=`, `archives=` and `archive=` parameters of `/client/plan`.
+Every command and query that names a mirrored codename takes `{archive}/{codename}` too: [`bodega profile set --base`](#bodega-profile-createlistshowbindunbindsetaddremovedeletepinpinsunpindiffcheck) and `--archives`, `bodega doctor --suite` and `--archive`, and the `codename=`, `archives=` and `archive=` parameters of `/client/plan`.
 `/{codename}` names the default archive's suite, the one served at `/apt/dists/{codename}/`.
 A bare codename names the one archive mirroring it.
 Mirrored in two or more archives, the default archive among them, a bare codename names none of them, and is refused with the forms that would:
@@ -10656,7 +10706,7 @@ The OSV gate checks a mirrored suite against the release its key names, so `tail
 
 bodega checks each mirrored `.deb` it fetches against the `Packages` paragraph naming it (see [Resolving a pool path](#resolving-a-pool-path)), so it reads and holds those paragraphs in memory.
 A Debian `Release` declares nine architectures, and holding all of them for a few pockets of trixie and bullseye is several gigabytes.
-`apt_architectures` limits the index to the architectures your hosts run:
+[`apt_architectures`](#configuration) limits the index to the architectures your hosts run:
 
 ```json
 "apt_architectures": ["amd64", "arm64"]
@@ -10676,10 +10726,10 @@ Add an architecture to the list to have its `.deb` files checked.
 A server that mirrored one distribution and adds a second moves the first one's codenames under a root of their own.
 Do it in this order:
 
-1. Declare `apt_archives` in the config, as above.
+1. Declare [`apt_archives`](#configuration) in the config, as above.
 2. Restart bodega.
    The key is read at load, and from then on each named codename answers under `/apt/<archive>/` and nowhere else.
-3. On each client, re-run `sudo bodega doctor --configure apt --suite <codename> --apply`, or the setup script with `--codename <codename> --apply`.
+3. On each client, re-run [`sudo bodega doctor --configure apt --suite <codename> --apply`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext), or the setup script with `--codename <codename> --apply`.
    The plan now names the archive's root, so the run rewrites `/etc/apt/sources.list.d/bodega.sources` with nothing at the old root left in it, and keeps the previous file beside it as `bodega.sources.bodega-<timestamp>`.
 
 Between steps 2 and 3, a client still reads the moved codenames at `/apt/dists/`.
@@ -10804,7 +10854,7 @@ It keeps an index of every `Packages` paragraph the archive's mirrored codenames
 1. **Two codenames disagree.** When paragraphs of two codenames in the request's archive list the path with different `SHA256` values, the request is refused with `502` before any upstream is asked.
    The default archive counts as an archive here.
    Each index build that finds such paths logs one `ERROR` line per pair of codenames, with how many paths they disagree on.
-2. **A paragraph names the path.** bodega fetches it from the upstream roots of that paragraph's codename, in the order `apt_upstreams` lists them, and no other.
+2. **A paragraph names the path.** bodega fetches it from the upstream roots of that paragraph's codename, in the order [`apt_upstreams`](#configuration) lists them, and no other.
    The bytes are cached, pinned and served only when their size and `SHA256` equal the paragraph's.
    A mismatch is refused with `502`, recorded as a `checksum_mismatch` audit row under the incident the body names, and nothing is stored or pinned, so the next request asks upstream again.
 3. **No paragraph names the path.** bodega probes.
@@ -10837,7 +10887,7 @@ It is served only while its pin is the `SHA256` of the paragraph naming its path
 A pin belongs to the key, not to the bytes: a second bodega sharing the object store with its own audit database can replace the object without touching this one's pin.
 
 So bodega reads each cached object once per process and remembers the digest against the identity the store reports for it (`ETag`, or size and modification time), and reads it again whenever the store reports a different object at the key.
-A copy with no pin, which is what `bodega pkg checksum clear` leaves, is hashed and pinned when it matches.
+A copy with no pin, which is what [`bodega pkg checksum clear`](#bodega-pkg-checksum-clear-type-name---version-ver---archive-name) leaves, is hashed and pinned when it matches.
 Any other copy is removed with its pin, a `WARN` names both digests and both sizes, and the path is fetched again under the rules above.
 
 A request that waited behind another request's fetch of the same path checks what that fetch stored against its own paragraph before serving it.
@@ -10920,12 +10970,12 @@ Lowering the budget alone is the way that bites.
 A host with a 4 GiB spool volume needs both keys moved, or the artifact ceiling set to `0`, which leaves the shared budget as the only bound.
 
 **`spool_dir` is a startup condition.** `bodega serve` creates the directory and writes a probe file in it before it binds, and refuses to start naming the path if either fails.
-Left to the first large fetch, a misplaced spool surfaces as an `ENOSPC` or a permission error inside one proxy request — on the filesystem that by default also holds `audit_db` and the local store, which means the next thing to fail is something unrelated to the proxy.
+Left to the first large fetch, a misplaced spool surfaces as an `ENOSPC` or a permission error inside one proxy request — on the filesystem that by default also holds [`audit_db`](#configuration) and the local store, which means the next thing to fail is something unrelated to the proxy.
 
 **Upgrading:** the spool used to be `os.TempDir()`, so `$TMPDIR` was the only lever and it was a process environment variable.
-It is now `{storage_path}/tmp`, or `/var/lib/bodega/tmp` when `storage_path` is unset, as it is on an S3-only install.
-`bodega repair keys` and `bodega pkg move` spool there too.
-It sits under `storage_path` because the shipped systemd unit makes `storage_path` writable and `build_root` read-only, and because a spool on the storage filesystem turns the final move into a rename.
+It is now `{storage_path}/tmp`, or `/var/lib/bodega/tmp` when [`storage_path`](#configuration) is unset, as it is on an S3-only install.
+[`bodega repair keys`](#bodega-repair-keys---dry-run---delete-source---type-type) and [`bodega pkg move`](#bodega-pkg-move-type-nameversion---to-backend) spool there too.
+It sits under `storage_path` because the shipped systemd unit makes `storage_path` writable and [`build_root`](#configuration) read-only, and because a spool on the storage filesystem turns the final move into a rename.
 
 **The per-artifact ceiling.** A `Content-Length` over `spool_max_artifact_bytes` is refused before a byte is read, which is the only way a client learns the artifact is too large without waiting for the whole transfer.
 A chunked or transparently-decompressed response declares no length, so that case is refused as the copy crosses the ceiling instead.
@@ -10956,7 +11006,7 @@ The live gauge is the `spool` block on `GET /api/v1/status`:
 }
 ```
 
-`dir` is present only for a caller inside `admin_permit_cidr`.
+`dir` is present only for a caller inside [`admin_permit_cidr`](#bodega-acl-admindenyproxies-addremovelist-cidr).
 `GET /api/v1/status` answers any client that can reach the server, and a server filesystem path is a fact about the host rather than about what it serves; the counters stay visible, because a client acting on a `503` has to be able to see why it got one.
 
 `peak_bytes` is the high-water mark since the process started, which is what sizes the volume: a `refused_budget` climbing while `peak_bytes` sits at the budget says the host is carrying more concurrent fetches than its spool was sized for, and a `refused_too_large` climbing says `spool_max_artifact_bytes` is below what this archive publishes.
@@ -11141,7 +11191,7 @@ The ordering holds at three layers:
   Each run publishes the archives it fetched and parsed, and nothing else.
 - Every object lands through a temporary sibling and an atomic rename, and a body short of its declared `Content-Length` is discarded.
   A partial file left where a package belongs is indistinguishable from a mirrored one on the next run, which is how a catalogue gets published over 3 bytes of a 100-byte package; a forced refresh that fails keeps the copy that was already good.
-- `bodega build upload` copies the three repository-root files out of the tree first and uploads those copies, reading the object list out of them rather than off a directory walk.
+- [`bodega build upload`](#bodega-build-upload-type-nameversion) copies the three repository-root files out of the tree first and uploads those copies, reading the object list out of them rather than off a directory walk.
   Enumerating the upload set and opening its files are separated by however long the objects take to write, and a mirror landing in that window replaces the catalogue under a path the upload is still holding: the bytes published would then be a generation whose new objects are in nobody's upload list, with the ordering below satisfied and the repository still broken.
 - Within that upload every object lands before any repository-root file, and `packagesite.pkg` last of all.
   An object the pinned catalogue names that is not on disk fails the enumeration with the entry, the object and the consequence in the message, and nothing is uploaded for that entry — the previously published generation stays the one clients read.
@@ -11278,7 +11328,7 @@ bodega freebsd key export --fingerprint \
 
 Publish that fingerprint out of band — a configuration-management repository, an image build, a USB stick.
 A client's first fetch of a public key is authenticated by TLS alone, and the fingerprint is what turns that into a check somebody can actually make.
-`bodega freebsd key export` prints the public key itself, which is for inspecting or delivering the key rather than for any client setting.
+[`bodega freebsd key export`](#bodega-freebsd-key-generateshowexport) prints the public key itself, which is for inspecting or delivering the key rather than for any client setting.
 
 #### Key management
 
@@ -11291,7 +11341,7 @@ bodega freebsd key show                # algorithm, fingerprint, and the file it
 bodega freebsd key export              # the public key, in the form its signer reads
 ```
 
-Every `bodega freebsd key` subcommand takes `--path` to write or read one named file instead of searching the server's paths, and `export --fingerprint` emits the trusted-fingerprint file rather than the public key.
+Every [`bodega freebsd key`](#bodega-freebsd-key-generateshowexport) subcommand takes `--path` to write or read one named file instead of searching the server's paths, and `export --fingerprint` emits the trusted-fingerprint file rather than the public key.
 `pkgrepo` is accepted as an alias for `freebsd`.
 
 `export` emits the key as the archive carries it: a PEM `SubjectPublicKeyInfo` for RSA, and pkg's own DER structure for Ed25519, which is what libecc parses and what `pkg key --public` writes.
@@ -11994,10 +12044,10 @@ A verb that changes what is served signals, so the normal workflow never waits, 
 The TUI reaches none of that.
 Its freeze, delete and remove actions call the same work the verbs do without passing through cobra, so they signal from the run helpers themselves; a mutating action added there gets it by construction rather than by remembering.
 
-Which CLI verb signals is declared once per command where it is registered in `cmd/bodega/main.go`, and a group answers for its subtree; a leaf overrides its group, which is how `bodega policy osv rescan` signals from under a quiet `policy`.
+Which CLI verb signals is declared once per command where it is registered in `cmd/bodega/main.go`, and a group answers for its subtree; a leaf overrides its group, which is how [`bodega policy osv rescan`](#bodega-policy-osv-syncsetlistremoverescanmalware) signals from under a quiet `policy`.
 `TestEveryRunnableCommandIsClassified` fails the build on a command that declares neither, because a verb missing its signal looks exactly like a verb that never needed one: `pkg hide`, `freeze`, `refresh` and `remove` each shipped without it, and a hidden package stayed published until someone restarted the server.
 
-`bodega apt key` and `bodega acl` are in the quiet group on purpose: the rotation runbook above signals with `systemctl reload`, and the access lists carry their own 30s cache.
+`bodega apt key` and [`bodega acl`](#bodega-acl-admindenyproxies-addremovelist-cidr) are in the quiet group on purpose: the rotation runbook above signals with `systemctl reload`, and the access lists carry their own 30s cache.
 `bodega identity bind` and `unbind` signal from under a quiet `identity`, so a binding is served from the next request rather than after the binding cache's 30s.
 
 The manifest-writing forms of `bodega discover promote` (`--as manifest` and `--inventory <identity>`) and `bodega discover promote-all --as manifest` signal when the run added at least one entry; a run that added none, and `--as policy`, send nothing.
@@ -12037,7 +12087,7 @@ Each is logged at `WARN` once per rebuild:
   Ordinarily this is the gap between `bodega pkg create` and the upload that follows.
 - The entry matched a pool object by filename, carries no `SHA256`, and this instance's `pool/` has held upstream bytes — a checksum row records a mirrored fetch, or `apt_upstreams` is set.
   A filename match is not evidence of provenance there, and a stanza with no digest leaves the client nothing to check the substitution against.
-  Record the digest with `bodega pkg edit`, or re-run `bodega build package` so the entry carries `_pool_path` and `_sha256` together.
+  Record the digest with `bodega pkg edit`, or re-run [`bodega build package`](#bodega-build-package-type-name) so the entry carries `_pool_path` and `_sha256` together.
   On an instance that has never mirrored, an out-of-band upload with no digest still publishes.
 
 An entry that records `_pool_path` addresses its pool object directly, so an index whose entries all carry one is built without listing the pool at all.
@@ -12084,7 +12134,7 @@ A client that offers only classical groups still connects, over `X25519` or a NI
 A proxy that terminates TLS in front of bodega negotiates with clients itself, so it must offer the group too: nginx built against OpenSSL 3.5 or later with `ssl_ecdh_curve X25519MLKEM768:X25519;`, or an AWS ALB on a post-quantum TLS security policy.
 `bodega doctor --url https://bodega.example.com` (or a configured `public_url`) prints a `tls-key-exchange` row naming the group that URL negotiates: `OK` for `X25519MLKEM768`, `WARN` for anything else, and `N/A` for a plain-http URL.
 
-`upstream_tls_post_quantum`, default `true`, is the opt-out for outbound connections only.
+[`upstream_tls_post_quantum`](#configuration), default `true`, is the opt-out for outbound connections only.
 The `X25519MLKEM768` key share makes the ClientHello about 1.2 KB larger, so it spans two TCP segments, and some TLS-inspecting proxies and older firewall firmware drop or reset it: behind one, every upstream fetch fails, and the operator of that server cannot fix the middlebox.
 Set to `false`, the upstream proxy fetches, the builder's upstream index queries, and `bodega doctor`'s CA transport and certificate probe offer `X25519` then `P-256` and no post-quantum key share.
 `bodega serve` logs one `WARN` at startup naming the key, `GET /api/v1/status` reports `"upstream_tls_post_quantum": false` to an admin caller, and `bodega doctor` prints an `upstream-key-exchange` `WARN` row saying outbound key exchange is classical.
@@ -12124,11 +12174,11 @@ The rest of a `SIGHUP` reload (manifests, signing keys, access lists) proceeds e
 A renewer that writes the two files a moment apart can be caught between them; bodega reports the mismatch once and loads the pair at the next check, when the second file's time has changed.
 A failed pair is not retried until one of the files changes again or a reload is sent.
 
-Three things still take a restart: changing the `tls_cert` or `tls_key` path, changing `tls_min_version`, and changing `upstream_tls_post_quantum`.
+Three things still take a restart: changing the `tls_cert` or `tls_key` path, changing [`tls_min_version`](#configuration), and changing `upstream_tls_post_quantum`.
 And a server started with an expired certificate serves it: the expiry check applies to a reload, where there is a working certificate to keep.
 
 Responses include `Strict-Transport-Security` (HSTS) whenever clients reach bodega over https, which is not the same question as whether this listener terminates TLS.
-The scheme comes from `public_url` when one is set, and from the request otherwise, honoring `X-Forwarded-Proto` only when the peer is inside `trusted_proxies`.
+The scheme comes from `public_url` when one is set, and from the request otherwise, honoring `X-Forwarded-Proto` only when the peer is inside [`trusted_proxies`](#a-forwarded-address-needs-trusted_proxies-answered).
 So a loopback listener behind a terminating proxy sends HSTS, and a client on plain http that sets the header itself does not get one.
 
 #### Serving without TLS
@@ -12160,7 +12210,7 @@ Two refusals sit behind the same guard:
   `allow_plaintext` does not excuse it: half a pair is a truncated edit, and reading it as a request for plaintext is how a server that served TLS yesterday answers in the clear today.
   `Config.Save()` writes only the keys whose value differs from what `Load` resolved, and clearing `tls_cert` in the TUI removes the key on the next save, so a cert path cleared there reaches the listener with nothing else in the way.
 - **Port 443.** An empty pair on `:443` refuses even though the message differs, naming the port.
-  A port is not authorization, but it is the strongest evidence available that whoever wrote `listen_addr` expected a certificate.
+  A port is not authorization, but it is the strongest evidence available that whoever wrote [`listen_addr`](#configuration) expected a certificate.
   `allow_plaintext` still starts it, with an `ERROR` on every start — the shipped `log_level` prints only `ERROR`, and a line the default install cannot see is not a warning.
   Off `:443` an authorized plaintext listener is silent: it serves what the operator asked for.
 
@@ -12293,18 +12343,18 @@ A token holding `admin` alone cannot read a package or fill the web page, so min
 
 The operator who sets policy does not also approve exceptions to it, and nobody approving exceptions can mint a second voter.
 
-| Scope        | Reaches                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `read`       | Every `GET` and `HEAD` that is not an admin route: the package routes (`/apt/`, `/pypi/`, `/npm/`, `/go/` and the rest), the `/api/v1/packages` reads, `/client/`, status, metrics, git clone                                                                                                                                                                                                                                              |
-| `write`      | `POST /api/v1/packages/{type}`, `POST /api/v1/packages/import`, `DELETE /api/v1/packages/{type}/{name}`, the hide and freeze toggles, `POST /api/v1/overrides` (requesting an override), and the [publish routes](#publishing) `PUT /npm/{package}`, `POST /pypi/legacy/` and `PUT /maven/{path}`, and the [OCI push](#oci-push) routes under `oci_local_registry`, whose token also reaches `GET /v2/` and the reads under that namespace |
-| `admin`      | `/api/v1/policies`, read and write; `GET` on `/api/v1/audit`, `/api/v1/config`, `/api/v1/inventory`, `/api/v1/inventory/{identity}`, `/api/v1/inventory/by-package/{type}/{name}` and `/api/v1/profiles/{name}/pins`, which take no write; `GET /api/v1/overrides` and `GET /api/v1/queue`; the `_origin` metadata key on the package reads                                                                                                |
-| `approve`    | `POST /api/v1/overrides/{id}/approve` and `/reject`, `POST /api/v1/queue/{id}/approve` and `/dismiss`; `GET /api/v1/overrides` and `GET /api/v1/queue`                                                                                                                                                                                                                                                                                     |
-| `superadmin` | `/api/v1/tokens`: minting, listing and revoking tokens                                                                                                                                                                                                                                                                                                                                                                                     |
-| `inventory`  | Reads, plus the push routes inventory sources register. Combines with no other scope; see [Inventory token scope](#inventory-token-scope)                                                                                                                                                                                                                                                                                                  |
+| Scope        | Reaches                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `read`       | Every `GET` and `HEAD` that is not an admin route: the package routes (`/apt/`, `/pypi/`, `/npm/`, `/go/` and the rest), the `/api/v1/packages` reads, `/client/`, status, metrics, git clone                                                                                                                                                                                                                                                           |
+| `write`      | `POST /api/v1/packages/{type}`, `POST /api/v1/packages/import`, `DELETE /api/v1/packages/{type}/{name}`, the hide and freeze toggles, `POST /api/v1/overrides` (requesting an override), and the [publish routes](#publishing) `PUT /npm/{package}`, `POST /pypi/legacy/` and `PUT /maven/{path}`, and the [OCI push](#oci-push) routes under [`oci_local_registry`](#oci-push), whose token also reaches `GET /v2/` and the reads under that namespace |
+| `admin`      | `/api/v1/policies`, read and write; `GET` on `/api/v1/audit`, `/api/v1/config`, `/api/v1/inventory`, `/api/v1/inventory/{identity}`, `/api/v1/inventory/by-package/{type}/{name}` and `/api/v1/profiles/{name}/pins`, which take no write; `GET /api/v1/overrides` and `GET /api/v1/queue`; the `_origin` metadata key on the package reads                                                                                                             |
+| `approve`    | `POST /api/v1/overrides/{id}/approve` and `/reject`, `POST /api/v1/queue/{id}/approve` and `/dismiss`; `GET /api/v1/overrides` and `GET /api/v1/queue`                                                                                                                                                                                                                                                                                                  |
+| `superadmin` | `/api/v1/tokens`: minting, listing and revoking tokens                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `inventory`  | Reads, plus the push routes inventory sources register. Combines with no other scope; see [Inventory token scope](#inventory-token-scope)                                                                                                                                                                                                                                                                                                               |
 
 The two lists, `GET /api/v1/overrides` and `GET /api/v1/queue`, take `admin` or `approve`: an approver needs the pending rows to vote on, and an operator needs the record of what was granted.
 Every other route takes exactly the scope in its row.
-Binding a token to an identity, and editing `oidc_providers`, happen on the host through the CLI and the config file, which only root reaches.
+Binding a token to an identity, and editing [`oidc_providers`](#configuration), happen on the host through the CLI and the config file, which only root reaches.
 
 A typical split:
 
@@ -12326,7 +12376,7 @@ A route tied to no single type (`GET /api/v1/packages`, `/client/plan`) is reach
 Scopes are written as one list, commas or spaces between grants: `read,write:npm,pypi,admin` is read, write narrowed to npm and pypi, and admin.
 That is unambiguous because no package type is named like a scope.
 
-A token presented on a route its scopes do not reach is refused with `403` naming the scope it lacks, on reads and mutations alike, whether or not `admin_permit_cidr` requires a token at all:
+A token presented on a route its scopes do not reach is refused with `403` naming the scope it lacks, on reads and mutations alike, whether or not [`admin_permit_cidr`](#bodega-acl-admindenyproxies-addremovelist-cidr) requires a token at all:
 
 ```text
 Forbidden: token 3f9c... lacks scope "write:pypi", which POST /api/v1/packages/pypi needs; it holds "read,write:npm"
@@ -12343,24 +12393,24 @@ The token routes (`/api/v1/tokens`) are the exception: they need a `superadmin` 
 See [Threat model](threat-model.md).
 
 **Tokens minted before scopes.** Every existing token migrates to `read,write,admin`, so nothing in use stops working.
-`bodega doctor` warns once per unexpired token still holding all three unrestricted, under the check `token-scope`, with the command to mint a narrower one; `bodega token list` counts them.
+[`bodega doctor`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) warns once per unexpired token still holding all three unrestricted, under the check `token-scope`, with the command to mint a narrower one; [`bodega token list`](#bodega-token-list) counts them.
 Downgrading to a release without scopes deletes every token narrower than `read,write,admin` and every exchanged token, rather than widening them.
 
 **Upgrading to `approve` and `superadmin`.** Migration 037 widens every stored token holding `admin` to `admin,approve,superadmin`, so a token that could vote and mint before the upgrade still can.
 That leaves every former admin holding both halves of the two-person rule until you narrow it.
 `bodega doctor` reports, under `token-scope`:
 
-- each unexpired token holding `superadmin` and `approve` together, by id and label, with the commands that replace it: `bodega token generate <label> --scope ...` for a token with one of the two, then `bodega token revoke <id>`.
+- each unexpired token holding `superadmin` and `approve` together, by id and label, with the commands that replace it: `bodega token generate <label> --scope ...` for a token with one of the two, then [`bodega token revoke <id>`](#bodega-token-revoke-idlabel).
   For a token from an exchange, it names the `oidc_providers` rule to narrow instead.
-- when fewer than `override_quorum` identities can reach `approve` while some token or rule can request an override.
-  A token counts only once it is bound to an identity (`bodega identity bind token`), since the override routes refuse an unbound one, and two tokens bound to one identity count once.
+- when fewer than [`override_quorum`](#configuration) identities can reach `approve` while some token or rule can request an override.
+  A token counts only once it is bound to an identity ([`bodega identity bind token`](#bodega-identity-bindunbindlist)), since the override routes refuse an unbound one, and two tokens bound to one identity count once.
   One `oidc_providers` rule granting `approve` is enough, since it reaches every identity the provider vouches for.
   The local CLI is not counted.
 
 There is no command that edits a token's scopes in place; replacing it is the narrowing.
 Downgrading past 037 narrows the widened tokens back to `admin` and deletes any other token naming `admin`, `approve` or `superadmin`, because the older binary would read it as more than it was issued.
 
-> **`oidc_providers` rules are not widened.** They live in `config.json`, which no migration touches. A rule granting `admin` granted voting and minting before the upgrade and grants neither after, and the change lands on the next `bodega login` or exchange, once the tokens issued before the upgrade expire: override votes and `POST /api/v1/tokens` then answer `403`. Add `approve` (and `superadmin`, for the people who should mint) to that rule, or move those people to a rule of their own. `bodega doctor` names each rule granting `admin` without `approve` in its `token-scope` row.
+> **`oidc_providers` rules are not widened.** They live in `config.json`, which no migration touches. A rule granting `admin` granted voting and minting before the upgrade and grants neither after, and the change lands on the next [`bodega login`](#bodega-login---server-url---provider-name---allow-plaintext) or exchange, once the tokens issued before the upgrade expire: override votes and `POST /api/v1/tokens` then answer `403`. Add `approve` (and `superadmin`, for the people who should mint) to that rule, or move those people to a rule of their own. `bodega doctor` names each rule granting `admin` without `approve` in its `token-scope` row.
 
 ### OIDC providers
 
@@ -12403,7 +12453,7 @@ Downgrading past 037 narrows the widened tokens back to `admin` and deletes any 
 | `rules[].scopes`     | The scopes the rule grants, in the [token scope](#token-scopes) syntax. `inventory` cannot be granted                                                                                                                                |
 | `oidc_token_ttl`     | Lifetime of every token an exchange mints. Default `15m`                                                                                                                                                                             |
 
-`bodega serve` fetches each issuer's discovery document and signing keys once it is listening and has told systemd it is ready, so a slow issuer never holds the start, and caches the keys.
+[`bodega serve`](#bodega-serve-flags) fetches each issuer's discovery document and signing keys once it is listening and has told systemd it is ready, so a slow issuer never holds the start, and caches the keys.
 A request that needs a provider before that fetch has finished fetches the provider's document itself.
 A token naming a key the cache does not hold triggers a refetch, which is how a key rotation lands without a restart.
 An issuer that cannot be reached at startup is logged at `ERROR` and its tokens are refused; the server starts and serves everything else, and the next exchange naming that issuer tries discovery again, at most once a minute.
@@ -12423,9 +12473,9 @@ The button opens `GET /api/v1/auth/login/{provider}`, which sends the browser to
 The provider sends the browser back to `GET /api/v1/auth/callback`.
 bodega refuses a callback whose state does not match the sign-in this browser started, redeems the code with the matching verifier, and verifies the ID token as the exchange does, also requiring the nonce.
 
-On success it mints a token for the person's subject and issuer that expires with the session (`web_session_ttl`) and starts a session with the method `oidc`; the page then shows the subject and issuer.
+On success it mints a token for the person's subject and issuer that expires with the session ([`web_session_ttl`](#configuration)) and starts a session with the method `oidc`; the page then shows the subject and issuer.
 **sign out** ends the session and revokes that token.
-A refused callback is a page naming the reason the exchange would give; a refused start (`public_url` unset, the provider's discovery document unreachable, a `client_secret_file` unreadable) answers in JSON with the same reason.
+A refused callback is a page naming the reason the exchange would give; a refused start ([`public_url`](#public_url) unset, the provider's discovery document unreachable, a `client_secret_file` unreadable) answers in JSON with the same reason.
 
 Either way it writes a `denied` row with status `session_refused`, `details.session_method` `oidc`, the provider, its issuer, the subject when one was verified, and `details.reason`: `plaintext`, `no_public_url`, `provider_unavailable`, `internal_error`, `no_flow`, `provider_error`, `state_mismatch`, `malformed_request` or `oidc_refused`.
 The person has 10 minutes at the provider's page; the flow is held in memory, so a restart in between means pressing the button again.
@@ -12473,12 +12523,12 @@ The token it returns is not exempt from that range: a read with it works from an
 ```
 
 The token lives for `oidc_token_ttl` and is then pruned from the database by the next exchange.
-Every audit row a request carrying it writes, and every admission decision, records the ID token's `sub` as the actor and its `iss` as the identity, so `bodega audit events --actor repo:acme/web:ref:refs/heads/main` or `--identity https://token.actions.githubusercontent.com` finds the workflow rather than a token id.
+Every audit row a request carrying it writes, and every admission decision, records the ID token's `sub` as the actor and its `iss` as the identity, so [`bodega audit events --actor repo:acme/web:ref:refs/heads/main`](#bodega-audit-events-flags) or `--identity https://token.actions.githubusercontent.com` finds the workflow rather than a token id.
 On the override routes it requests and votes as `<issuer>#<subject>` with no `bodega identity bind` needed; see [Who is voting](#bodega-override-requestapproverejectlist).
 
-The same name is the requester a refused fetch leaves in [`bodega queue`](#bodega-queue-listapprovedismiss) and the `LAST IDENTITY` in `bodega discover show`, unless the token is also bound with `bodega identity bind token`, in which case the binding names it.
+The same name is the requester a refused fetch leaves in [`bodega queue`](#bodega-queue-listapprovedismiss) and the `LAST IDENTITY` in [`bodega discover show`](#bodega-discover-), unless the token is also bound with `bodega identity bind token`, in which case the binding names it.
 `bodega token revoke <id>` ends one early.
-The one row that does not name the subject is a deny-list refusal: `deny_list` refuses the address before any token is read, so that row names the address only.
+The one row that does not name the subject is a deny-list refusal: [`deny_list`](#bodega-acl-admindenyproxies-addremovelist-cidr) refuses the address before any token is read, so that row names the address only.
 
 A GitHub Actions job requests an ID token for bodega's audience and exchanges it.
 The job needs `id-token: write`.
@@ -12553,8 +12603,8 @@ The provider's OAuth client must allow the device grant and the `openid` scope.
 Scopes come from the same rules a CI token's do, matched on the person's claims (`sub`, `email`, `groups`).
 
 The token is written to `credentials.json` in the user config directory (`$XDG_CONFIG_HOME/bodega`, `~/.config/bodega` on Linux, `~/Library/Application Support/bodega` on macOS), mode `0600` in a `0700` directory, keyed by server URL.
-`bodega pkg import --server` and `bodega pin` use it for that server until it expires.
-`$BODEGA_TOKEN` still wins over it, and it wins over `token` in the config file.
+[`bodega pkg import --server`](#bodega-pkg-import-file-file) and `bodega pin` use it for that server until it expires.
+`$BODEGA_TOKEN` still wins over it, and it wins over [`token`](#configuration) in the config file.
 Run `bodega login` again once it expires.
 
 ### On-call approvers
@@ -12593,7 +12643,7 @@ Signed in to https://bodega.example.com as 00u5e6f7g8 (https://acme.okta.com/oau
   Stored:  /home/dana/.config/bodega/credentials.json
 ```
 
-`bodega override` acts on the host's own store, so an approver elsewhere votes through the [override endpoints](#override-endpoints) with the token `bodega login` stored:
+[`bodega override`](#bodega-override-requestapproverejectlist) acts on the host's own store, so an approver elsewhere votes through the [override endpoints](#override-endpoints) with the token `bodega login` stored:
 
 ```bash
 BODEGA_TOKEN=$(jq -r '.servers["https://bodega.example.com"].token' ~/.config/bodega/credentials.json)
@@ -12630,7 +12680,7 @@ The copy Maven uploads at the end of a deploy is read and dropped, because Maven
 
 ### Who can publish
 
-A publish needs a token holding `write`, or `write` narrowed to the type (`write:npm`, `write:pypi`, `write:maven`), and an address inside `admin_permit_cidr`.
+A publish needs a token holding `write`, or `write` narrowed to the type (`write:npm`, `write:pypi`, `write:maven`), and an address inside [`admin_permit_cidr`](#bodega-acl-admindenyproxies-addremovelist-cidr).
 Both are checked through the same token cache and the same address rule as the [mutation endpoints](#mutation-endpoints), and both apply on a server whose `admin_permit_cidr` is still localhost alone: a tokenless publish from the bodega host would let any local process claim a package name.
 The token is accepted two ways, because the clients send it two ways:
 
@@ -12678,10 +12728,10 @@ bodega keeps the version object npm sends, less `dist` and the readme, and serve
 #### `npm audit`
 
 `npm audit`, and the audit step `npm install` runs by default, post the lockfile's names and versions to `POST /npm/-/npm/v1/security/advisories/bulk`.
-bodega answers that route itself, from the OSV data the npm admission gate reads, and never forwards it to `npm_upstream`: the request names every package in the lockfile, internal ones included.
+bodega answers that route itself, from the OSV data the npm admission gate reads, and never forwards it to [`npm_upstream`](#configuration): the request names every package in the lockfile, internal ones included.
 
-- **Source.** The local database `bodega policy osv sync` writes under `osv_db_dir`, while it is younger than `osv_db_max_age`.
-  When it is missing or older and `osv_api_fallback` is on, each name and version is queried at api.osv.dev instead.
+- **Source.** The local database [`bodega policy osv sync`](#bodega-policy-osv-syncsetlistremoverescanmalware) writes under [`osv_db_dir`](#configuration), while it is younger than [`osv_db_max_age`](#configuration).
+  When it is missing or older and [`osv_api_fallback`](#configuration) is on, each name and version is queried at api.osv.dev instead.
 - **Published names.** A name published to this server is not looked up at all, as admission does not look it up, so it is never sent to api.osv.dev and never reported against a public package of the same name.
 - **Answer.** npm's bulk advisory format: each affected name maps to a list of advisories with `id` (the OSV id), `url` (its osv.dev page), `title`, `severity`, `vulnerable_versions`, `cwe` and `cvss`.
   `severity` is the record's CVSS v3 band, or its `database_specific` rating when it has no vector, as npm's `low`, `moderate`, `high` or `critical`; a record with neither is `high`, which is what npm assumes for an advisory naming none, and a malware record is `critical`.
@@ -12691,15 +12741,15 @@ bodega answers that route itself, from the OSV data the npm admission gate reads
   A record whose range holds a bound semver cannot order is reported against `*`, with a title that says its range could not be evaluated.
 - **Access.** The route takes the read access `GET /npm/{package}` takes, never the publish gate. Every other `POST` under `/npm/` is still `405`.
 
-| Status | When                                                                                                                                                                                    |
-| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `200`  | The answer; `{}` when nothing in the lockfile has a record                                                                                                                              |
-| `400`  | The body is not a JSON object of name to versions, or a gzip body does not decompress                                                                                                   |
-| `413`  | The body is over 4 MiB, plain or after gzip; a 5,000-package lockfile is well under it                                                                                                  |
+| Status | When                                                                                                                                                                                   |
+| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `200`  | The answer; `{}` when nothing in the lockfile has a record                                                                                                                             |
+| `400`  | The body is not a JSON object of name to versions, or a gzip body does not decompress                                                                                                  |
+| `413`  | The body is over 4 MiB, plain or after gzip; a 5,000-package lockfile is well under it                                                                                                 |
 | `503`  | The npm OSV data cannot answer: no local database, or one past `osv_db_max_age`, with `osv_api_fallback` off, or a fallback query that failed. The JSON body names the cause and `fix` |
 
 The `503` is deliberate: an answer built from no data would read as "found 0 vulnerabilities", so `npm audit` fails instead.
-Each request writes one `npm_audit` audit event with the client, the number of packages asked about and the advisory ids returned; `bodega audit events --type npm_audit` lists them, each followed by an indented line with the package count and the advisory ids, or the HTTP status and reason when the request failed.
+Each request writes one `npm_audit` audit event with the client, the number of packages asked about and the advisory ids returned; [`bodega audit events --type npm_audit`](#bodega-audit-events-flags) lists them, each followed by an indented line with the package count and the advisory ids, or the HTTP status and reason when the request failed.
 
 ### PyPI
 
@@ -12788,21 +12838,21 @@ For twine it goes in `TWINE_PASSWORD`, and for Maven in the `server` element abo
 
 ### Refusals
 
-| Status | When                                                                                                                                                                                                                                                                        |
-| ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `409`  | The name has a proxy-mode entry. Its versions come from upstream, so a published one would be served beside them. The refusal names the entry and the command: `bodega pkg edit <type> <name>` to set every version's mode to `hosted`, or `bodega pkg delete` to remove it |
-| `409`  | A Maven artifact falls under a proxy-mode `<groupId>:*` entry                                                                                                                                                                                                               |
-| `409`  | The version (npm, a sealed Maven version) or the file (pypi, a file of an open Maven deploy) is already held. Published versions are immutable, and identical bytes are refused too                                                                                         |
-| `400`  | A Maven `-SNAPSHOT` path                                                                                                                                                                                                                                                    |
-| `400`  | The bytes disagree with the digest the client sent: npm's `dist.integrity` or `dist.shasum`, twine's `sha256_digest`, a Maven checksum file                                                                                                                                 |
-| `405`  | Any other write method under `/npm/`, `/pypi/` or `/maven/`. The body names what bodega accepts                                                                                                                                                                             |
-| `413`  | The request body is over `max_publish_bytes`                                                                                                                                                                                                                                |
+| Status | When                                                                                                                                                                                                                                                                                                                                                                 |
+| ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `409`  | The name has a proxy-mode entry. Its versions come from upstream, so a published one would be served beside them. The refusal names the entry and the command: [`bodega pkg edit <type> <name>`](#bodega-pkg-edit-type-name-version) to set every version's mode to `hosted`, or [`bodega pkg delete`](#bodega-pkg-delete-type-name---remove-artifacts) to remove it |
+| `409`  | A Maven artifact falls under a proxy-mode `<groupId>:*` entry                                                                                                                                                                                                                                                                                                        |
+| `409`  | The version (npm, a sealed Maven version) or the file (pypi, a file of an open Maven deploy) is already held. Published versions are immutable, and identical bytes are refused too                                                                                                                                                                                  |
+| `400`  | A Maven `-SNAPSHOT` path                                                                                                                                                                                                                                                                                                                                             |
+| `400`  | The bytes disagree with the digest the client sent: npm's `dist.integrity` or `dist.shasum`, twine's `sha256_digest`, a Maven checksum file                                                                                                                                                                                                                          |
+| `405`  | Any other write method under `/npm/`, `/pypi/` or `/maven/`. The body names what bodega accepts                                                                                                                                                                                                                                                                      |
+| `413`  | The request body is over [`max_publish_bytes`](#configuration)                                                                                                                                                                                                                                                                                                       |
 
 ### A published name is closed to upstream
 
 A name is published into only when its entry is hosted, or when it has no entry and the publish creates a hosted one.
 Once an entry holds a published version, every serving route for that type answers the name from bodega's own versions: the packument, the PEP 503 page and `maven-metadata.xml` list those versions alone, and an artifact of any other version is `404` rather than fetched.
-With `proxy_cache_enabled` on, a public package of the same name is never merged in, which is how a dependency confusion attack would reach an internal name.
+With [`proxy_cache_enabled`](#configuration) on, a public package of the same name is never merged in, which is how a dependency confusion attack would reach an internal name.
 
 A published pypi version lists and serves the files twine sent for it and nothing else: a wheel the proxy cache stored for the same name and version before the name was published stays in storage, unlisted and answered `404`.
 A host profile is applied as it is to any other artifact: `maven-metadata.xml` and its checksums for a published artifact the profile excludes answer `404`, and its files `403`.
@@ -12811,7 +12861,7 @@ The per-version checks are recorded on the admission row as `not_evaluated`, wit
 Each judges what an upstream registry published: the age gate dates a release on the public registry, provenance and the integrations look the name up there, and a private name matching a public one would be judged as the other package.
 The allow-list check passes on the token's write scope, which is the authorization this route takes in place of an allow-list rule.
 
-The row's actor is `publish` and its identity is the token's label, or `<issuer>#<subject>` for an exchanged token, so `bodega audit admissions --type npm --name <name>` separates what was published from what was fetched.
+The row's actor is `publish` and its identity is the token's label, or `<issuer>#<subject>` for an exchanged token, so [`bodega audit admissions --type npm --name <name>`](#bodega-audit-admissions-type-name-version) separates what was published from what was fetched.
 
 ### `max_publish_bytes`
 
@@ -12825,7 +12875,7 @@ bodega reads the whole request and checks it before storing anything, so a refus
 
 With `oci_local_registry` set, bodega takes pushes for the names under that registry and serves them back from what it holds.
 The key names the registry component, for example `registry.example.com`, and a client pushes to `{bodega host}/{oci_local_registry}/{repository}:{tag}`.
-Loading the config refuses a value with no dot in it, because bodega reads a first path component holding a dot as the registry a name lives at, and a value that is also a key of `oci_upstreams`, because pushed images would share names with the mirrored registry's.
+Loading the config refuses a value with no dot in it, because bodega reads a first path component holding a dot as the registry a name lives at, and a value that is also a key of [`oci_upstreams`](#configuration), because pushed images would share names with the mirrored registry's.
 With the key empty, the default, every push answers `405`.
 
 A push to any other name, `docker.io/library/alpine` included, answers `405` with code `UNSUPPORTED` and a message naming `oci_local_registry`.
@@ -12843,7 +12893,7 @@ The allow-list and its publish-age check judge what an upstream published, so th
 | `GET <session>`                            | The session's progress: `204` with `Range`                                                                                                                                                                                                                                                                   |
 | `DELETE <session>`                         | Abandons the session: `204`                                                                                                                                                                                                                                                                                  |
 | `PUT /v2/<name>/manifests/<tag or digest>` | Stores the manifest byte for byte under its digest and moves the tag when the reference is one: `201` with `Docker-Content-Digest`, and `OCI-Subject` when the manifest names a subject                                                                                                                      |
-| `DELETE /v2/<name>/manifests/<tag>`        | Removes the tag: `202`. The manifest stays, served by digest, until `bodega gc oci` finds nothing naming it                                                                                                                                                                                                  |
+| `DELETE /v2/<name>/manifests/<tag>`        | Removes the tag: `202`. The manifest stays, served by digest, until [`bodega gc oci`](#bodega-gc-oci---apply---grace-duration---json) finds nothing naming it                                                                                                                                                |
 | `DELETE /v2/<name>/manifests/<digest>`     | Removes the manifest, every tag naming it, and its entry in its subject's referrers: `202`                                                                                                                                                                                                                   |
 | `DELETE /v2/<name>/blobs/<digest>`         | `405`: a blob is shared by every repository that names it                                                                                                                                                                                                                                                    |
 
@@ -12868,7 +12918,7 @@ A tag may be pushed again and moves to the new digest; a digest is immutable.
 
 An upload streams to a file of its own under `<spool_dir>/oci-uploads/` and is never held whole in memory.
 It is stored under its digest only once the bytes hash to the digest the client names, so no partial or mismatched upload is ever readable.
-A session survives a restart of the server until `oci_upload_ttl` passes.
+A session survives a restart of the server until [`oci_upload_ttl`](#configuration) passes.
 
 | Key                  | Default                | Meaning                                                                                                                                                                   |
 | -------------------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -13003,10 +13053,10 @@ It reads the whole catalog from storage in the background at start and again aft
 "version": "07c79c3"
 ```
 
-It is present only for a caller inside `admin_permit_cidr` (see `bodega acl`), and every other caller gets the response without the key.
+It is present only for a caller inside [`admin_permit_cidr`](#bodega-acl-admindenyproxies-addremovelist-cidr) (see [`bodega acl`](#bodega-acl-admindenyproxies-addremovelist-cidr)), and every other caller gets the response without the key.
 A package repository answers a whole fleet, so its build number is a public statement of which advisories apply to it; the gate is the one `spool.dir` sits behind.
 An empty `admin_permit_cidr` permits nobody, so on such a server no caller sees `version` at all.
-Behind a reverse proxy the address tested is the one resolved through `trusted_proxies`: a forwarded header from a proxy outside that list is not believed, and the address tested is the proxy's own.
+Behind a reverse proxy the address tested is the one resolved through [`trusted_proxies`](#a-forwarded-address-needs-trusted_proxies-answered): a forwarded header from a proxy outside that list is not believed, and the address tested is the proxy's own.
 
 An absent `version` therefore means one of two things, and the response cannot tell you which: the caller is outside `admin_permit_cidr`, or the server predates the field.
 Run `bodega --version` on the server host rather than reading the absence as either one.
@@ -13023,7 +13073,7 @@ The query goes whole rather than by parameter name, because nothing about `?toke
 The username goes too because a GitHub or GitLab token written as `https://<token>@host/` is a bare username, and masking the password alone would publish it whole.
 The web UI reads these routes, so it shows the same form.
 
-The stored manifest is untouched, and `bodega show pkg`, `bodega pkg export`, `bodega pkg edit`, the TUI and the builder's output, which read the store on the server host rather than the API, still print the url as written.
+The stored manifest is untouched, and [`bodega show pkg`](#bodega-show-pkg-type-package-versionall), [`bodega pkg export`](#bodega-pkg-export-type-name-version), [`bodega pkg edit`](#bodega-pkg-edit-type-name-version), the TUI and the builder's output, which read the store on the server host rather than the API, still print the url as written.
 
 `freebsd.refused[].error` on `/api/v1/status` quotes an entry's url, so it is empty for a caller outside `admin_permit_cidr`.
 `repo` and `abi` stay public on every row, so a client can still tell a refused repository from an absent one.
@@ -13048,7 +13098,7 @@ The server logs `could not load or create pepper file` at startup when it is in 
 An alias reaches the entry of that version its tag identifies and is served from the backend that entry records, or answers 404; it is never looked up as a stored name, and a stored name, which is one segment, is never looked up as an alias.
 
 A saved alias link therefore keeps reaching the same entry, or answers 404 once that entry is gone, whatever entries are later added, removed or reordered, including one given the alias as an explicit `filename` and one holding the same object key on another backend.
-Moving the entry to another backend with `bodega pkg move` retires its alias the same way: the saved link answers 404 and the read routes publish a new one.
+Moving the entry to another backend with [`bodega pkg move`](#bodega-pkg-move-type-nameversion---to-backend) retires its alias the same way: the saved link answers 404 and the read routes publish a new one.
 Rotating the pepper, or running with none, turns every published alias into a 404 and never into a request for the object stored under that spelling.
 
 Every other name is served as stored, whatever it looks like, so links saved before this change keep working.
@@ -13066,11 +13116,11 @@ A server that finds no pepper publishes no binary download link at all, on the r
 The read routes now publish every binary entry's `filename` as its alias, so the web UI and the TUI print alias links for every binary entry, and a client that reads `filename` from the API to build its own download URL gets one too.
 Three consequences follow:
 
-- A manifest fetched from the read API and pushed back through `bodega pkg import` or `POST /api/v1/packages/{type}` arrives without its credential, and the next fetch from that upstream goes out anonymous.
+- A manifest fetched from the read API and pushed back through [`bodega pkg import`](#bodega-pkg-import-file-file) or `POST /api/v1/packages/{type}` arrives without its credential, and the next fetch from that upstream goes out anonymous.
   A binary entry also arrives carrying the published `filename`, `~/<tag>/<display>`, so its next fetch stores a new object under that name.
   The server reads that spelling as the original entry's alias, so the new entry is reachable only through the alias the read routes publish for it in turn, and the TUI links it by that alias too, or shows no link on a host that cannot read the pepper.
 
-  Import from the manifest file under `manifest_dir` instead.
+  Import from the manifest file under [`manifest_dir`](#configuration) instead.
 
 - A credential the read API published before this change has been readable by anyone who could reach the server.
   Rotate it at the upstream; withholding it now does not recall a copy already taken.
@@ -13143,7 +13193,7 @@ For a `pypi` package:
 - `scope` names the variant a file configures when a package has several: one object per served suite the apt package is published to, per FreeBSD ABI, per git ref, per binary entry (by the `filename` this route publishes for it).
   It is absent for a file that is the same for every version.
 - `notes` are the consequences of the form `content` took, the same list the `apt` block below carries for the stanza.
-- The base URL is the one `public_url` names, or the origin of the request when none is set, the same rule every other client-facing URL follows.
+- The base URL is the one [`public_url`](#public_url) names, or the origin of the request when none is set, the same rule every other client-facing URL follows.
 - A hidden package gets an empty list: its routes answer 404, so configuration for it points a client at nothing.
   A server with no pepper publishes no binary download link, for the reason given under [Credentials in a manifest](#credentials-in-a-manifest).
 - `GET /api/v1/packages/{type}/{name}/{version}` does not carry `client_config`.
@@ -13179,7 +13229,7 @@ It is the answer to what an emitter would otherwise guess at, and the reason the
 
 - `signed`, `fingerprints` and `keyring_url` come from the key the process has **loaded**, not from a file on disk.
   A key installed but not yet reloaded reports as absent, which is what clients see.
-- `unserved` lists the apt entries naming no suite in `apt_suites`, with `unserved_count` carrying the true total when the list is capped at ten.
+- `unserved` lists the apt entries naming no suite in [`apt_suites`](#configuration), with `unserved_count` carrying the true total when the list is capped at ten.
   It is the same set the rebuild logs at `WARN`, in a form a UI can render: the entry reaches no index and the client is told `Unable to locate package`, so without it the operator's only evidence is a log line on the server.
 - `sources` carries one rendered block per served suite, so a caller holding a package selects the block for that package's suite rather than composing a line.
 - `mirrored` names the codenames proxied from an upstream archive rather than generated here, and it is what separates the two.
@@ -13194,7 +13244,7 @@ It is the answer to what an emitter would otherwise guess at, and the reason the
   Check the server's `ERROR` logs for profile refusals, upstream read failures, or a failed rebuild; a rebuild can fail before it evaluates profiles.
   Both are absent when the answer is the operator's: no profile scopes apt and this instance serves more than one codename, and a guess there points a host at the wrong suite with nothing reporting it.
 
-  `bodega doctor --write-apt-sources --suite <codename>` is the operator giving that answer, and it installs the block `sources` carries for that codename.
+  [`bodega doctor --write-apt-sources --suite <codename>`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) is the operator giving that answer, and it installs the block `sources` carries for that codename.
 
 - `public_url` is the configured value when there is one.
   With none set it is the origin of the request that asked, resolved through `X-Forwarded-Proto` when the peer is trusted.
@@ -13284,7 +13334,7 @@ Every manifest passes the same allow-list, age, OSV and upstream provenance chec
 
 Every token route needs a bearer token, or a web session standing in for one, holding `superadmin` and an address in `admin_permit_cidr`, on every server, loopback-only included.
 A request with no token, one matching no token or an expired one answers `401`; a token without `superadmin` answers `403` naming it.
-Minting also needs that token bound to an identity, or minted by an exchange or `bodega login`, because the new token records who minted it.
+Minting also needs that token bound to an identity, or minted by an exchange or [`bodega login`](#bodega-login---server-url---provider-name---allow-plaintext), because the new token records who minted it.
 `bodega token list|generate|revoke` on the bodega host reads the audit database directly and needs no token.
 
 ### Policy endpoints
@@ -13294,7 +13344,7 @@ Minting also needs that token bound to an identity, or minted by an exchange or 
 | GET    | `/api/v1/policies[?type=TYPE]` | List allow-list rules (optionally scoped to one registry type)                                                                                                                                                                                                                                                                                                               |
 | POST   | `/api/v1/policies`             | Add a rule (JSON body: `{registry_type, pattern, comment, confirm_near_popular}`). An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits of a popular one answers 409 with `near_popular` and `distance` and writes nothing; resend with `confirm_near_popular` set to that `near_popular`. A rule that already exists answers 409 with its `id` |
 | DELETE | `/api/v1/policies/{id}`        | Remove a rule by ID                                                                                                                                                                                                                                                                                                                                                          |
-| GET    | `/api/v1/policies/report`      | What the gates flagged over `?since=` (default `7d`) and the baseline debt; the JSON `bodega policy report --json` prints. See [`bodega policy report`](#bodega-policy-report---since-duration---json)                                                                                                                                                                       |
+| GET    | `/api/v1/policies/report`      | What the gates flagged over `?since=` (default `7d`) and the baseline debt; the JSON [`bodega policy report --json`](#bodega-policy-report---since-duration---json) prints. See [`bodega policy report`](#bodega-policy-report---since-duration---json)                                                                                                                      |
 
 Policy mutations invalidate the in-memory cache, so changes take effect on the next request without a restart.
 
@@ -13361,15 +13411,15 @@ Mutation endpoints and the ten admin reads (`/api/v1/audit`, `/api/v1/config`, `
 Requests from IPs outside the permit list get a 403 whose body names `admin_permit_cidr`, and an empty list permits nobody.
 An admin read also needs a token or web session holding its scope, from every address including localhost, and answers `403` naming the missing token without one.
 
-That list lives in the audit database and is read per request, so `bodega acl admin add|remove` takes effect on a running server without a restart.
+That list lives in the audit database and is read per request, so [`bodega acl admin add|remove`](#bodega-acl-admindenyproxies-addremovelist-cidr) takes effect on a running server without a restart.
 `config.json` seeds it on first start and is ignored afterwards; see **Configuration**.
 
 The address compared against that list is the one `trusted_proxies` resolved, not the TCP peer.
 Behind a proxy the two differ by design; on a shared private network with the default trusted set they differ because a stranger said so.
 
 When `admin_permit_cidr` includes non-localhost addresses, a bearer token, or a web session standing in for one, is also required, and it must hold the scope the route needs (`write` for the package routes, `admin` for policies, `superadmin` for tokens; see [Token scopes](#token-scopes)).
-Generate tokens with `bodega token generate --scope ...` and pass them in the `Authorization` header.
-Widening the list is what turns that requirement on, which is why `bodega acl admin add` refuses to widen past localhost while no token exists.
+Generate tokens with [`bodega token generate --scope ...`](#bodega-token-generate-label-expiry-durationdatenever-comment---scope-scope) and pass them in the `Authorization` header.
+Widening the list is what turns that requirement on, which is why [`bodega acl admin add`](#bodega-acl-admindenyproxies-addremovelist-cidr) refuses to widen past localhost while no token exists.
 
 **Create example (from localhost):**
 
@@ -13415,14 +13465,14 @@ An [admission mode](#bodega-policy-mode-setunsetlist) set on a type overrides th
 
 Enforcement happens in four places:
 
-- **Server proxy** (`bodega serve`) — cache-miss fetches check policy before leaving the box.
+- **Server proxy** ([`bodega serve`](#bodega-serve-flags)) — cache-miss fetches check policy before leaving the box.
   Blocked fetches return 403.
-- **Builder** — each fetch stage validates entries before any network I/O, on every surface that runs one: `bodega build fetch`, `bodega build run`, `bodega build package`, `bodega build upload`, and the interactive `bodega shell`.
+- **Builder** — each fetch stage validates entries before any network I/O, on every surface that runs one: [`bodega build fetch`](#bodega-build-fetch-type-name-force), [`bodega build run`](#bodega-build-run-type-name), [`bodega build package`](#bodega-build-package-type-name), [`bodega build upload`](#bodega-build-upload-type-nameversion), and the interactive [`bodega shell`](#bodega-shell).
   A refusal prints against the entry and lands in the shell's log pane like any other stage output.
-  `bodega build sync` and `bodega repair` reach no fetcher and check nothing.
-- **Create API + import** (`POST /api/v1/packages/...`, `bodega pkg import`) — manifests referencing blocked upstreams are rejected at creation time.
+  [`bodega build sync`](#bodega-build-sync-type-nameversion) and [`bodega repair`](#bodega-repair-check) reach no fetcher and check nothing.
+- **Create API + import** (`POST /api/v1/packages/...`, [`bodega pkg import`](#bodega-pkg-import-file-file)) — manifests referencing blocked upstreams are rejected at creation time.
   Fail early, not at first fetch.
-- **Interactive create** (`bodega pkg create`): refuses like import does.
+- **Interactive create** ([`bodega pkg create`](#bodega-pkg-create-type-name)): refuses like import does.
   The y/N prompt it once asked is gone; the way past a refusal is a [two-person override](#bodega-override-requestapproverejectlist).
 
 Every mutation (`policy add`, `policy remove`) and every violation (fetch, import, server) writes an event to the audit trail with `pkg_type="policy"` or `status="policy_violation"`.
@@ -13442,7 +13492,7 @@ bodega policy check
 ```
 
 Enforcement needs the audit database, which is where the rules live.
-An install that configures no `audit_db` has no allow-list to apply, and every upstream is permitted.
+An install that configures no [`audit_db`](#configuration) has no allow-list to apply, and every upstream is permitted.
 That state is announced rather than assumed: each run that reaches a fetch without one prints a single line before the first entry, on the same output the fetch reports to.
 
 ```text
@@ -13456,12 +13506,14 @@ The allow-list is stored in SQLite (`upstream_policies` table in the audit DB) a
 A dependency gate that refuses on its first day breaks builds that were working, and the usual way out is somebody approving every name by hand.
 This procedure goes from observing to enforcing without either: nothing that already runs is refused, and no name needs a person to approve it.
 
-1. **Point clients at bodega.** Run the [setup script](#setup-script) or `bodega doctor --configure` on each host, so every fetch passes through the gates and leaves an admission row.
-   `bodega doctor` on a client reports a package manager still reading another source.
-2. **Choose each ecosystem's admission mode.** `bodega policy mode list` shows each one.
-   For admission by criteria, `bodega policy mode set <ecosystem> open`: any name is admitted if each version passes the gates.
+1. **Point clients at bodega.** Run the [setup script](#setup-script) or [`bodega doctor --configure`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) on each host, so every fetch passes through the gates and leaves an admission row.
+   [`bodega doctor`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) on a client reports a package manager still reading another source.
+2. **Choose each ecosystem's admission mode.** [`bodega policy mode list`](#bodega-policy-mode-setunsetlist) shows each one.
+   For admission by criteria, [`bodega policy mode set <ecosystem> open`](#bodega-policy-mode-setunsetlist): any name is admitted if each version passes the gates.
    Keep `listed` where you maintain an allow-list.
-3. **Import a baseline.** Catalog what the hosts already run and import it with the mark, on the bodega host:
+3. **Import a baseline.** Catalog what the hosts already run and import it with the mark.
+   On each host, write `installed.txt` with the source command the [capture table under `bodega pkg convert`](#bodega-pkg-convert-type-file-) gives for the type, `npm ls --global --json --depth=0 > installed.txt` for npm, and copy it to the bodega host.
+   Then, on the bodega host:
 
    ```bash
    bodega pkg convert npm < installed.txt > baseline.json
@@ -13478,12 +13530,12 @@ This procedure goes from observing to enforcing without either: nothing that alr
    bodega policy enforce npm report
    ```
 
-5. **Read the report for a week.** `bodega policy report --since 7d` lists what each gate flagged, which hosts asked, and what each check does once enforced.
+5. **Read the report for a week.** [`bodega policy report --since 7d`](#bodega-policy-report---since-duration---json) lists what each gate flagged, which hosts asked, and what each check does once enforced.
    A `warn` whose `ON ENFORCE` is `block` is a build that enforcing would break.
    Fix those first: upgrade, or for a CVE with no fix request a [two-person override](#bodega-override-requestapproverejectlist) with an expiry.
-6. **Enforce.** `bodega policy enforce npm enforce` restores every saved action.
+6. **Enforce.** [`bodega policy enforce npm enforce`](#bodega-policy-enforce-ecosystem-reportenforce) restores every saved action.
    Baseline versions stay admitted and listed as baseline debt.
-7. **Pay down the debt.** `bodega policy baseline clear npm --older-than 90d` removes old marks and reports what now fails, which the next re-vet acts on.
+7. **Pay down the debt.** [`bodega policy baseline clear npm --older-than 90d`](#bodega-policy-baseline-clear-ecosystem---older-than-duration) removes old marks and reports what now fails, which the next re-vet acts on.
 
 `bodega policy enforce` leaves the OSV malware action blocking throughout, and the baseline mark does not admit a malware record or upstream provenance that fails to verify.
 
@@ -13523,7 +13575,7 @@ bodega pkg freeze apt libssl3
 
 `pkg freeze` takes a type and a name, never a version.
 It toggles the whole package: it freezes every version unless all of them are already frozen, in which case it unfreezes them all.
-Freezing does not stop discovery: `bodega pkg refresh` reads no frozen flag, so it still creates records for new versions of the pypi, gomod, npm and helm entries it covers.
+Freezing does not stop discovery: [`bodega pkg refresh`](#bodega-pkg-refresh-type-name---force) reads no frozen flag, so it still creates records for new versions of the pypi, gomod, npm and helm entries it covers.
 
 ### Scenario: Supply chain audit
 
@@ -13555,7 +13607,7 @@ The journal has the same lines, but it rotates on size and time, it is not serve
 
 ## Proxy/Cache
 
-When `proxy_cache_enabled` is `true`, the server fetches from upstream on cache miss.
+When [`proxy_cache_enabled`](#configuration) is `true`, the server fetches from upstream on cache miss.
 For a package no manifest entry names, that holds only for the types that proxy an uncataloged name, and pypi is not one of them: an uncataloged pypi distribution is never fetched from upstream, whatever `proxy_cache_enabled` says.
 `/pypi/simple/<dist>/` republishes the upstream index only for a proxy-mode entry, so an uncataloged distribution never gets a wheel URL for pip to follow, and serving the index for it anyway would cost a simple-index fetch per request.
 Catalog pypi distributions with the generate-manifests and import rounds under [`bodega discover ...`](#bodega-discover-) instead.
@@ -13571,10 +13623,10 @@ See [Upstream hosts](#upstream-hosts) for which registry each type reaches.
 
 **Immutable vs mutable resources:**
 
-| Resource  | TTL            | Examples                                    |
-| --------- | -------------- | ------------------------------------------- |
-| Immutable | Forever        | `.zip`, `.mod`, `.info`, `.tgz` (versioned) |
-| Mutable   | `metadata_ttl` | `@v/list`, `index.yaml`, packument          |
+| Resource  | TTL                              | Examples                                    |
+| --------- | -------------------------------- | ------------------------------------------- |
+| Immutable | Forever                          | `.zip`, `.mod`, `.info`, `.tgz` (versioned) |
+| Mutable   | [`metadata_ttl`](#configuration) | `@v/list`, `index.yaml`, packument          |
 
 Configure the TTL and the two bounds on waiting for an upstream:
 
@@ -13626,18 +13678,18 @@ For `npm` it covers the packument and the tarball together, for the same reason 
 Opening the wheel route would pay a simple-index fetch per request for addresses only a guess produces.
 
 A chart repository URL is recorded per version entry rather than in config, so an uncatalogued chart names no host to reach at all, and composing one from the chart name is the guess [`pkg import`](#bodega-pkg-import-file-file) already refuses.
-Both routes answer the missing entry rather than a bare 404: the response names the distribution or chart, what bodega would have needed to fetch it, and the `bodega pkg create` line that supplies it.
+Both routes answer the missing entry rather than a bare 404: the response names the distribution or chart, what bodega would have needed to fetch it, and the [`bodega pkg create`](#bodega-pkg-create-type-name) line that supplies it.
 A `no_manifest` discovery row is written either way, as before.
 
 Which upstreams may be reached at all is the allow-list's decision, not this switch's: with rules configured for a type, a candidate that matches none is refused with a `cache` row at `status=policy_violation`.
 See [Supply Chain Management](#supply-chain-management).
-The Go checksum database is the exception: `/go/sumdb/sum.golang.org/` names no package for a rule to match, so the allow-list never sees it, and `gomod_sumdb_url` is the only control over where those requests go.
+The Go checksum database is the exception: `/go/sumdb/sum.golang.org/` names no package for a rule to match, so the allow-list never sees it, and [`gomod_sumdb_url`](#configuration) is the only control over where those requests go.
 
 ### Upstream hosts
 
-Ten flat keys name the registries a proxying instance fetches from, and `composer_dist_hosts` lists the hosts a Composer archive may come from.
-`oci_upstreams` maps each container registry served under `/v2/` to its URL, and `oci_token_hosts` lists the token services those registries may send bodega to.
-`rpm_upstreams` maps each dnf repository served under `/rpm/` to its base URL.
+Ten flat keys name the registries a proxying instance fetches from, and [`composer_dist_hosts`](#configuration) lists the hosts a Composer archive may come from.
+[`oci_upstreams`](#configuration) maps each container registry served under `/v2/` to its URL, and [`oci_token_hosts`](#configuration) lists the token services those registries may send bodega to.
+[`rpm_upstreams`](#configuration) maps each dnf repository served under `/rpm/` to its base URL.
 They are not interchangeable, and three ecosystems need two keys each because the registry that answers "which versions exist" is not the one that serves the bytes.
 
 | Key                   | Default                                                                                                    | What that host serves                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
@@ -13650,7 +13702,7 @@ They are not interchangeable, and three ecosystems need two keys each because th
 | `pypi_upstream`       | `https://pypi.org`                                                                                         | The PEP 503 index root. Bodega reads `/simple/{dist}/` and fetches the listed artifact URL, a content-hash path on `files.pythonhosted.org`. A filename cannot determine that URL; an unlisted file returns 404. The log names the index; the anonymous response omits it to protect credentials. Bodega [republishes the index](#republishing-a-proxied-index) at `/pypi/simple/{dist}/`. The configured URL must use https, name a host, and contain no query or fragment. Userinfo is allowed for private-index credentials; load errors mask its password                                                                                                                                                                        |
 | `cargo_upstream`      | `https://index.crates.io`                                                                                  | The sparse index, and nothing else. A crate tarball request to this host is a 404. Load refuses anything but an https URL with a host and no query or fragment; userinfo is allowed, for a private index that takes a credential, and the load error masks its password                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `cargo_dl_upstream`   | `https://static.crates.io/crates`                                                                          | Crate tarballs. bodega appends `/{crate}/{version}/download`. Load refuses anything but an https URL with a host and no query or fragment; userinfo is allowed, for a private index that takes a credential, and the load error masks its password                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
-| `maven_upstreams`     | Central, then `https://plugins.gradle.org/m2`                                                              | Repository roots in the Maven layout, asked in order; bodega appends the request path below `/maven/` to each, as **Repository order** under the `/maven/` route describes. `maven_upstream`, a single root, is read as a one-entry list, and setting both is a Load error. Load refuses an empty list, a repeated root, and any entry but an https URL                                                                                                                                                                                                                                                                                                                                                                              |
+| `maven_upstreams`     | Central, then `https://plugins.gradle.org/m2`                                                              | Repository roots in the Maven layout, asked in order; bodega appends the request path below `/maven/` to each, as **Repository order** under the `/maven/` route describes. [`maven_upstream`](#configuration), a single root, is read as a one-entry list, and setting both is a Load error. Load refuses an empty list, a repeated root, and any entry but an https URL                                                                                                                                                                                                                                                                                                                                                            |
 | `rubygems_upstream`   | `https://rubygems.org`                                                                                     | Gem files, gemspecs, Bundler's compact index, the full index files and the dependency API, all under one root. Load refuses anything but an https URL with no userinfo, query or fragment                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `composer_upstream`   | `https://repo.packagist.org`                                                                               | Composer metadata, `p2/<vendor>/<package>.json` and its `~dev.json` sibling, and nothing else: Packagist serves no archives. Load refuses anything but an https URL with no userinfo, query or fragment                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `composer_dist_hosts` | `api.github.com`, `codeload.github.com`, `gitlab.com`, `bitbucket.org`                                     | The hosts a dist URL in that metadata may name. Whoever publishes a package chooses its dist URL, so an archive on any other host is refused with a `dist-host` 403 rather than fetched. Hostnames or IP literals, no scheme, port or path; load lowercases them. An empty list refuses every archive                                                                                                                                                                                                                                                                                                                                                                                                                                |
@@ -13660,7 +13712,7 @@ They are not interchangeable, and three ecosystems need two keys each because th
 | `distfiles_upstream`  | `http://distcache.FreeBSD.org/ports-distfiles/`                                                            | Ports distfiles, by distinfo name. Plain `http` on purpose; see [Mirroring ports distfiles](#mirroring-ports-distfiles)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
 crates.io names its own download root in `https://index.crates.io/config.json`, and bodega does not read it.
-Fetching that document at startup would make `bodega serve` fail to bind because a registry was unreachable, and an operator mirroring the index is not thereby mirroring the tarballs: point the two keys wherever each actually lives.
+Fetching that document at startup would make [`bodega serve`](#bodega-serve-flags) fail to bind because a registry was unreachable, and an operator mirroring the index is not thereby mirroring the tarballs: point the two keys wherever each actually lives.
 
 #### Private upstreams
 
@@ -13671,7 +13723,7 @@ An internal registry (Artifactory, Nexus, Verdaccio, a corporate PyPI mirror) on
 upstream fetch failed url=https://registry.corp.example/lab-hello error="upstream resolves to non-routable IP 10.0.0.5; add \"registry.corp.example\" to private_upstream_hosts if it is an internal registry you trust"
 ```
 
-`private_upstream_hosts` lists the hostnames or IP literals (no scheme, port or path) that may resolve to a private address: RFC 1918 or `fc00::/7`.
+[`private_upstream_hosts`](#configuration) lists the hostnames or IP literals (no scheme, port or path) that may resolve to a private address: RFC 1918 or `fc00::/7`.
 Load lowercases each entry and refuses a malformed one.
 Listing a host trusts it the way a public upstream is trusted: any client that can reach bodega can make it fetch any path under that ecosystem's route from the host.
 Loopback, link-local (`169.254.0.0/16` and `fe80::/10`, which includes the cloud metadata address) and unspecified addresses stay refused for every host, listed or not.
@@ -13716,7 +13768,7 @@ Two attributes decide the client's behavior and are treated differently:
 
 Everything else on the anchor, `data-requires-python` included, passes through untouched.
 
-The allow-list checks the package name for `pypi`, `npm` and `gomod`, so `bodega policy add pypi <dist>` keeps working across the two pypi hosts.
+The allow-list checks the package name for `pypi`, `npm` and `gomod`, so [`bodega policy add pypi <dist>`](#bodega-policy-add-type-pattern-comment) keeps working across the two pypi hosts.
 `cargo` is name-scoped the same way, and a rule constrains the crate rather than the host either key names.
 
 ---
@@ -13727,7 +13779,7 @@ Checksums protect against upstream tampering and bit-rot.
 
 **Builder path** (hosted entries):
 
-- First `bodega build fetch`: computes SHA-256, stores it on the manifest entry and pins it in the audit DB under the artifact's object key
+- First [`bodega build fetch`](#bodega-build-fetch-type-name-force): computes SHA-256, stores it on the manifest entry and pins it in the audit DB under the artifact's object key
 - Subsequent fetches: verifies against both; fails the entry on mismatch, naming the pinned digest and the fetched one
 
 **Proxy path** (cached entries):
@@ -13735,7 +13787,7 @@ Checksums protect against upstream tampering and bit-rot.
 - First proxy fetch: computes SHA-256, stores in audit DB under the artifact's type, name and version, all three read back out of the object key
 - Subsequent proxy fetches: verifies against stored; returns **502 Bad Gateway** on mismatch
 
-Both paths write the same row, keyed by the object key, so a version pinned by the pipeline is the one the proxy enforces on serve and `bodega pkg checksum list` shows.
+Both paths write the same row, keyed by the object key, so a version pinned by the pipeline is the one the proxy enforces on serve and [`bodega pkg checksum list`](#bodega-pkg-checksum-list---type-type---name-name) shows.
 Neither path overwrites a digest already on record: a disagreement is refused, not stored.
 The row's `SOURCE` column says which wrote it — `computed` for the proxy, `manifest` for the pipeline — and under the apt prefix that word is the only thing separating a `.deb` mirrored from an archive from one bodega built, so an index that publishes under bodega's own signature reads it.
 
@@ -13771,7 +13823,7 @@ Nothing is signed when:
 
 - no key is installed.
   The server logs that once at `WARN` when it starts, and a fetch prints nothing.
-- `audit_sink` is `syslog` or `jsonl`, or the audit store is read-only.
+- [`audit_sink`](#configuration) is `syslog` or `jsonl`, or the audit store is read-only.
   The signer re-reads the admission table before every signature, and those keep no table to read.
   The server logs `attestations are off` once at `WARN` when it starts, naming the sink.
 - the admission on record does not support the statement: the version has no admission row, its newest decision is not `admitted`, or that decision names a different object.
@@ -13787,7 +13839,7 @@ A statement carries no `resolvedFrom` when:
 - it was signed for a proxy fill of a version with no manifest entry.
   The server sees the request, not the package that asked for it, so it has no parent to name.
 - the parent had no SHA-256 pinned at the moment the child was signed.
-  The envelope is not re-signed when the parent is pinned later, and `bodega attest backfill` skips an object that already has an envelope.
+  The envelope is not re-signed when the parent is pinned later, and [`bodega attest backfill`](#bodega-attest-keyverifybackfill) skips an object that already has an envelope.
 - the parent reference's type and name hold more than one distinct pinned SHA-256, so no single digest names the parent.
 - it belongs to a pypi closure member whose only parents are source distributions or requirements carrying an environment marker.
 - it was signed before bodega recorded parent digests, when `resolvedFrom` was a list of names.
@@ -13795,9 +13847,9 @@ A statement carries no `resolvedFrom` when:
 ### Where envelopes live
 
 Each envelope is stored under `attestations/<artifact key>/<decided_at>.dsse.json`, on the backend the artifact lives on.
-A hosted fetch writes it into the build tree at `<type root>/attestations/...` and `bodega build upload` sends it to wherever its artifact went.
+A hosted fetch writes it into the build tree at `<type root>/attestations/...` and [`bodega build upload`](#bodega-build-upload-type-nameversion) sends it to wherever its artifact went.
 A proxy fill writes it into the backend it cached the artifact into.
-`bodega pkg move` copies a version's envelopes with it and, under `--delete-source`, deletes them from the source with it.
+[`bodega pkg move`](#bodega-pkg-move-type-nameversion---to-backend) copies a version's envelopes with it and, under `--delete-source`, deletes them from the source with it.
 pypi wheels upload as a directory, so their envelopes do too, from `<pypi root>/attestations/pypi/wheels/`.
 
 A re-admission writes a new envelope beside the earlier ones, so a version's directory is its history.
@@ -13850,15 +13902,15 @@ ok    policy          no block
 Error: attestation for npm/lodash@4.17.21 failed 1 of 5 checks
 ```
 
-The trusted key IDs come from `--key` (repeatable) or `attestation_keyids` in the config file, and verify refuses to run with neither.
+The trusted key IDs come from `--key` (repeatable) or [`attestation_keyids`](#configuration) in the config file, and verify refuses to run with neither.
 Learn them the way [Pinning the key ID](#pinning-the-key-id) describes, not from the server being checked: verify fetches the public keys from `/api/v1/attestation/keys`, or reads them from `--public-key`, and accepts a key only when it hashes to an ID you pinned.
 
-Given `type/name/version`, verify fetches the envelope from the server (`--server`, `$BODEGA_SERVER`, `server_url`, then `public_url`) and the artifact bytes from the route a client would download them from, unless `--artifact` names a local copy.
+Given `type/name/version`, verify fetches the envelope from the server (`--server`, `$BODEGA_SERVER`, [`server_url`](#configuration), then [`public_url`](#public_url)) and the artifact bytes from the route a client would download them from, unless `--artifact` names a local copy.
 Given an envelope file, it needs `--package type/name/version`, because nothing else says which package the envelope should be about.
 distfiles are not fetched; pass `--artifact`.
 A composer dist is fetched from its route rebuilt as a `.zip`, because the stored key records no archive type and Packagist lists GitHub, GitLab and Bitbucket dists as zips; a dist of any other type answers 404, and `--artifact` with a local copy verifies it.
 
-An oci manifest or blob is fetched from `/v2/<registry>/<repository>/manifests/<digest>` or `.../blobs/<digest>`, the registry in the first segment; a manifest's repository comes from its key, and a blob, whose key is shared by every repository, is fetched under the repository the package names (`bodega attest verify oci/ghcr.io/example-corp/api/sha256:<hex>`).
+An oci manifest or blob is fetched from `/v2/<registry>/<repository>/manifests/<digest>` or `.../blobs/<digest>`, the registry in the first segment; a manifest's repository comes from its key, and a blob, whose key is shared by every repository, is fetched under the repository the package names ([`bodega attest verify oci/ghcr.io/example-corp/api/sha256:<hex>`](#bodega-attest-keyverifybackfill)).
 
 After the checks, verify prints what the statement says about the publisher's own provenance: `upstream-provenance` and `publisher-signature`, each with the verdict the [upstream provenance check](#bodega-policy-provenance-setlist) reached at admission, in the SLSA draft's vocabulary: `verified`, `failed`, `not-attempted` (`unverified` on the `publisher-signature` line), or `unavailable` when the publisher published nothing.
 When the verdict is `verified` it also prints the source repository, workflow, builder and bundle digest.
@@ -13880,7 +13932,7 @@ info  publisher-signature verified
                       bundle sha256:5b0c...
 ```
 
-`cosign verify-attestation` and other in-toto tooling read the same envelope; the key is the PEM from `bodega attest key show`.
+`cosign verify-attestation` and other in-toto tooling read the same envelope; the key is the PEM from [`bodega attest key show`](#bodega-attest-keyverifybackfill).
 
 ### Backfilling
 
@@ -13908,17 +13960,17 @@ distfiles are not covered, because their digest lives in the ports tree's distin
 ## Audit Trail
 
 The audit trail records every package fetch served, every build-pipeline stage, every CRUD mutation, every proxy cache event, every request the server refused, and the server's own start and stop.
-Where those events go is `audit_sink`; the default writes them into the SQLite database at `{log_dir}/audit.db`.
+Where those events go is [`audit_sink`](#configuration); the default writes them into the SQLite database at `{log_dir}/audit.db`.
 
 Two things live in that database and only one of them moves.
 The **event stream** is append-only, written on the hot path and read for reporting, and it is what a sink holds.
-**Operational state** — the ACL lists, the API tokens, the cached checksums and the age, OSV and upstream policies — stays in `audit_db` under every sink, because the request path reads it to decide whether an address is permitted, whether a token is live and whether an upstream is allowed.
+**Operational state** — the ACL lists, the API tokens, the cached checksums and the age, OSV and upstream policies — stays in [`audit_db`](#configuration) under every sink, because the request path reads it to decide whether an address is permitted, whether a token is live and whether an upstream is allowed.
 
 A sink that cannot answer a query cannot hold it, and a store one network round trip away would put that round trip inside every request bodega serves.
 
 ### Audit sinks
 
-| `audit_sink` | For                                                            | `audit_sink_dsn`                                                | Queryable |
+| `audit_sink` | For                                                            | [`audit_sink_dsn`](#configuration)                              | Queryable |
 | ------------ | -------------------------------------------------------------- | --------------------------------------------------------------- | --------- |
 | `sqlite`     | One host. The default, and no new dependency                   | not accepted                                                    | yes       |
 | `postgres`   | A fleet writing at once, and reporting across instances        | libpq connection string                                         | yes       |
@@ -13928,17 +13980,17 @@ A sink that cannot answer a query cannot hold it, and a store one network round 
 The default is `sqlite`, so an existing install upgrades with no config change and no migration.
 
 **One sink, not a list.** `audit_sink` takes a single value.
-Teeing to a write-only sink alongside `sqlite` would keep `bodega discover promote` working while events reached the SIEM, and it would also keep the SQLite write rate you switched away from, plus a second write per event on the hot path.
+Teeing to a write-only sink alongside `sqlite` would keep [`bodega discover promote`](#bodega-discover-) working while events reached the SIEM, and it would also keep the SQLite write rate you switched away from, plus a second write per event on the hot path.
 If you need the trail queryable at fleet rates, that is what `postgres` is for; if you do not, choosing `syslog` or `jsonl` is choosing to give up the queries, and bodega says so rather than half-answering.
 
 **The write-only sinks refuse rather than lie.** Under `syslog` and `jsonl` there is no table to read back, so:
 
 - `GET /api/v1/audit` answers **501 Not Implemented** with the sink named in the body.
   Not 503: this is a configuration the server will keep having, and "try again later" would never come true.
-- `bodega audit events` and `bodega audit admissions` exit non-zero naming the sink and pointing at `sqlite` or `postgres`.
+- [`bodega audit events`](#bodega-audit-events-flags) and [`bodega audit admissions`](#bodega-audit-admissions-type-name-version) exit non-zero naming the sink and pointing at `sqlite` or `postgres`.
 - `bodega discover list`, `show`, `export`, `clear`, `promote-all` and `generate-manifests` do the same.
 - **`bodega discover promote` is unavailable.** It reads the discovery table to build the policy rule or the manifest entries it writes, and a stream that has already left the process is not a table.
-  Promote from an instance running `sqlite` or `postgres`, or read the observations where your collector puts them and write the entries with `bodega pkg create`.
+  Promote from an instance running `sqlite` or `postgres`, or read the observations where your collector puts them and write the entries with [`bodega pkg create`](#bodega-pkg-create-type-name).
 
 The events themselves are one JSON object per line under both sinks, with a `kind` of `event`, `discovery`, `admission` or `admission_pin` and field names matching the SQL columns the queryable sinks use, so a SIEM rule and a `postgres` query name the same things.
 `json.Marshal` escapes control characters, so a User-Agent carrying a newline cannot forge a second record.
@@ -13946,7 +13998,7 @@ The events themselves are one JSON object per line under both sinks, with a `kin
 **A write-only sink cannot deduplicate.** The queryable sinks collapse repeat observations on `(registry_type, pattern_hint, pkg_name, pkg_version, decision)` and bump `request_count`.
 `syslog` and `jsonl` emit one record per request and leave the rollup to whatever consumes the stream.
 
-**When the destination is unavailable.** The rule is one line: `bodega serve` refuses to start rather than serving while dropping the record of what it refuses.
+**When the destination is unavailable.** The rule is one line: [`bodega serve`](#bodega-serve-flags) refuses to start rather than serving while dropping the record of what it refuses.
 
 | Condition                                     | `bodega serve`                                                    | CLI                                                                                    |
 | --------------------------------------------- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
@@ -13961,7 +14013,7 @@ Everything else is: an audit store that fails open silently is what this design 
 The parent directory of `audit_db` (and of a `jsonl` path) is created on first use, so a fresh install is not a startup failure.
 
 A destination that goes away **after** startup does not stop the server.
-The write error is logged at `Error`, which the shipped default `log_level` prints, and bodega keeps serving packages: killing a package proxy because syslog restarted is the worse outcome.
+The write error is logged at `Error`, which the shipped default [`log_level`](#configuration) prints, and bodega keeps serving packages: killing a package proxy because syslog restarted is the worse outcome.
 
 ### Reading the trail in pages
 
@@ -13994,7 +14046,7 @@ A poller there that must see every row should read again from a cursor some way 
 A request hands its row to an in-process queue of 4,096 rows and returns; one writer takes whatever has queued, up to 256 rows, and writes it as one multi-row `INSERT` in one transaction.
 The `cache_origins` row a proxied fill writes, naming the upstream that supplied the cached object, goes through the same queue and the same writer, one transaction per batch, so a cold fetch does not wait for a commit before it answers.
 Until that row lands, a hit on the object names the upstream from the fill this process still holds in memory.
-Discovery observations go through their own queue, which drops on a full queue instead (see `discover_mode`).
+Discovery observations go through their own queue, which drops on a full queue instead (see [`discover_mode`](#configuration)).
 Every other row (denials, lifecycle, CRUD, builds, checksum pins) is still written before the request that caused it returns.
 
 - **A full queue waits, it does not drop.** The request waits for room for up to 10 seconds, the same budget the synchronous write had.
@@ -14079,22 +14131,22 @@ Batched, the drain stops being what limits either store: on `postgres`, observat
 
 **Event types:**
 
-| Type                                                              | Trigger                                                                                                                                                      |
-| ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `serve_fetch`                                                     | Client downloaded a package over HTTP, with the bytes sent and whether the proxy cache served it (see [What a fetch served](#audit-trail))                   |
-| `fetch`, `build`, `package`, `upload`, `sync`                     | Build pipeline stage completed for an entry                                                                                                                  |
-| `create`, `delete`, `hide`, `freeze`, `edit`, `refresh`, `repair` | Manifest mutation (CLI, TUI or API)                                                                                                                          |
-| `init`, `reset`, `status`, `show`                                 | Operator command                                                                                                                                             |
-| `policy`                                                          | A gate's action changed; today `bodega policy osv malware set`, with the action and reason in `details`                                                      |
-| `revet`                                                           | A re-vet refused an admitted version, or the [re-vet webhook](#re-vet-webhook) requested one                                                                 |
-| `override`                                                        | An override requested, approved or rejected. See [`bodega override`](#bodega-override-requestapproverejectlist)                                              |
-| `queue`                                                           | A review-queue row approved or dismissed. See [`bodega queue`](#bodega-queue-listapprovedismiss)                                                             |
-| `cache`                                                           | Every proxy outcome: an artifact served from the cache, one fetched from upstream, and the refusals decided on the way                                       |
-| `denied`                                                          | A request the server refused                                                                                                                                 |
-| `gc`                                                              | One `bodega gc oci` run, dry or applied, with what it removed. See [`bodega gc oci`](#bodega-gc-oci---apply---grace-duration---json)                         |
-| `npm_audit`                                                       | An `npm audit` request: the client, how many packages it asked about, and the advisory ids returned. See [`npm audit`](#npm-audit)                           |
-| `serve_start`, `serve_stop`                                       | `bodega serve` bound its listener / shut down                                                                                                                |
-| `inventory`                                                       | An inventory report holding a refused or unknown component (`bypass`), or two sources disagreeing (`source_disagreement`); see [Audit events](#audit-events) |
+| Type                                                              | Trigger                                                                                                                                                                                |
+| ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `serve_fetch`                                                     | Client downloaded a package over HTTP, with the bytes sent and whether the proxy cache served it (see [What a fetch served](#audit-trail))                                             |
+| `fetch`, `build`, `package`, `upload`, `sync`                     | Build pipeline stage completed for an entry                                                                                                                                            |
+| `create`, `delete`, `hide`, `freeze`, `edit`, `refresh`, `repair` | Manifest mutation (CLI, TUI or API)                                                                                                                                                    |
+| `init`, `reset`, `status`, `show`                                 | Operator command                                                                                                                                                                       |
+| `policy`                                                          | A gate's action changed; today [`bodega policy osv malware set`](#bodega-policy-osv-syncsetlistremoverescanmalware), with the action and reason in `details`                           |
+| `revet`                                                           | A re-vet refused an admitted version, or the [re-vet webhook](#re-vet-webhook) requested one                                                                                           |
+| `override`                                                        | An override requested, approved or rejected. See [`bodega override`](#bodega-override-requestapproverejectlist)                                                                        |
+| `queue`                                                           | A review-queue row approved or dismissed. See [`bodega queue`](#bodega-queue-listapprovedismiss)                                                                                       |
+| `cache`                                                           | Every proxy outcome: an artifact served from the cache, one fetched from upstream, and the refusals decided on the way                                                                 |
+| `denied`                                                          | A request the server refused                                                                                                                                                           |
+| `gc`                                                              | One [`bodega gc oci`](#bodega-gc-oci---apply---grace-duration---json) run, dry or applied, with what it removed. See [`bodega gc oci`](#bodega-gc-oci---apply---grace-duration---json) |
+| `npm_audit`                                                       | An `npm audit` request: the client, how many packages it asked about, and the advisory ids returned. See [`npm audit`](#npm-audit)                                                     |
+| `serve_start`, `serve_stop`                                       | `bodega serve` bound its listener / shut down                                                                                                                                          |
+| `inventory`                                                       | An inventory report holding a refused or unknown component (`bypass`), or two sources disagreeing (`source_disagreement`); see [Audit events](#audit-events)                           |
 
 That table is the whole set.
 A type absent from a trail is a gap to chase rather than a type the server was never going to write: `cache` was defined and reachable only through its two refusals for several releases, so an install proxying npm and cargo all day recorded nothing saying which artifacts had come from upstream, and nothing in the trail read as missing.
@@ -14118,7 +14170,7 @@ A request the spool refuses with nothing cached to fall back on writes its `deni
 
 Where a stale copy does answer, both rows are written — the `denied` row names the bound that fired, the `cache_hit` names the bytes the client got.
 
-**Provenance on a hit.** `details` on a `cache_hit` names the upstream that supplied those bytes, recorded when they were fetched and read back from the store — not the candidate `gomod_upstream` or `apt_upstreams` points at now.
+**Provenance on a hit.** `details` on a `cache_hit` names the upstream that supplied those bytes, recorded when they were fetched and read back from the store — not the candidate [`gomod_upstream`](#configuration) or [`apt_upstreams`](#configuration) points at now.
 The two diverge routinely: the pypi wheel route holds no URL on a hit at all, because composing one costs a read of the simple index that a hit exists to avoid, and a restart or a configuration edit leaves the fetched URL nowhere in memory.
 The lookup is local either way, so a hit still contacts nothing.
 
@@ -14142,7 +14194,7 @@ An object cached before bodega kept origins, filled by a path that fetches nothi
 | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `deny_list`                | Client IP matched `deny_list`                                                                                                                                                                                                                                                                                      |
 | `client_ip_unparsable`     | Mutation whose resolved client IP is not an address                                                                                                                                                                                                                                                                |
-| `ip_not_permitted`         | Mutation from outside `admin_permit_cidr`                                                                                                                                                                                                                                                                          |
+| `ip_not_permitted`         | Mutation from outside [`admin_permit_cidr`](#bodega-acl-admindenyproxies-addremovelist-cidr)                                                                                                                                                                                                                       |
 | `no_tokens_configured`     | Remote mutation while no API token exists                                                                                                                                                                                                                                                                          |
 | `token_missing`            | Mutation with no Bearer credential, or an admin read with none once `admin_permit_cidr` reaches beyond this host (`details.route` is `admin-read`)                                                                                                                                                                 |
 | `token_invalid`            | Bearer presented, matched no stored hash                                                                                                                                                                                                                                                                           |
@@ -14158,13 +14210,13 @@ An object cached before bodega kept origins, filled by a path that fetches nothi
 | `push_refused`             | A git smart-HTTP push against a read-only mirror, on the `info/refs?service=git-receive-pack` probe or the `git-receive-pack` POST. `pkg_name` is the namespace, `details` the repository path. The POST reaches this only from inside `admin_permit_cidr`; from anywhere else `ip_not_permitted` refuses it first |
 | `distfile_license`         | A distfile whose port forbids redistributing it (`RESTRICTED`), answered `451`. `details.reason` carries the port's reason                                                                                                                                                                                         |
 | `distfile_client`          | A distfile request from a client that did not measure the environment distfiles are admitted in, answered `451`. `details` carries the environment it sent and the reason                                                                                                                                          |
-| `spool_artifact_too_large` | A proxied artifact over `spool_max_artifact_bytes`. See [Large artifacts and the spool directory](#large-artifacts-and-the-spool-directory)                                                                                                                                                                        |
-| `spool_budget_exhausted`   | A proxy fetch arriving while `spool_max_total_bytes` is already held by the fetches in flight. `details` carries the bytes held and the number of fetches holding them                                                                                                                                             |
+| `spool_artifact_too_large` | A proxied artifact over [`spool_max_artifact_bytes`](#configuration). See [Large artifacts and the spool directory](#large-artifacts-and-the-spool-directory)                                                                                                                                                      |
+| `spool_budget_exhausted`   | A proxy fetch arriving while [`spool_max_total_bytes`](#configuration) is already held by the fetches in flight. `details` carries the bytes held and the number of fetches holding them                                                                                                                           |
 | `client_unidentified`      | A `/client/` request from a host no identity binding names. See [Client plan and per-system files](#client-plan-and-per-system-files)                                                                                                                                                                              |
 | `withheld_version`         | A direct request for an npm tarball, pypi wheel, gomod file, Maven artifact or Composer archive whose version [`bodega policy filter`](#bodega-policy-filter-setlist) withholds from the index. `details` names the gate (`age` or `osv`)                                                                          |
 | `hidden`                   | A package or version an operator hid, answered `404`. `details.incident` names the refusal                                                                                                                                                                                                                         |
 | `tag_refused`              | An oci blob or manifest by digest whose tag the per-version checks refused. `details` names the tag, the check and the incident                                                                                                                                                                                    |
-| `profile_membership`       | A package outside a closed profile's set, or a vendor archive outside a scoped profile's `--archives` list (`details.rule` is `apt_archives`). Adding the package or the archive to the profile admits it                                                                                                          |
+| `profile_membership`       | A package outside a closed profile's set, or a vendor archive outside a scoped profile's `--archives` list (`details.rule` is [`apt_archives`](#configuration)). Adding the package or the archive to the profile admits it                                                                                        |
 | `profile_constraint`       | A version outside the profile's constraint for the package. Moving the pin admits it                                                                                                                                                                                                                               |
 | `client_excluded`          | `GET /client/{system}` for a system the host's profile excludes. `details` carries the profile and its reason                                                                                                                                                                                                      |
 
@@ -14216,7 +14268,7 @@ Two more fields say how much it served and where from:
 | `served_from` | `cache_hit` when the proxy answered from its cache, `cache_miss` when it fetched from upstream on the way | The object came from the catalog bodega hosts, or the response was not a proxied artifact                          |
 
 `syslog` and `jsonl` emit them as `bytes` and `served_from`, omitted where empty; the `/api/v1/audit` response carries them as `Bytes` and `ServedFrom`.
-`bodega audit served --identity <name>` reads them back as the distinct set of artifacts one host was handed; see [`bodega audit served`](#bodega-audit-served---identity-name).
+[`bodega audit served --identity <name>`](#bodega-audit-served---identity-name) reads them back as the distinct set of artifacts one host was handed; see [`bodega audit served`](#bodega-audit-served---identity-name).
 
 **Not recorded**, deliberately:
 
@@ -14225,7 +14277,7 @@ Two more fields say how much it served and where from:
 - **Request and response headers or bodies.** Those are a `log_level: 3` (debug) and `log_level: 4` (trace) concern in the journal, not an audit record, and a header dump would carry the very credentials the denial rows are careful not to hold.
   The journal dump redacts them for the same reason: `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` log their name and `[redacted]` in place of the value, so a debug log still answers whether a client sent a credential and holds nothing that can be replayed.
 
-  Read-path identity is what made that pressing — before it the only `Authorization` headers arriving were operator mutations, and now every package GET can carry one that `bodega doctor --write-credentials` put on the client host.
+  Read-path identity is what made that pressing — before it the only `Authorization` headers arriving were operator mutations, and now every package GET can carry one that [`bodega doctor --write-credentials`](#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) put on the client host.
 
   The body capture at `log_level: 4` carries the same secret by the other route.
   `POST /api/v1/tokens` returns the plaintext token in its response body, because that is the one moment it can be read, so the trace log wrote it down.
@@ -14254,7 +14306,7 @@ The wait shares the 10-second ceiling the write already had, so a database wedge
 An allow-list refusal is a `cache` event with `status=policy_violation` rather than a `denied` row, and it is written wherever the refusal is decided: on the proxy path, and on the apt pool probe, which refuses a `.deb` before any fetch exists to record one.
 A refusal an active `allowlist` override or a baseline mark admits past is served, so it writes no `policy_violation` event and no queue row; the fill's admission row records the allow-list check `overridden`, naming the override, or `baseline`.
 
-`audit_events` and `timezone` in `config.json` apply to both handles: the CLI's and the one `bodega serve` opens for itself.
+[`audit_events`](#configuration) and [`timezone`](#configuration) in `config.json` apply to both handles: the CLI's and the one `bodega serve` opens for itself.
 A filter that leaves out `denied` therefore throws away the record of every refusal the server makes, which is the one record that has no other home — the journal rotates and is not reachable through `/api/v1/audit`.
 `bodega serve` logs an error naming the key when it starts with such a filter.
 Leave `audit_events` empty unless you have a reason.
@@ -14266,7 +14318,7 @@ Read commands still work against a database they cannot write, which is what kee
 ### Admission decisions
 
 Every decision on whether a version may enter bodega writes one row to the `admissions` table, whatever the outcome, a clean pass included.
-A decision is made by `bodega pkg import`, `pkg edit`, `pkg create`, `POST /api/v1/packages`, `POST /api/v1/packages/import`, a build's fetch, and a proxy fill of a versioned artifact.
+A decision is made by [`bodega pkg import`](#bodega-pkg-import-file-file), `pkg edit`, `pkg create`, `POST /api/v1/packages`, `POST /api/v1/packages/import`, a build's fetch, and a proxy fill of a versioned artifact.
 The table goes wherever the events go: SQLite migration 024 and postgres migration 003 create it, and `syslog` and `jsonl` emit each row as a record of `kind: "admission"`.
 
 | Column          | Holds                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
@@ -14347,7 +14399,7 @@ Every source type declares four things:
 
 | Declaration  | Values                  | Meaning                                                                                                       |
 | ------------ | ----------------------- | ------------------------------------------------------------------------------------------------------------- |
-| Type name    | e.g. `cyclonedx`        | The `type` an `inventory_sources` entry names                                                                 |
+| Type name    | e.g. `cyclonedx`        | The `type` an [`inventory_sources`](#configuration) entry names                                               |
 | Mode         | `push`, `pull`          | `push`: something sends reports to a route the source registers. `pull`: bodega polls a vendor API on a timer |
 | Capabilities | `inventory`, `attempts` | `inventory`: installed components. `attempts`: evidence a host reached a package registry directly            |
 | Normalizer   |                         | Maps the source's own format into the common model below                                                      |
@@ -14498,7 +14550,7 @@ Nothing here covers gomod, cargo, helm, git, binaries or distfiles.
 bodega serves no Homebrew or macOS applications, so a Mac's Homebrew packages and bundles class `unknown` until a baseline covers them; its pip and npm trees reconcile as a Linux host's do.
 The darwin query never joins the origin tables, even under `origins`, because bodega's extension is built for Linux and FreeBSD only.
 
-`osquery_scan_dirs` declares the language trees.
+[`osquery_scan_dirs`](#configuration) declares the language trees.
 `default` applies to a host with no profile or a profile with no entry; a profile's entry replaces the default rather than adding to it.
 Both are empty out of the box, which leaves `python_packages` and `npm_packages` out of the query entirely: unfiltered, they read only the interpreter's default paths and global modules, which would look like a scan that found nothing.
 A python tree is a `site-packages` or `dist-packages` directory; an npm tree is a project directory holding `node_modules`.
@@ -14536,7 +14588,7 @@ bodega osquery secret create osq web-01 --expires 30d
 
 On the host, [`setup.sh --systems osquery`](#setup-script) does the rest: it adds bodega's flags to the flagfile `osqueryd` already reads, writes the secret, and enables and restarts `osqueryd`.
 The plan's `osquery` record, served at `GET /client/osquery`, is not a flags file but the list of flags bodega manages, which `setup.sh` merges into the host's.
-For a Linux host with `public_url` set to `https://bodega.example.com:8443` and `interval` at `1h`, a host with no flags file gets this one:
+For a Linux host with [`public_url`](#public_url) set to `https://bodega.example.com:8443` and `interval` at `1h`, a host with no flags file gets this one:
 
 ```text
 --tls_hostname=bodega.example.com:8443
@@ -14581,7 +14633,7 @@ osquery speaks only HTTPS to a tls plugin, so bodega must answer TLS at `--tls_h
 The plan skips osquery when `public_url` is `http://`.
 `--tls_server_certs` names the host's system trust store rather than the bundle osquery's package carries, so a private CA that signed bodega's certificate is trusted once it is added the usual way: `update-ca-certificates` on Debian and Ubuntu, or a copy in `/usr/local/share/certs` and `certctl rehash` on FreeBSD (`certctl trust` alone does not survive the next rehash).
 `--config_refresh` is the source's `interval`, so a schedule change reaches the host without a restart.
-The five routes are exempt from `admin_permit_cidr` like every registered push route.
+The five routes are exempt from [`admin_permit_cidr`](#bodega-acl-admindenyproxies-addremovelist-cidr) like every registered push route.
 
 | Endpoint            | Request                                            | Answer                                                                                                                    |
 | ------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
@@ -14598,17 +14650,17 @@ The response never says which check failed; the server's `WARN` line and a `deni
 A body over the cap is `413`, and an unknown `log_type` is `400`.
 
 A node is pending from its enrollment until it answers the package query, so a new host reports within one `--distributed_interval` (osquery's default is 60 seconds) instead of one schedule `interval`.
-`bodega inventory refresh <identity>` marks every node enrolled as that identity pending again, for a fresh report on demand.
+[`bodega inventory refresh <identity>`](#bodega-inventory-sourcesbindunbindunboundreporthostsby-packageacceptbaseline) marks every node enrolled as that identity pending again, for a fresh report on demand.
 A distributed query carries no platform, so each package query goes out with a discovery query asking whether the node registers that platform's table (`deb_packages`, `bodega_pkg_packages`), and a node runs only its own.
 A node that answers with an error is logged at `WARN` with osquery's message and stops being pending; its scheduled snapshot still reports.
 A node enrolled before this route existed is not pending and reports on its schedule, as before.
 
-Each `config` answer to a known node writes a `serve_fetch` row with `pkg_type` `osquery`, the instance as its name, the node's identity, and the route and `host_identifier` in `details`, so `bodega audit events --type serve_fetch --pkg-type osquery --client <ip>` shows a host reaching bodega once per `--config_refresh`.
-It names no stored object, so `bodega audit served` and the attestation reports leave it out.
+Each `config` answer to a known node writes a `serve_fetch` row with `pkg_type` `osquery`, the instance as its name, the node's identity, and the route and `host_identifier` in `details`, so [`bodega audit events --type serve_fetch --pkg-type osquery --client <ip>`](#bodega-audit-events-flags) shows a host reaching bodega once per `--config_refresh`.
+It names no stored object, so [`bodega audit served`](#bodega-audit-served---identity-name) and the attestation reports leave it out.
 `enroll` and `log` write no row on success; the rest of `/api/` writes none either.
 
 `--expires` stops new enrollments after that time; node keys already handed out keep working.
-`bodega osquery secret revoke <id>` deletes the secret and every node key enrolled with it, so each of those hosts gets `node_invalid` on its next request.
+[`bodega osquery secret revoke <id>`](#bodega-osquery-secret-createlistrevoke-bodega-osquery-extension) deletes the secret and every node key enrolled with it, so each of those hosts gets `node_invalid` on its next request.
 Reports already stored keep their identity, and the mapping rows stay.
 A host that re-enrolls gets a new key and a new external id.
 
@@ -14618,7 +14670,7 @@ Where a fleet manager or a SIEM pipeline owns osquery's config, add bodega's que
 The filesystem logger writes snapshot results to `osqueryd.snapshots.log`, not `osqueryd.results.log`.
 
 `POST .../results` takes that log as NDJSON from a token scoped `inventory`, which needs no identity binding: one shipper may forward many hosts.
-Each line's `hostIdentifier` is its external id, mapped through the [host mapping](#host-mapping), so a host nothing maps yet lands as unbound until `bodega inventory bind osq-b <hostIdentifier> <identity>`.
+Each line's `hostIdentifier` is its external id, mapped through the [host mapping](#host-mapping), so a host nothing maps yet lands as unbound until [`bodega inventory bind osq-b <hostIdentifier> <identity>`](#bodega-inventory-sourcesbindunbindunboundreporthostsby-packageacceptbaseline).
 The mapping keys on whatever `--host_identifier` the host sets.
 osquery's default is `hostname`, which changes when a host is renamed and then reads as a new, unbound host, so set something stable (`uuid`) where names change.
 
@@ -14672,7 +14724,7 @@ Raise `max_body_bytes` on the instance if a host's snapshot outgrows it.
 ##### Package origins
 
 With `origins` set to `true`, an instance's schedule also reads where each package's manager says it came from, and reconciliation classifies a package whose origin is not bodega as [`foreign-origin`](#classes).
-osquery collects none of this itself, so the bodega binary doubles as an osquery extension, `bodega osquery extension`, serving two tables:
+osquery collects none of this itself, so the bodega binary doubles as an osquery extension, [`bodega osquery extension`](#bodega-osquery-secret-createlistrevoke-bodega-osquery-extension), serving two tables:
 
 | Table                | Columns                                            | Read from                                                                                             |
 | -------------------- | -------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
@@ -14739,14 +14791,14 @@ bodega inventory bind hosts node-7f3a web-01   # map one
 bodega inventory unbind hosts node-7f3a
 ```
 
-A report from an unmapped external id is stored with an empty identity, not dropped, and its id appears in `bodega inventory unbound` until it is bound.
+A report from an unmapped external id is stored with an empty identity, not dropped, and its id appears in [`bodega inventory unbound`](#bodega-inventory-sourcesbindunbindunboundreporthostsby-packageacceptbaseline) until it is bound.
 Binding does not rewrite the stored rows; reports from then on carry the identity.
 Binding an id already mapped to a different identity is refused: unbind first.
 
 A source that authenticates a host to an identity by its own means writes the mapping itself, as `cyclonedx` does from the token binding.
 If the table already maps that id to another identity, the table wins and the server logs a `WARN` naming both.
 
-`bodega inventory sources` lists each configured instance with its type, mode, capabilities, enabled state, last report time (and, for a pull source, last poll and whether it failed), and how many hosts it maps and how many unbound ids it has seen.
+[`bodega inventory sources`](#bodega-inventory-sourcesbindunbindunboundreporthostsby-packageacceptbaseline) lists each configured instance with its type, mode, capabilities, enabled state, last report time (and, for a pull source, last poll and whether it failed), and how many hosts it maps and how many unbound ids it has seen.
 `--json` adds `last_success` and `last_error` for pull sources.
 
 A pull poll stores each document it gets on its own.
@@ -14781,7 +14833,7 @@ The last attempt, last success and last error are recorded per instance.
 
 ### What is stored
 
-All of it lives in the audit database (`audit_db`), whatever `audit_sink` is set to.
+All of it lives in the audit database ([`audit_db`](#configuration)), whatever [`audit_sink`](#configuration) is set to.
 Nothing here writes to the manifest store.
 
 | Table                           | Holds                                                      | Writes                           |
@@ -14935,19 +14987,19 @@ An identity baseline copies the components of the accepted reports, with name, v
 A profile baseline copies the profile's entries: a pinned entry covers its version, an unpinned one every version of the name.
 Both are copies, so retention removing the report, or an edit to the profile, leaves the baseline as accepted; accept again to take the change.
 The newest baseline for an identity, and the newest for its bound profile, are in force together; earlier ones stay on record.
-`bodega inventory baseline <identity>` shows both, with who accepted each, when, the comment and the components.
+[`bodega inventory baseline <identity>`](#bodega-inventory-sourcesbindunbindunboundreporthostsby-packageacceptbaseline) shows both, with who accepted each, when, the comment and the components.
 
 #### Audit events
 
 Each arriving report with at least one `refused` or `unknown` component writes one `inventory` event with status `bypass`, the identity, the source instance as its name, and `details` holding the report id and the counts per class.
 A report that produces source-disagreement findings writes one `inventory` event with status `source_disagreement`, with the report id, the number of findings and the instances involved.
-Both go to the configured `audit_sink` and obey `audit_events`.
+Both go to the configured `audit_sink` and obey [`audit_events`](#configuration).
 A read through the [inventory routes](#inventory-reads) writes a third, with status `read`.
 
 #### Limits
 
 Classification reads the served set through the audit sink.
-With `audit_sink` set to `syslog` or `jsonl` there is no table to read, so reports are stored unclassified and read `unclassified`, the server logs an `ERROR` per report, and `bodega inventory report` exits 1 for every host they cover.
+With `audit_sink` set to `syslog` or `jsonl` there is no table to read, so reports are stored unclassified and read `unclassified`, the server logs an `ERROR` per report, and [`bodega inventory report`](#bodega-inventory-sourcesbindunbindunboundreporthostsby-packageacceptbaseline) exits 1 for every host they cover.
 No `inventory` audit event is written for them.
 Each arriving report reads every distinct object bodega has served to anyone, which on a large `sqlite` event table is a scan per report.
 
@@ -14957,11 +15009,11 @@ What reconciliation can and cannot prove about a host, and why it is not SLSA De
 
 Three admin reads answer what the CLI answers, for a tool or the web page:
 
-| Route                                                        | Answers                                                                                      | CLI equivalent                                     |
-| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| `GET /api/v1/inventory`                                      | Every mapped host: sources, staleness, counts by class                                       | `bodega inventory hosts --json`                    |
-| `GET /api/v1/inventory/{identity}`                           | One host's classified current set                                                            | `bodega inventory report <identity> --json`        |
-| `GET /api/v1/inventory/by-package/{type}/{name}[?version=v]` | Each host and source whose latest report holds the package, with the version and report time | `bodega inventory by-package <type> <name> --json` |
+| Route                                                        | Answers                                                                                      | CLI equivalent                                                                                                                      |
+| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/v1/inventory`                                      | Every mapped host: sources, staleness, counts by class                                       | [`bodega inventory hosts --json`](#bodega-inventory-sourcesbindunbindunboundreporthostsby-packageacceptbaseline)                    |
+| `GET /api/v1/inventory/{identity}`                           | One host's classified current set                                                            | `bodega inventory report <identity> --json`                                                                                         |
+| `GET /api/v1/inventory/by-package/{type}/{name}[?version=v]` | Each host and source whose latest report holds the package, with the version and report time | [`bodega inventory by-package <type> <name> --json`](#bodega-inventory-sourcesbindunbindunboundreporthostsby-packageacceptbaseline) |
 
 ```bash
 curl -s -H "Authorization: Bearer $BODEGA_TOKEN" \
@@ -15015,7 +15067,7 @@ See [What each reader sees](#what-each-reader-sees).
 ## Integrations
 
 An integration is an external risk check that runs on every version admitted, beside the age, OSV, upstream provenance and name similarity checks.
-Each integration type is declared once, in a descriptor, and three surfaces are generated from it: the `integrations` key in the config file, the [`bodega integration`](#bodega-integration-typeslistshowaddsetenabledisableremovesecrettest) commands and the TUI's Integrations view.
+Each integration type is declared once, in a descriptor, and three surfaces are generated from it: the [`integrations`](#configuration) key in the config file, the [`bodega integration`](#bodega-integration-typeslistshowaddsetenabledisableremovesecrettest) commands and the TUI's Integrations view.
 All three run the same validator, so a setting one accepts the other two accept.
 
 Integrations are optional.
@@ -15028,7 +15080,7 @@ A descriptor states:
 | Declaration          | Meaning                                                                                                                                                                                                |
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Type name            | The `type` an `integrations` entry names                                                                                                                                                               |
-| Display name and URL | What the TUI picker and `bodega integration types` show                                                                                                                                                |
+| Display name and URL | What the TUI picker and [`bodega integration types`](#bodega-integration-typeslistshowaddsetenabledisableremovesecrettest) show                                                                        |
 | Cost                 | `free`, `free-tier` or `paid`                                                                                                                                                                          |
 | Ecosystems           | The bodega package types it answers for. Every other type records the check `not_evaluated`                                                                                                            |
 | What leaves the host | One sentence, shown by `types`, `add`, `enable`, `show` and the TUI form before an instance is enabled                                                                                                 |
@@ -15050,7 +15102,7 @@ Several instances of one type (two mirrors of a list, say) are separate checks.
 
 ### Configuring
 
-`integrations` maps an instance name to `{"type": ..., "enabled": ..., <the type's field keys>}`, the structure of `inventory_sources`.
+`integrations` maps an instance name to `{"type": ..., "enabled": ..., <the type's field keys>}`, the structure of [`inventory_sources`](#configuration).
 A complete instance:
 
 ```json
@@ -15072,18 +15124,18 @@ A key left out takes its default.
 There are three ways to write that block, and they meet in one validator:
 
 - **By hand**, under configuration management.
-  `bodega serve`, and every command that loads the config, refuses to start on an unknown type, an unknown key, a value of the wrong kind or one out of range, naming the instance, the key and what it wanted:
+  [`bodega serve`](#bodega-serve-flags), and every command that loads the config, refuses to start on an unknown type, an unknown key, a value of the wrong kind or one out of range, naming the instance, the key and what it wanted:
 
   ```text
   integrations.aikido.refresh_interval: want a duration such as "30s", "6h" or "1d", from 15m to 7d, got "1m"
   ```
 
-- **From the CLI**, with `bodega integration add`, `set`, `enable`, `disable` and `remove`.
+- **From the CLI**, with [`bodega integration add`](#bodega-integration-typeslistshowaddsetenabledisableremovesecrettest), `set`, `enable`, `disable` and `remove`.
   Each validates the instance it edits and rewrites only the `integrations` key: every other key in the file is written back from the file's own bytes, in the file's own order.
 
 - **From the TUI**, with `G`; see [Integrations view](#integrations-view).
 
-`bodega integration show <instance>` reads back what the file says, whichever way it got there, and marks which values are defaults.
+[`bodega integration show <instance>`](#bodega-integration-typeslistshowaddsetenabledisableremovesecrettest) reads back what the file says, whichever way it got there, and marks which values are defaults.
 
 A running `bodega serve` reads `integrations` when it starts; a `SIGHUP` does not re-read it.
 A one-shot command (`pkg import`, `build fetch`) reads it every run.
@@ -15105,7 +15157,7 @@ A literal secret value in the file stops the load and names the command that mov
 integrations.socket.api_token: a secret is never written in the config file; remove the key and run: bodega integration secret socket api_token
 ```
 
-`bodega integration secret <instance> <key>` reads the value from standard input, without echo when stdin is a terminal, and writes it mode `0600` to the instance's `<key>_file`, or to `credentials/<instance>.<key>` beside the config file, recording that path as `<key>_file`.
+[`bodega integration secret <instance> <key>`](#bodega-integration-typeslistshowaddsetenabledisableremovesecrettest) reads the value from standard input, without echo when stdin is a terminal, and writes it mode `0600` to the instance's `<key>_file`, or to `credentials/<instance>.<key>` beside the config file, recording that path as `<key>_file`.
 The TUI form's masked field saves through the same function.
 
 No surface prints a secret.
@@ -15136,7 +15188,7 @@ The rows are part of the [policy digest](#admission-decisions).
 
 At admission an error takes the action, so under `block` an unreachable vendor refuses the version rather than admitting it unchecked.
 On re-vet the error row does not apply: an error records `not_evaluated` and never refuses a version already admitted.
-Each error is also stored as the instance's last error, which `bodega integration list` shows.
+Each error is also stored as the instance's last error, which [`bodega integration list`](#bodega-integration-typeslistshowaddsetenabledisableremovesecrettest) shows.
 
 ### Admission
 
@@ -15146,7 +15198,7 @@ Each records an `integration:<instance>` entry in the [admission row](#admission
 A refusal answers the importer, the build or the proxied client the way an OSV block does, naming `integration:<instance>` as the check.
 
 An [override](#bodega-override-requestapproverejectlist) or a [queue](#bodega-queue-listapprovedismiss) approval may name a hit from a `risk` type, a Socket score below threshold say, or an instance that could not be asked.
-A hit from a `malware` type is recorded as malware on the admission row and is never overridden, the rule an OSV `MAL-` record follows: the refusal gives the incident only, `bodega override request` refuses it, and `bodega queue approve` refuses its row.
+A hit from a `malware` type is recorded as malware on the admission row and is never overridden, the rule an OSV `MAL-` record follows: the refusal gives the incident only, [`bodega override request`](#bodega-override-requestapproverejectlist) refuses it, and [`bodega queue approve`](#bodega-queue-listapprovedismiss) refuses its row.
 
 The type's answer can lower one hit to `risk`: `malware-list` is a `malware` type, and a list row in its `MALWARE` category is unwaivable, while a `PROTESTWARE` or `TELEMETRY` row is a `risk` hit an override may admit.
 The rule reads what the row recorded at admission, so editing or removing the instance later does not make an old hit overridable.
@@ -15218,7 +15270,7 @@ An on-disk copy that cannot be read, does not parse, is empty, is too large or d
 A state directory that cannot be created or written is a WARN too, and that process keeps the list in memory only.
 Neither is an admission error.
 
-`bodega integration test` asks about `npm` `lodash@4.17.21` and prints the size and fetch time of the list it matched against.
+[`bodega integration test`](#bodega-integration-typeslistshowaddsetenabledisableremovesecrettest) asks about `npm` `lodash@4.17.21` and prints the size and fetch time of the list it matched against.
 It reads and writes the same on-disk copy.
 The list publisher reports no quota.
 
@@ -15268,10 +15320,10 @@ A proxy fill or a builder fetch admits one version per request, so a busy proxy 
 An instance with [`revet`](#integrations) on spends one request (100 units) per uncached admitted version on each re-vet sweep, because re-vet asks about one version per request and never batches, and it shares the hour's quota with admission.
 
 A sweep walks the admitted versions once, in the same order every time (catalog order, then proxy-cached versions sorted), so a free token gets at most 5 answers for each hour a sweep runs, taken from the front of that order.
-At the default `revet_rate` of 1 a second the sixth lookup comes within seconds, and it and every lookup after it record `not_evaluated` until `Retry-After` passes.
+At the default [`revet_rate`](#configuration) of 1 a second the sixth lookup comes within seconds, and it and every lookup after it record `not_evaluated` until `Retry-After` passes.
 Under the default `cache_ttl` of `1h` those answers have expired by the next sweep, so every sweep re-asks the same front versions and the rest of the catalog is never re-vetted against Socket.
 
-A `cache_ttl` at least as long as `revet_interval` lets the next sweep skip the cached front and ask the next 5, but an answer expires `cache_ttl` after it was asked however often it is reused, so the front comes due again and the covered stretch stops growing: about 35 versions at the maximum `cache_ttl` of `7d` with a `revet_interval` of `24h`.
+A `cache_ttl` at least as long as [`revet_interval`](#configuration) lets the next sweep skip the cached front and ask the next 5, but an answer expires `cache_ttl` after it was asked however often it is reused, so the front comes due again and the covered stretch stops growing: about 35 versions at the maximum `cache_ttl` of `7d` with a `revet_interval` of `24h`.
 
 No setting keeps more than 5 new answers an hour, 840 over a `7d` cache, current on a free token, so re-vetting a larger catalog against Socket needs a paid quota.
 bodega asks about a distinct purl once per `cache_ttl` (default `1h`), per process: the CLI and a running `bodega serve` each keep their own cache, and errors are never cached.
@@ -15294,7 +15346,7 @@ Socket documents no quota header on this endpoint, so the quota line reads `none
 `Enter` opens a form generated from the descriptor: a `bool` is a checkbox, an `enum` a choice list, a secret a masked field, and every other kind a text field, with the field's help text and default under it.
 The type's URL, cost, ecosystems and "what leaves the host" sentence sit under the title, so they are on screen before the first save.
 
-The form edits the first instance of the type, or a new one named after the type when there is none; edit further instances with `bodega integration set`.
+The form edits the first instance of the type, or a new one named after the type when there is none; edit further instances with [`bodega integration set`](#bodega-integration-typeslistshowaddsetenabledisableremovesecrettest).
 `Enter` runs the validator `bodega serve` runs and keeps the form open with its message when it fails.
 A save writes this one instance under `integrations` and nothing else: a key the form does not show, such as a `<key>_file` path, is kept, and a field left at a default the file never set stays unset.
 
@@ -15304,7 +15356,7 @@ The config form's `Ctrl+T`, `Ctrl+R` and `j` keys do not apply here, so every ch
 
 ## TUI
 
-`bodega shell` launches a full-screen terminal interface with three panes:
+[`bodega shell`](#bodega-shell) launches a full-screen terminal interface with three panes:
 
 - **Sources**, top left: a tree of every manifest, grouped by type, then package, then version, with a release level between apt and its packages (see [Apt releases](#apt-releases)).
   `/` filters it on space-separated terms that must all match: plain text matches a package's name and version, and `release:{name}` keeps one apt release.
@@ -15324,16 +15376,16 @@ The Sources tree and the [web dashboard](#web-dashboard)'s tree both list apt by
 Every other type keeps type, package, version.
 
 A version's releases are each of its `suites` with a pocket suffix (`-updates`, `-security`, `-backports`, `-proposed`) removed, so `noble-updates` files under `noble` and a vendor suite such as `noble-auth-51` is a release of its own.
-A version that names no suite belongs to its `capture_suite`, and one with neither belongs to the server's default suite, `apt_codename`.
+A version that names no suite belongs to its `capture_suite`, and one with neither belongs to the server's default suite, [`apt_codename`](#configuration).
 A version published to two releases is listed under both, and a package with versions in two releases appears under both, each listing only that release's versions.
 
 The server computes the list and sends it as `releases` on every apt version from the package read routes (`/api/v1/packages` and the routes under it), so the page applies no rule of its own; the TUI calls the same function.
 
 A release shows its version beside its name, `noble 24.04` or `trixie 13.2`, on the release node of both trees, in the Release column of a package's version table and in the Release column of a capture host's table.
-The version is the `Version:` field of the release's own `Release` file as bodega last mirrored it, recorded each time the server reads a mirrored codename's `Release`, so a release only appears with a version once its codename is in `apt_upstreams` and has been read at least once; bodega keeps no table of codenames.
+The version is the `Version:` field of the release's own `Release` file as bodega last mirrored it, recorded each time the server reads a mirrored codename's `Release`, so a release only appears with a version once its codename is in [`apt_upstreams`](#configuration) and has been read at least once; bodega keeps no table of codenames.
 
-When both the codename and its pockets are mirrored, the codename's own `Release` decides, and a bare `apt_upstreams` key decides over a vendor archive's suite of the same name, whether it sits in the default archive or `apt_archives` places it in a named one.
-A vendor archive's suite speaks only for a release no bare key or generated suite serves: a suite in `apt_suites`, which bodega generates and no upstream `Release` describes, or a bare codename whose `Release` has no `Version:` or has not been read yet, stays bare even when `chrome/stable` or `docker/noble` carries one, until that codename's own `Release` is read.
+When both the codename and its pockets are mirrored, the codename's own `Release` decides, and a bare `apt_upstreams` key decides over a vendor archive's suite of the same name, whether it sits in the default archive or [`apt_archives`](#configuration) places it in a named one.
+A vendor archive's suite speaks only for a release no bare key or generated suite serves: a suite in [`apt_suites`](#configuration), which bodega generates and no upstream `Release` describes, or a bare codename whose `Release` has no `Version:` or has not been read yet, stays bare even when `chrome/stable` or `docker/noble` carries one, until that codename's own `Release` is read.
 
 Two vendor suites of the same name wait for each other the same way: while one has not been read, the release stays bare.
 A release whose mirrored `Release` has no `Version:` (a vendor archive's own suite, Debian's `sid`, a release bodega does not mirror) shows its bare name, as does a release whose candidates disagree.
@@ -15347,35 +15399,35 @@ A link or permalink to an apt package or version, `#apt/openssl/3.0.13-0ubuntu3`
 
 With the Sources pane focused:
 
-| Key                     | Action                                                                                                                                                                                                                                      |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `Tab`                   | Move focus to the next pane                                                                                                                                                                                                                 |
-| `Up`/`Down` or `j`/`k`  | Navigate                                                                                                                                                                                                                                    |
-| `Enter`                 | Expand or collapse a group                                                                                                                                                                                                                  |
-| `Right`/`l`, `Left`/`h` | Move to the first child, or to the parent                                                                                                                                                                                                   |
-| `/`                     | Filter the tree                                                                                                                                                                                                                             |
-| `Space` or `m`          | Mark the entry under the cursor, and everything beneath it                                                                                                                                                                                  |
-| `Ctrl+A`                | Mark or unmark every entry                                                                                                                                                                                                                  |
-| `?`                     | Show help                                                                                                                                                                                                                                   |
-| `q`                     | Quit, after a confirmation                                                                                                                                                                                                                  |
-| `c`                     | Create a package: pick a type, then fill in that type's form                                                                                                                                                                                |
-| `C`                     | Open the config editor                                                                                                                                                                                                                      |
-| `E`                     | Edit the selected package, or a single version, as raw JSON                                                                                                                                                                                 |
-| `b` / `B`               | Open the build menu for the marked entries                                                                                                                                                                                                  |
-| `S`                     | Sync every local artifact to storage                                                                                                                                                                                                        |
-| `v`                     | Verify every manifest against its `.md5` sidecar                                                                                                                                                                                            |
-| `H`                     | Toggle hidden on the marked entries                                                                                                                                                                                                         |
-| `F`                     | Toggle frozen on the marked entries                                                                                                                                                                                                         |
-| `d` / `D`               | Delete the marked entries from the manifests, after a confirmation                                                                                                                                                                          |
-| `R`                     | Remove the marked entries' stored artifacts, after a confirmation                                                                                                                                                                           |
-| `I`                     | Initialize an s3 backend's bucket, as `bodega init` does, after a confirmation naming the backend, bucket and region. It acts on s3 backends only, and asks which one when several are configured. Esc cancels while it reaches the backend |
-| `L`                     | Query the audit log                                                                                                                                                                                                                         |
-| `Q`                     | Open the refusal queue: `a` approves and `x` dismisses the row under the cursor, each after prompting for a reason, and `r` reloads it; see [`bodega queue`](#bodega-queue-listapprovedismiss)                                              |
-| `i`                     | Open the host inventory; see [Inventory popup](#inventory-popup)                                                                                                                                                                            |
-| `u`                     | Open the traffic popup, as [`bodega stats`](#bodega-stats) prints it: `w` cycles 24h, 7d and 30d, `Enter` opens a host, `/` takes a `host:`, `ip:` or `pkg:` term, `Esc` goes back                                                          |
-| `G`                     | Configure an [integration](#integrations-view): pick a type, then fill in the form generated from its descriptor                                                                                                                            |
-| `T`                     | Open the token manager                                                                                                                                                                                                                      |
-| `Ctrl+R`                | Reload the manifests (any pane)                                                                                                                                                                                                             |
+| Key                     | Action                                                                                                                                                                                                                                                              |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Tab`                   | Move focus to the next pane                                                                                                                                                                                                                                         |
+| `Up`/`Down` or `j`/`k`  | Navigate                                                                                                                                                                                                                                                            |
+| `Enter`                 | Expand or collapse a group                                                                                                                                                                                                                                          |
+| `Right`/`l`, `Left`/`h` | Move to the first child, or to the parent                                                                                                                                                                                                                           |
+| `/`                     | Filter the tree                                                                                                                                                                                                                                                     |
+| `Space` or `m`          | Mark the entry under the cursor, and everything beneath it                                                                                                                                                                                                          |
+| `Ctrl+A`                | Mark or unmark every entry                                                                                                                                                                                                                                          |
+| `?`                     | Show help                                                                                                                                                                                                                                                           |
+| `q`                     | Quit, after a confirmation                                                                                                                                                                                                                                          |
+| `c`                     | Create a package: pick a type, then fill in that type's form                                                                                                                                                                                                        |
+| `C`                     | Open the config editor                                                                                                                                                                                                                                              |
+| `E`                     | Edit the selected package, or a single version, as raw JSON                                                                                                                                                                                                         |
+| `b` / `B`               | Open the build menu for the marked entries                                                                                                                                                                                                                          |
+| `S`                     | Sync every local artifact to storage                                                                                                                                                                                                                                |
+| `v`                     | Verify every manifest against its `.md5` sidecar                                                                                                                                                                                                                    |
+| `H`                     | Toggle hidden on the marked entries                                                                                                                                                                                                                                 |
+| `F`                     | Toggle frozen on the marked entries                                                                                                                                                                                                                                 |
+| `d` / `D`               | Delete the marked entries from the manifests, after a confirmation                                                                                                                                                                                                  |
+| `R`                     | Remove the marked entries' stored artifacts, after a confirmation                                                                                                                                                                                                   |
+| `I`                     | Initialize an s3 backend's bucket, as [`bodega init`](#bodega-init-backend) does, after a confirmation naming the backend, bucket and region. It acts on s3 backends only, and asks which one when several are configured. Esc cancels while it reaches the backend |
+| `L`                     | Query the audit log                                                                                                                                                                                                                                                 |
+| `Q`                     | Open the refusal queue: `a` approves and `x` dismisses the row under the cursor, each after prompting for a reason, and `r` reloads it; see [`bodega queue`](#bodega-queue-listapprovedismiss)                                                                      |
+| `i`                     | Open the host inventory; see [Inventory popup](#inventory-popup)                                                                                                                                                                                                    |
+| `u`                     | Open the traffic popup, as [`bodega stats`](#bodega-stats) prints it: `w` cycles 24h, 7d and 30d, `Enter` opens a host, `/` takes a `host:`, `ip:` or `pkg:` term, `Esc` goes back                                                                                  |
+| `G`                     | Configure an [integration](#integrations-view): pick a type, then fill in the form generated from its descriptor                                                                                                                                                    |
+| `T`                     | Open the token manager                                                                                                                                                                                                                                              |
+| `Ctrl+R`                | Reload the manifests (any pane)                                                                                                                                                                                                                                     |
 
 An action on "the marked entries" acts on the entry under the cursor when nothing is marked.
 
@@ -15413,8 +15465,8 @@ A terminal too narrow for two columns gets the single-column list back, taller t
 
 ### Inventory popup
 
-`i` opens the hosts `bodega inventory hosts` lists: identity, sources, latest report, the sources gone silent and the finding counts by class.
-`Enter` on a host opens its report as `bodega inventory report` prints it, with the components the catalog holds advisories against first.
+`i` opens the hosts [`bodega inventory hosts`](#bodega-inventory-sourcesbindunbindunboundreporthostsby-packageacceptbaseline) lists: identity, sources, latest report, the sources gone silent and the finding counts by class.
+`Enter` on a host opens its report as [`bodega inventory report`](#bodega-inventory-sourcesbindunbindunboundreporthostsby-packageacceptbaseline) prints it, with the components the catalog holds advisories against first.
 The components, the sources and any source disagreements scroll as one list sized to the terminal, so a long disagreement list never pushes the first flagged component off screen; `Up`/`Down` scroll it, `Esc`, `Backspace`, `Left` or `h` returns to the hosts, and `q` closes the popup from either view.
 `r` on the hosts reloads them.
 
@@ -15432,9 +15484,9 @@ Editing a field pins its key even when you type back the value already shown: `b
 The log line names the keys that reached the file.
 
 `Ctrl+R` reaches the ten fields on the form and nothing else.
-Every other key in the file survives it: `token`, `deny_list`, `admin_permit_cidr`, `audit_db`, `discover_mode`, `apt_codename`, the upstream keys and the TLS pair.
+Every other key in the file survives it: [`token`](#configuration), [`deny_list`](#bodega-acl-admindenyproxies-addremovelist-cidr), [`admin_permit_cidr`](#bodega-acl-admindenyproxies-addremovelist-cidr), [`audit_db`](#configuration), [`discover_mode`](#configuration), `apt_codename`, the upstream keys and the TLS pair.
 Its log line names the keys it removed.
-Clearing an `admin_permit_cidr` you no longer want is `bodega acl admin`, not a reset.
+Clearing an `admin_permit_cidr` you no longer want is [`bodega acl admin`](#bodega-acl-admindenyproxies-addremovelist-cidr), not a reset.
 
 The reset deletes those ten keys rather than writing the built-in defaults into them, and the difference shows the moment a flag is in play.
 A save writes only what differs from the resolved config, so under `bodega --region us-west-2 shell`, where `us-west-2` is also the built-in default, assigning the default back is a difference of nothing: the file went on naming `us-east-1` and the log line said the fields were already at their defaults.
@@ -15442,22 +15494,22 @@ A save writes only what differs from the resolved config, so under `bodega --reg
 An absent key already means "use the built-in default" everywhere else, it keeps meaning that if a later release changes what the default is, and it is the one form the diff cannot skip.
 
 The form edits no ACL.
-`deny_list`, `admin_permit_cidr` and `trusted_proxies` are seeded from the config file on first start and inert afterwards, so a field writing them to `config.json` would accept a value, save it, report success and change nothing about who the server refuses.
-Edit them with `bodega acl deny`, `bodega acl admin` and `bodega acl proxies`; the form says so under its title.
+`deny_list`, `admin_permit_cidr` and [`trusted_proxies`](#a-forwarded-address-needs-trusted_proxies-answered) are seeded from the config file on first start and inert afterwards, so a field writing them to `config.json` would accept a value, save it, report success and change nothing about who the server refuses.
+Edit them with [`bodega acl deny`](#bodega-acl-admindenyproxies-addremovelist-cidr), `bodega acl admin` and [`bodega acl proxies`](#bodega-acl-admindenyproxies-addremovelist-cidr); the form says so under its title.
 
 ### Details pane
 
 Two fields report where an entry's bytes are.
-**Stored** answers whether the probe found the primary artifact and names the backend it looked on (`yes (backend default)`); **Object** prints that object's URI, prefixed with the backend's own label — `file://<storage_path>` for a local backend, `gs://<bucket>` for a gcs one, `s3://<bucket>` for an s3 one on AWS and `s3+<scheme>://<host>/<bucket>` for one reached through an `endpoint` that is not AWS's own (see [how a label is derived](#storage-backends)).
+**Stored** answers whether the probe found the primary artifact and names the backend it looked on (`yes (backend default)`); **Object** prints that object's URI, prefixed with the backend's own label — `file://<storage_path>` for a local backend, `gs://<bucket>` for a gcs one, `s3://<bucket>` for an s3 one on AWS and `s3+<scheme>://<host>/<bucket>` for one reached through an [`endpoint`](#configuration) that is not AWS's own (see [how a label is derived](#storage-backends)).
 Both read the backend the manifest entry records, so a local-only install reports its own disk rather than a bucket it never configured.
 
-Neither field is derived from `bucket`: an install carrying a leftover `bucket` key alongside `"storage_backend": "local"` printed an `s3://` URI over bytes on its own disk through v1.
+Neither field is derived from [`bucket`](#configuration): an install carrying a leftover `bucket` key alongside `"storage_backend": "local"` printed an `s3://` URI over bytes on its own disk through v1.
 
 The last fields of an entry are its client configuration: the file a client of that type installs, as [Client configuration](#client-configuration) shows it, with a **Path** row under it naming where the file goes on each operating system.
 The label names the file rather than assuming a URL: **pip.conf**, **.npmrc**, **Cargo config**, **Go env**, **repositories.yaml** for helm, **Git config**, **make.conf**, **Sources** for apt, **Repository conf** for freebsd.
 A binary, and a git entry's stored bundle, get a **Package URL** instead, which has no path.
 
-The pane renders through the same package as `client_config` on `GET /api/v1/packages/{type}/{name}` and the web dashboard, and every value carries the base URL `public_url` and the TLS pair resolve to, so a pane behind a terminating proxy prints what a client outside it reaches.
+The pane renders through the same package as `client_config` on `GET /api/v1/packages/{type}/{name}` and the web dashboard, and every value carries the base URL [`public_url`](#public_url) and the TLS pair resolve to, so a pane behind a terminating proxy prints what a client outside it reaches.
 A type with several variants shows one: the suite described below for apt, the first ABI that renders for freebsd, the first version for a binary or a git bundle.
 
 A multi-line value is rendered one source line per row and never reflowed, so a pane too narrow for a line cuts it at the right edge instead of wrapping it.
@@ -15472,7 +15524,7 @@ Two things it does that are not obvious:
   An entry naming a suite outside that set reaches no index, and a line pointing at it 404s the whole `dists/` path, which apt reports as "Unable to locate package" — the message a misspelled name produces.
   The fallback is the first served suite.
   `GET /api/v1/status` lists such entries under `apt.unserved`.
-- **The signing state comes from the key file, not the running server.** The pane applies the same acceptance test `bodega serve` does — the key must load, and both its armored and dearmored public forms must render — but it reads the file.
+- **The signing state comes from the key file, not the running server.** The pane applies the same acceptance test [`bodega serve`](#bodega-serve-flags) does — the key must load, and both its armored and dearmored public forms must render — but it reads the file.
   A server that already loaded a key keeps signing after the file is deleted, because a reload never takes signing away (see [Rotation](#rotation)), so the two disagree until a restart.
   A note beside the stanza says so and points at `GET /api/v1/status`, which reports what the server is actually doing.
 
@@ -15490,7 +15542,7 @@ Two things follow from that:
 - **`NAME` is the column that gives up width first, and it loses its head.** A package name is a path whose identifying part is at the end, so a truncated one reads `…orts/InRelease`.
   Every other column is short enough to print whole; widen the terminal to see a name in full.
 
-`bodega audit events` prints the same data as fixed-width text for a pipeline.
+[`bodega audit events`](#bodega-audit-events-flags) prints the same data as fixed-width text for a pipeline.
 
 ### Build stages
 
@@ -15525,7 +15577,7 @@ The screenshots below are of the web UI; every view they show that is not in the
 
 - **Live metrics**: package, version, frozen, hidden, dependency and orphan counts, total artifact size when any is stored, and packages by type
 - **Version detail**: checksum and verification, frozen state, the hosts a version was captured on, its OSV advisories, and the version-scoped manifest
-- **Copy utilities**: one-click copy for each client configuration file the server renders for the package (`client_config` on `GET /api/v1/packages/{type}/{name}`) and for the Package JSON Config, which leaves `client_config` out so it stays a manifest `bodega pkg import` accepts
+- **Copy utilities**: one-click copy for each client configuration file the server renders for the package (`client_config` on `GET /api/v1/packages/{type}/{name}`) and for the Package JSON Config, which leaves `client_config` out so it stays a manifest [`bodega pkg import`](#bodega-pkg-import-file-file) accepts
 - **Browser-based browsing**: explore packages by type and version, and apt packages by release (see [Apt releases](#apt-releases))
 - **Sign-in**: paste a bodega token at the top right, or press **sign in with {provider}** for each OIDC provider configured, to start a session that acts as that token.
   See [Web sign-in](#web-sign-in) and [Browser sign-in](#browser-sign-in)
@@ -15565,7 +15617,7 @@ Under the counts, the header names the running server's version, `bodega v1.4.0`
 A release stamp, `X.Y.Z` or `X.Y.Z-{prerelease}` with or without a leading `v` (`0.2.0-rc.1` from a GoReleaser build), links to its release notes on GitHub at the `v` tag, `releases/tag/v0.2.0-rc.1`.
 Any other build, such as `dev`, a bare commit (`5a1cdb7d`) or a `git describe` form (`v0.2.0-rc.1-12-g5a1cdb7`), links to the commit it was built from, the full SHA in the `commit` field of the same response.
 A stamp ending in `-dirty`, or a build whose `commit` is `none` or missing, is plain text, because no published commit holds what it runs.
-The server leaves `version` and `commit` out for a caller outside `admin_permit_cidr`, so that reader sees no version at all.
+The server leaves `version` and `commit` out for a caller outside [`admin_permit_cidr`](#bodega-acl-admindenyproxies-addremovelist-cidr), so that reader sees no version at all.
 
 Beside it, a **GitHub** link to [the bodega repository](https://github.com/ravinald/bodega) is shown to every reader and opens in a new tab.
 
@@ -15592,13 +15644,13 @@ The flagged-versions total and each advisory's version count filter the tree to 
 Below it, a Captures table lists up to 50 hosts that any version's `_origin` names, with how many versions its capture put in the catalog and how many are flagged, worst first, and says how many more there are.
 Only a reader holding `admin` sees it, because only that reader is sent `_origin` (see [What each reader sees](#what-each-reader-sees)).
 
-A name, there or in a version's detail, opens that capture's page: each version the import recorded from that host, flagged first, with its release, and the `bodega profile create CLASS --from-origin {host} --out CLASS.json` line that turns the capture into a host-class baseline (see [Building a profile from a host](#building-a-profile-from-a-host)).
-A capture is what one import recorded, not what the host runs today; that is [`bodega inventory report`](#reconciliation).
+A name, there or in a version's detail, opens that capture's page: each version the import recorded from that host, flagged first, with its release, and the [`bodega profile create CLASS --from-origin {host} --out CLASS.json`](#bodega-profile-createlistshowbindunbindsetaddremovedeletepinpinsunpindiffcheck) line that turns the capture into a host-class baseline (see [Building a profile from a host](#building-a-profile-from-a-host)).
+A capture is what one import recorded, not what the host runs today; that is [`bodega inventory report`](#bodega-inventory-sourcesbindunbindunboundreporthostsby-packageacceptbaseline) (see [Reconciliation](#reconciliation)).
 Opening a package lists its versions in one table (the releases it is filed under, host count, advisory count, frozen or hidden), and a type's page adds that type's most-flagged packages.
 
 ![A capture page, Captured from web-01: two versions in the catalog name web-01 as their origin and one is flagged, with a Filter the tree link, the bodega profile create line with its copy link, and a table of openssl and curl with their versions and advisory counts](images/web-capture-light.png)
 
-Last, the refusal queue lists open refusals with the `bodega queue approve` and `bodega queue dismiss` lines that resolve each.
+Last, the refusal queue lists open refusals with the [`bodega queue approve`](#bodega-queue-listapprovedismiss) and [`bodega queue dismiss`](#bodega-queue-listapprovedismiss) lines that resolve each.
 It appears only to a reader `GET /api/v1/queue` answers, an admin inside `admin_permit_cidr`.
 
 The **Hosts** button lists every mapped host with its latest report, and a host's page classifies each installed package against what bodega served and cataloged, the same report [`bodega inventory report`](#reconciliation) prints:
@@ -15628,9 +15680,9 @@ The pulls chart's y axis runs from 0 to the window's largest pull count, and its
 Active hosts counts distinct identities plus the client addresses that sent pulls with no identity.
 
 The **Hosts** table needs an admin sign-in, because `/api/v1/stats/hosts` is admin-gated; signed out, the page says so in place of the table.
-When the server refuses the read (HTTP 403), the table's place holds the cause the server gave and nothing else: an address outside `admin_permit_cidr`, with the address the server saw and `bodega acl admin add {cidr}` to run on the bodega host; a sign-in that no longer reaches the server, with a prompt to sign in again; or the scope the token lacks.
+When the server refuses the read (HTTP 403), the table's place holds the cause the server gave and nothing else: an address outside `admin_permit_cidr`, with the address the server saw and [`bodega acl admin add {cidr}`](#bodega-acl-admindenyproxies-addremovelist-cidr) to run on the bodega host; a sign-in that no longer reaches the server, with a prompt to sign in again; or the scope the token lacks.
 A refusal naming none of these shows the server's text as it arrived.
-Behind a reverse proxy, `trusted_proxies` decides which address the server sees, and the server's log records it on the `admin endpoint blocked` line as `client_ip`.
+Behind a reverse proxy, [`trusted_proxies`](#a-forwarded-address-needs-trusted_proxies-answered) decides which address the server sees, and the server's log records it on the `admin endpoint blocked` line as `client_ip`.
 
 The table lists every identity an identity binding or an inventory mapping names, plus the hosts that fetched in the window; a client address no binding resolves appears only for a window it fetched in.
 Its **Last seen** cell reads `never` for an identity that has never fetched, and `not in this window` for one whose latest fetch precedes the window, both at 0 pulls.
@@ -15659,7 +15711,7 @@ The search box takes one term, matched exactly:
 | `ip:{addr}`         | That client address's drill-down                 |
 | `pkg:{type}/{name}` | The hosts that pulled that package in the window |
 
-Under an `audit_sink` that keeps no table (`syslog`, `jsonl`) the API answers 501, and the page names the sink and shows the storage table alone rather than a page of zeros.
+Under an [`audit_sink`](#configuration) that keeps no table (`syslog`, `jsonl`) the API answers 501, and the page names the sink and shows the storage table alone rather than a page of zeros.
 
 ---
 
@@ -15677,14 +15729,14 @@ manifests/
 ```
 
 Every manifest write emits its `.md5` sidecar in the same operation, through one helper that all four writers (`SavePackage`, `SaveIndex`, `SaveGraph`, `SaveMetrics`) go through.
-Reads do not verify; `bodega pkg verify` is what compares a manifest against its sidecar, and `bodega --break-glass-update-md5 <type|all>` recomputes one after a deliberate manual edit.
+Reads do not verify; [`bodega pkg verify`](#bodega-pkg-verify) is what compares a manifest against its sidecar, and `bodega --break-glass-update-md5 <type|all>` recomputes one after a deliberate manual edit.
 
 ---
 
 ## Storage Layout
 
 The key layout is the same regardless of backend (local filesystem or S3).
-Every key is derived in one place, `manifest.ArtifactKeys` and its per-type helpers, which the uploader, every server handler, `bodega build status`, `bodega pkg move` and the delete path all resolve through.
+Every key is derived in one place, `manifest.ArtifactKeys` and its per-type helpers, which the uploader, every server handler, [`bodega build status`](#bodega-build-status-type), [`bodega pkg move`](#bodega-pkg-move-type-nameversion---to-backend) and the delete path all resolve through.
 
 A name containing a slash is encoded to `--` for every type **except gomod**, which keeps its slashes: a Go client requests `GET /<module>/@v/<version>.zip` with the module path verbatim, and nothing on the wire can rewrite it back.
 So `@example-corp/widget-cli` stores as `npm/@example-corp--widget-cli/@example-corp--widget-cli-1.5.0.tgz` while `example.com/example-corp/widget` stores as `gomod/example.com/example-corp/widget/@v/...`.
@@ -15799,11 +15851,11 @@ Credentials come from the AWS default chain, the same one the service reads.
 
 **Against an S3-compatible store**, three variables configure the suite's client the way the three config keys configure the driver:
 
-| Variable                           | Config key   |
-| ---------------------------------- | ------------ |
-| `BODEGA_S3_CONFORMANCE_ENDPOINT`   | `endpoint`   |
-| `BODEGA_S3_CONFORMANCE_PATH_STYLE` | `path_style` |
-| `BODEGA_S3_CONFORMANCE_CHECKSUMS`  | `checksums`  |
+| Variable                           | Config key                     |
+| ---------------------------------- | ------------------------------ |
+| `BODEGA_S3_CONFORMANCE_ENDPOINT`   | [`endpoint`](#configuration)   |
+| `BODEGA_S3_CONFORMANCE_PATH_STYLE` | [`path_style`](#configuration) |
+| `BODEGA_S3_CONFORMANCE_CHECKSUMS`  | [`checksums`](#configuration)  |
 
 ```bash
 AWS_REGION=us-ord \
@@ -15813,7 +15865,7 @@ BODEGA_S3_CONFORMANCE_CHECKSUMS=when_required \
 ```
 
 Naming an endpoint is the same promise `BODEGA_S3_CONFORMANCE` makes: with it set, unresolved credentials fail the run.
-`TestInitBucketAgainstALiveBucket` runs as `bodega init --allow-unsupported` does when an endpoint is set, so a control the store lacks is logged rather than failed.
+`TestInitBucketAgainstALiveBucket` runs as [`bodega init --allow-unsupported`](#bodega-init-backend) does when an endpoint is set, so a control the store lacks is logged rather than failed.
 The suite does not check the endpoint's scheme; that is `config.Load`'s refusal, and the suite never reads a config file.
 
 **Each store gets its own bucket**, named `bodega-conf-` plus 24 hex characters.
