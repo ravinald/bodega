@@ -90,7 +90,7 @@ GoReleaser creates each release as a draft, and `release.yml` publishes it only 
 `release-verify.yml` re-checks the newest published release daily, so an asset replaced or an attestation lost after publishing fails a run.
 The build job runs in the `release` environment, which requires a reviewer's approval before the job starts and admits deployments from `v*` tags only.
 
-What is not yet proven, tracked in [#278](https://github.com/ravinald/bodega/issues/278):
+What is not yet proven, tracked in [#526](https://github.com/ravinald/bodega/issues/526):
 
 - **No release has been cut,** so the provenance has never been produced or verified outside a snapshot build.
 

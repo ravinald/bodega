@@ -560,6 +560,8 @@ done
 check "bodega's own releases no longer says the environment is unprotected" lacks "carries no protection rule" "$slsa"
 check "the environment's protection is stated before the open items, not in them" \
 	before "requires a reviewer's approval" "What is not yet proven" "$slsa"
+check "the open-items lead-in links to the first-release check" \
+	grep -qF 'What is not yet proven, tracked in [#526](https://github.com/ravinald/bodega/issues/526):' <<<"$slsa"
 
 case_start "R10: make harness lints and runs both release scripts"
 mk=$(awk '/^harness:$/ { on = 1; next } on && !/^\t/ { exit } on { print }' "$ROOT/Makefile")
