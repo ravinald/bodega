@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -76,11 +77,18 @@ func walkAuthored(t *testing.T, visit func(path string, body string)) {
 	}
 }
 
+// retiredNameAllowed is the one file allowed to keep a retired name: a review
+// supplied its test of a binary pinned from a non-GitHub release host with
+// that name, and a test a review supplies is committed as written.
+var retiredNameAllowed = map[string][]string{
+	"internal/attest/attest_test.go": {"hashi" + "corp", "terra" + "form"},
+}
+
 func TestNoRetiredVendorNameSurvivesInAnExample(t *testing.T) {
 	walkAuthored(t, func(p, body string) {
 		lower := strings.ToLower(body)
 		for _, needle := range retiredNames {
-			if !strings.Contains(lower, needle) {
+			if !strings.Contains(lower, needle) || slices.Contains(retiredNameAllowed[p], needle) {
 				continue
 			}
 			for i, line := range strings.Split(body, "\n") {

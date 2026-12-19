@@ -53,6 +53,8 @@ const (
 	ResultNotAttempted      = "not-attempted"
 	AvailabilityUnavailable = "unavailable"
 	IntegrityMethodHash     = "hash"
+	SignatureMethodSigstore = "sigstore"
+	SignatureMethodGPG      = "gpg"
 )
 
 // StatementType is the in-toto Statement v1 type.
@@ -102,14 +104,18 @@ type Predicate struct {
 	// UnmarshalJSON reads it so those envelopes still verify; it is never
 	// marshaled, so a re-signed statement cannot carry the array form.
 	LegacyResolvedFrom []string `json:"-"`
-	// UpstreamProvenance and PublisherSignature are what the admission row's
-	// upstream_provenance check concluded about the publisher's own signed
-	// provenance. Both carry the same verdict and identity, because the
-	// provenance and the signature over it are one Sigstore bundle verified
-	// together; they differ only in how the draft spells a verdict nobody
-	// reached. See AvailabilityOf and PublisherSignatureOf.
-	UpstreamProvenance Availability `json:"upstreamProvenance"`
-	PublisherSignature Availability `json:"publisherSignature"`
+	// UpstreamAttestations and PublisherSignature are what the admission
+	// row's upstream_provenance check concluded about the publisher's own
+	// signed provenance. They carry the same verdict, because the provenance
+	// and the signature over it are one bundle verified together; they differ
+	// in how the draft spells a verdict nobody reached and in what each names.
+	// See UpstreamAttestationsOf and PublisherSignatureOf.
+	UpstreamAttestations []UpstreamAttestation `json:"upstreamAttestations,omitempty"`
+	PublisherSignature   Availability          `json:"publisherSignature"`
+	// UpstreamProvenance is the single object an envelope signed before the
+	// draft renamed it to upstreamAttestations carried. UnmarshalJSON reads
+	// it so those envelopes still verify and print; it is never marshaled.
+	UpstreamProvenance Availability `json:"-"`
 	// Integrity says the subject digest was checked against the bytes.
 	// NewStatement is reached only after emit refuses a pin with no sha256,
 	// and the pinned sha256 is what the fetch verified the bytes against, so
@@ -117,19 +123,21 @@ type Predicate struct {
 	Integrity Integrity `json:"integrity"`
 }
 
-// UnmarshalJSON decodes resolvedFrom in either form: the draft's
-// ResolvedFromRef object, or the pre-E29 array of name-only descriptors,
-// whose names land in LegacyResolvedFrom.
+// UnmarshalJSON decodes resolvedFrom in either form, the draft's
+// ResolvedFromRef object or the pre-E29 array of name-only descriptors whose
+// names land in LegacyResolvedFrom, and the decode-only upstreamProvenance.
 func (p *Predicate) UnmarshalJSON(data []byte) error {
 	type fields Predicate
 	var wire struct {
 		fields
-		ResolvedFrom json.RawMessage `json:"resolvedFrom"`
+		ResolvedFrom       json.RawMessage `json:"resolvedFrom"`
+		UpstreamProvenance Availability    `json:"upstreamProvenance"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
 	*p = Predicate(wire.fields)
+	p.UpstreamProvenance = wire.UpstreamProvenance
 	raw := bytes.TrimSpace(wire.ResolvedFrom)
 	switch {
 	case len(raw) == 0 || bytes.Equal(raw, []byte("null")):
@@ -167,10 +175,28 @@ type RequiredByRef struct {
 }
 
 // Integrity is the draft's integrity verdict: how the artifact was checked,
-// and what the check concluded.
+// what the check concluded, and the digest it was checked against, which the
+// draft requires when the result is verified.
 type Integrity struct {
-	Method string `json:"method,omitempty"`
-	Result string `json:"result,omitempty"`
+	Method   string            `json:"method,omitempty"`
+	Result   string            `json:"result,omitempty"`
+	Expected map[string]string `json:"expected,omitempty"`
+}
+
+// UpstreamAttestation is one entry of the draft's upstreamAttestations: the
+// predicate type of the upstream statement, and either the verification
+// result or why there was nothing to verify. Ref is the digest of the bundle
+// that was verified, as "sha256:{hex}", set only when the row recorded one.
+type UpstreamAttestation struct {
+	PredicateType string        `json:"predicateType"`
+	Ref           string        `json:"ref,omitempty"`
+	Verification  *Verification `json:"verification,omitempty"`
+	Availability  string        `json:"availability,omitempty"`
+}
+
+// Verification is an upstreamAttestations entry's verification object.
+type Verification struct {
+	Result string `json:"result"`
 }
 
 // Platform identifies the bodega instance that admitted the artifact.
@@ -196,9 +222,22 @@ type Availability struct {
 	SourceRepositoryURI string `json:"sourceRepositoryUri,omitempty"`
 	WorkflowRef         string `json:"workflowRef,omitempty"`
 	BuilderID           string `json:"builderId,omitempty"`
+	// Method and KeyID name how a verified publisher signature was checked
+	// and the key that made it, which the draft requires when Result is
+	// verified: sigstore and the certificate's source repository, or gpg and
+	// the OpenPGP key fingerprint of a Helm .prov signature.
+	Method string `json:"method,omitempty"`
+	KeyID  string `json:"keyId,omitempty"`
 	// BundleDigest is the digest of the Sigstore bundle that was verified,
 	// as an in-toto digest set.
 	BundleDigest map[string]string `json:"bundleDigest,omitempty"`
+}
+
+// IsZero reports whether a carries nothing, which is how a decoded predicate
+// shows that its envelope held no upstreamProvenance object.
+func (a Availability) IsZero() bool {
+	return a.Result == "" && a.Availability == "" && a.LegacyStatus == "" && a.SourceRepositoryURI == "" &&
+		a.WorkflowRef == "" && a.BuilderID == "" && a.Method == "" && a.KeyID == "" && len(a.BundleDigest) == 0
 }
 
 // UnmarshalJSON decodes the draft's fields and the pre-E27 status key, which

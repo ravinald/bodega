@@ -420,7 +420,11 @@ func TestAdmitRecordsVerifiedPypiProvenance(t *testing.T) {
 		sig.BuilderID != p.BuilderID || sig.BundleDigest["sha256"] != digest {
 		t.Errorf("publisherSignature = %+v, want verified with the row's identity", sig)
 	}
-	if st.Predicate.UpstreamProvenance.Result != attest.ResultVerified {
-		t.Errorf("upstreamProvenance = %+v", st.Predicate.UpstreamProvenance)
+	if ups := st.Predicate.UpstreamAttestations; len(ups) != 1 || ups[0].Verification == nil || ups[0].Verification.Result != attest.ResultVerified ||
+		ups[0].PredicateType != p.PredicateType || ups[0].Ref != p.BundleDigest {
+		t.Errorf("upstreamAttestations = %+v, want one verified entry naming the row's predicate type and bundle", ups)
+	}
+	if sig.Method != attest.SignatureMethodSigstore || sig.KeyID != repo {
+		t.Errorf("publisherSignature method %q keyId %q, want sigstore and %s", sig.Method, sig.KeyID, repo)
 	}
 }

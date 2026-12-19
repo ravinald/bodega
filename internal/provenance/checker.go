@@ -325,46 +325,12 @@ func publisherName(p *Publisher) any {
 func (c *Checker) evaluate(ctx context.Context, pm *manifest.PackageManifest, ve *manifest.VersionEntry) Evidence {
 	v := c.Verifier
 	switch pm.Type {
+	case manifest.TypeBinary, manifest.TypeGit:
+		return c.evaluateGitHub(ctx, pm, ve)
 	case manifest.TypeNpm:
 		return v.Npm(ctx, ve.URL, pm.Name, strings.TrimSpace(ve.Version))
 	case manifest.TypePypi:
 		return v.Pypi(ctx, ve.URL, pm.Name, strings.TrimSpace(ve.Version))
-	case manifest.TypeBinary:
-		rel, ok := v.ParseReleaseAsset(ve.URL)
-		if !ok {
-			return unavailable("%s is not a GitHub release asset, and binaries from anywhere else carry no provenance bodega reads", ve.URL)
-		}
-		digest := entrySHA256(ve)
-		if digest == "" {
-			var err error
-			if digest, err = v.ReleaseAssetDigest(ctx, rel); err != nil {
-				return unknown("the release lookup for %s/%s@%s failed, so %s's digest and its attestations are unknown: %v", rel.Owner, rel.Repo, rel.Tag, rel.Asset, err)
-			}
-		}
-		if digest == "" {
-			return unavailable("neither the entry nor release %s/%s@%s records a sha256 for %s, so no attestation can be looked up before the fetch", rel.Owner, rel.Repo, rel.Tag, rel.Asset)
-		}
-		return v.GitHubAttestations(ctx, rel.Owner, rel.Repo, digest)
-	case manifest.TypeGit:
-		owner, repo, ok := v.ParseRepo(ve.URL)
-		if !ok {
-			return unavailable("%s is not a GitHub repository, and git sources from anywhere else carry no provenance bodega reads", ve.URL)
-		}
-		if !ve.IsRelease() {
-			return unavailable("a bare clone of %s/%s is not a release asset; provenance is checked for release archives only", owner, repo)
-		}
-		asset := ve.Ref + ".tar.gz"
-		digest := entrySHA256(ve)
-		if digest == "" {
-			var err error
-			if digest, err = v.PublishedSHA256(ctx, owner, repo, ve.Ref, asset); err != nil {
-				return unknown("reading the SHA256SUMS release %s/%s@%s publishes failed, so %s's digest and its attestations are unknown: %v", owner, repo, ve.Ref, asset, err)
-			}
-		}
-		if digest == "" {
-			return unavailable("release %s/%s@%s publishes no sha256 for %s, so no attestation can be looked up before the fetch", owner, repo, ve.Ref, asset)
-		}
-		return v.GitHubAttestations(ctx, owner, repo, digest)
 	case manifest.TypeHelm:
 		return v.Helm(ctx, pm.Name, strings.TrimSpace(ve.Version), ve.URL, entrySHA256(ve))
 	}
@@ -372,6 +338,60 @@ func (c *Checker) evaluate(ctx context.Context, pm *manifest.PackageManifest, ve
 		return unavailable("%s", why)
 	}
 	return unavailable("%s has no provenance mechanism bodega reads", pm.Type)
+}
+
+// evaluateGitHub reads a binary or git pin's provenance from GitHub. Every
+// outcome past the point where the URL is taken as a GitHub release records
+// GitHubRelease, so a failed or empty lookup still says one was made.
+func (c *Checker) evaluateGitHub(ctx context.Context, pm *manifest.PackageManifest, ve *manifest.VersionEntry) Evidence {
+	ev, looked := c.lookupGitHub(ctx, pm, ve)
+	ev.GitHubRelease = looked
+	return ev
+}
+
+// lookupGitHub reports, beside the evidence, whether ve's URL was taken as a
+// GitHub release asset or a GitHub repository at a release ref.
+func (c *Checker) lookupGitHub(ctx context.Context, pm *manifest.PackageManifest, ve *manifest.VersionEntry) (Evidence, bool) {
+	v := c.Verifier
+	switch pm.Type {
+	case manifest.TypeBinary:
+		rel, ok := v.ParseReleaseAsset(ve.URL)
+		if !ok {
+			return unavailable("%s is not a GitHub release asset, and binaries from anywhere else carry no provenance bodega reads", ve.URL), false
+		}
+		digest := entrySHA256(ve)
+		if digest == "" {
+			var err error
+			if digest, err = v.ReleaseAssetDigest(ctx, rel); err != nil {
+				return unknown("the release lookup for %s/%s@%s failed, so %s's digest and its attestations are unknown: %v", rel.Owner, rel.Repo, rel.Tag, rel.Asset, err), true
+			}
+		}
+		if digest == "" {
+			return unavailable("neither the entry nor release %s/%s@%s records a sha256 for %s, so no attestation can be looked up before the fetch", rel.Owner, rel.Repo, rel.Tag, rel.Asset), true
+		}
+		return v.GitHubAttestations(ctx, rel.Owner, rel.Repo, digest), true
+	case manifest.TypeGit:
+		owner, repo, ok := v.ParseRepo(ve.URL)
+		if !ok {
+			return unavailable("%s is not a GitHub repository, and git sources from anywhere else carry no provenance bodega reads", ve.URL), false
+		}
+		if !ve.IsRelease() {
+			return unavailable("a bare clone of %s/%s is not a release asset; provenance is checked for release archives only", owner, repo), false
+		}
+		asset := ve.Ref + ".tar.gz"
+		digest := entrySHA256(ve)
+		if digest == "" {
+			var err error
+			if digest, err = v.PublishedSHA256(ctx, owner, repo, ve.Ref, asset); err != nil {
+				return unknown("reading the SHA256SUMS release %s/%s@%s publishes failed, so %s's digest and its attestations are unknown: %v", owner, repo, ve.Ref, asset, err), true
+			}
+		}
+		if digest == "" {
+			return unavailable("release %s/%s@%s publishes no sha256 for %s, so no attestation can be looked up before the fetch", owner, repo, ve.Ref, asset), true
+		}
+		return v.GitHubAttestations(ctx, owner, repo, digest), true
+	}
+	return unavailable("%s has no provenance mechanism bodega reads", pm.Type), false
 }
 
 // entrySHA256 is the sha256 the manifest entry already pins, if any.

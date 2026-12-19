@@ -753,7 +753,7 @@ The re-vet signs a newer envelope whose decision is `policy_blocked`, and the at
 A consumer that verified an envelope earlier and kept it is not told: the old statement still verifies, because it is still true of the moment it describes.
 
 It does not prove that the artifact is safe, or that the policy was a good one.
-`upstreamProvenance` and `publisherSignature` say what the admission's upstream provenance check concluded about the publisher's own signed provenance, in the SLSA draft's vocabulary: `result` is `verified`, `failed`, or `not-attempted` (`unverified` in `publisherSignature`), or `availability` is `unavailable` when the publisher published nothing, with the source repository and builder when the result is `verified`.
+`upstreamAttestations` and `publisherSignature` say what the admission's upstream provenance check concluded about the publisher's own signed provenance, in the SLSA draft's vocabulary: `verification.result` or `result` is `verified`, `failed`, or `not-attempted` (`unverified` in `publisherSignature`), or `availability` is `unavailable` when the publisher published nothing, with the source repository, builder, signing method and key when the result is `verified`.
 A `verified` there means only that the publisher's bundle verified cryptographically.
 A `mismatch` against the pinned publisher is reported in the `upstream_provenance` entry of `policyEvaluations`, not in `publisherSignature`.
 

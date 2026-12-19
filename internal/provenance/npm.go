@@ -140,6 +140,7 @@ func (v *Verifier) npmVersion(ctx context.Context, registry, name, version strin
 		}
 		if verified == nil {
 			id.Outcome = audit.ProvenanceVerified
+			id.PredicateType = st.PredicateType
 			verified = &Evidence{UpstreamProvenance: id,
 				Detail: "built by " + id.BuilderID + " from " + id.SourceRepositoryURI + " (" + id.WorkflowRef + ")"}
 		}

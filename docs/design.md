@@ -1216,27 +1216,40 @@ bodega signs one statement for every artifact it admits: an [in-toto Statement v
 
 The subject is the artifact's [purl](https://github.com/package-url/purl-spec) with its SHA-256, plus a `bodega.objectKey` annotation naming the storage key.
 npm, pypi (with a `file_name` qualifier naming the wheel), gomod and cargo use their registered purl types; the rest are `pkg:generic/<bodega type>/<name>`, because a `deb` purl needs a distribution vendor an apt entry does not record.
-The predicate carries `ingestionPlatform.id` ([`attestation_platform_id`](usage.md#configuration), defaulting to the public URL), `ingestedAt`, `policyEvaluations` (the admission row's decision, `policyDigest`, actor, identity and every check as recorded, with any of `allowlist`, `age`, `osv`, `upstream_provenance` and `name_similarity` the row lacks listed as `not_evaluated`), `resolvedFrom` and `requiredBy` (described below), and `upstreamProvenance` and `publisherSignature`.
+The predicate carries `ingestionPlatform.id` ([`attestation_platform_id`](usage.md#configuration), defaulting to the public URL), `ingestedAt`, `policyEvaluations` (the admission row's decision, `policyDigest`, actor, identity and every check as recorded, with any of `allowlist`, `age`, `osv`, `upstream_provenance` and `name_similarity` the row lacks listed as `not_evaluated`), `resolvedFrom` and `requiredBy` (described below), `upstreamAttestations`, `publisherSignature` and `integrity`.
 
-Those two carry the row's `upstream_provenance` outcome in the draft's vocabulary: a `result` (`verified`, `failed`, and `not-attempted` in `upstreamProvenance` or `unverified` in `publisherSignature`, the only value the draft gives that field for a verdict nobody reached), or `availability: unavailable` when the publisher published nothing to verify.
-When `result` is `verified` they also carry the `sourceRepositoryUri`, `workflowRef`, `builderId` and `bundleDigest` the signature named, and never otherwise.
-The predicate also carries `integrity`, always `{"method": "hash", "result": "verified"}`: the emitter refuses a pin with no SHA-256 before it builds a statement, and that SHA-256 is what the fetch checked the bytes against.
+`upstreamAttestations` and `publisherSignature` carry the row's `upstream_provenance` outcome in the draft's vocabulary.
+`upstreamAttestations` holds one entry for an npm or pypi pin, and for a `binary` or `git` pin only when bodega looked up a GitHub release for it, and is absent for every other pin, Helm included.
+The upstream provenance check records that lookup as `github_release` on the admission row: true once it takes a `binary` URL as a GitHub release asset, or a `git` URL as a GitHub repository at a release ref, whatever the lookup then finds.
+The emitter reads that field and never the check's free-text detail, so a `binary` from another host (a zip from `releases.example.com`, say), a bare clone, and a row admitted before the field existed carry no entry.
+
+The entry's `predicateType` is the predicate type of the statement that verified, as the admission row recorded it in `predicate_type`; a row with none, which is every row written before bodega recorded it and every row whose check did not verify, names `https://slsa.dev/provenance/v1` for npm and GitHub and `https://docs.pypi.org/attestations/publish/v1` for pypi.
+It then carries either `verification.result` (`verified`, `failed` or `not-attempted`) or `availability: unavailable` when the publisher published nothing to verify, and `ref`, `sha256:{hex}` of the Sigstore bundle, when the row recorded one.
+A bundle that did not verify is never recorded, so a `failed` entry has no `ref`.
+
+`publisherSignature` carries the same verdict as a `result` (`verified`, `failed`, or `unverified`, the only value the draft gives that field for a verdict nobody reached) or `availability: unavailable`.
+When its `result` is `verified` it also carries the `sourceRepositoryUri`, `workflowRef`, `builderId` and `bundleDigest` the signature named, and the `method` and `keyId` the draft requires: `gpg` and the signer's OpenPGP fingerprint for a Helm `.prov` signature, `sigstore` and the source repository URI for everything else.
+None of those fields appears for any other result.
+
+`integrity` is always `{"method": "hash", "result": "verified", "expected": {"sha256": "{hex}"}}`, where `expected` is the subject digest: the emitter refuses a pin with no SHA-256 before it builds a statement, and that SHA-256 is what the fetch checked the bytes against.
 
 The predicate follows the draft at [`4d3f9d44`](https://github.com/slsa-framework/slsa/blob/4d3f9d44a803aaa52eef08fdafd04a7409c263e7/spec/dependency-provenance.md) of slsa-framework/slsa, read on 2026-11-02 (`DraftRevision` in `internal/attest/attest.go`); a later change to the draft is recorded on [#277](https://github.com/ravinald/bodega/issues/277).
+Four parts of that draft are not emitted: `ingestor`, `upstream` and `ingestion`, the L3 isolation fields, and the array form of `policyEvaluations`, because a revocation statement carries a `policy_blocked` decision that the draft's allow/deny rule forbids.
 
-| Row outcome                                     | `upstreamProvenance`                         | `publisherSignature`                         |
-| ----------------------------------------------- | -------------------------------------------- | -------------------------------------------- |
-| `verified`                                      | `result: verified`, with the identity fields | `result: verified`, with the identity fields |
-| `invalid`                                       | `result: failed`                             | `result: failed`                             |
-| `unavailable`                                   | `availability: unavailable`                  | `availability: unavailable`                  |
-| `unknown`                                       | `result: not-attempted`                      | `result: unverified`                         |
-| `mismatch`, a bundle that verified              | `result: verified`, with the identity fields | `result: verified`, with the identity fields |
-| `mismatch`, no bundle after a pinned one        | `availability: unavailable`                  | `availability: unavailable`                  |
-| `not_evaluated`, no entry, or any other outcome | `result: not-attempted`                      | `result: unverified`                         |
+| Row outcome                                     | `upstreamAttestations` entry                | `publisherSignature`                                               |
+| ----------------------------------------------- | ------------------------------------------- | ------------------------------------------------------------------ |
+| `verified`                                      | `verification.result: verified`, with `ref` | `result: verified`, with the identity fields, `method` and `keyId` |
+| `invalid`                                       | `verification.result: failed`               | `result: failed`                                                   |
+| `unavailable`                                   | `availability: unavailable`                 | `availability: unavailable`                                        |
+| `unknown`                                       | `verification.result: not-attempted`        | `result: unverified`                                               |
+| `mismatch`, a bundle that verified              | `verification.result: verified`, with `ref` | `result: verified`, with the identity fields, `method` and `keyId` |
+| `mismatch`, no bundle after a pinned one        | `availability: unavailable`                 | `availability: unavailable`                                        |
+| `not_evaluated`, no entry, or any other outcome | `verification.result: not-attempted`        | `result: unverified`                                               |
 
 The admission row keeps its five outcomes, because `invalid` and `unknown` take different override rules and `mismatch` records the trust-on-first-use pin comparison, none of which the draft's vocabulary expresses; the mapping is in `internal/attest` alone.
 A `mismatch` therefore shows in the `upstream_provenance` entry of `policyEvaluations`, its status and detail, and not in either provenance object.
-An envelope signed before this vocabulary carries a single `status` in each object (`verified`, `unavailable`, `invalid`, `unknown` or `mismatch`, from the draft as it read on 2026-10-05); it still verifies, and [`bodega attest verify`](usage.md#bodega-attest) prints that status marked as the earlier vocabulary.
+An envelope signed before the draft renamed the object carries a single `upstreamProvenance` in place of `upstreamAttestations`, with no `method`, `keyId` or `integrity.expected`; it still verifies, [`bodega attest verify`](usage.md#bodega-attest) prints it as `upstream-provenance`, and the field is decoded only, so nothing bodega signs carries it again.
+An envelope signed before the `result` and `availability` vocabulary carries a single `status` in each provenance object (`verified`, `unavailable`, `invalid`, `unknown` or `mismatch`, from the draft as it read on 2026-10-05); it still verifies, and `bodega attest verify` prints that status marked as the earlier vocabulary.
 
 A gomod row's `checksum_database` entry reaches the statement the same way, as an entry of `policyEvaluations` with the row's status and a detail naming the outcome, the tree size and both `h1:` hashes; nothing maps it into `integrity` or either provenance object.
 A `verified` outcome proves that these bytes are the ones the public checksum database recorded for this module version, which is the record every go command checks, so every client is served the same ones, and that bodega held the bytes it fetched to those hashes before pinning them.

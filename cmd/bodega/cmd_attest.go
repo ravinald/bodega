@@ -250,15 +250,21 @@ what it observed:
 
 Any failed check exits non-zero.
 
-It then prints upstream-provenance and publisher-signature: whether the
-publisher's own signed provenance was verified at admission (verified, failed,
-unverified or not-attempted, or unavailable when the publisher published
-none), and the source repository, workflow, builder and bundle digest it
-named. An envelope signed before E27 prints its old status (verified,
-unavailable, invalid, unknown or mismatch) marked as the earlier draft's
-vocabulary. Neither fails verify; the admission's upstream_provenance
-evaluation is what the policy check reads, and it is where a mismatch against
-the pinned publisher shows.
+It then prints one upstream-attestation line per upstream statement the
+predicate names, with its predicate type and the digest of the bundle read
+(npm, pypi and GitHub release pins carry one), and publisher-signature, with
+the source repository, workflow, builder and bundle digest the signature
+named and the method and key that made it: sigstore and the source
+repository, or gpg and the key fingerprint of a Helm .prov signature. Both
+say whether the publisher's own signed provenance was verified at admission
+(verified, failed, unverified or not-attempted, or unavailable when the
+publisher published none), and only publisher-signature says unverified. An envelope signed before the
+draft renamed upstreamProvenance prints that object as upstream-provenance.
+An envelope signed before E27 prints its old status (verified, unavailable,
+invalid, unknown or mismatch) marked as the earlier draft's vocabulary. None
+of these fails verify; the admission's upstream_provenance evaluation is what
+the policy check reads, and it is where a mismatch against the pinned
+publisher shows.
 
 The trusted key IDs come from --key, or from attestation_keyids in the config
 file. Learn them somewhere other than the server being checked: the public key
@@ -317,8 +323,7 @@ server. distfiles bytes are not fetched: pass --artifact.`,
 				failed++
 				fmt.Fprintf(cmd.OutOrStdout(), "FAIL  %-15s expected %s\n      %-15s observed %s\n", r.Check, r.Expected, "", r.Observed)
 			}
-			printAvailability(cmd.OutOrStdout(), "upstream-provenance", st.Predicate.UpstreamProvenance)
-			printAvailability(cmd.OutOrStdout(), "publisher-signature", st.Predicate.PublisherSignature)
+			printUpstream(cmd.OutOrStdout(), st.Predicate)
 			if failed > 0 {
 				return fmt.Errorf("attestation for %s/%s@%s failed %d of %d checks", req.typ, req.name, req.version, failed, len(results))
 			}
@@ -346,6 +351,29 @@ func splitPackageSpec(spec string) (typ, name, version string, err error) {
 	return typ, rest[:i], rest[i+1:], nil
 }
 
+// printUpstream prints one upstream-attestation line per upstreamAttestations
+// entry, the upstream-provenance line of an envelope signed before the draft
+// renamed that object, and publisher-signature.
+func printUpstream(w io.Writer, p attest.Predicate) {
+	for _, e := range p.UpstreamAttestations {
+		status := e.Availability
+		if e.Verification != nil {
+			status = e.Verification.Result
+		}
+		if status == "" {
+			status = "(absent)"
+		}
+		fmt.Fprintf(w, "info  upstream-attestation %s %s\n", e.PredicateType, status)
+		if e.Ref != "" {
+			fmt.Fprintf(w, "      %-15s ref %s\n", "", e.Ref)
+		}
+	}
+	if !p.UpstreamProvenance.IsZero() {
+		printAvailability(w, "upstream-provenance", p.UpstreamProvenance)
+	}
+	printAvailability(w, "publisher-signature", p.PublisherSignature)
+}
+
 // printAvailability reports what the statement says about the publisher's
 // own provenance. It is information, not a check: what an unavailable or a
 // mismatch means for a consumer is that consumer's policy, and the admission
@@ -367,6 +395,7 @@ func printAvailability(w io.Writer, label string, a attest.Availability) {
 	fmt.Fprintf(w, "info  %-15s %s\n", label, status)
 	for _, f := range []struct{ k, v string }{
 		{"source", a.SourceRepositoryURI}, {"workflow", a.WorkflowRef}, {"builder", a.BuilderID},
+		{"method", a.Method}, {"keyId", a.KeyID},
 	} {
 		if f.v != "" {
 			fmt.Fprintf(w, "      %-15s %s %s\n", "", f.k, f.v)
