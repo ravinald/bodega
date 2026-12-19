@@ -1866,13 +1866,22 @@ function statsHostLink(h) {
   return openLink(h.client_ip, {'stats-client': h.client_ip}) + ' <span class="detail-note">unbound</span>';
 }
 
-function statsHostsTableHtml(hosts, title) {
+// statsLastSeen labels a host's last fetch against the window opening at
+// since: a host that never fetched has no last_seen at all, and one whose
+// last fetch precedes the window is listed with no traffic in it.
+function statsLastSeen(last, since) {
+  if (!last) return 'never';
+  if (since && new Date(last) < new Date(since)) return 'not in this window';
+  return escapeHtml(last);
+}
+
+function statsHostsTableHtml(hosts, title, since) {
   var html = '<div class="dash-section"><h3>' + title + ' (' + hosts.length + ')</h3>';
   if (!hosts.length) return html + '<div class="detail-note">No host pulled anything in this window.</div></div>';
   html += '<table class="advisories stats-hosts"><thead><tr><th>Host</th><th>Pulls</th><th>Bytes</th><th>Types</th><th>Last seen</th></tr></thead><tbody>';
   for (const h of hosts.slice(0, 200)) {
     html += '<tr><td>' + statsHostLink(h) + '</td><td>' + h.pulls + (h.index_reads ? ' (' + h.index_reads + ' index reads)' : '') + '</td><td>' + humanBytes(h.bytes) + '</td><td>' +
-      escapeHtml((h.by_type || []).map(function(t) { return t.type; }).join(', ')) + '</td><td>' + escapeHtml(h.last_seen) + '</td></tr>';
+      escapeHtml((h.by_type || []).map(function(t) { return t.type; }).join(', ')) + '</td><td>' + statsLastSeen(h.last_seen, since) + '</td></tr>';
   }
   if (hosts.length > 200) html += '<tr><td colspan="5">' + (hosts.length - 200) + ' more; search host:{identity} or ip:{addr}</td></tr>';
   return html + '</tbody></table></div>';
@@ -1892,7 +1901,7 @@ async function statsOverviewHtml(p) {
   if (!isAdminSession()) return html + statsSignIn('which hosts pulled what');
   var hr = await statsFetch('/api/v1/stats/hosts?window=' + encodeURIComponent(p.window));
   if (!hr.ok || !hr.body) return html + '<div class="dash-section"><h3>Hosts</h3><div class="detail-note">' + statsRefusal(hr) + '</div></div>';
-  return html + statsHostsTableHtml(hr.body.hosts || [], 'Hosts');
+  return html + statsHostsTableHtml(hr.body.hosts || [], 'Hosts', hr.body.since);
 }
 
 async function statsHostHtml(p) {
@@ -1978,7 +1987,7 @@ async function statsPackageHtml(p) {
   if (!isAdminSession()) return html + statsSignIn('which hosts pulled this package');
   var r = await statsFetch('/api/v1/stats/hosts?window=' + encodeURIComponent(p.window) + '&pkg_type=' + encodeURIComponent(type) + '&name=' + encodeURIComponent(name));
   if (!r.ok || !r.body) return html + '<div class="detail-empty">' + statsRefusal(r) + '</div>';
-  return html + statsHostsTableHtml(r.body.hosts || [], 'Hosts that pulled it');
+  return html + statsHostsTableHtml(r.body.hosts || [], 'Hosts that pulled it', r.body.since);
 }
 
 // showStats draws the view p names: the overview, one host's or one

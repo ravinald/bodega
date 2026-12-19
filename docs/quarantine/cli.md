@@ -221,7 +221,7 @@ The details column holds a JSON diff of the manifest before and after, so an inv
 
 ## Rollback
 
-If any edit goes sideways, the temp buffer from the last `bodega pkg edit` is preserved on disk, and bodega prints the path when the save fails.
+If any edit goes sideways, the temp buffer from the last [`bodega pkg edit`](../usage.md#bodega-pkg-edit) is preserved on disk, and bodega prints the path when the save fails.
 For a planned rollback of a successful save, export the current state before you edit:
 
 ```bash

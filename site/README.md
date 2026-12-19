@@ -79,6 +79,38 @@ Commit the bundle and `scalar.json` together.
 The generator refuses to build when the bundle's SHA-256 is not the one `scalar.json` records, and a test fails on the same mismatch, so an edit to the bundle that nobody recorded does not ship.
 A new release can add a default that reaches out, so after an update run `make test`: it loads `/api/` in headless Chrome with the new bundle and fails on any request that leaves the site's origin.
 
+## Command and key headings
+
+A heading's anchor is its text, as GitHub computes it, and the docs link those anchors from every page.
+So a heading names only what a link wants to reach, and stays put when the thing it names grows a flag.
+
+A command section in `docs/usage.md` opens on the command alone, as plain text, with the synopsis in a `text` block directly under it:
+
+````md
+### bodega token generate
+
+```text
+bodega token generate <label> [expiry <duration|date|never>] [comment] --scope SCOPE
+```
+````
+
+That gives `usage.md#bodega-token-generate`.
+A section covering several commands joins them with `/` (`### bodega pkg list / bodega pkg show`), and a list of subcommands such as `<sync|set|list>` stays in the synopsis, which is where the link checks read each subcommand's name from.
+A configuration key gets a heading that is the key in a code span, `` #### `storage_path` ``, which gives `usage.md#storage_path`.
+The docs use no `{#id}` anchors: GitHub renders them as text, and the docs are read there at each release tag.
+
+`make test` holds a new section to this:
+
+| Test                                       | Fails when                                                                                                                                                                       |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TestCommandHeadingsNameTheCommandAlone`   | A command heading under Commands, or under `bodega discover`, carries a placeholder, a flag or a code span, two headings read the same, or a synopsis line names another command |
+| `TestConfigKeysHaveHeadings`               | A key of bodega's `Config` that the Configuration section names has no heading of its own                                                                                        |
+| `TestCommandLinksUseTheBareAnchor`         | A link in `README.md`, `docs/`, `api/openapi.yaml` or `site/` names a `#bodega-` anchor that is not a bare command heading                                                       |
+| `TestUsageContentsMatchesSections`         | The contents list at the top of `docs/usage.md` differs from its `##` sections                                                                                                   |
+| `TestRenderedPagesLinkFirstCommandMention` | On any rendered page, the first inline code span naming a documented command, outside that command's own section, is not a link into the section                                 |
+
+The last one reads the built site rather than the Markdown, so it sees what a reader sees: code blocks are skipped, a span inside a heading is skipped, and a link to a subsection of the command's section counts.
+
 ## Platform icons
 
 `static/icons.svg` is a sprite of [Simple Icons](https://simpleicons.org) 16.36.0 marks (CC0).

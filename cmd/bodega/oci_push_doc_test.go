@@ -22,7 +22,7 @@ func TestOCIPushDocumented(t *testing.T) {
 			t.Errorf("### OCI push does not mention %q", want)
 		}
 	}
-	gc := docSection(t, usage, "### `bodega gc oci [--apply] [--grace DURATION] [--json]`")
+	gc := docSection(t, usage, "### bodega gc oci")
 	for _, want := range []string{"--apply", "--grace", "24h", "--json"} {
 		if !strings.Contains(gc, want) {
 			t.Errorf("bodega gc oci section does not mention %q", want)

@@ -302,9 +302,9 @@ func TestClientsDocAptVendorArchives(t *testing.T) {
 func TestClientsDocLinksUsageAndIsListed(t *testing.T) {
 	doc := readClientsDoc(t)
 	for what, want := range map[string]string{
-		"the doctor reference":               "(usage.md#bodega-doctor-",
+		"the doctor reference":               "(usage.md#bodega-doctor)",
 		"the client plan":                    "(usage.md#client-plan-and-per-system-files)",
-		"the audit command":                  "(usage.md#bodega-audit-events-flags)",
+		"the audit command":                  "(usage.md#bodega-audit-events)",
 		"the server side of git":             "(usage.md#git-smart-http)",
 		"the server side of vendor archives": "(usage.md#vendor-archives)",
 	} {

@@ -21,7 +21,8 @@ import (
 
 // statsInstall is one install the CLI and a server built from the same
 // config both read: a local store holding an apt .deb, and an audit store
-// holding a miss, a hit and an unbound pypi pull.
+// holding a miss, a hit and an unbound pypi pull, with web-01 and idle-01
+// bound, idle-01 never having fetched.
 func statsInstall(t *testing.T) (ts *httptest.Server, adminToken string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -66,6 +67,14 @@ func statsInstall(t *testing.T) (ts *httptest.Server, adminToken string) {
 		{EventType: audit.EventServeFetch, PkgType: "pypi", PkgName: "requests", ObjectKey: "pypi/wheels/requests-2.32.3-py3-none-any.whl", ClientIP: "10.0.0.5", Bytes: n(100)},
 	} {
 		if err := adb.Record(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, b := range []audit.IdentityBinding{
+		{Kind: audit.BindCIDR, Key: "10.0.0.1/32", Identity: "web-01"},
+		{Kind: audit.BindCIDR, Key: "10.0.9.0/24", Identity: "idle-01"},
+	} {
+		if _, err := adb.AddIdentityBinding(ctx, b); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -181,14 +190,45 @@ func TestStatsTables(t *testing.T) {
 	}
 }
 
+// A bound host that never fetched reads "never", and one whose fetches all
+// predate the window carries its date marked as before the window, both ahead
+// of the hosts that fetched (#450).
+func TestStatsTablesLabelIdleHosts(t *testing.T) {
+	statsInstall(t)
+	out, err := runRoot(t, "stats")
+	if err != nil {
+		t.Fatalf("bodega stats: %v\n%s", err, out)
+	}
+	idle := strings.Index(out, "idle-01")
+	if idle < 0 || idle > strings.Index(out, "web-01") || !strings.Contains(out[idle:strings.Index(out[idle:], "\n")+idle], "never") {
+		t.Errorf("bodega stats does not list idle-01 first with never:\n%s", out)
+	}
+
+	later := stats.Now().Add(48 * time.Hour)
+	prev := stats.Now
+	stats.Now = func() time.Time { return later }
+	t.Cleanup(func() { stats.Now = prev })
+	out, err = runRoot(t, "stats", "--window", "24h")
+	if err != nil {
+		t.Fatalf("bodega stats two days on: %v\n%s", err, out)
+	}
+	web := strings.Index(out, "web-01")
+	if web < 0 || !strings.Contains(out[web:strings.Index(out[web:], "\n")+web], "(before window)") {
+		t.Errorf("web-01 two days on is not marked before the window:\n%s", out)
+	}
+	if strings.Contains(out, "10.0.0.5") {
+		t.Errorf("an unbound address with no fetch in the window is listed:\n%s", out)
+	}
+}
+
 // TestUsageDocStats holds docs/usage.md to every surface this command shares a
 // report with: the two routes, the page, the TUI key, every flag, and the two
 // serve_fetch columns the counts are built from.
 func TestUsageDocStats(t *testing.T) {
 	usage := readDoc(t, "usage.md")
 	sections := map[string]string{
-		"### `bodega stats`": "### `bodega reset`",
-		"### Stats page":     "## Manifest Integrity",
+		"### bodega stats": "### bodega reset",
+		"### Stats page":   "## Manifest Integrity",
 	}
 	for start, end := range sections {
 		i := strings.Index(usage, start)
@@ -200,7 +240,7 @@ func TestUsageDocStats(t *testing.T) {
 		i := strings.Index(usage, start)
 		return usage[i : i+strings.Index(usage[i:], end)]
 	}
-	cli := section("### `bodega stats`", "### `bodega reset`")
+	cli := section("### bodega stats", "### bodega reset")
 	for _, flag := range []string{"--window", "--host", "--client", "--pkg", "--json"} {
 		if !strings.Contains(cli, "`"+flag+"`") {
 			t.Errorf("the bodega stats section does not document %s", flag)
@@ -217,7 +257,7 @@ func TestUsageDocStats(t *testing.T) {
 			t.Errorf("docs/usage.md has no table row starting %q", row)
 		}
 	}
-	status := section("### `bodega status [TYPE]`", "### `bodega stats`")
+	status := section("### bodega status", "### bodega stats")
 	if !strings.Contains(status, "bodega stats") {
 		t.Error("the bodega status section does not name bodega stats")
 	}
@@ -257,7 +297,7 @@ func TestUsageDocStatsFetchNames(t *testing.T) {
 			t.Errorf("the Stats page section does not mention %s", term)
 		}
 	}
-	events := section("### `bodega audit events [flags]`", "### `bodega audit admissions")
+	events := section("### bodega audit events", "### bodega audit admissions")
 	for _, term := range []string{
 		"An apt `serve_fetch` row names the package and version", "by-hash request", "`{suite}/{directory}/by-hash`",
 		`{"request_path": "/apt/..."}`, `"by_hash": true`,
@@ -309,9 +349,9 @@ func TestUsageDocFetchKind(t *testing.T) {
 		text  string
 		terms []string
 	}{
-		"bodega audit events": {section("### `bodega audit events [flags]`", "### `bodega audit admissions"),
+		"bodega audit events": {section("### bodega audit events", "### bodega audit admissions"),
 			[]string{"| `--kind`", "`KIND` column", "`object_key` is set", "`package`", "`index`", "`--limit` counts only rows of that kind", "With no `--kind`, every row is listed"}},
-		"bodega stats": {section("### `bodega stats`", "### `bodega reset`"),
+		"bodega stats": {section("### bodega stats", "### bodega reset"),
 			[]string{"| `--kind`   | package", "`all`", "package fetches by default", "names a stored object", "applied in the query", "`KIND` column"}},
 		"Stats page": {section("### Stats page", "## Manifest Integrity"),
 			[]string{"**Packages**, **Indexes** and **All**", "opens on package fetches", "`object_key` is set", "`kind=package`", "`kind=index`", "`kind=all`",
@@ -332,4 +372,35 @@ func TestUsageDocFetchKind(t *testing.T) {
 		}
 	}
 	t.Error("docs/usage.md has no /api/v1/audit row")
+}
+
+// Both the command's and the page's sections say which hosts the list holds,
+// that an unbound address is window-only, what the idle labels mean, and the
+// order (#450).
+func TestUsageDocStatsIdleHosts(t *testing.T) {
+	usage := readDoc(t, "usage.md")
+	section := func(heading string) string {
+		start := strings.Index(usage, heading)
+		if start < 0 {
+			t.Fatalf("docs/usage.md has no %s section", heading)
+		}
+		end := strings.Index(usage[start+len(heading):], "\n### ")
+		if end < 0 {
+			t.Fatalf("docs/usage.md %s section has no following section", heading)
+		}
+		return usage[start : start+len(heading)+end]
+	}
+	for heading, terms := range map[string][]string{
+		"### bodega stats": {"identity binding", "inventory mapping", "only for a window it fetched in", "`never`", "`(before window)`",
+			"never fetched come first, then the ones that stopped before the window, then the rest by pulls"},
+		"### Stats page": {"identity binding or an inventory mapping", "appears only for a window it fetched in", "`never`",
+			"`not in this window`", "come first, in that order, then the rest by pulls"},
+	} {
+		body := section(heading)
+		for _, term := range terms {
+			if !strings.Contains(body, term) {
+				t.Errorf("%s does not mention %q", heading, term)
+			}
+		}
+	}
 }

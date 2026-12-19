@@ -9,21 +9,21 @@ Read the release notes before upgrading and validate the package types your host
 1. Follow the [quick start](quickstart.md) with a single package and a disposable client.
 2. Configure [TLS and client trust](usage.md#http-server).
    Use the hostname of your own package server.
-3. Configure [authentication and scopes](usage.md#authentication).
+3. Configure [authentication](usage.md#authentication) and [scopes](usage.md#scope).
    Separate client reads from administration and approvals.
 4. Review [source policy, release age, and vulnerability handling](usage.md#supply-chain-management) for each package type you serve.
-   Run `bodega policy osv sync` once and install the [daily sync](usage.md#scheduled-sync), or the vulnerability gate has no database and admits every version with a warning.
-5. Run `bodega doctor` on the relevant hosts and inspect the findings.
+   Run [`bodega policy osv sync`](usage.md#bodega-policy-osv) once and install the [daily sync](usage.md#scheduled-sync), or the vulnerability gate has no database and admits every version with a warning.
+5. Run [`bodega doctor`](usage.md#bodega-doctor) on the relevant hosts and inspect the findings.
    Review changes before applying client configuration.
 6. Install the [systemd unit](usage.md#running-under-systemd) or [rc.d service](usage.md#running-under-rcd), then test service restart and a real client installation.
 
 ## Choose storage and install the service
 
 Use local storage for the first deployment unless you already need an object store.
-Set `storage_path`, `log_dir` and any `manifest_dir` override to absolute paths.
+Set [`storage_path`](usage.md#configuration), [`log_dir`](usage.md#configuration) and any [`manifest_dir`](usage.md#configuration) override to absolute paths.
 Size disk and memory using the [sizing guide](sizing.md); artifacts, proxy spool space, the audit database and OSV data all consume capacity.
 
-For S3, follow [S3 setup](usage.md#s3-setup), run `bodega init check` with the service's credentials, and include local control state in the backup even though artifacts live remotely.
+For S3, follow [S3 setup](usage.md#s3-setup), run [`bodega init check`](usage.md#bodega-init) with the service's credentials, and include local control state in the backup even though artifacts live remotely.
 The [configuration reference](usage.md#configuration) covers other backends and per-type placement.
 
 Install the [systemd service](usage.md#running-under-systemd) on Linux or [rc.d service](usage.md#running-under-rcd) on FreeBSD.
@@ -32,27 +32,27 @@ Run administrative commands against that service's configuration, not an unprivi
 
 ## Introduce policy and clients
 
-Follow [rolling out enforcement](usage.md#rolling-out-enforcement): import a baseline of existing packages, observe requests, inspect `bodega policy report`, then choose which gates should block.
+Follow [rolling out enforcement](usage.md#rolling-out-enforcement): import a baseline of existing packages, observe requests, inspect [`bodega policy report`](usage.md#bodega-policy-report), then choose which gates should block.
 Record exceptions and their expiry.
 The [quick start's defaults](quickstart.md#what-a-fresh-install-enforces) describe a fresh database; an upgraded deployment retains its policy decisions.
 
 Bind each client's identity before requesting `/client/setup.sh`.
 Preview configuration changes, apply only the intended package managers, then verify a native install and its `serve_fetch` event.
-Use the [client guide](clients.md) for private-CA support and package-manager-specific routes that can still bypass bodega.
+Use the [client guide](clients.md) for package-manager-specific routes that can still bypass bodega, and [TLS](usage.md#tls) for serving from a private CA.
 Network controls must enforce any requirement that clients reach no upstream directly.
 
 For CI, configure [Publishing](usage.md#publishing) for npm, PyPI, and Maven output, or [OCI push](usage.md#oci-push) for images, Helm charts, and other artifacts.
-Grant the required write scope and allow the runner's address in `admin_permit_cidr`.
-Enable `oci_local_registry` before pushing OCI content, and size the spool for uploads.
+Grant the runner's [token](usage.md#token) the required [write scope](usage.md#who-can-publish), and allow the runner's address with [`bodega acl admin add`](usage.md#bodega-acl): [`admin_permit_cidr`](usage.md#bodega-acl) in the config file is copied into the audit database on first start, and editing it afterward changes nothing.
+Enable [`oci_local_registry`](usage.md#oci-push) before pushing OCI content, and size the spool for uploads.
 The publishing reference covers immutable package versions, movable OCI tags, and the request limits.
 
 Validate both publish and consume with the native client.
 Published artifacts record their publisher instead of running the upstream admission checks; apply your build pipeline's checks before publishing.
-Schedule [`bodega gc oci`](usage.md#bodega-gc-oci---apply---grace-duration---json) on the serving host and keep its grace period longer than the slowest push.
+Schedule [`bodega gc oci`](usage.md#bodega-gc-oci) on the serving host and keep its grace period longer than the slowest push.
 
 ## Check repository health
 
-Use `bodega status` to inspect repository state and `bodega build status` to inspect the build pipeline.
+Use [`bodega status`](usage.md#bodega-status) to inspect repository state and [`bodega build status`](usage.md#bodega-build-status) to inspect the build pipeline.
 Use the [audit trail](usage.md#audit-trail) to investigate refusals and fetch activity.
 The [web dashboard](usage.md#web-dashboard) and [shell](usage.md#tui) provide interactive views.
 
@@ -64,7 +64,7 @@ A working server alone does not prove clients are using it.
 | Symptom                          | Check first                                                                                                                 |
 | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | TLS or trust error               | Client CA trust, server certificate, hostname, and the configured registry URL.                                             |
-| Authentication or access refusal | Token expiry and scope, network identity, host profile, and the matching audit event.                                       |
+| Authentication or access refusal | [Token](usage.md#token) expiry and [scope](usage.md#scope), network identity, host profile, and the matching audit event.   |
 | Version missing or refused       | Source policy, hidden or frozen versions, admission checks, and client-visible metadata.                                    |
 | Upstream fetch failure           | Upstream reachability, registry credentials, proxy configuration, and whether the artifact already exists in storage.       |
 | Checksum mismatch                | The recorded digest and upstream bytes. Preserve the evidence and investigate before replacing artifacts or changing trust. |
@@ -87,13 +87,13 @@ Use inventory to identify affected hosts and perform remediation there.
 Treat the repository and its control state as one recovery set.
 Record the configured paths and backend placement first; defaults are not enough when a deployment overrides them.
 
-| State                     | What recovery needs                                                                                                                                                            |
-| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Configuration and service | Config file, environment/credential references, unit and drop-ins, binary version and digest                                                                                   |
-| Catalog and artifacts     | Manifests, artifact bytes and accompanying metadata/attestations on every configured backend                                                                                   |
-| Audit database            | Event history under the SQLite sink, plus identities, token hashes, ACLs, policies, pins, checksums and admissions; this database is required even with an external event sink |
-| Keys and secrets          | The existing token pepper, repository signing keys, attestation keys, TLS key/chain and external credential sources                                                            |
-| Other local state         | OSV data, configured keyrings and any paths outside the default trees                                                                                                          |
+| State                     | What recovery needs                                                                                                                                                                              |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Configuration and service | Config file, environment/credential references, unit and drop-ins, binary version and digest                                                                                                     |
+| Catalog and artifacts     | Manifests, artifact bytes and accompanying metadata/attestations on every configured backend                                                                                                     |
+| Audit database            | Event history under the SQLite sink, plus identities, [token](usage.md#token) hashes, ACLs, policies, pins, checksums and admissions; this database is required even with an external event sink |
+| Keys and secrets          | The existing token [pepper](usage.md#pepper), repository signing keys, attestation keys, TLS key/chain and external credential sources                                                           |
+| Other local state         | OSV data, configured keyrings and any paths outside the default trees                                                                                                                            |
 
 Preserve the pepper with the token database: replacing it invalidates existing tokens.
 Record signing-key fingerprints outside the server so a restore can be checked against a separate record.
@@ -143,7 +143,7 @@ sudo systemctl daemon-reload
 
 Restore any separately captured credential or backend state before starting.
 Inspect paths, ownership and TLS configuration.
-The example restores production addresses from the config; change `listen_addr` and `public_url` for the isolated host as needed, keeping clients away until validation finishes.
+The example restores production addresses from the config; change [`listen_addr`](usage.md#configuration) and [`public_url`](usage.md#public_url) for the isolated host as needed, keeping clients away until validation finishes.
 Do not start an upgrade binary during recovery: start with the binary saved beside the state.
 
 With the service still stopped, check the restored default database using the `sqlite3` CLI:
@@ -177,7 +177,7 @@ Record the restored build, backup time, commands and results before switching cl
 The CLI, configuration and manifest formats can change before 1.0.
 A successful start does not prove that an older binary can read state written by the candidate.
 Roll back in a maintenance window by restoring the matched binary **and** its pre-upgrade state unless release notes explicitly establish backward compatibility.
-Account for artifacts, tokens, policy changes and audit events created after the backup before discarding newer state; preserve that evidence separately.
+Account for artifacts, [tokens](usage.md#token), policy changes and audit events created after the backup before discarding newer state; preserve that evidence separately.
 
 ## Understand the security boundary
 

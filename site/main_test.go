@@ -537,7 +537,7 @@ func TestSitePublishesConnectingClients(t *testing.T) {
 	wantAll(t, "docs/clients.html", readPage(t, out, "docs/clients.html"), map[string]string{
 		"the page title":      ">Connecting clients</h1>",
 		"the Docker section":  ">Docker Engine</h2>",
-		"the doctor link out": `href="/docs/usage/commands.html#bodega-doctor-`,
+		"the doctor link out": `href="/docs/usage/commands.html#bodega-doctor"`,
 	})
 	index := readPage(t, out, "docs/index.html")
 	_, group, ok := strings.Cut(index, "<h2>Install and deploy</h2>")
@@ -686,5 +686,132 @@ func TestDocumentationProseBlocksStayReadable(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+var (
+	preBlock  = regexp.MustCompile(`(?s)<pre[\s>].*?</pre>`)
+	inlineTag = regexp.MustCompile(`(?s)<(/?)(a|code|h[1-6])\b([^>]*)>`)
+	hrefValue = regexp.MustCompile(`\shref="([^"]*)"`)
+	anyTag    = regexp.MustCompile(`<[^>]*>`)
+)
+
+type renderedHeading struct {
+	at, level int
+	id        string
+}
+
+// unlinkedCommandSpans reads one rendered page and returns, for each command
+// with a section in usage.md, the first inline code span naming it outside
+// that section when the span is not a link into the section. A code block is
+// a literal a reader pastes, so <pre> is dropped before anything is read, and
+// a heading cannot carry a link, so a span inside one is skipped.
+func unlinkedCommandSpans(page string, idx usageIndex) []string {
+	body := preBlock.ReplaceAllString(page, "")
+	var (
+		headings  []renderedHeading
+		href      string
+		inHeading bool
+		codeAt    = -1
+		seen      = map[string]bool{}
+		bad       []string
+	)
+	inside := func(anchor string, at int) bool {
+		for i := len(headings) - 1; i >= 0; i-- {
+			if headings[i].id != anchor {
+				continue
+			}
+			for _, later := range headings[i+1:] {
+				if later.at < at && later.level <= headings[i].level {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	for _, m := range inlineTag.FindAllStringSubmatchIndex(body, -1) {
+		closing, tag, attrs := body[m[2]:m[3]] == "/", body[m[4]:m[5]], body[m[6]:m[7]]
+		switch {
+		case tag == "a" && !closing:
+			href = ""
+			if h := hrefValue.FindStringSubmatch(attrs); h != nil {
+				href = stdhtml.UnescapeString(h[1])
+			}
+		case tag == "a":
+			href = ""
+		case tag == "code" && !closing:
+			codeAt = m[1]
+		case tag == "code" && codeAt >= 0:
+			code := stdhtml.UnescapeString(anyTag.ReplaceAllString(body[codeAt:m[0]], ""))
+			codeAt = -1
+			cmd, anchor := idx.commandFor(code)
+			if anchor == "" || inHeading || seen[cmd] || inside(anchor, m[0]) {
+				continue
+			}
+			seen[cmd] = true
+			if _, frag, _ := strings.Cut(href, "#"); href == "" || idx.within[frag] != anchor {
+				bad = append(bad, fmt.Sprintf("%q (want a link to #%s, have %q)", code, anchor, href))
+			}
+		case !closing:
+			level := int(tag[1] - '0')
+			id := ""
+			if v := idAttr.FindStringSubmatch(attrs); v != nil {
+				id = stdhtml.UnescapeString(v[1])
+			}
+			headings = append(headings, renderedHeading{at: m[0], level: level, id: id})
+			inHeading = true
+		default:
+			inHeading = false
+		}
+	}
+	return bad
+}
+
+func TestUnlinkedCommandSpansReadsTheRenderedRule(t *testing.T) {
+	idx := loadUsageIndex(t)
+	for name, tc := range map[string]struct {
+		page string
+		bad  int
+	}{
+		"an unlinked first mention":       {`<p><code>bodega serve --addr :8443</code></p>`, 1},
+		"a linked first mention":          {`<p><a href="/docs/usage/commands.html#bodega-serve"><code>bodega serve</code></a> then <code>bodega serve</code></p>`, 0},
+		"a link to another section":       {`<p><a href="/docs/usage/commands.html#bodega-shell"><code>bodega serve</code></a></p>`, 1},
+		"a link into its own section":     {`<p><a href="/docs/usage/commands.html#rescan"><code>bodega policy osv rescan</code></a></p>`, 0},
+		"only the first mention counts":   {`<p><a href="x#bodega-serve"><code>bodega serve</code></a> <code>bodega serve</code></p>`, 0},
+		"a code block is not read":        {`<pre><code>bodega serve</code></pre><p><a href="x#bodega-serve"><code>bodega serve</code></a></p>`, 0},
+		"a heading is not read":           {`<h2 id="x"><code>bodega serve</code></h2><p><code>bodega serve</code></p>`, 1},
+		"inside its own section":          {`<h3 id="bodega-serve">bodega serve</h3><p><code>bodega serve</code></p>`, 0},
+		"after its own section ends":      {`<h3 id="bodega-serve">bodega serve</h3><p><code>bodega serve</code></p><h3 id="bodega-shell">bodega shell</h3><p><code>bodega serve</code></p>`, 1},
+		"two commands sharing a section":  {`<p><a href="x#bodega-policy-osv"><code>bodega policy osv sync</code></a> <code>bodega policy osv set npm warn</code></p>`, 1},
+		"a span naming no command":        {`<p><code>bodega-server</code> <code>apt update</code></p>`, 0},
+		"a subsection of its own section": {`<h3 id="bodega-serve">bodega serve</h3><h4 id="y">Y</h4><p><code>bodega serve</code></p>`, 0},
+	} {
+		if got := unlinkedCommandSpans(tc.page, idx); len(got) != tc.bad {
+			t.Errorf("%s: reported %v, want %d", name, got, tc.bad)
+		}
+	}
+}
+
+// Every rendered page links the first code span naming a documented command
+// outside that command's own section, so a reader who meets `bodega doctor`
+// anywhere on the site is one click from its reference.
+func TestRenderedPagesLinkFirstCommandMention(t *testing.T) {
+	idx := loadUsageIndex(t)
+	out := buildSite(t)
+	pages := 0
+	_ = filepath.Walk(out, func(p string, info os.FileInfo, err error) error {
+		if err != nil || !strings.HasSuffix(p, ".html") {
+			return nil
+		}
+		pages++
+		rel, _ := filepath.Rel(out, p)
+		for _, bad := range unlinkedCommandSpans(string(read("", p)), idx) {
+			t.Errorf("%s: first mention %s is not a link to its section", rel, bad)
+		}
+		return nil
+	})
+	if pages < 20 {
+		t.Fatalf("read %d rendered pages, want the whole site", pages)
 	}
 }
