@@ -14444,9 +14444,12 @@ A composer dist is fetched from its route rebuilt as a `.zip`, because the store
 An oci manifest or blob is fetched from `/v2/<registry>/<repository>/manifests/<digest>` or `.../blobs/<digest>`, the registry in the first segment; a manifest's repository comes from its key, and a blob, whose key is shared by every repository, is fetched under the repository the package names ([`bodega attest verify oci/ghcr.io/example-corp/api/sha256:<hex>`](#bodega-attest)).
 
 After the checks, verify prints what the statement says about the publisher's own provenance, in the SLSA draft's vocabulary, with the verdict the [upstream provenance check](#bodega-policy-provenance) reached at admission: `verified`, `failed`, `not-attempted` (`unverified` on the `publisher-signature` line), or `unavailable` when the publisher published nothing.
-An npm, pypi or GitHub release pin prints one `upstream-attestation {predicateType}` line per entry of `upstreamAttestations`, with the entry's result or availability, and the bundle's `ref` beneath it when the admission recorded one; a `failed` entry has no `ref`, because a bundle that did not verify is not recorded.
+An npm or pypi pin prints one `upstream-attestation {predicateType}` line per entry of `upstreamAttestations`, with the entry's result or availability, and the bundle's `ref` beneath it when the admission recorded one; a `failed` entry has no `ref`, because a bundle that did not verify is not recorded.
+A `binary` or `git` pin carries an entry only when its admission row records `github_release`, meaning bodega looked up a GitHub release for it: a URL from anywhere else, a bare clone, and a row admitted before bodega recorded the lookup print no `upstream-attestation` line.
+
 The `publisher-signature` line follows, and when its verdict is `verified` it also prints the source repository, workflow, builder, bundle digest, and the `method` and `keyId` of the signature: `sigstore` and the source repository, or `gpg` and the key fingerprint of a Helm `.prov` signature.
 None of these lines fails verify.
+The predicate's `integrity.expected` is `{"sha256": "{hex}"}`, the SHA-256 digest of the statement's subject; the `subject-digest` check above is what verifies it, and verify prints no line of its own for it.
 A `mismatch` against the pinned publisher is not on these lines: the signature still verified, and the disagreement is the `upstream_provenance` evaluation the `policy` check reads.
 
 An envelope signed before the draft renamed `upstreamProvenance` to `upstreamAttestations` prints that object as an `upstream-provenance` line in its place, and verifies as it always did.

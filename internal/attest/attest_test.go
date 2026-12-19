@@ -23,6 +23,7 @@ import (
 	"github.com/ravinald/bodega/internal/attestsign"
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/provenance"
 	"github.com/ravinald/bodega/internal/storage"
 )
 
@@ -496,6 +497,9 @@ func TestEmitCarriesTheUpstreamProvenanceOfTheRow(t *testing.T) {
 	helm := audit.UpstreamProvenance{Outcome: audit.ProvenanceVerified, SignerFingerprint: fingerprint, SubjectDigest: "sha256:" + digest}
 	pypi := verified
 	pypi.SourceRepositoryURI = "https://github.com/pypa/sampleproject"
+	released := func(outcome string) *audit.UpstreamProvenance {
+		return &audit.UpstreamProvenance{Outcome: outcome, GitHubRelease: true}
+	}
 	pypiID := with(identity, map[string]any{"sourceRepositoryUri": pypi.SourceRepositoryURI, "keyId": pypi.SourceRepositoryURI})
 	for _, tc := range []struct {
 		name, typ           string
@@ -504,8 +508,14 @@ func TestEmitCarriesTheUpstreamProvenanceOfTheRow(t *testing.T) {
 	}{
 		{"pypi", manifest.TypePypi, entry(audit.CheckPass, &pypi),
 			result("https://docs.pypi.org/attestations/publish/v1", "verified", "sha256:"+bundle), with(map[string]any{"result": "verified"}, pypiID)},
-		{"github release binary", manifest.TypeBinary, entry(audit.CheckWarn, prov(audit.ProvenanceUnavailable)),
+		{"github release binary", manifest.TypeBinary, entry(audit.CheckWarn, released(audit.ProvenanceUnavailable)),
 			unavailable, map[string]any{"availability": "unavailable"}},
+		{"github release git archive", manifest.TypeGit, entry(audit.CheckWarn, released(audit.ProvenanceUnknown)),
+			result(slsa, "not-attempted", ""), map[string]any{"result": "unverified"}},
+		{"binary with no github_release", manifest.TypeBinary, entry(audit.CheckWarn, prov(audit.ProvenanceUnavailable)),
+			nil, map[string]any{"availability": "unavailable"}},
+		{"git with no github_release", manifest.TypeGit, entry(audit.CheckPass, &verified),
+			nil, with(map[string]any{"result": "verified"}, identity)},
 		{"helm with a fingerprint", manifest.TypeHelm, entry(audit.CheckPass, &helm),
 			nil, map[string]any{"result": "verified", "method": "gpg", "keyId": fingerprint}},
 		{"apt", manifest.TypeApt, entry(audit.CheckWarn, prov(audit.ProvenanceUnavailable)),
@@ -1245,5 +1255,47 @@ func TestReviewE29EmptyVersionedNameNeverResolves(t *testing.T) {
 				t.Fatalf("empty name in %q produced requiredBy=%+v resolvedFrom=%+v; want unavailable and no digest", ref, rb, st.Predicate.ResolvedFrom)
 			}
 		})
+	}
+}
+
+func TestUpstreamAttestationsExcludeNonGitHubBinaries(t *testing.T) {
+	pm := &manifest.PackageManifest{Type: manifest.TypeBinary, Name: "terraform"}
+	ve := &manifest.VersionEntry{
+		Version: "1.13.0",
+		URL:     "https://releases.hashicorp.com/terraform/1.13.0/terraform_1.13.0_linux_amd64.zip",
+	}
+	checker := &provenance.Checker{Verifier: &provenance.Verifier{}}
+	result := checker.Check(t.Context(), pm, ve)
+	if result.Provenance == nil || result.Provenance.Outcome != audit.ProvenanceUnavailable {
+		t.Fatalf("check = %+v, want the ordinary uncovered-binary outcome", result)
+	}
+	st := NewStatement(Pin{Type: pm.Type, Name: pm.Name, Version: ve.Version,
+		ObjectKey: "binary/terraform/1.13.0/terraform.zip", SHA256: digest},
+		audit.Admission{Decision: audit.AdmissionAdmitted, Checks: []audit.AdmissionCheck{{
+			Check: audit.CheckUpstreamProvenance, Action: "warn", Status: audit.CheckPass,
+			Detail: result.Reason, Provenance: result.Provenance,
+		}}}, "https://bodega.example", time.Now())
+	data, err := Sign(newSigner(t), st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, _, err := ParseEnvelope(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, exists := rawPredicate(t, env)["upstreamAttestations"]; exists {
+		t.Errorf("non-GitHub binary emitted upstreamAttestations = %v; want the key absent", got)
+	}
+}
+
+func TestUsageVerifyDescribesExpectedIntegrity(t *testing.T) {
+	raw, _ := readDoc(t, "usage.md")
+	_, verifying, ok := strings.Cut(raw, "\n### Verifying\n")
+	if !ok {
+		t.Fatal("usage.md has no Verifying section")
+	}
+	verifying, _, _ = strings.Cut(verifying, "\n### ")
+	if !strings.Contains(verifying, "integrity.expected") {
+		t.Error("usage.md Verifying section does not describe integrity.expected")
 	}
 }

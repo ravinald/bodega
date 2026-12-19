@@ -385,7 +385,8 @@ func upstreamOf(checks []audit.AdmissionCheck) *audit.UpstreamProvenance {
 // upstreamPredicateTypes are the package types whose upstream statement
 // bodega reads, each with the predicate type an entry names when the row
 // recorded none: npm and GitHub release assets (binary, and git release
-// archives) publish SLSA provenance, and PyPI its publish attestation.
+// archives) publish SLSA provenance, and PyPI its publish attestation. A
+// binary or git pin qualifies only when its row records github_release.
 var upstreamPredicateTypes = map[string]string{
 	manifest.TypeNpm:    provenance.SLSAProvenanceV1,
 	manifest.TypeBinary: provenance.SLSAProvenanceV1,
@@ -394,8 +395,10 @@ var upstreamPredicateTypes = map[string]string{
 }
 
 // UpstreamAttestationsOf is the draft's upstreamAttestations for a pin of
-// pkgType: one entry for a type whose upstream statement bodega reads, none
-// for any other. The entry carries the same verdict AvailabilityOf reaches,
+// pkgType: one entry for an npm or pypi pin, and for a binary or git pin
+// whose row records that bodega looked up a GitHub release for it; none for
+// any other. The selection never reads the free-text detail, so a binary or
+// git row written before github_release existed carries no entry. The entry carries the same verdict AvailabilityOf reaches,
 // and ref only when the row recorded the digest of the bundle it read. A
 // bundle that failed to verify is never recorded, so a failed entry has none.
 func UpstreamAttestationsOf(pkgType string, checks []audit.AdmissionCheck) []UpstreamAttestation {
@@ -403,8 +406,11 @@ func UpstreamAttestationsOf(pkgType string, checks []audit.AdmissionCheck) []Ups
 	if !ok {
 		return nil
 	}
-	e := UpstreamAttestation{PredicateType: predicateType}
 	p := upstreamOf(checks)
+	if (pkgType == manifest.TypeBinary || pkgType == manifest.TypeGit) && (p == nil || !p.GitHubRelease) {
+		return nil
+	}
+	e := UpstreamAttestation{PredicateType: predicateType}
 	if p != nil && p.PredicateType != "" {
 		e.PredicateType = p.PredicateType
 	}

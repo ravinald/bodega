@@ -1219,7 +1219,10 @@ npm, pypi (with a `file_name` qualifier naming the wheel), gomod and cargo use t
 The predicate carries `ingestionPlatform.id` ([`attestation_platform_id`](usage.md#configuration), defaulting to the public URL), `ingestedAt`, `policyEvaluations` (the admission row's decision, `policyDigest`, actor, identity and every check as recorded, with any of `allowlist`, `age`, `osv`, `upstream_provenance` and `name_similarity` the row lacks listed as `not_evaluated`), `resolvedFrom` and `requiredBy` (described below), `upstreamAttestations`, `publisherSignature` and `integrity`.
 
 `upstreamAttestations` and `publisherSignature` carry the row's `upstream_provenance` outcome in the draft's vocabulary.
-`upstreamAttestations` holds one entry for an npm, pypi or GitHub release pin (a `binary` or `git` entry, the two types whose provenance bodega reads from GitHub) and is absent for every other type, Helm included.
+`upstreamAttestations` holds one entry for an npm or pypi pin, and for a `binary` or `git` pin only when bodega looked up a GitHub release for it, and is absent for every other pin, Helm included.
+The upstream provenance check records that lookup as `github_release` on the admission row: true once it takes a `binary` URL as a GitHub release asset, or a `git` URL as a GitHub repository at a release ref, whatever the lookup then finds.
+The emitter reads that field and never the check's free-text detail, so a `binary` from another host (a zip from `releases.example.com`, say), a bare clone, and a row admitted before the field existed carry no entry.
+
 The entry's `predicateType` is the predicate type of the statement that verified, as the admission row recorded it in `predicate_type`; a row with none, which is every row written before bodega recorded it and every row whose check did not verify, names `https://slsa.dev/provenance/v1` for npm and GitHub and `https://docs.pypi.org/attestations/publish/v1` for pypi.
 It then carries either `verification.result` (`verified`, `failed` or `not-attempted`) or `availability: unavailable` when the publisher published nothing to verify, and `ref`, `sha256:{hex}` of the Sigstore bundle, when the row recorded one.
 A bundle that did not verify is never recorded, so a `failed` entry has no `ref`.

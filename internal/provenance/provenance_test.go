@@ -1866,3 +1866,62 @@ func TestAuditPypiEncodedAuthorityRedirectErrorKeepsCredentialsPrivate(t *testin
 		t.Fatalf("URL credentials reached the result: %s", raw)
 	}
 }
+
+// Every outcome recorded for a binary URL taken as a GitHub release asset,
+// or a git URL taken as a GitHub repository at a release ref, records
+// github_release, whatever the lookup then found, a pin mismatch included.
+// A URL from anywhere else and a bare clone leave it false.
+func TestGitHubReleaseRecordedOnEveryLookedUpOutcome(t *testing.T) {
+	r := newRegistry(t)
+	r.putJSON(t, "/api/repos/cli/cli/releases/tags/v2.102.0", map[string]any{
+		"assets": []map[string]any{{"name": ghAsset, "digest": "sha256:" + ghAssetSHA256}},
+	})
+	r.putJSON(t, "/api/repos/cli/cli/attestations/sha256:"+ghAssetSHA256, map[string]any{
+		"attestations": []map[string]any{{"bundle": nil, "bundle_url": r.URL + "/blob/provenance.json.sn"}},
+	})
+	r.put("/blob/provenance.json.sn", fixture(t, "github-cli-2.102.0-provenance.json.sn"))
+	r.putJSON(t, "/api/repos/acme/nodigest/releases/tags/v1.0.0", map[string]any{
+		"assets": []map[string]any{{"name": "tool.tar.gz"}},
+	})
+	asset := r.URL + "/cli/cli/releases/download/v2.102.0/" + ghAsset
+	binary := &manifest.PackageManifest{Type: manifest.TypeBinary, Name: "gh"}
+	git := &manifest.PackageManifest{Type: manifest.TypeGit, Name: "acme"}
+	pinned := &fakeStore{pins: map[string]audit.ProvenancePin{"binary/gh": {
+		PkgType: manifest.TypeBinary, PkgName: "gh", PinnedVersion: "2.101.0",
+		SourceRepositoryURI: "https://github.com/someone-else/cli", BuilderID: "https://example.invalid/builder",
+	}}}
+	for _, tc := range []struct {
+		name    string
+		store   Store
+		pm      *manifest.PackageManifest
+		ve      *manifest.VersionEntry
+		outcome string
+		want    bool
+	}{
+		{"verified release asset", nil, binary, &manifest.VersionEntry{Version: "2.102.0", URL: asset}, audit.ProvenanceVerified, true},
+		{"release asset pinned elsewhere", pinned, binary, &manifest.VersionEntry{Version: "2.102.0", URL: asset}, audit.ProvenanceMismatch, true},
+		{"unattested release asset", nil, binary, &manifest.VersionEntry{Version: "2.102.0", URL: asset, SHA256: strings.Repeat("ab", 32)}, audit.ProvenanceUnavailable, true},
+		{"release asset with no recorded digest", nil, binary,
+			&manifest.VersionEntry{Version: "1.0.0", URL: r.URL + "/acme/nodigest/releases/download/v1.0.0/tool.tar.gz"}, audit.ProvenanceUnavailable, true},
+		{"release lookup that failed", nil, binary,
+			&manifest.VersionEntry{Version: "9.9.9", URL: r.URL + "/acme/gone/releases/download/v9.9.9/tool.tar.gz"}, audit.ProvenanceUnknown, true},
+		{"binary from elsewhere", nil, binary,
+			&manifest.VersionEntry{Version: "1.13.0", URL: "https://releases.example.com/widget/1.13.0/widget_1.13.0_linux_amd64.zip"}, audit.ProvenanceUnavailable, false},
+		{"git release publishing no sums", nil, git, &manifest.VersionEntry{URL: r.URL + "/acme/tool", Ref: "v1.0.0"}, audit.ProvenanceUnavailable, true},
+		{"git bare clone", nil, git, &manifest.VersionEntry{URL: r.URL + "/acme/tool", Ref: "main"}, audit.ProvenanceUnavailable, false},
+		{"git from elsewhere", nil, git, &manifest.VersionEntry{URL: "https://git.example/acme/tool", Ref: "v1.0.0"}, audit.ProvenanceUnavailable, false},
+	} {
+		c := &Checker{Verifier: newTestVerifier(t, r)}
+		if tc.store != nil {
+			c.Store = tc.store
+		}
+		res := c.Check(context.Background(), tc.pm, tc.ve)
+		if res.Provenance == nil || res.Provenance.Outcome != tc.outcome {
+			t.Errorf("%s: result %+v, want %s", tc.name, res, tc.outcome)
+			continue
+		}
+		if res.Provenance.GitHubRelease != tc.want {
+			t.Errorf("%s: github_release = %v, want %v (%s)", tc.name, res.Provenance.GitHubRelease, tc.want, res.Reason)
+		}
+	}
+}
