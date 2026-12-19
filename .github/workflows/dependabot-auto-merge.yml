@@ -7,13 +7,17 @@
 # blocks the PR, `--auto` degrades to an immediate merge, and this becomes
 # "merge every bump unread". bootstrap/gh-repo-policy.sh converges both.
 #
-# pull_request_target, not pull_request: it resolves the workflow from the base
-# branch, so a PR cannot rewrite the merge rule that admits it. The usual danger
-# of that trigger is running PR code with a privileged token, which this job
-# avoids by checking out nothing.
+# pull_request, not pull_request_target. GitHub refuses pull_request_target on
+# a public repository unless an Actions policy allows it, and that policy would
+# allow it for every workflow in the repository, not this job alone. A
+# Dependabot-triggered pull_request run gets a read-only token unless
+# `permissions` raises it, which the block below does; a fork's run stays
+# read-only whatever it requests. The cost is that a branch in this repository
+# runs its own copy of this file, and anyone who can push one already holds
+# write access.
 name: dependabot-auto-merge
 
-on: pull_request_target
+on: pull_request
 
 permissions:
   contents: write
