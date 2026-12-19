@@ -676,7 +676,7 @@ func TestReviewSimilarityUsageDocumentation(t *testing.T) {
 		t.Fatal(err)
 	}
 	doc := string(data)
-	_, section, ok := strings.Cut(doc, "### `bodega policy similarity")
+	_, section, ok := strings.Cut(doc, "### bodega policy similarity")
 	if !ok {
 		t.Fatal("missing similarity section")
 	}
@@ -791,7 +791,7 @@ func TestReviewSimilarityPopularListDocumentation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, section, ok := strings.Cut(string(data), "### `bodega policy similarity")
+	_, section, ok := strings.Cut(string(data), "### bodega policy similarity")
 	if !ok {
 		t.Fatal("missing similarity section")
 	}

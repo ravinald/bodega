@@ -40,7 +40,7 @@ Under the default configuration, mutations from `127.0.0.0/8` are unauthenticate
 Any client outside the localhost range needs:
 
 1. Its source IP in the admin access list.
-   `admin_permit_cidr` in `config.json` seeds that list the first time bodega sees an audit database without it; after that `bodega acl admin add <cidr>` owns it and the config key is inert.
+   `admin_permit_cidr` in `config.json` seeds that list the first time bodega sees an audit database without it; after that [`bodega acl admin add <cidr>`](../usage.md#bodega-acl) owns it and the config key is inert.
 2. A valid Bearer token, created via:
 
 ```bash
@@ -193,7 +193,7 @@ curl -X POST https://bodega.internal:8080/api/v1/packages/npm \
   }'
 ```
 
-The `latest` dist-tag resolves on the next `bodega build fetch`.
+The `latest` dist-tag resolves on the next [`bodega build fetch`](../usage.md#bodega-build-fetch).
 The tombstone carries over identically.
 
 ## Scenario 3: constrain to `>= 1.5.1`
@@ -259,8 +259,8 @@ curl -s -H "Authorization: Bearer $BODEGA_TOKEN" \
 ```
 
 A row the server writes carries the caller's `client_ip`.
-A token exchanged through an OIDC provider also stamps its identity on every row it writes, the ID token's subject as `actor` and the issuer as `identity`, and a token bound to a host with `bodega identity bind token {id} {identity}` stamps that identity.
-So issue one token per automation (`bodega token generate ticketing --scope write:npm`, `bodega token generate gitops-reconciler --scope write:npm`), bind each, and filter by it: `bodega audit events --identity ticketing`, `bodega audit events --actor {subject}` for an exchanged token, or `?identity=ticketing` on `/api/v1/audit`.
+A token exchanged through an OIDC provider also stamps its identity on every row it writes, the ID token's subject as `actor` and the issuer as `identity`, and a token bound to a host with [`bodega identity bind token {id} {identity}`](../usage.md#bodega-identity) stamps that identity.
+So issue one token per automation ([`bodega token generate ticketing --scope write:npm`](../usage.md#bodega-token-generate), `bodega token generate gitops-reconciler --scope write:npm`), bind each, and filter by it: [`bodega audit events --identity ticketing`](../usage.md#bodega-audit-events), `bodega audit events --actor {subject}` for an exchanged token, or `?identity=ticketing` on `/api/v1/audit`.
 
 The package mutation routes (`POST`, `DELETE`, the `hide` and `freeze` `PATCH`es) write no row when they succeed; the log holds the requests the server refused, as `denied` rows naming the gate.
 Take the `GET` snapshot before a change if you need a record of the state it replaced.

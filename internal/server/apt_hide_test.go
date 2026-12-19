@@ -1157,7 +1157,7 @@ func TestUsageDocumentsMirrorRewriteCost(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read usage.md: %v", err)
 	}
-	_, after, ok := strings.Cut(string(raw), "\n### `bodega pkg hide")
+	_, after, ok := strings.Cut(string(raw), "\n### bodega pkg hide")
 	if !ok {
 		t.Fatal("usage.md has no `bodega pkg hide` section")
 	}
@@ -1180,7 +1180,7 @@ func TestUsageDocumentsWhenAnUnhiddenCodenameReturnsToProxy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read usage.md: %v", err)
 	}
-	_, after, ok := strings.Cut(string(raw), "\n### `bodega pkg hide")
+	_, after, ok := strings.Cut(string(raw), "\n### bodega pkg hide")
 	if !ok {
 		t.Fatal("usage.md has no `bodega pkg hide` section")
 	}
@@ -1244,7 +1244,7 @@ func TestUsageDocumentsMirroredRewriteDateAndRestart503(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read usage.md: %v", err)
 	}
-	_, after, ok := strings.Cut(string(raw), "\n### `bodega pkg hide")
+	_, after, ok := strings.Cut(string(raw), "\n### bodega pkg hide")
 	if !ok {
 		t.Fatal("usage.md has no `bodega pkg hide` section")
 	}

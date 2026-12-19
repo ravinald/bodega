@@ -1547,7 +1547,7 @@ func TestUsageDocDescribesPrivateCA(t *testing.T) {
 		t.Fatal(err)
 	}
 	usage := string(data)
-	_, doctor, ok := strings.Cut(usage, "### `bodega doctor ")
+	_, doctor, ok := strings.Cut(usage, "### bodega doctor")
 	if !ok {
 		t.Fatal("no doctor section")
 	}
@@ -1598,7 +1598,7 @@ func TestUsageDocDescribesPrivateCA(t *testing.T) {
 		t.Fatal("no TLS section")
 	}
 	tls, _, _ = strings.Cut(tls, "\n### ")
-	if !strings.Contains(tls, "--ca-file") || !strings.Contains(tls, "](#bodega-doctor-") {
+	if !strings.Contains(tls, "--ca-file") || !strings.Contains(tls, "](#bodega-doctor)") {
 		t.Error("TLS documentation does not link to doctor's private-CA instructions")
 	}
 }

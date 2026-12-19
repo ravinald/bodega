@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -37,8 +38,8 @@ var linkedPages = []string{
 // it. Every other key in the config file links to the Configuration section,
 // or to any heading under it, which lists them all.
 var keyAnchors = map[string]string{
-	"admin_permit_cidr":  "bodega-acl-admindenyproxies-addremovelist-cidr",
-	"deny_list":          "bodega-acl-admindenyproxies-addremovelist-cidr",
+	"admin_permit_cidr":  "bodega-acl",
+	"deny_list":          "bodega-acl",
 	"trusted_proxies":    "a-forwarded-address-needs-trusted_proxies-answered",
 	"public_url":         "public_url",
 	"oci_local_registry": "oci-push",
@@ -109,6 +110,7 @@ type usageIndex struct {
 	keys     map[string]string // "storage_path" > heading id
 	body     map[string]string // heading id > its text, up to the next heading
 	defines  map[string]bool   // ## heading + key > a table row there defines the key
+	within   map[string]string // heading id under Commands > the command heading it sits in
 }
 
 var (
@@ -173,8 +175,8 @@ func readRepo(t testing.TB, name string) []byte {
 func loadUsageIndex(t testing.TB) usageIndex {
 	t.Helper()
 	src := readRepo(t, "docs/usage.md")
-	idx := usageIndex{commands: map[string]string{}, section: map[string]string{}, keys: configKeys(t), body: map[string]string{}}
-	section := ""
+	idx := usageIndex{commands: map[string]string{}, section: map[string]string{}, keys: configKeys(t), body: map[string]string{}, within: map[string]string{}}
+	section, command := "", ""
 	prev, prevAt := "", 0
 	_ = ast.Walk(parse(src), func(n ast.Node, entering bool) (ast.WalkStatus, error) {
 		h, ok := n.(*ast.Heading)
@@ -191,9 +193,20 @@ func loadUsageIndex(t testing.TB) usageIndex {
 			idx.body[prev] = string(src[prevAt:at])
 			prev, prevAt = headingID(h), at
 		}
+		if h.Level <= 3 {
+			command = ""
+		}
 		if h.Level == 3 && section == "Commands" {
-			for _, name := range commandNames(text) {
-				idx.commands[name] = headingID(h)
+			command = headingID(h)
+		}
+		if command != "" {
+			idx.within[headingID(h)] = command
+		}
+		if h.Level == 3 && section == "Commands" {
+			for _, line := range append([]string{text}, synopsis(h, src)...) {
+				for _, name := range commandNames(line) {
+					idx.commands[name] = headingID(h)
+				}
 			}
 		}
 		return ast.WalkContinue, nil
@@ -201,6 +214,22 @@ func loadUsageIndex(t testing.TB) usageIndex {
 	idx.body[prev] = string(src[prevAt:])
 	idx.defines = keyDefinitions(string(src))
 	return idx
+}
+
+// synopsis returns the lines of the fenced block directly under a command
+// heading. The heading names the command alone, so the subcommands a list of
+// alternatives such as "<sync|set|list>" spells are read from here.
+func synopsis(h *ast.Heading, src []byte) []string {
+	block, ok := h.NextSibling().(*ast.FencedCodeBlock)
+	if !ok {
+		return nil
+	}
+	var lines []string
+	for i := 0; i < block.Lines().Len(); i++ {
+		seg := block.Lines().At(i)
+		lines = append(lines, strings.TrimRight(string(seg.Value(src)), "\n"))
+	}
+	return lines
 }
 
 var keyRow = regexp.MustCompile("^\\|\\s*`([a-z0-9_]+)`\\s*\\|")
@@ -506,7 +535,7 @@ func usageLink(page, anchor string) string {
 func TestDocsLinkFirstMentions(t *testing.T) {
 	idx := loadUsageIndex(t)
 	if len(idx.commands) < 70 {
-		t.Fatalf("read %d commands from usage.md's Commands section, want every ### `bodega ...` heading", len(idx.commands))
+		t.Fatalf("read %d commands from usage.md's Commands section, want every ### bodega heading", len(idx.commands))
 	}
 	if len(idx.keys) < 60 {
 		t.Fatalf("read %d keys from the Config struct, want every json tag", len(idx.keys))
@@ -611,10 +640,10 @@ func wantLink(t *testing.T, where, body, text, dest string) {
 }
 
 const (
-	aclAnchor      = "bodega-acl-admindenyproxies-addremovelist-cidr"
-	identityAnchor = "bodega-identity-bindunbindlist"
-	generateAnchor = "bodega-token-generate-label-expiry-durationdatenever-comment---scope-scope"
-	doctorAnchor   = "bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext"
+	aclAnchor      = "bodega-acl"
+	identityAnchor = "bodega-identity"
+	generateAnchor = "bodega-token-generate"
+	doctorAnchor   = "bodega-doctor"
 	proxiesAnchor  = "a-forwarded-address-needs-trusted_proxies-answered"
 )
 
@@ -755,7 +784,7 @@ func TestRolloutStepsLinkPolicyCommands(t *testing.T) {
 	if !strings.Contains(step3, "installed.txt") || !strings.Contains(step3, "npm ls --global --json --depth=0") {
 		t.Error("step 3 does not say how to produce installed.txt")
 	}
-	wantLink(t, "rollout step 3", step3, "capture table", "#bodega-pkg-convert-type-file-")
+	wantLink(t, "rollout step 3", step3, "capture table", "#bodega-pkg-convert")
 }
 
 func TestQuickstartPersistentServiceStepsLink(t *testing.T) {
@@ -789,7 +818,7 @@ func TestFirstConceptReferencesReachDefinitions(t *testing.T) {
 
 func TestDistinctReferencesSharingASectionAreLinked(t *testing.T) {
 	quick := mdSection(t, string(readRepo(t, "docs/quickstart.md")), "## What a fresh install enforces")
-	wantLink(t, "quickstart first osv set command", quick, "`bodega policy osv set npm warn`", "usage.md#bodega-policy-osv-syncsetlistremoverescanmalware")
+	wantLink(t, "quickstart first osv set command", quick, "`bodega policy osv set npm warn`", "usage.md#bodega-policy-osv")
 	design := mdSection(t, string(readRepo(t, "docs/design.md")), "## Serve modes")
 	wantLink(t, "design first tls_key reference", design, "`tls_key`", "usage.md#tls")
 	commands := mdSection(t, string(readRepo(t, "docs/usage.md")), "## Commands")
@@ -861,7 +890,7 @@ func TestPlainConfigKeysLinkAtFirstCommandReference(t *testing.T) {
 	usage := string(readRepo(t, "docs/usage.md"))
 	remote := mdSection(t, usage, "#### Importing to a remote server")
 	wantLink(t, "remote import first token config key", remote, "`token`", "#configuration")
-	move := mdSection(t, usage, "### `bodega pkg move <type> <name>[@<version>] --to <backend>`")
+	move := mdSection(t, usage, "### bodega pkg move")
 	wantLink(t, "package move first endpoint config key", move, "`endpoint`", "#configuration")
 }
 
@@ -871,6 +900,222 @@ func TestKeyDefinitionsNeedAKeyHeaderForPlainWords(t *testing.T) {
 	for k, want := range map[string]bool{"Commands\x00token": false, "Commands\x00audit_sink": true, "Configuration\x00token": true} {
 		if defs[k] != want {
 			t.Errorf("keyDefinitions[%q] = %v, want %v", strings.ReplaceAll(k, "\x00", " / "), defs[k], want)
+		}
+	}
+}
+
+// commandHeadings returns usage.md's command headings: every ### under
+// Commands, and every #### under bodega discover, whose text names bodega.
+func commandHeadings(t testing.TB) ([]*ast.Heading, []byte) {
+	t.Helper()
+	src := readRepo(t, "docs/usage.md")
+	var out []*ast.Heading
+	section, parent := "", ""
+	_ = ast.Walk(parse(src), func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		h, ok := n.(*ast.Heading)
+		if !ok || !entering {
+			return ast.WalkContinue, nil
+		}
+		text := string(h.Text(src)) //nolint:staticcheck // plain text names the command
+		switch h.Level {
+		case 2:
+			section = text
+		case 3:
+			parent = text
+		}
+		if section == "Commands" && strings.HasPrefix(text, "bodega") && (h.Level == 3 || h.Level == 4 && parent == "bodega discover") {
+			out = append(out, h)
+		}
+		return ast.WalkContinue, nil
+	})
+	return out, src
+}
+
+var bareCommand = regexp.MustCompile(`^bodega(?: --[a-z0-9-]+)?(?: [a-z][a-z0-9-]*)*$`)
+
+// The anchor GitHub gives a command heading is its text, so a heading that
+// carries the synopsis moves its anchor every time a flag is added.
+func TestCommandHeadingsNameTheCommandAlone(t *testing.T) {
+	headings, src := commandHeadings(t)
+	if len(headings) < 80 {
+		t.Fatalf("read %d command headings from usage.md, want every one", len(headings))
+	}
+	seen := map[string]bool{}
+	for _, h := range headings {
+		text := string(h.Text(src)) //nolint:staticcheck // plain text names the command
+		if seen[text] {
+			t.Errorf("two command headings read %q", text)
+		}
+		seen[text] = true
+		if _, ok := h.FirstChild().(*ast.CodeSpan); ok {
+			t.Errorf("heading %q is a code span; write the command as plain text", text)
+		}
+		names := headingParts.Split(text, -1)
+		for _, name := range names {
+			if !bareCommand.MatchString(name) {
+				t.Errorf("heading %q carries more than the command: %q", text, name)
+			}
+		}
+		for _, line := range synopsis(h, src) {
+			ok := false
+			for _, name := range names {
+				ok = ok || line == name || strings.HasPrefix(line, name+" ")
+			}
+			if !ok {
+				t.Errorf("the synopsis under %q has a line naming another command: %q", text, line)
+			}
+		}
+	}
+	for _, h := range headings {
+		if string(h.Text(src)) == "bodega doctor" { //nolint:staticcheck // plain text names the command
+			if s := synopsis(h, src); len(s) != 1 || !strings.Contains(s[0], "--write-credentials") {
+				t.Errorf("bodega doctor's synopsis did not move under its heading: %q", s)
+			}
+		}
+	}
+}
+
+// Every key the Configuration section names has a heading of its own, so
+// usage.md#{key} lands on it.
+func TestConfigKeysHaveHeadings(t *testing.T) {
+	src := readRepo(t, "docs/usage.md")
+	keys := configKeys(t)
+	named, headed := map[string]bool{}, map[string]string{}
+	section := ""
+	_ = ast.Walk(parse(src), func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		switch n := n.(type) {
+		case *ast.Heading:
+			if n.Level == 2 {
+				section = string(n.Text(src)) //nolint:staticcheck // plain text names the section
+			}
+			if c, ok := n.FirstChild().(*ast.CodeSpan); ok && c.NextSibling() == nil {
+				headed[string(c.Text(src))] = headingID(n) //nolint:staticcheck // a code span's text is the key
+			}
+			return ast.WalkSkipChildren, nil
+		case *ast.CodeSpan:
+			if _, ok := keys[string(n.Text(src))]; ok && section == "Configuration" { //nolint:staticcheck // a code span's text is the key
+				named[string(n.Text(src))] = true //nolint:staticcheck // a code span's text is the key
+			}
+		}
+		return ast.WalkContinue, nil
+	})
+	if len(named) < 60 {
+		t.Fatalf("read %d keys from the Configuration section, want every one it names", len(named))
+	}
+	for k := range named {
+		id, ok := headed[k]
+		if !ok {
+			t.Errorf("config key %s has no `%s` heading in usage.md", k, k)
+			continue
+		}
+		if id != k && !regexp.MustCompile(`^`+regexp.QuoteMeta(k)+`-[0-9]+$`).MatchString(id) {
+			t.Errorf("config key %s's heading has anchor #%s", k, id)
+		}
+	}
+	for _, k := range []string{"public_url", "storage_path", "apt_archives", "max_publish_bytes", "web_origins", "gomod_root"} {
+		if headed[k] != k {
+			t.Errorf("usage.md#%s does not land on the %s heading", k, k)
+		}
+	}
+}
+
+var commandFragment = regexp.MustCompile(`(?:usage\.md|usage/(?:[a-z0-9-]+\.html)?|^|\()#(bodega-[A-Za-z0-9_-]*)`)
+
+// A link to a command section names the bare command's anchor, and the anchor
+// is a command heading in usage.md.
+func TestCommandLinksUseTheBareAnchor(t *testing.T) {
+	headings, src := commandHeadings(t)
+	anchors := map[string]bool{}
+	for _, h := range headings {
+		anchors[headingID(h)] = slug(string(h.Text(src))) == headingID(h) //nolint:staticcheck // plain text names the command
+	}
+	files := []string{"README.md", "api/openapi.yaml", "site/README.md"}
+	for _, pattern := range []string{"docs/*.md", "docs/*/*.md", "site/pages/*.html"} {
+		m, err := filepath.Glob(path.Join("..", pattern))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range m {
+			files = append(files, strings.TrimPrefix(f, "../"))
+		}
+	}
+	links := 0
+	for _, f := range files {
+		for i, line := range strings.Split(string(readRepo(t, f)), "\n") {
+			for _, m := range commandFragment.FindAllStringSubmatch(line, -1) {
+				links++
+				if bare, ok := anchors[m[1]]; !ok || !bare {
+					t.Errorf("%s:%d links #%s, which is no bare command heading in usage.md", f, i+1, m[1])
+				}
+			}
+		}
+	}
+	if links < 300 {
+		t.Errorf("read %d command links, want every one", links)
+	}
+}
+
+// The table of contents lists usage.md's ## sections in order, each by its anchor.
+func TestUsageContentsMatchesSections(t *testing.T) {
+	src := string(readRepo(t, "docs/usage.md"))
+	toc := mdSection(t, src, "## Table of Contents")
+	entry := regexp.MustCompile(`(?m)^- \[([^\]]+)\]\(#([^)]+)\)$`)
+	var listed []string
+	for _, m := range entry.FindAllStringSubmatch(toc, -1) {
+		listed = append(listed, m[1]+"\x00"+m[2])
+	}
+	var sections []string
+	_ = ast.Walk(parse([]byte(src)), func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if h, ok := n.(*ast.Heading); ok && entering && h.Level == 2 {
+			if text := string(h.Text([]byte(src))); text != "Table of Contents" { //nolint:staticcheck // plain text names the section
+				sections = append(sections, text+"\x00"+headingID(h))
+			}
+		}
+		return ast.WalkContinue, nil
+	})
+	if strings.Join(listed, "\n") != strings.Join(sections, "\n") {
+		t.Errorf("usage.md's table of contents lists\n%q\nwant\n%q", listed, sections)
+	}
+}
+
+// site/README.md tells the author of a new command section how to write its
+// heading, and names each check that holds it, so a renamed check leaves no
+// stale pointer behind.
+func TestSiteReadmeDocumentsHeadingConvention(t *testing.T) {
+	section := mdSection(t, string(readRepo(t, "site/README.md")), "## Command and key headings")
+	for _, want := range []string{"### bodega token generate", "```text", "usage.md#bodega-token-generate", "#### `storage_path`", "usage.md#storage_path", "{#id}"} {
+		if !strings.Contains(section, want) {
+			t.Errorf("site/README.md's heading convention does not show %q", want)
+		}
+	}
+	defined := map[string]bool{}
+	files, err := filepath.Glob("*_test.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range files {
+		f, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range f.Decls {
+			if fn, ok := d.(*goast.FuncDecl); ok {
+				defined[fn.Name.Name] = true
+			}
+		}
+	}
+	named := regexp.MustCompile("`(Test[A-Za-z]+)`").FindAllStringSubmatch(section, -1)
+	for _, check := range []string{"TestCommandHeadingsNameTheCommandAlone", "TestConfigKeysHaveHeadings", "TestCommandLinksUseTheBareAnchor", "TestUsageContentsMatchesSections", "TestRenderedPagesLinkFirstCommandMention"} {
+		if !strings.Contains(section, "`"+check+"`") {
+			t.Errorf("site/README.md does not name the check %s", check)
+		}
+	}
+	for _, m := range named {
+		if !defined[m[1]] {
+			t.Errorf("site/README.md names %s, which no test in site/ defines", m[1])
 		}
 	}
 }

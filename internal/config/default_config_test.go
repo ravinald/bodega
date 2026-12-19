@@ -93,7 +93,7 @@ func TestWebSessionTTLSampledAndDocumented(t *testing.T) {
 	if !strings.Contains(doc, "\n`web_session_ttl` (default `8h`)") {
 		t.Error("usage.md configuration reference does not describe web_session_ttl")
 	}
-	_, after, ok := strings.Cut(doc, "\n### `bodega login")
+	_, after, ok := strings.Cut(doc, "\n### bodega login")
 	if !ok {
 		t.Fatal("usage.md has no `bodega login` section")
 	}

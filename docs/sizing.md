@@ -157,14 +157,14 @@ bodega listening on https://[::]:443
 ```
 
 The source is `config` for a size, `env` for `GOMEMLIMIT`, `cgroup` or `physical` for a percentage of `memory.max` or `MemTotal`, and `none` for no limit.
-The same line is logged at `INFO`, and `GET /api/v1/status` carries it as `memory` (`limit_bytes`, `source`, `basis_bytes`) for a caller inside [`admin_permit_cidr`](usage.md#bodega-acl-admindenyproxies-addremovelist-cidr).
+The same line is logged at `INFO`, and `GET /api/v1/status` carries it as `memory` (`limit_bytes`, `source`, `basis_bytes`) for a caller inside [`admin_permit_cidr`](usage.md#bodega-acl).
 
 After each pool index build bodega collects once and compares the live heap with the limit.
 Past 90% it logs a `WARN` naming `memory_limit`, the limit, the live heap and the paragraph count: the limit sits below what the index needs, and the fix is a larger `memory_limit` or a larger host, not a smaller [`metadata_ttl`](usage.md#configuration).
 
 ## The OSV sync
 
-[`bodega policy osv sync`](usage.md#bodega-policy-osv-syncsetlistremoverescanmalware), which [`bodega-osv-sync.service`](bodega-osv-sync.service) runs daily before [`bodega policy osv rescan`](usage.md#bodega-policy-osv-syncsetlistremoverescanmalware), is a process of its own.
+[`bodega policy osv sync`](usage.md#bodega-policy-osv), which [`bodega-osv-sync.service`](bodega-osv-sync.service) runs daily before [`bodega policy osv rescan`](usage.md#bodega-policy-osv), is a process of its own.
 [`memory_limit`](usage.md#configuration) does not cover it, and its peak lands on the host beside whatever the server holds.
 
 The sync distills one export at a time and writes each index a package at a time, so its peak is the largest export's distilled index and the collector's headroom over it.

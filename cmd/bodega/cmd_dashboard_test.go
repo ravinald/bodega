@@ -123,7 +123,7 @@ func TestBoxRowPadsContentCarryingBoxRunes(t *testing.T) {
 // each apt pool once and draws progress on a terminal only (#495).
 func TestUsageDocumentsStatusConcurrencyAndProgress(t *testing.T) {
 	usage := readDoc(t, "usage.md")
-	for _, heading := range []string{"### `bodega build status [TYPE...]`", "### `bodega status [TYPE]`"} {
+	for _, heading := range []string{"### bodega build status", "### bodega status"} {
 		sec := docSection(t, usage, heading)
 		for _, want := range []string{"concurrently", "apt pool once", "terminal"} {
 			if !strings.Contains(sec, want) {

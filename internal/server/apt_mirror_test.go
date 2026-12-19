@@ -3370,8 +3370,8 @@ func TestUsageDocumentsAptArchives(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(doc, "### `bodega pkg checksum clear <type> <name> [--version VER] [--archive NAME]`") {
-		t.Error("usage.md's pkg checksum clear heading does not document --archive")
+	if !strings.Contains(doc, "### bodega pkg checksum clear\n\n```text\nbodega pkg checksum clear <type> <name> [--version VER] [--archive NAME]\n```") {
+		t.Error("usage.md's pkg checksum clear synopsis does not document --archive")
 	}
 
 	src, err := os.ReadFile("apt_mirror.go")
