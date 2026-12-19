@@ -227,8 +227,8 @@ func TestStatsTablesLabelIdleHosts(t *testing.T) {
 func TestUsageDocStats(t *testing.T) {
 	usage := readDoc(t, "usage.md")
 	sections := map[string]string{
-		"### `bodega stats`": "### `bodega reset`",
-		"### Stats page":     "## Manifest Integrity",
+		"### bodega stats": "### bodega reset",
+		"### Stats page":   "## Manifest Integrity",
 	}
 	for start, end := range sections {
 		i := strings.Index(usage, start)
@@ -240,7 +240,7 @@ func TestUsageDocStats(t *testing.T) {
 		i := strings.Index(usage, start)
 		return usage[i : i+strings.Index(usage[i:], end)]
 	}
-	cli := section("### `bodega stats`", "### `bodega reset`")
+	cli := section("### bodega stats", "### bodega reset")
 	for _, flag := range []string{"--window", "--host", "--client", "--pkg", "--json"} {
 		if !strings.Contains(cli, "`"+flag+"`") {
 			t.Errorf("the bodega stats section does not document %s", flag)
@@ -257,7 +257,7 @@ func TestUsageDocStats(t *testing.T) {
 			t.Errorf("docs/usage.md has no table row starting %q", row)
 		}
 	}
-	status := section("### `bodega status [TYPE]`", "### `bodega stats`")
+	status := section("### bodega status", "### bodega stats")
 	if !strings.Contains(status, "bodega stats") {
 		t.Error("the bodega status section does not name bodega stats")
 	}
@@ -297,7 +297,7 @@ func TestUsageDocStatsFetchNames(t *testing.T) {
 			t.Errorf("the Stats page section does not mention %s", term)
 		}
 	}
-	events := section("### `bodega audit events [flags]`", "### `bodega audit admissions")
+	events := section("### bodega audit events", "### bodega audit admissions")
 	for _, term := range []string{
 		"An apt `serve_fetch` row names the package and version", "by-hash request", "`{suite}/{directory}/by-hash`",
 		`{"request_path": "/apt/..."}`, `"by_hash": true`,
@@ -349,9 +349,9 @@ func TestUsageDocFetchKind(t *testing.T) {
 		text  string
 		terms []string
 	}{
-		"bodega audit events": {section("### `bodega audit events [flags]`", "### `bodega audit admissions"),
+		"bodega audit events": {section("### bodega audit events", "### bodega audit admissions"),
 			[]string{"| `--kind`", "`KIND` column", "`object_key` is set", "`package`", "`index`", "`--limit` counts only rows of that kind", "With no `--kind`, every row is listed"}},
-		"bodega stats": {section("### `bodega stats`", "### `bodega reset`"),
+		"bodega stats": {section("### bodega stats", "### bodega reset"),
 			[]string{"| `--kind`   | package", "`all`", "package fetches by default", "names a stored object", "applied in the query", "`KIND` column"}},
 		"Stats page": {section("### Stats page", "## Manifest Integrity"),
 			[]string{"**Packages**, **Indexes** and **All**", "opens on package fetches", "`object_key` is set", "`kind=package`", "`kind=index`", "`kind=all`",
@@ -391,7 +391,7 @@ func TestUsageDocStatsIdleHosts(t *testing.T) {
 		return usage[start : start+len(heading)+end]
 	}
 	for heading, terms := range map[string][]string{
-		"### `bodega stats`": {"identity binding", "inventory mapping", "only for a window it fetched in", "`never`", "`(before window)`",
+		"### bodega stats": {"identity binding", "inventory mapping", "only for a window it fetched in", "`never`", "`(before window)`",
 			"never fetched come first, then the ones that stopped before the window, then the rest by pulls"},
 		"### Stats page": {"identity binding or an inventory mapping", "appears only for a window it fetched in", "`never`",
 			"`not in this window`", "come first, in that order, then the rest by pulls"},

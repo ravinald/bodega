@@ -3,15 +3,15 @@
 This page tells you, for each client a host runs, what to change so the client fetches through bodega, how to confirm it did, and what goes wrong.
 Every example uses `https://bodega.example` for your [`public_url`](usage.md#public_url).
 
-[`bodega doctor --configure`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) writes everything on this page for you, from [the plan](usage.md#client-plan) [`GET /client/plan`](usage.md#client-plan-and-per-system-files) returns for the host.
-Its flags, the checks it runs and how it merges into files you already have are in the [`bodega doctor` reference](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext).
+[`bodega doctor --configure`](usage.md#bodega-doctor) writes everything on this page for you, from [the plan](usage.md#client-plan) [`GET /client/plan`](usage.md#client-plan-and-per-system-files) returns for the host.
+Its flags, the checks it runs and how it merges into files you already have are in the [`bodega doctor` reference](usage.md#bodega-doctor).
 A host with no `bodega` binary runs the [setup script](usage.md#setup-script) instead, which applies the same plan.
 Run either without `--apply` first: it prints a diff of each file and writes nothing.
 
 Each by-hand block is the file `bodega doctor` writes for `https://bodega.example`, byte for byte.
 A test renders each one again and fails when this page and the renderer disagree.
 
-Every check uses [`bodega audit events`](usage.md#bodega-audit-events-flags) on the server.
+Every check uses [`bodega audit events`](usage.md#bodega-audit-events) on the server.
 A package a client downloaded is a `serve_fetch` row naming its type; a fetch that never reached bodega leaves no row at all, which is the point of looking.
 `--client` takes the host's address, and `--identity` takes the name a binding gave it.
 
@@ -20,12 +20,12 @@ A package a client downloaded is a `serve_fetch` row naming its type; a fetch th
 The server has to know a host before it serves that host [a plan](usage.md#client-plan): every `/client/` request from a host with no [identity binding](usage.md#identity-binding) answers `403`.
 Bind the host on the server first, in one of two ways.
 
-- **By address.** Run [`bodega identity bind cidr 192.0.2.10/32 web-01`](usage.md#bodega-identity-bindunbindlist) on the server.
+- **By address.** Run [`bodega identity bind cidr 192.0.2.10/32 web-01`](usage.md#bodega-identity) on the server.
   Behind a reverse proxy, a CIDR binding matches only once [`trusted_proxies`](usage.md#a-forwarded-address-needs-trusted_proxies-answered) is set, because until then bodega sees the proxy's address rather than the host's.
 - **By [token](usage.md#token).** A [token](usage.md#token) names the host wherever its address changes:
-  1. Mint a `read` [token](usage.md#token) on the server with [`bodega token generate`](usage.md#bodega-token-generate-label-expiry-durationdatenever-comment---scope-scope).
-  2. Bind it to the host's name on the server with [`bodega identity bind token`](usage.md#bodega-identity-bindunbindlist).
-  3. Present it from the host: [`bodega doctor --write-credentials`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) writes it into the file each package manager reads, and the [setup script](usage.md#setup-script) reads it from `BODEGA_TOKEN`.
+  1. Mint a `read` [token](usage.md#token) on the server with [`bodega token generate`](usage.md#bodega-token-generate).
+  2. Bind it to the host's name on the server with [`bodega identity bind token`](usage.md#bodega-identity).
+  3. Present it from the host: [`bodega doctor --write-credentials`](usage.md#bodega-doctor) writes it into the file each package manager reads, and the [setup script](usage.md#setup-script) reads it from `BODEGA_TOKEN`.
 
 [Naming the host in the audit trail](usage.md#naming-the-host-in-the-audit-trail) has the full recipe, with the commands for each step.
 
@@ -56,7 +56,7 @@ Components: main restricted universe multiverse
 A suite bodega generates and signs itself adds `Signed-By: /etc/apt/keyrings/bodega-archive-keyring.gpg`, and doctor fetches that keyring from `/apt/bodega-archive-keyring.gpg`; see [Signing the apt repository](usage.md#signing-the-apt-repository).
 
 doctor also disables the distribution's own sources, an `Enabled: no` line in each deb822 stanza naming a public archive and `#` before each such one-line entry, so apt cannot fetch around bodega.
-[`sudo bodega doctor --restore-apt-sources`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) puts them back.
+[`sudo bodega doctor --restore-apt-sources`](usage.md#bodega-doctor) puts them back.
 
 On Ubuntu, doctor also points `do-release-upgrade` at bodega: `URI` and `URI_LTS` in `/etc/update-manager/meta-release`, and `/etc/update-manager/release-upgrades.d/bodega.cfg` keeping bodega's sources through an upgrade; `--restore-apt-sources` undoes both.
 See [Upgrading hosts to the next Ubuntu release](usage.md#upgrading-hosts-to-the-next-ubuntu-release).
@@ -196,7 +196,7 @@ bodega audit events --type serve_fetch --pkg-type rpm --client 192.0.2.10
 - **EPEL without `epel-release`.** The EPEL key file comes from that package.
   You see `GPG check FAILED` on the first EPEL package until it is installed.
 - **A vendor repository enabled again.** By hand, or by replacing its `.repo` with the `.rpmnew` an update left.
-  You see the `dnf-repos` row in [`bodega doctor`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) warn again.
+  You see the `dnf-repos` row in [`bodega doctor`](usage.md#bodega-doctor) warn again.
 
 ## FreeBSD pkg
 
@@ -206,7 +206,7 @@ The server renders this file, since the tags it overrides and the key it trusts 
 sudo bodega doctor --configure freebsd --abi FreeBSD:15:amd64 --apply --url https://bodega.example
 ```
 
-[`bodega doctor --write-pkg-repo`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) writes the same file on its own.
+[`bodega doctor --write-pkg-repo`](usage.md#bodega-doctor) writes the same file on its own.
 
 ### Files
 
@@ -366,7 +366,7 @@ bodega audit events --type serve_fetch --pkg-type pypi --client 192.0.2.10
 - **`/usr/local/etc/pip.conf` on FreeBSD.** Nothing reads it, though the ports convention puts files there.
   You see pip fetch from PyPI with the file in place.
 - **A file or variable read after the global one.** `~/.config/pip/pip.conf`, a virtualenv's `pip.conf` and `PIP_INDEX_URL` all win, and an `extra-index-url` sends a miss straight to the other index.
-  You see the `pip-config` row in [`bodega doctor`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) warn, naming the file.
+  You see the `pip-config` row in [`bodega doctor`](usage.md#bodega-doctor) warn, naming the file.
 - **An `http://` index with no `trusted-host`.** pip skips it.
   You see `No matching distribution found` for a package bodega holds.
 
@@ -406,7 +406,7 @@ On a host with no `npm` on `PATH`, a root run that names no systems skips npm an
 registry=https://bodega.example/npm/
 ```
 
-The trailing slash is what matches the `//bodega.example/npm/:_authToken=` line [`bodega doctor --write-credentials`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) adds, which carries the host's read credential: the `read` [token](usage.md#token) that names the host in the audit trail.
+The trailing slash is what matches the `//bodega.example/npm/:_authToken=` line [`bodega doctor --write-credentials`](usage.md#bodega-doctor) adds, which carries the host's read credential: the `read` [token](usage.md#token) that names the host in the audit trail.
 
 `/etc/profile.d/bodega-node.sh`, written only when the server has a [`binary_upstreams`](usage.md#configuration) namespace in `open` mode whose URL is `https://nodejs.org/`, sends node-gyp's header download for native modules through bodega:
 
@@ -438,7 +438,7 @@ bodega audit events --type serve_fetch --pkg-type binary --client 192.0.2.10   #
   You see the project install from the registry it names, with no row.
 - **`npm audit` with no OSV data.** bodega answers npm's advisory query, `/npm/-/npm/v1/security/advisories/bulk`, from the OSV database the npm admission gate reads, and sends nothing to the npm registry; see [`npm audit`](usage.md#npm-audit).
   When that database was never synced, or is older than [`osv_db_max_age`](usage.md#configuration), and [`osv_api_fallback`](usage.md#configuration) is off, it answers `503` naming the cause rather than an empty report.
-  You see `npm audit` exit 1 with `audit endpoint returned an error` and print bodega's JSON body naming the cause, while `npm install` installs and prints no vulnerability count; run [`bodega policy osv sync npm`](usage.md#bodega-policy-osv-syncsetlistremoverescanmalware) on the server.
+  You see `npm audit` exit 1 with `audit endpoint returned an error` and print bodega's JSON body naming the cause, while `npm install` installs and prints no vulnerability count; run [`bodega policy osv sync npm`](usage.md#bodega-policy-osv) on the server.
 
 ### Publishing
 
@@ -485,7 +485,7 @@ bodega audit events --type serve_fetch --pkg-type gomod --client 192.0.2.10
 ### Traps
 
 - **`GOPROXY` in the environment.** It wins over the env file.
-  You see the `goproxy-env` row in [`bodega doctor`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) name the value the environment set.
+  You see the `goproxy-env` row in [`bodega doctor`](usage.md#bodega-doctor) name the value the environment set.
 - **`GOPRIVATE` or `GONOPROXY`.** A module matching either is fetched directly.
   You see `go: ... dial tcp: lookup github.com` on a locked host.
 - **A `,direct` added back.** You see the `goproxy-env` row report it as a bypass.
@@ -751,7 +751,7 @@ bodega audit events --type serve_fetch --pkg-type composer --client 192.0.2.10
 
 - **A committed `composer.lock`.** `composer install` fetches each archive from the `dist.url` the lock recorded, never reading the global repository.
   You see downloads from `api.github.com`, or a failure on a locked host.
-  [`bodega doctor --composer-lock composer.lock --url https://bodega.example`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) counts them, and `composer update --lock` rewrites the URLs.
+  [`bodega doctor --composer-lock composer.lock --url https://bodega.example`](usage.md#bodega-doctor) counts them, and `composer update --lock` rewrites the URLs.
 - **A source-only release.** A version with no `dist` is cloned from its `source` URL.
   You see `git clone` reach GitHub directly.
 
@@ -893,7 +893,7 @@ Docker Engine sends no credential to a mirror, so `--identity` finds no row; use
 ### Traps
 
 - **Expecting `ghcr.io` through bodega on overlay2.** You see Docker Hub pulls in the audit trail and none for any other registry, and on a locked host `dial tcp: lookup ghcr.io ... no such host`.
-  The `oci-docker` row in [`bodega doctor`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) names the registries that bypass bodega.
+  The `oci-docker` row in [`bodega doctor`](usage.md#bodega-doctor) names the registries that bypass bodega.
 - **The restart doctor prints.** `--apply` prints `systemctl restart docker`, which stops every running container unless `live-restore` is set.
   For `registry-mirrors` alone, `systemctl reload docker` is enough.
 - **The store switch.** You see `docker ps -a` empty and every compose service gone after the restart.
@@ -916,7 +916,7 @@ docker push bodega.example:8080/registry.example.com/team/myapp:1.4
 Any username works; bodega reads only the password.
 `docker login` exchanges the token at bodega's token endpoint, so a wrong token fails the login rather than the first push.
 A plaintext bodega takes a push only from a daemon with the host in `insecure-registries`, which `bodega doctor --configure oci` writes.
-[OCI push](usage.md#oci-push) has the scope, the limits and [`bodega gc oci`](usage.md#bodega-gc-oci---apply---grace-duration---json).
+[OCI push](usage.md#oci-push) has the scope, the limits and [`bodega gc oci`](usage.md#bodega-gc-oci).
 
 ## containerd
 
@@ -1023,7 +1023,7 @@ bodega audit events --type serve_fetch --pkg-type oci --client 192.0.2.10
 - **A short image name.** `podman pull alpine` resolves through `unqualified-search-registries`, and a registry the drop-in does not list is pulled directly.
   You see a pull with no row; write the full reference.
 - **`CONTAINERS_REGISTRIES_CONF`.** It replaces the file podman reads.
-  You see the `oci-podman` row in [`bodega doctor`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) name the file it read.
+  You see the `oci-podman` row in [`bodega doctor`](usage.md#bodega-doctor) name the file it read.
 - **bodega down.** podman falls back to the registry itself, as containerd does.
   You see bodega's error on a locked host.
 
@@ -1037,7 +1037,7 @@ podman push --tls-verify=false bodega.example:8080/registry.example.com/team/mya
 ```
 
 `--tls-verify=false` is for a plaintext bodega alone; against one serving TLS, leave it out.
-[OCI push](usage.md#oci-push) has the scope, the limits and [`bodega gc oci`](usage.md#bodega-gc-oci---apply---grace-duration---json).
+[OCI push](usage.md#oci-push) has the scope, the limits and [`bodega gc oci`](usage.md#bodega-gc-oci).
 
 ## Homebrew bottles
 
@@ -1136,7 +1136,7 @@ sudo systemctl restart osqueryd   # service osqueryd restart on FreeBSD
 
 The setup script restarts `osqueryd` before the extension exists, so the last restart is what loads it.
 doctor links the binary it runs as, and `osqueryd` autoloads only an extension owned by root and writable by no one else: install bodega with `install -o root -m 0755 bodega /usr/local/bin/bodega` first.
-Mint the secret on the server with [`bodega osquery secret create osq web-01`](usage.md#bodega-osquery-secret-createlistrevoke-bodega-osquery-extension).
+Mint the secret on the server with [`bodega osquery secret create osq web-01`](usage.md#bodega-osquery-secret-bodega-osquery-extension).
 [Mode A](usage.md#mode-a-bodega-as-the-osquery-server) covers which flags bodega owns and how the merge keeps the rest.
 
 ### Files
@@ -1219,7 +1219,7 @@ bodega audit events --type serve_fetch --pkg-type osquery --client 192.0.2.10
 bodega audit events --type denied --client 192.0.2.10   # a failed enrollment, naming the check
 ```
 
-A host that has reported shows in [`bodega inventory hosts`](usage.md#bodega-inventory-sourcesbindunbindunboundreporthostsby-packageacceptbaseline).
+A host that has reported shows in [`bodega inventory hosts`](usage.md#bodega-inventory).
 
 ### Traps
 
@@ -1310,13 +1310,13 @@ bodega pkg import updater.json
 
 The name is the namespace followed by `{owner}/{repo}` without `.git`.
 Opening the namespace instead, `"mode": "open"` on its [`git_upstreams`](usage.md#configuration) entry, lets any client that reaches bodega make it mirror any repository on that forge; prefer it only for a forge whose publishing you already control.
-See [`bodega pkg import`](usage.md#bodega-pkg-import-file-file) and [Git smart-HTTP](usage.md#git-smart-http).
+See [`bodega pkg import`](usage.md#bodega-pkg-import) and [Git smart-HTTP](usage.md#git-smart-http).
 
 An updater that downloads a release asset over HTTP is a [binary download](#binary-downloads), and `insteadOf` does nothing for it.
 
 ### OS services
 
-[`bodega doctor`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) flags three channels on Ubuntu that bodega does not serve, each of which reaches the internet whatever the package sources say:
+[`bodega doctor`](usage.md#bodega-doctor) flags three channels on Ubuntu that bodega does not serve, each of which reaches the internet whatever the package sources say:
 
 - **snapd.** It checks `api.snapcraft.io` for refreshes on its own schedule.
   The `snapd-refresh` row warns until refreshes are held.
@@ -1337,4 +1337,4 @@ sudo bodega doctor --restore-os-callers
 sudo bodega doctor --restore-ubuntu-pro
 ```
 
-`--quiet-os-callers` also quiets `motd-news`, and the `chrony-nts` row covers the time service; see the [`bodega doctor` reference](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext).
+`--quiet-os-callers` also quiets `motd-news`, and the `chrony-nts` row covers the time service; see the [`bodega doctor` reference](usage.md#bodega-doctor).

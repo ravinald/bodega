@@ -108,8 +108,8 @@ func TestTokenGenerateHelpSaysScopesDoNotNest(t *testing.T) {
 // docs/usage.md's token section says admin does not include read.
 func TestUsageDocSaysAdminDoesNotIncludeRead(t *testing.T) {
 	usage := readDoc(t, "usage.md")
-	start := strings.Index(usage, "### `bodega token generate")
-	end := strings.Index(usage, "### `bodega token list`")
+	start := strings.Index(usage, "### bodega token generate")
+	end := strings.Index(usage, "### bodega token list")
 	if start < 0 || end < start {
 		t.Fatal("docs/usage.md has no bodega token generate section")
 	}
@@ -137,7 +137,7 @@ func TestUsageDocTokenHandoff(t *testing.T) {
 		return usage[start : start+len(startHeading)+end]
 	}
 
-	generate := section("### `bodega token generate", "### `bodega token list`")
+	generate := section("### bodega token generate", "### bodega token list")
 	for _, want := range []string{
 		"alternate screen",
 		"Copy the token, then press Enter. It will not be shown again.",
@@ -157,7 +157,7 @@ func TestUsageDocTokenHandoff(t *testing.T) {
 		}
 	}
 
-	doctor := section("### `bodega doctor [--write-credentials --token TOKEN", "\n### ")
+	doctor := section("### bodega doctor", "\n### ")
 	for _, want := range []string{
 		"`--token-file {path}` reads the token",
 		"refuses a file group or other can read, naming the path and its mode",

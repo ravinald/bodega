@@ -94,7 +94,7 @@ Verification:
 
 - Cursor on `1.5.0` leaf.
   Details pane shows `Hidden: true, Frozen: true`.
-  JSON panel shows a scoped one-entry `PackageManifest`, the structure `bodega pkg export npm @example-corp/widget-cli 1.5.0` produces and the structure the web UI delivers for `/api/v1/packages/npm/@example-corp/widget-cli/1.5.0`.
+  JSON panel shows a scoped one-entry `PackageManifest`, the structure [`bodega pkg export npm @example-corp/widget-cli 1.5.0`](../usage.md#bodega-pkg-export) produces and the structure the web UI delivers for `/api/v1/packages/npm/@example-corp/widget-cli/1.5.0`.
   All three surfaces speak the same JSON.
 - Cursor on `1.4.2`.
   Details shows `Frozen: true`, no Hidden.
@@ -153,7 +153,7 @@ To change the tombstone entry alone, to update its description say, and leave th
 1. Edit, `Ctrl+S`.
 
 Bodega merges the single edited version back into the stored manifest in place, leaving the `latest` entry in the other slot untouched.
-Same structure the CLI uses for `bodega pkg edit npm @example-corp/widget-cli 1.5.0`.
+Same structure the CLI uses for [`bodega pkg edit npm @example-corp/widget-cli 1.5.0`](../usage.md#bodega-pkg-edit).
 
 ## Scenario 3: constrain to `>= 1.5.1`
 
@@ -200,7 +200,7 @@ For the routine "hide this package / freeze this package" operations, you don't 
 - Cursor anywhere on a package, press `F` to toggle Frozen on every version of that package.
 
 Both keys act on every marked package when you have marked several.
-Neither reaches a single version: to hide one version, open it with `E` on the version leaf and set `"hidden": true`, or run `bodega pkg hide npm @example-corp/widget-cli 1.5.0` from a shell.
+Neither reaches a single version: to hide one version, open it with `E` on the version leaf and set `"hidden": true`, or run [`bodega pkg hide npm @example-corp/widget-cli 1.5.0`](../usage.md#bodega-pkg-hide) from a shell.
 
 Both operations record audit events with actor attribution the same way the JSON editor does.
 Reach for the JSON editor for anything more surgical than a flag flip: adding a constraint, changing version order, editing description text.
@@ -218,7 +218,7 @@ The table does not show the JSON diff each save recorded.
 
 ![The audit results table for @example-corp/widget-cli: three edit rows, one per scenario save, above two create rows, with timestamp, event, type, name and status columns](../images/tui-audit-table.png)
 
-From a shell, `bodega audit events --type edit --name @example-corp/widget-cli` lists the same rows.
+From a shell, [`bodega audit events --type edit --name @example-corp/widget-cli`](../usage.md#bodega-audit-events) lists the same rows.
 
 ## What the TUI doesn't do (yet)
 

@@ -12,8 +12,8 @@ Read the release notes before upgrading and validate the package types your host
 3. Configure [authentication](usage.md#authentication) and [scopes](usage.md#scope).
    Separate client reads from administration and approvals.
 4. Review [source policy, release age, and vulnerability handling](usage.md#supply-chain-management) for each package type you serve.
-   Run [`bodega policy osv sync`](usage.md#bodega-policy-osv-syncsetlistremoverescanmalware) once and install the [daily sync](usage.md#scheduled-sync), or the vulnerability gate has no database and admits every version with a warning.
-5. Run [`bodega doctor`](usage.md#bodega-doctor---write-credentials---token-token---url-url---configure-systems---apply---suite-codename---abi-abi---release-n---archive-archive---ca-file-pem---quiet-ubuntu-pro---quiet-os-callers---composer-lock-path---restore-ubuntu-pro---restore-os-callers---restore-apt-sources---ntp-server-host---write-apt-sources---write-pkg-repo---allow-plaintext) on the relevant hosts and inspect the findings.
+   Run [`bodega policy osv sync`](usage.md#bodega-policy-osv) once and install the [daily sync](usage.md#scheduled-sync), or the vulnerability gate has no database and admits every version with a warning.
+5. Run [`bodega doctor`](usage.md#bodega-doctor) on the relevant hosts and inspect the findings.
    Review changes before applying client configuration.
 6. Install the [systemd unit](usage.md#running-under-systemd) or [rc.d service](usage.md#running-under-rcd), then test service restart and a real client installation.
 
@@ -23,7 +23,7 @@ Use local storage for the first deployment unless you already need an object sto
 Set [`storage_path`](usage.md#configuration), [`log_dir`](usage.md#configuration) and any [`manifest_dir`](usage.md#configuration) override to absolute paths.
 Size disk and memory using the [sizing guide](sizing.md); artifacts, proxy spool space, the audit database and OSV data all consume capacity.
 
-For S3, follow [S3 setup](usage.md#s3-setup), run [`bodega init check`](usage.md#bodega-init-backend) with the service's credentials, and include local control state in the backup even though artifacts live remotely.
+For S3, follow [S3 setup](usage.md#s3-setup), run [`bodega init check`](usage.md#bodega-init) with the service's credentials, and include local control state in the backup even though artifacts live remotely.
 The [configuration reference](usage.md#configuration) covers other backends and per-type placement.
 
 Install the [systemd service](usage.md#running-under-systemd) on Linux or [rc.d service](usage.md#running-under-rcd) on FreeBSD.
@@ -32,7 +32,7 @@ Run administrative commands against that service's configuration, not an unprivi
 
 ## Introduce policy and clients
 
-Follow [rolling out enforcement](usage.md#rolling-out-enforcement): import a baseline of existing packages, observe requests, inspect [`bodega policy report`](usage.md#bodega-policy-report---since-duration---json), then choose which gates should block.
+Follow [rolling out enforcement](usage.md#rolling-out-enforcement): import a baseline of existing packages, observe requests, inspect [`bodega policy report`](usage.md#bodega-policy-report), then choose which gates should block.
 Record exceptions and their expiry.
 The [quick start's defaults](quickstart.md#what-a-fresh-install-enforces) describe a fresh database; an upgraded deployment retains its policy decisions.
 
@@ -42,17 +42,17 @@ Use the [client guide](clients.md) for package-manager-specific routes that can 
 Network controls must enforce any requirement that clients reach no upstream directly.
 
 For CI, configure [Publishing](usage.md#publishing) for npm, PyPI, and Maven output, or [OCI push](usage.md#oci-push) for images, Helm charts, and other artifacts.
-Grant the runner's [token](usage.md#token) the required [write scope](usage.md#who-can-publish), and allow the runner's address with [`bodega acl admin add`](usage.md#bodega-acl-admindenyproxies-addremovelist-cidr): [`admin_permit_cidr`](usage.md#bodega-acl-admindenyproxies-addremovelist-cidr) in the config file is copied into the audit database on first start, and editing it afterward changes nothing.
+Grant the runner's [token](usage.md#token) the required [write scope](usage.md#who-can-publish), and allow the runner's address with [`bodega acl admin add`](usage.md#bodega-acl): [`admin_permit_cidr`](usage.md#bodega-acl) in the config file is copied into the audit database on first start, and editing it afterward changes nothing.
 Enable [`oci_local_registry`](usage.md#oci-push) before pushing OCI content, and size the spool for uploads.
 The publishing reference covers immutable package versions, movable OCI tags, and the request limits.
 
 Validate both publish and consume with the native client.
 Published artifacts record their publisher instead of running the upstream admission checks; apply your build pipeline's checks before publishing.
-Schedule [`bodega gc oci`](usage.md#bodega-gc-oci---apply---grace-duration---json) on the serving host and keep its grace period longer than the slowest push.
+Schedule [`bodega gc oci`](usage.md#bodega-gc-oci) on the serving host and keep its grace period longer than the slowest push.
 
 ## Check repository health
 
-Use [`bodega status`](usage.md#bodega-status-type) to inspect repository state and [`bodega build status`](usage.md#bodega-build-status-type) to inspect the build pipeline.
+Use [`bodega status`](usage.md#bodega-status) to inspect repository state and [`bodega build status`](usage.md#bodega-build-status) to inspect the build pipeline.
 Use the [audit trail](usage.md#audit-trail) to investigate refusals and fetch activity.
 The [web dashboard](usage.md#web-dashboard) and [shell](usage.md#tui) provide interactive views.
 

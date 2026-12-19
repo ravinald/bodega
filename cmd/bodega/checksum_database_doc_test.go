@@ -136,7 +136,7 @@ func TestSLSADocumentsChecksumDatabase(t *testing.T) {
 // order, and no longer list it among the types no advisory source covers.
 func TestUsageDoc_FreeBSDAdvisoriesComeFromVuXML(t *testing.T) {
 	doc := readDoc(t, "usage.md")
-	row := tableRow(docSection(t, doc, "### `bodega policy osv <sync|set|list|remove|rescan|malware>`"), "freebsd")
+	row := tableRow(docSection(t, doc, "### bodega policy osv"), "freebsd")
 	if !strings.Contains(row, "VuXML") || !strings.Contains(row, "pkg-version(8)") {
 		t.Errorf("the OSV ecosystem table's freebsd row must name VuXML and pkg-version(8) ordering: %q", row)
 	}
@@ -161,7 +161,7 @@ func TestUsageDoc_FreeBSDAdvisoriesComeFromVuXML(t *testing.T) {
 // Date: rule, drop it from the types with no source, and state the two limits
 // dating by the index brings.
 func TestUsageDoc_AptAgeUsesMirroredReleaseDates(t *testing.T) {
-	section := docSection(t, readDoc(t, "usage.md"), "### `bodega policy age <set|list|remove>`")
+	section := docSection(t, readDoc(t, "usage.md"), "### bodega policy age")
 	if row := tableRow(section, "apt"); !strings.Contains(row, "`Date:` of the `Release`") {
 		t.Errorf("the age source table's apt row must name the Release Date: rule: %q", row)
 	}
