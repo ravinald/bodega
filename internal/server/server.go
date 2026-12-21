@@ -724,6 +724,7 @@ func (s *Server) handler() http.Handler {
 	// token a minted OCI bearer stands for rather than the bearer.
 	h = s.ociAuthMiddleware(tokens)(h)
 	h = DenyListMiddleware(s.denyNetsFunc(), s.auditDB)(h)
+	h = withAuditLogger(s.logger)(h)
 	h = ociErrorMiddleware(h)
 	h = RequestLogger(s.logger)(h)
 	h = SecurityHeadersMiddleware(s.publicScheme)(h)
