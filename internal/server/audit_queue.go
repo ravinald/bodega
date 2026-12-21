@@ -32,10 +32,9 @@ const auditSlowBatchMsg = "audit batch write slow, something else held the audit
 // cache_miss and serve_fetch rows and a fill's cache origin, through one
 // goroutine, so the response is not held open while SQLite commits.
 //
-// Unlike the discovery queue it never drops a row on a full queue. Discovery
-// is statistical; these rows answer which artifacts came from upstream and who
-// was handed them, and have no second source. A request finding the queue
-// full waits for room inside the audit write budget it had before the queue
+// It never drops a row on a full queue: these rows answer which artifacts came
+// from upstream and who was handed them, and have no second source. A request
+// finding the queue full waits for room inside the audit write budget it had before the queue
 // existed, so only a database wedged for that whole budget loses a row, which
 // is the loss the synchronous write had too.
 //
