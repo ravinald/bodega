@@ -943,7 +943,7 @@ func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 // variable is listed here; nothing is inherited. Assert this list in a test,
 // not in a comment.
 func (s *Server) gitCGIEnv(r *http.Request, pathInfo, query string) []string {
-	return []string{
+	env := []string{
 		"GIT_PROJECT_ROOT=" + s.gitTool.root,
 		"GIT_HTTP_EXPORT_ALL=1",
 		"PATH_INFO=" + pathInfo,
@@ -956,7 +956,36 @@ func (s *Server) gitCGIEnv(r *http.Request, pathInfo, query string) []string {
 		// Empty and present on purpose: git-http-backend reads REMOTE_USER for
 		// the pusher identity, and bodega authenticates no git client.
 		"REMOTE_USER=",
+		// A lockfile pins a commit that a branch has since moved past. Protocol
+		// v2 serves any reachable commit; v0 refuses it unless this is set. It
+		// goes through the environment so no mirror's config file changes, and
+		// reachable-only still refuses an object no ref leads to.
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=uploadpack.allowReachableSHA1InWant",
+		"GIT_CONFIG_VALUE_0=true",
 	}
+	if proto := r.Header.Get("Git-Protocol"); gitProtocolOK(proto) {
+		env = append(env, "HTTP_GIT_PROTOCOL="+proto)
+	}
+	return env
+}
+
+// gitProtocolOK admits a Git-Protocol value of the form git itself sends
+// ("version=2", colon-separated key=value pairs). git-http-backend hands it to
+// upload-pack as GIT_PROTOCOL, so anything else stays out of the child.
+func gitProtocolOK(v string) bool {
+	if v == "" || len(v) > 256 {
+		return false
+	}
+	for _, c := range []byte(v) {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '=' || c == ':' || c == '.' || c == '_' || c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // writeCGIResponse translates the child's CGI header block onto w and streams

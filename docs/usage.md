@@ -10709,6 +10709,11 @@ Those two suffixes are the whole served surface.
 Every other path under a namespace is a 404, including `HEAD` and `objects/info/packs`: bodega does not serve the dumb-HTTP protocol.
 The clone URL must end in `.git`, which is what a client types anyway.
 
+A client can fetch any commit reachable from the mirrored refs, not only a branch or tag tip, so a lockfile pinning a commit its branch has since moved past (a `Gemfile.lock` `revision:`, a `go.sum` pseudo-version) resolves under either protocol version.
+bodega passes the client's `Git-Protocol` header through, so a protocol v2 client speaks v2, and runs upload-pack with `uploadpack.allowReachableSHA1InWant` for a v0 client.
+A v0 client is refused a commit no ref reaches.
+A v2 client is served any object the mirror holds, which is how git's v2 upload-pack behaves: a commit a force-push removed upstream stays fetchable by SHA until git's automatic gc prunes it from the mirror.
+
 On the first request bodega runs `git clone --mirror` into `{storage_path}/git/{namespace}/{org}/{repo}.git` and serves from that mirror afterwards.
 Concurrent first requests for one repository collapse into one clone.
 The clone runs detached from the request, bounded at 15 minutes, and a request waits on it for 30 seconds: a repository that mirrors inside that is served on the same request, and one that does not gets `503` with `Retry-After: 60` and a plain-text body git prints as `remote: bodega is mirroring <namespace>/<repo> from its upstream for the first time; ...`.
