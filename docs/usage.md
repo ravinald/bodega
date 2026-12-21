@@ -7532,6 +7532,12 @@ Valid values are `""` (off) and `"observe"`; anything else is rejected at load.
 `"learn"` was removed and is refused by name, with the error pointing at `observe` and [`bodega pkg convert`](#bodega-pkg-convert) — it suppressed the allow-list and recorded nothing `observe` does not.
 See [`bodega discover ...`](#bodega-discover) for what gets logged and what to do with it.
 
+Observations reach the audit database through a queue of 1,024 rows and one writer, which shares the database's write lock with the [audit write path](#write-path).
+A full queue waits for room instead of dropping: the request waits for up to 10 seconds, the audit write budget, so one client's build outrunning the writer loses nothing.
+Only an observation still unqueued after that wait is lost, and it is logged at `Error` as `discovery row lost: queue still full after the audit write budget` with `lost=1`, the type and the package.
+A batch the database refuses is logged at `Error` as `discovery batch write failed, observations lost`, naming how many rows it lost.
+A profile learned from a window that logged either line is missing those packages.
+
 #### `spool_dir`
 
 `spool_dir`, `spool_max_artifact_bytes` and `spool_max_total_bytes` bound the disk the proxy spends copying upstream artifacts.
@@ -14587,7 +14593,7 @@ A poller there that must see every row should read again from a cursor some way 
 A request hands its row to an in-process queue of 4,096 rows and returns; one writer takes whatever has queued, up to 256 rows, and writes it as one multi-row `INSERT` in one transaction.
 The `cache_origins` row a proxied fill writes, naming the upstream that supplied the cached object, goes through the same queue and the same writer, one transaction per batch, so a cold fetch does not wait for a commit before it answers.
 Until that row lands, a hit on the object names the upstream from the fill this process still holds in memory.
-Discovery observations go through their own queue, which drops on a full queue instead (see [`discover_mode`](#configuration)).
+Discovery observations go through their own queue of 1,024 rows, which also waits on a full queue rather than dropping (see [`discover_mode`](#discover_mode)).
 Every other row (denials, lifecycle, CRUD, builds, checksum pins) is still written before the request that caused it returns.
 
 - **A full queue waits, it does not drop.** The request waits for room for up to 10 seconds, the same budget the synchronous write had.

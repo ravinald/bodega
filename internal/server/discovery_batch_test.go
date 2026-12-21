@@ -51,7 +51,7 @@ func (s *batchSink) sizes() ([]int, int) {
 // that cancels the worker and waits for it to return.
 func runRecorder(t *testing.T, sink discoverySink, logger *slog.Logger) (*DiscoveryRecorder, func()) {
 	t.Helper()
-	rec := &DiscoveryRecorder{db: sink, logger: logger, ch: make(chan audit.DiscoveryRow, discoveryQueueSize)}
+	rec := &DiscoveryRecorder{db: sink, logger: logger, ch: make(chan audit.DiscoveryRow, discoveryQueueSize), wait: auditWriteTimeout}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { rec.Start(ctx); close(done) }()
@@ -130,10 +130,9 @@ func TestDiscoveryShutdownFlushesThePartialBatch(t *testing.T) {
 	}
 }
 
-// R2, the second half: the summary runs after the shutdown flush, not before
-// it. If the order were reversed the counter would still be holding the loss
-// when Start returned, and the log would say nothing about it.
-func TestDiscoveryShutdownSummarizesAfterTheFinalFlush(t *testing.T) {
+// A batch the store refuses on the shutdown flush is logged by that flush,
+// before Start returns, with no periodic summary left to carry it.
+func TestDiscoveryShutdownLogsTheFinalFlushLoss(t *testing.T) {
 	const rows = 3
 	var log bytes.Buffer
 	sink := &batchSink{reply: func(int) (int, error) { return 0, errors.New("audit sink is not accepting rows") }}
@@ -143,12 +142,12 @@ func TestDiscoveryShutdownSummarizesAfterTheFinalFlush(t *testing.T) {
 	}
 	stop()
 
-	if failed := rec.failed.Load(); failed != 0 {
-		t.Errorf("failed = %d after shutdown: summarize did not run after the final flush", failed)
+	if failed := rec.failed.Load(); failed != rows {
+		t.Errorf("failed = %d after shutdown, want %d", failed, rows)
 	}
 	got := log.String()
-	if !strings.Contains(got, "rejected by the database") || !strings.Contains(got, "failed=3") {
-		t.Errorf("shutdown summary did not report the 3 rejected rows:\n%s", got)
+	if !strings.Contains(got, "discovery batch write failed") || !strings.Contains(got, "lost=3") {
+		t.Errorf("shutdown flush did not log the 3 rejected rows:\n%s", got)
 	}
 }
 
@@ -203,5 +202,150 @@ func TestDiscoveryPartialBatchCountsOnlyTheLostRows(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("batch failure log does not carry %q:\n%s", want, got)
 		}
+	}
+}
+
+// heldSink stores every batch it is handed, but holds the first write until
+// release is closed: the recorder's writer stalled behind the audit database's
+// write lock, as it is while the audit queue and the denial path hold it.
+type heldSink struct {
+	batchSink
+	entered     chan struct{}
+	enteredOnce sync.Once
+	release     chan struct{}
+}
+
+func newHeldSink() *heldSink {
+	return &heldSink{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (s *heldSink) RecordDiscovery(ctx context.Context, rows ...audit.DiscoveryRow) (int, error) {
+	s.enteredOnce.Do(func() { close(s.entered) })
+	<-s.release
+	return s.batchSink.RecordDiscovery(ctx, rows...)
+}
+
+// holdWriter records one row and returns once the writer is holding it inside
+// the sink, so the queue behind it is empty and nothing drains it.
+func holdWriter(t *testing.T, rec *DiscoveryRecorder, sink *heldSink) {
+	t.Helper()
+	rec.Record(discoveryRow(-1))
+	select {
+	case <-sink.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the writer never reached the sink")
+	}
+}
+
+// lockedBuffer is a log destination the test can read while the recorder is
+// still writing to it from another goroutine.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// A burst larger than the queue, arriving while the writer is stalled, waits
+// for room instead of losing rows (#535). Discarding them is what left a
+// profile learned from one client's build refusing the packages whose rows
+// never reached the database.
+func TestDiscoveryFullQueueWaitsForTheWriter(t *testing.T) {
+	const overflow = 200
+	sink := newHeldSink()
+	rec, stop := runRecorder(t, sink, discardLogger())
+	holdWriter(t, rec, sink)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range discoveryQueueSize + overflow {
+			rec.Record(discoveryRow(i))
+		}
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for len(rec.ch) < discoveryQueueSize {
+		if time.Now().After(deadline) {
+			close(sink.release)
+			t.Fatalf("queue holds %d rows, never filled to %d", len(rec.ch), discoveryQueueSize)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-done:
+		t.Error("every Record returned with the queue full and the writer held: the overflow was not waiting for room")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(sink.release)
+	select {
+	case <-done:
+	case <-time.After(auditWriteTimeout):
+		t.Fatal("Record still blocked after the writer was released")
+	}
+	stop()
+
+	want := 1 + discoveryQueueSize + overflow
+	if _, total := sink.sizes(); total != want {
+		t.Errorf("sink stored %d observations, want %d", total, want)
+	}
+	if dropped := rec.dropped.Load(); dropped != 0 {
+		t.Errorf("dropped = %d with the writer released inside the wait", dropped)
+	}
+}
+
+// A row still unqueued when the wait runs out is lost, and the loss is logged
+// by the Record call that lost it, not held for a later summary.
+func TestDiscoveryLossPastTheBudgetIsLoggedAtOnce(t *testing.T) {
+	const lost = 3
+	var log lockedBuffer
+	sink := newHeldSink()
+	rec, stop := runRecorder(t, sink, slog.New(slog.NewTextHandler(&log, nil)))
+	rec.wait = 20 * time.Millisecond
+	holdWriter(t, rec, sink)
+
+	for i := range discoveryQueueSize {
+		rec.Record(discoveryRow(i))
+	}
+	began := time.Now()
+	for i := range lost {
+		rec.Record(discoveryRow(discoveryQueueSize + i))
+	}
+	if waited := time.Since(began); waited < lost*rec.wait {
+		t.Errorf("%d rows lost after %s, short of %d waits of %s", lost, waited, lost, rec.wait)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for strings.Count(log.String(), "discovery row lost") < lost && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := log.String()
+	if n := strings.Count(got, "discovery row lost"); n != lost {
+		t.Errorf("logged %d loss lines with the writer still held, want %d:\n%s", n, lost, got)
+	}
+	if n := strings.Count(got, "level=ERROR msg=\"discovery row lost"); n != lost {
+		t.Errorf("%d loss lines at Error, want %d:\n%s", n, lost, got)
+	}
+	if n := strings.Count(got, "lost=1"); n != lost {
+		t.Errorf("%d loss lines name the lost count, want %d:\n%s", n, lost, got)
+	}
+	if dropped := rec.dropped.Load(); dropped != lost {
+		t.Errorf("dropped = %d, want %d", dropped, lost)
+	}
+
+	close(sink.release)
+	stop()
+	if _, total := sink.sizes(); total != 1+discoveryQueueSize {
+		t.Errorf("sink stored %d observations, want the %d that were queued", total, 1+discoveryQueueSize)
 	}
 }

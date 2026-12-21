@@ -384,10 +384,9 @@ func (s *Server) refuseVersionConstraint(w http.ResponseWriter, r *http.Request,
 // One slot per process, not per Server: the bound exists because SQLite admits
 // one writer per file, and a process serves one audit database.
 //
-// Waiting for a slot is not a way to lose a row. Discovery's queue may discard
-// an observation because it is statistical; a refusal is the record of who was
-// turned away and has no second source, so a caller blocks rather than skipping
-// the write. The wait spends the auditWriteTimeout budget the write already
+// Waiting for a slot is not a way to lose a row. A refusal is the record of who
+// was turned away and has no second source, so a caller blocks rather than
+// skipping the write. The wait spends the auditWriteTimeout budget the write already
 // had, which keeps a wedged database from pinning goroutines and leaves the
 // only discard the one that existed before this bound: exhausting that budget.
 // A flood reaches it later than it used to, because the queue drains at the

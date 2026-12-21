@@ -1424,8 +1424,10 @@ The merged row carries how many observations it stands for and the upsert adds t
 The write-only sinks still emit one record per observation, having no key to collapse on.
 Whatever the worker is holding when the server stops is written before it returns.
 
-**Discovery losses are counted in two places.** `DiscoveryRecorder` drops on a full queue and counts that as `dropped`; a batch the sink rejects counts every observation the sink did not take as `failed` and logs at Error, naming the batch size and how much of it landed.
-Backpressure and a broken database are different problems, so the summary log names them apart, and a sink that takes part of a batch is charged only for the part it refused.
+**Discovery losses are logged where they happen.** A full queue makes `DiscoveryRecorder.Record` wait for room for up to 10 seconds, the audit write budget, as the audit queue does; a row still unqueued after that is counted as `dropped` and logged at Error by the call that lost it.
+A batch the sink rejects counts every observation the sink did not take as `failed` and logs at Error, naming the batch size and how much of it landed.
+Backpressure and a broken database are different problems, so the two log lines name them apart, and a sink that takes part of a batch is charged only for the part it refused.
+A profile learned from a build is only as complete as its rows, which is why a burst waits rather than dropping: one client's build outran the writer and lost hundreds of rows a night ([#535](https://github.com/ravinald/bodega/issues/535)).
 
 A `policy_violation` event that fails to write does not change the refusal: the request is still denied, and the lost event is logged at Error with its fields so it can be reconstructed.
 

@@ -16,14 +16,9 @@ import (
 
 // discoveryQueueSize is the buffered-channel depth between the request hot
 // path and the writer goroutine. Sized so a sustained burst (~50 rps for ~20s)
-// can land without dropping rows. Beyond that, drops are counted and surfaced
-// in the periodic summary log.
+// lands without the request path waiting. Beyond that, Record waits for room
+// within the recorder's write budget (see Record).
 const discoveryQueueSize = 1024
-
-// discoveryDropLogPeriod is the cadence at which the recorder summarizes
-// dropped observations. Hot enough to notice misconfiguration; cold enough not
-// to spam.
-const discoveryDropLogPeriod = time.Hour
 
 // discoveryBatchSize is how many observations one write carries. Eight full
 // batches empty the queue, and the queryable sinks pay one statement, one
@@ -61,32 +56,51 @@ type DiscoveryRecorder struct {
 	db     discoverySink
 	logger *slog.Logger
 	ch     chan audit.DiscoveryRow
+	// wait is how long Record waits for room in a full queue before the row
+	// is lost: auditWriteTimeout outside tests.
+	wait time.Duration
 
-	dropped atomic.Uint64 // rows lost to a full queue
+	// Running totals of lost rows, each already logged when it happened.
+	dropped atomic.Uint64 // rows that found no room in the queue within wait
 	failed  atomic.Uint64 // rows dequeued but rejected by the database
 }
 
 // NewDiscoveryRecorder constructs a recorder backed by db. The returned value
 // must have Start() called on it before any Record() calls drain; sends
-// before Start are buffered up to discoveryQueueSize and then dropped.
+// before Start are buffered up to discoveryQueueSize and then wait.
 func NewDiscoveryRecorder(db *audit.DB, logger *slog.Logger) *DiscoveryRecorder {
 	return &DiscoveryRecorder{
 		db:     db,
 		logger: logger,
 		ch:     make(chan audit.DiscoveryRow, discoveryQueueSize),
+		wait:   auditWriteTimeout,
 	}
 }
 
-// Record enqueues an observation. Drop-on-full keeps the request path lock-
-// free; dropped rows are counted and summarized periodically by the worker.
+// Record enqueues an observation. A full queue makes the caller wait for room
+// for up to r.wait from the call, as the audit queue does, rather than
+// discarding the row: the writer shares the audit database's write lock with
+// the audit queue and the denial path, so one client's build outruns it in
+// bursts, and a profile learned from that build refused every package whose
+// row was discarded. A row still unqueued when the wait runs out is lost and
+// logged on the spot.
 func (r *DiscoveryRecorder) Record(row audit.DiscoveryRow) {
 	if r == nil {
 		return
 	}
 	select {
 	case r.ch <- row:
+		return
 	default:
+	}
+	timer := time.NewTimer(r.wait)
+	defer timer.Stop()
+	select {
+	case r.ch <- row:
+	case <-timer.C:
 		r.dropped.Add(1)
+		r.logger.Error("discovery row lost: queue still full after the audit write budget",
+			"lost", 1, "waited", r.wait.String(), "type", row.RegistryType, "package", row.PkgName)
 	}
 }
 
@@ -99,8 +113,6 @@ func (r *DiscoveryRecorder) Start(ctx context.Context) {
 	if r == nil {
 		return
 	}
-	logTick := time.NewTicker(discoveryDropLogPeriod)
-	defer logTick.Stop()
 	// A ticker rather than a timer armed on the first row of each batch: the
 	// timer is the tighter bound but has to be stopped, drained and reset on
 	// every flush, and 20 wakeups a second buys the whole dance away for a
@@ -121,28 +133,12 @@ func (r *DiscoveryRecorder) Start(ctx context.Context) {
 			}
 		case <-flushTick.C:
 			batch = r.flush(ctx, batch)
-		case <-logTick.C:
-			r.summarize()
 		}
 	}
 }
 
-// summarize reports both loss counters and resets them. Called on the tick and
-// once more at shutdown, so a server that stops inside one window still says
-// what it lost rather than taking the counts down with it.
-func (r *DiscoveryRecorder) summarize() {
-	if n := r.dropped.Swap(0); n > 0 {
-		r.logger.Warn("discovery rows dropped due to full queue — increase capacity or investigate request volume",
-			"dropped", n, "window", discoveryDropLogPeriod.String())
-	}
-	if n := r.failed.Swap(0); n > 0 {
-		r.logger.Error("discovery rows rejected by the database — this is not backpressure, check the audit db",
-			"failed", n, "window", discoveryDropLogPeriod.String())
-	}
-}
-
 // drain writes the partial batch Start was holding, then everything still in
-// the buffered channel, then summarizes. Uses a fresh, time-bounded context —
+// the buffered channel. Uses a fresh, time-bounded context —
 // the parent ctx is already cancelled, and a batch handed a cancelled context
 // is a batch the sink refuses on the way out the door.
 func (r *DiscoveryRecorder) drain(batch []audit.DiscoveryRow) {
@@ -157,7 +153,6 @@ func (r *DiscoveryRecorder) drain(batch []audit.DiscoveryRow) {
 			}
 		default:
 			r.flush(drainCtx, batch)
-			r.summarize()
 			return
 		}
 	}

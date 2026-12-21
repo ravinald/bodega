@@ -141,9 +141,7 @@ func TestSinkLoad(t *testing.T) {
 			started := time.Now()
 			wg.Wait()
 			elapsed := time.Since(started)
-			// Read the loss counters before cancelling: drain() calls
-			// summarize(), which Swaps both to zero, so a read after shutdown
-			// reports no loss on a run that lost thousands of rows. Up to
+			// Read the loss counters before cancelling. Up to
 			// discoveryQueueSize observations are still in flight here and
 			// land during the drain, which understates nothing that matters.
 			dropped := rec.dropped.Load()
