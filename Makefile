@@ -43,7 +43,10 @@ CI_GATE_TARGETS := vet=vet lint=lint fmt=fmt-check tidy=tidy-check test=test tes
 #   reproducible  runs the full GoReleaser pipeline twice, which needs the
 #                 pinned goreleaser and syft that `depend` does not install,
 #                 and minutes `check` should not spend on every edit.
-CI_ONLY_GATE_JOBS := test-freebsd reproducible
+#   vuln          answers from the vulnerability database as published that
+#                 minute, so a local leg would fail an unrelated edit the day
+#                 an advisory lands; CI is where that verdict belongs.
+CI_ONLY_GATE_JOBS := test-freebsd reproducible vuln
 
 # The legs `check` runs, in order. `check` runs nothing outside this list, so
 # it is what ran, and `ci-drift` reads CI_GATE_TARGETS against it.
