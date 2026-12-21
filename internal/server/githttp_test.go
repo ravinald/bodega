@@ -501,21 +501,107 @@ func TestGitCGIEnvIsExactAndInheritsNothing(t *testing.T) {
 		"HTTP_USER_AGENT=git/2.50.1",
 		"REMOTE_ADDR=203.0.113.7",
 		"REMOTE_USER=",
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=uploadpack.allowReachableSHA1InWant",
+		"GIT_CONFIG_VALUE_0=true",
 	}
 	query, ok := gitQueryString(gitServiceUploadPack, r.URL.Query()["service"])
 	if !ok {
 		t.Fatal("gitQueryString refused a git-upload-pack POST")
 	}
-	got := s.gitCGIEnv(r, "/corp/team/tool.git/git-upload-pack", query)
+	pathInfo := "/corp/team/tool.git/git-upload-pack"
+
+	// No Git-Protocol header: the client speaks v0 and nothing is passed.
+	got := s.gitCGIEnv(r, pathInfo, query)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("child environment mismatch\ngot:  %q\nwant: %q", got, want)
 	}
-	for _, banned := range []string{"PATH=", "HOME=", "GIT_DIR=", "GIT_CONFIG", "LD_PRELOAD="} {
+
+	r.Header.Set("Git-Protocol", "version=2")
+	got = s.gitCGIEnv(r, pathInfo, query)
+	if wantV2 := append(append([]string(nil), want...), "HTTP_GIT_PROTOCOL=version=2"); !reflect.DeepEqual(got, wantV2) {
+		t.Fatalf("child environment with Git-Protocol: version=2 mismatch\ngot:  %q\nwant: %q", got, wantV2)
+	}
+
+	for _, bad := range []string{
+		"version=2 ",
+		"version=2;x",
+		"version=2\tx",
+		"version=$(id)",
+		"version=2/x",
+		strings.Repeat("a", 257),
+	} {
+		r.Header.Set("Git-Protocol", bad)
+		got = s.gitCGIEnv(r, pathInfo, query)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("Git-Protocol %q reached the child\ngot:  %q\nwant: %q", bad, got, want)
+		}
+	}
+	r.Header.Set("Git-Protocol", strings.Repeat("a", 256))
+	if got = s.gitCGIEnv(r, pathInfo, query); len(got) != len(want)+1 {
+		t.Errorf("a 256-byte Git-Protocol was dropped, want it passed")
+	}
+
+	for _, banned := range []string{"PATH=", "HOME=", "GIT_DIR=", "GIT_CONFIG=", "GIT_CONFIG_GLOBAL=", "GIT_CONFIG_SYSTEM=", "GIT_CONFIG_PARAMETERS=", "LD_PRELOAD="} {
 		for _, kv := range got {
 			if strings.HasPrefix(kv, banned) {
 				t.Errorf("child environment carries %q", kv)
 			}
 		}
+	}
+}
+
+// A lockfile pins a commit its upstream branch has since moved past (#534).
+// Both protocol versions fetch it by SHA through bodega, and neither fetches a
+// commit that never reached the upstream's refs.
+func TestGitSmartFetchesReachableNonTipCommit(t *testing.T) {
+	work := t.TempDir()
+	runGitCLI(t, work, "init", "-q", ".")
+	runGitCLI(t, work, "commit", "-q", "--allow-empty", "-m", "pinned")
+	pinned := runGitCLI(t, work, "rev-parse", "HEAD")
+	runGitCLI(t, work, "commit", "-q", "--allow-empty", "-m", "moved on")
+	upstream := t.TempDir()
+	bare := filepath.Join(upstream, filepath.FromSlash(gitTestRepo))
+	runGitCLI(t, work, "clone", "--bare", "-q", work, bare)
+	runGitCLI(t, work, "commit", "-q", "--allow-empty", "-m", "never pushed")
+	unpushed := runGitCLI(t, work, "rev-parse", "HEAD")
+
+	s := newGitServer(t, upstream)
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(ts.Close)
+	url := ts.URL + "/git/corp/" + gitTestRepo
+
+	// The first request creates the mirror. A commit planted in it that no ref
+	// reaches is what v0's reachability check refuses; v2 upload-pack serves
+	// any object the repository holds, so that half is v0 alone.
+	runGitCLI(t, t.TempDir(), "ls-remote", url)
+	emptyTree := runGitCLI(t, mirrorDir(s, "corp"), "mktree")
+	orphan := runGitCLI(t, mirrorDir(s, "corp"), "commit-tree", "-m", "orphan", emptyTree)
+
+	fetch := func(version, sha string) error {
+		dest := t.TempDir()
+		runGitCLI(t, dest, "init", "-q", ".")
+		cmd := exec.Command("git", "-c", "protocol.version="+version, "fetch", "-q", url, sha) //nolint:gosec // test-owned argv
+		cmd.Dir = dest
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("%w: %s", err, out)
+		}
+		if got := runGitCLI(t, dest, "rev-parse", "FETCH_HEAD"); got != sha {
+			return fmt.Errorf("FETCH_HEAD = %s, want %s", got, sha)
+		}
+		return nil
+	}
+	for _, version := range []string{"0", "2"} {
+		if err := fetch(version, pinned); err != nil {
+			t.Errorf("protocol v%s fetch of a reachable non-tip commit failed: %v", version, err)
+		}
+		if err := fetch(version, unpushed); err == nil {
+			t.Errorf("protocol v%s fetched %s, which is in no ref's history", version, unpushed)
+		}
+	}
+	if err := fetch("0", orphan); err == nil {
+		t.Errorf("protocol v0 fetched %s, which no ref reaches", orphan)
 	}
 }
 
