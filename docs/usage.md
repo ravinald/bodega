@@ -14598,8 +14598,10 @@ Every other row (denials, lifecycle, CRUD, builds, checksum pins) is still writt
 
 - **A full queue waits, it does not drop.** The request waits for room for up to 10 seconds, the same budget the synchronous write had.
   Only a row that times out is lost, and it is logged at `Error` as `audit write failed, proxy outcome not recorded` (cache rows) or `audit write failed, serve_fetch not recorded` (fetch rows), naming the event type and object key.
+  A discovery observation that times out is logged at `Error` as `discovery row lost: queue still full after the audit write budget`, with `lost=1`, the type and the package.
 - **A refused batch is retried, not dropped.** When the write fails, for example because another process holds the SQLite lock past its 5-second busy wait, the writer retries the batch for up to 10 seconds from its first attempt.
   Only a batch still refused after that is lost, and each of its rows is logged at `Error` as above.
+  A discovery batch the database refuses is logged once at `Error` as `discovery batch write failed, observations lost`, naming how many rows it lost.
 - **A stalled collector costs one budget per batch, not the queue.** Under `audit_sink: "syslog"`, a collector that accepts the connection and stops reading fills the socket buffer.
   The send gives up when the batch's 10 seconds run out, including time spent waiting for the writer or redialing, and the rows it had not sent are logged at `Error` as above.
   The connection stays open, so the queue moves again as soon as the collector reads.

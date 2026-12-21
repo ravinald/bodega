@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -347,5 +348,37 @@ func TestDiscoveryLossPastTheBudgetIsLoggedAtOnce(t *testing.T) {
 	stop()
 	if _, total := sink.sizes(); total != 1+discoveryQueueSize {
 		t.Errorf("sink stored %d observations, want the %d that were queued", total, 1+discoveryQueueSize)
+	}
+}
+
+func TestUsageDocumentsDiscoveryQueueLoss(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		heading string
+		next    string
+	}{
+		{"discover_mode", "\n#### `discover_mode`\n", "\n#### "},
+		{"write_path", "\n### Write path\n", "\n### "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, section, ok := strings.Cut(string(raw), tc.heading)
+			if !ok {
+				t.Fatalf("docs/usage.md has no %s section", tc.name)
+			}
+			section, _, _ = strings.Cut(section, tc.next)
+			for _, want := range []string{
+				"full queue", "waits", "10 seconds",
+				"discovery row lost: queue still full after the audit write budget",
+				"discovery batch write failed, observations lost",
+			} {
+				if !strings.Contains(section, want) {
+					t.Errorf("docs/usage.md %s lacks %q", tc.name, want)
+				}
+			}
+		})
 	}
 }
