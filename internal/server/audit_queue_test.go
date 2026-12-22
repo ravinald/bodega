@@ -60,8 +60,16 @@ func primedAuditServerBudget(t *testing.T, budget time.Duration) *Server {
 }
 
 // eventsOf is every row of one event type, read after the queue has drained.
+// It drains the queue itself rather than leaving it to Query, whose wait for
+// queued rows gives up after pendingReadWait and then counts a batch still
+// inside a flood's write budget as missing.
 func eventsOf(t *testing.T, s *Server, ev audit.EventType, limit int) []audit.StoredEvent {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), floodAuditBudget)
+	defer cancel()
+	if err := s.auditQueue.flush(ctx); err != nil {
+		t.Fatalf("drain the audit queue before reading %s: %v", ev, err)
+	}
 	rows, err := s.auditDB.Query(context.Background(), audit.Filter{EventType: ev, Limit: limit})
 	if err != nil {
 		t.Fatalf("query %s: %v", ev, err)
@@ -822,5 +830,39 @@ func TestRefusedBatchResendsAndReportsOnlyUnacknowledgedRows(t *testing.T) {
 	}
 	if len(sent) < 3 {
 		t.Errorf("batch was not retried past a's acknowledgement: %v", sent)
+	}
+}
+
+func TestFloodAuditReadWaitsForSlowWriter(t *testing.T) {
+	s := primedAuditServerBudget(t, floodAuditBudget)
+	if err := s.auditQueue.flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.auditDB.BeginWrite(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback() })
+
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		time.Sleep(12 * time.Second)
+		_ = tx.Rollback()
+	}()
+	t.Cleanup(func() { <-released })
+
+	if code, body := getProxy(t, s, auditQueueZipPath); code != http.StatusOK {
+		t.Fatalf("cache hit = %d (%s)", code, body)
+	}
+	if hits := countStatus(eventsOf(t, s, audit.EventCache, 0), audit.CacheHit); hits != 1 {
+		t.Errorf("cache_hit rows = %d, want 1; the write is still inside floodAuditBudget", hits)
+	}
+	<-released
+	if err := s.auditQueue.flush(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if hits := countStatus(eventsOf(t, s, audit.EventCache, 0), audit.CacheHit); hits != 1 {
+		t.Errorf("cache_hit rows after the writer finishes = %d, want 1", hits)
 	}
 }
