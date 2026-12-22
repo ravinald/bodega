@@ -25,6 +25,13 @@ import (
 // every assertion here goes through Handler().
 func newDenialServer(t *testing.T, adminCIDR, denyList []string) *Server {
 	t.Helper()
+	return newDenialServerLogging(t, adminCIDR, denyList, slog.New(slog.NewTextHandler(io.Discard, nil)))
+}
+
+// newDenialServerLogging is newDenialServer with the server's logger supplied,
+// for a test that reads what the denial path logs.
+func newDenialServerLogging(t *testing.T, adminCIDR, denyList []string, logger *slog.Logger) *Server {
+	t.Helper()
 	dir := t.TempDir()
 	cfg := &config.Config{
 		AptCodename: "noble",
@@ -40,8 +47,7 @@ func newDenialServer(t *testing.T, adminCIDR, denyList []string) *Server {
 		// are about audit rows, so they make the request. See guardPlaintext.
 		AllowPlaintext: true,
 	}
-	s := newServer(cfg, manifest.NewLocalStore(t.TempDir()), nil, "127.0.0.1:0",
-		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	s := newServer(cfg, manifest.NewLocalStore(t.TempDir()), nil, "127.0.0.1:0", logger)
 	if s.auditDB == nil {
 		t.Fatal("audit DB not opened; the test would assert nothing")
 	}
@@ -662,5 +668,103 @@ func TestDenialWritesAreBounded(t *testing.T) {
 			}
 			t.Logf("%d refusals, slowest 403 %v", n, slowest.Round(time.Millisecond))
 		})
+	}
+}
+
+// wantDenialLost asserts the line recordDenialFor logs for a refusal whose row
+// was not written, carrying the reason, the package, the client and cause.
+func wantDenialLost(t *testing.T, logs, cause string) {
+	t.Helper()
+	var line string
+	for _, l := range strings.Split(logs, "\n") {
+		if strings.Contains(l, "audit write failed, denial not recorded") {
+			line = l
+			break
+		}
+	}
+	if line == "" {
+		t.Fatalf("no \"audit write failed, denial not recorded\" line; log:\n%s", logs)
+	}
+	for _, want := range []string{
+		"level=ERROR",
+		"status=" + audit.DenialIPNotPermitted,
+		"pkg_type=apt",
+		"pkg_name=hello",
+		"client_ip=203.0.113.9",
+		cause,
+	} {
+		if !strings.Contains(line, want) {
+			t.Errorf("lost-denial line lacks %q: %s", want, line)
+		}
+	}
+}
+
+// TestDenialLostPastBudgetIsLogged holds the single denial write slot past the
+// budget, as a flood ahead of this refusal would. The refusal still answers
+// 403 and writes no row, and the row's loss is logged rather than silent:
+// the race shard once counted 1,238 of 1,280 denial rows with nothing in the
+// log to say where the other 42 went.
+func TestDenialLostPastBudgetIsLogged(t *testing.T) {
+	logs := &syncBuffer{}
+	s := newDenialServerLogging(t, []string{"127.0.0.0/8"}, nil, slog.New(slog.NewTextHandler(logs, nil)))
+
+	saved := denialWriteBudget
+	denialWriteBudget = 50 * time.Millisecond
+	t.Cleanup(func() { denialWriteBudget = saved })
+
+	denialWriteSlots <- struct{}{}
+	rec := doRequest(s, "DELETE", "/api/v1/packages/apt/hello", map[string]string{"X-Real-IP": "203.0.113.9"})
+	<-denialWriteSlots
+
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	if rows := denials(t, s); len(rows) != 0 {
+		t.Errorf("denial rows = %d, want 0: the slot was held past the budget", len(rows))
+	}
+	wantDenialLost(t, logs.String(), "deadline exceeded")
+}
+
+// TestDenialWriteErrorIsLogged makes the write itself fail by closing the
+// audit database under the server. The refusal still answers 403, and the
+// error the write returned is logged instead of discarded.
+func TestDenialWriteErrorIsLogged(t *testing.T) {
+	logs := &syncBuffer{}
+	s := newDenialServerLogging(t, []string{"127.0.0.0/8"}, nil, slog.New(slog.NewTextHandler(logs, nil)))
+	if err := s.auditDB.Close(); err != nil {
+		t.Fatalf("close audit db: %v", err)
+	}
+
+	rec := doRequest(s, "DELETE", "/api/v1/packages/apt/hello", map[string]string{"X-Real-IP": "203.0.113.9"})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rec.Code)
+	}
+	wantDenialLost(t, logs.String(), "closed")
+}
+
+// TestUsageDocNamesLostDenialLine holds the audit write path section of
+// docs/usage.md to the line a lost denial row logs, beside the cache and fetch
+// lines an operator already greps for.
+func TestUsageDocNamesLostDenialLine(t *testing.T) {
+	raw, err := os.ReadFile("../../docs/usage.md")
+	if err != nil {
+		t.Fatalf("read docs/usage.md: %v", err)
+	}
+	doc := string(raw)
+	start := strings.Index(doc, "\n### Write path\n")
+	if start < 0 {
+		t.Fatal(`no "### Write path" section in docs/usage.md; the heading moved`)
+	}
+	section := doc[start+1:]
+	if end := strings.Index(section[1:], "\n#"); end >= 0 {
+		section = section[:end+1]
+	}
+	for _, want := range []string{
+		"`audit write failed, serve_fetch not recorded`",
+		"`audit write failed, denial not recorded`",
+	} {
+		if !strings.Contains(section, want) {
+			t.Errorf("docs/usage.md write path section does not name %s", want)
+		}
 	}
 }

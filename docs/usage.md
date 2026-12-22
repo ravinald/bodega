@@ -14599,6 +14599,8 @@ Every other row (denials, lifecycle, CRUD, builds, checksum pins) is still writt
 - **A full queue waits, it does not drop.** The request waits for room for up to 10 seconds, the same budget the synchronous write had.
   Only a row that times out is lost, and it is logged at `Error` as `audit write failed, proxy outcome not recorded` (cache rows) or `audit write failed, serve_fetch not recorded` (fetch rows), naming the event type and object key.
   A discovery observation that times out is logged at `Error` as `discovery row lost: queue still full after the audit write budget`, with `lost=1`, the type and the package.
+- **A denial row waits for its slot, then is logged as lost.** Refusals are written one at a time, so a flood of them queues behind a single write slot.
+  A refusal whose row is not written within 10 seconds, counting the wait for the slot, or whose write fails, still answers 403, and the loss is logged at `Error` as `audit write failed, denial not recorded`, naming the reason (`status`), the package type and name when known (`pkg_type`, `pkg_name`), the client address (`client_ip`) and the error.
 - **A refused batch is retried, not dropped.** When the write fails, for example because another process holds the SQLite lock past its 5-second busy wait, the writer retries the batch for up to 10 seconds from its first attempt.
   Only a batch still refused after that is lost, and each of its rows is logged at `Error` as above.
   A discovery batch the database refuses is logged once at `Error` as `discovery batch write failed, observations lost`, naming how many rows it lost.

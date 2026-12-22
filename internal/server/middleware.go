@@ -324,15 +324,27 @@ func recordDenialFor(db *audit.DB, r *http.Request, pkgType, pkgName, pkgVersion
 	if err != nil {
 		blob = []byte("{}")
 	}
-	ctx, cancel := auditContext(r)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), denialWriteBudget)
 	defer cancel()
+	lost := func(err error) {
+		attrs := []any{"event_type", audit.EventDenied, "status", reason}
+		if pkgType != "" {
+			attrs = append(attrs, "pkg_type", pkgType)
+		}
+		if pkgName != "" {
+			attrs = append(attrs, "pkg_name", pkgName)
+		}
+		attrs = append(attrs, "client_ip", ClientIP(r), "error", err)
+		auditLoggerOf(r).Error("audit write failed, denial not recorded", attrs...)
+	}
 	select {
 	case denialWriteSlots <- struct{}{}:
 		defer func() { <-denialWriteSlots }()
 	case <-ctx.Done():
+		lost(fmt.Errorf("waiting for the denial write slot: %w", ctx.Err()))
 		return
 	}
-	_ = db.Record(ctx, audit.Event{
+	err = db.Record(ctx, audit.Event{
 		EventType:  audit.EventDenied,
 		PkgType:    pkgType,
 		PkgName:    pkgName,
@@ -343,6 +355,37 @@ func recordDenialFor(db *audit.DB, r *http.Request, pkgType, pkgName, pkgVersion
 		Status:     reason,
 		Details:    string(blob),
 	})
+	if err != nil {
+		lost(err)
+	}
+}
+
+// denialWriteBudget is how long recordDenialFor spends waiting for the slot
+// and writing the row together. A variable so a test can run out of it
+// without waiting auditWriteTimeout.
+var denialWriteBudget = auditWriteTimeout
+
+type auditLoggerKey struct{}
+
+// withAuditLogger puts logger in the request context for the audit writes
+// that run deep inside handlers taking no logger of their own, such as
+// recordDenialFor. It sits outside DenyListMiddleware, the outermost caller.
+func withAuditLogger(logger *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), auditLoggerKey{}, logger)))
+		})
+	}
+}
+
+// auditLoggerOf returns the logger withAuditLogger stored, or slog.Default for
+// a request that reached a recorder without passing through it, so a lost row
+// is reported somewhere rather than nowhere.
+func auditLoggerOf(r *http.Request) *slog.Logger {
+	if l, ok := r.Context().Value(auditLoggerKey{}).(*slog.Logger); ok && l != nil {
+		return l
+	}
+	return slog.Default()
 }
 
 // refuseVersionConstraint writes the row for, and answers, a request refused
@@ -386,9 +429,10 @@ func (s *Server) refuseVersionConstraint(w http.ResponseWriter, r *http.Request,
 //
 // Waiting for a slot is not a way to lose a row. A refusal is the record of who
 // was turned away and has no second source, so a caller blocks rather than
-// skipping the write. The wait spends the auditWriteTimeout budget the write already
+// skipping the write. The wait spends the denialWriteBudget the write already
 // had, which keeps a wedged database from pinning goroutines and leaves the
 // only discard the one that existed before this bound: exhausting that budget.
+// That discard, and a write that fails, are logged at Error.
 // A flood reaches it later than it used to, because the queue drains at the
 // serial rate instead of the contended one.
 var denialWriteSlots = make(chan struct{}, 1)
