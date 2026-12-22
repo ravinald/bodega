@@ -66,7 +66,18 @@ func claimPolicySeed(ctx context.Context, db *sql.DB, policy string) error {
 // ecosystems it wrote, or nothing at all when the age gate has already been
 // decided here. The marker and the rows land in one transaction: a marker with
 // half a policy behind it is a posture nobody chose.
+//
+// Every read-write open calls this, CLI reads included, so the decided case
+// is answered by a read first. The claim below is a write, and a write waits
+// for the lock: behind a busy server's batches, a command that only meant to
+// read failed its open on SQLITE_BUSY. Two first opens racing past this read
+// still meet at the INSERT OR IGNORE, which stays the arbiter.
 func seedDefaultAgePolicy(ctx context.Context, db *sql.DB) ([]string, error) {
+	if done, err := policySeeded(ctx, db, PolicySeedAge); err != nil {
+		return nil, err
+	} else if done {
+		return nil, nil
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err

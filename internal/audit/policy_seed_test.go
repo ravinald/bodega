@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // migrateTo brings a fresh database file to one schema version and hands back
@@ -254,5 +255,45 @@ func TestOpenReadOnlyLeavesTheStoreAlone(t *testing.T) {
 
 	if _, err := OpenReadOnly(filepath.Join(t.TempDir(), "absent.db")); err == nil {
 		t.Error("OpenReadOnly created the database it was asked to read")
+	}
+}
+
+// TestDecidedStoreOpensWhileAnotherProcessWrites is the open a CLI read makes
+// against a running server's store. Once the age gate is decided, opening has
+// nothing to write, so it must not wait for the write lock: with the claim
+// written on every open, a server holding the lock longer than the busy
+// budget failed the open with SQLITE_BUSY.
+func TestDecidedStoreOpensWhileAnotherProcessWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.db")
+	first, err := Open(path)
+	if err != nil {
+		t.Fatalf("first open: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("close first open: %v", err)
+	}
+
+	holder, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open lock holder: %v", err)
+	}
+	defer func() { _ = holder.Close() }()
+	holder.SetMaxOpenConns(1)
+	if _, err := holder.Exec("BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("take the write lock: %v", err)
+	}
+	defer func() { _, _ = holder.Exec("ROLLBACK") }()
+
+	prev := lockBudget
+	lockBudget = 50 * time.Millisecond
+	t.Cleanup(func() { lockBudget = prev })
+
+	db, err := Open(path)
+	if err != nil {
+		t.Fatalf("open of a decided store while another connection writes: %v", err)
+	}
+	defer db.Close()
+	if got := agePolicyMap(t, db); len(got) != len(DefaultAgeEcosystems()) {
+		t.Errorf("age policies = %v, want the seeded %v", got, DefaultAgeEcosystems())
 	}
 }
