@@ -30,13 +30,29 @@ const auditQueueZipBytes = 4096
 
 var auditQueueZipPath = "/go/" + proxyAuditModule + "/@v/" + proxyAuditVersion + ".zip"
 
+// floodAuditBudget replaces the 10-second audit write budget in a test that
+// floods a writer and asserts no row is lost. Under the race detector on two
+// cores one write of the flood has outlived 10 seconds, a loss production
+// reports and the test does not mean to exercise (#537). A row lost without
+// being reported still fails such a test; only a wait this long would pass.
+const floodAuditBudget = 5 * time.Minute
+
 // primedAuditServer is a proxying server whose cache already holds the
 // fixture .zip, so the next GET of it is a hit.
 func primedAuditServer(t *testing.T) *Server {
 	t.Helper()
+	return primedAuditServerBudget(t, auditWriteTimeout)
+}
+
+// primedAuditServerBudget is primedAuditServer whose audit queue waits budget
+// for room and for a write. It is set before the priming GET starts the writer,
+// which reads it.
+func primedAuditServerBudget(t *testing.T, budget time.Duration) *Server {
+	t.Helper()
 	allowLoopbackUpstream(t)
 	up := gomodUpstreamFixture(t, auditQueueZipBytes)
 	s := newProxyAuditServer(t, up.URL, 0)
+	s.auditQueue.wait, s.auditQueue.budget = budget, budget
 	if code, body := getProxy(t, s, auditQueueZipPath); code != http.StatusOK {
 		t.Fatalf("priming GET = %d (%s)", code, body)
 	}
@@ -218,7 +234,7 @@ func TestCacheMissAnswersWhileTheAuditWriterIsHeld(t *testing.T) {
 // trail must be complete.
 func TestConcurrentCacheHitsStoreEveryRow(t *testing.T) {
 	const n = 400
-	s := primedAuditServer(t)
+	s := primedAuditServerBudget(t, floodAuditBudget)
 	h := s.handler()
 
 	var wg sync.WaitGroup

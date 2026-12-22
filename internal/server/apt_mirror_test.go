@@ -310,7 +310,66 @@ func mirrorServer(t testing.TB, archives ...*fixtureArchive) *Server {
 		return nil
 	}
 	t.Cleanup(func() { upstreamGuard = saved })
+	// Registered after the restore, so it runs first: a pool index rebuild a
+	// request started in the background reads upstreamGuard on every fetch,
+	// and restoring it under a running one is a data race.
+	t.Cleanup(func() { waitAptPoolRebuilds(s) })
 	return s
+}
+
+// waitAptPoolRebuilds returns once every background pool index rebuild s has
+// started is finished.
+func waitAptPoolRebuilds(s *Server) {
+	s.aptPoolIdx.mu.Lock()
+	caches := make([]*aptPoolIndexCache, 0, len(s.aptPoolIdx.byArchive))
+	for _, c := range s.aptPoolIdx.byArchive {
+		caches = append(caches, c)
+	}
+	s.aptPoolIdx.mu.Unlock()
+	for _, c := range caches {
+		c.mu.Lock()
+		done := c.rebuilding
+		c.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+	}
+}
+
+// TestMirrorServerCleanupOutwaitsAPoolRebuild ends a server with a pool index
+// rebuild parked on its upstream. The race detector fails the test if the
+// guard is restored while the rebuild can still read it (#537).
+func TestMirrorServerCleanupOutwaitsAPoolRebuild(t *testing.T) {
+	var rebuild chan struct{}
+	t.Run("server", func(t *testing.T) {
+		kr, err := aptsign.Generate("fixture archive", "archive@fixture.invalid", aptsign.KeyEd25519)
+		if err != nil {
+			t.Fatal(err)
+		}
+		objects := fixtureDists(t, kr, fixturePackages(fixtureDeb, fixtureDebBody))
+		objects[fixtureDeb] = fixtureDebBody
+		archive := newFixtureArchive(t, objects)
+		s := mirrorServer(t, archive)
+		if code, body := mirrorGet(t, s, "/apt/"+fixtureDeb); code != http.StatusOK {
+			t.Fatalf("first .deb = %d %q", code, body)
+		}
+		s.aptUpstreamIdx.Clear()
+		c := s.aptPoolIdx.cache("")
+		c.mu.Lock()
+		c.idx.at = time.Time{}
+		c.mu.Unlock()
+		archive.hold(t)
+		s.aptPoolIndexNow(t.Context(), "")
+		c.mu.Lock()
+		rebuild = c.rebuilding
+		c.mu.Unlock()
+		if rebuild == nil {
+			t.Fatal("an expired pool index started no background rebuild")
+		}
+	})
+	if rebuild != nil {
+		<-rebuild
+	}
 }
 
 // waitForAptRows polls until want rows with the given decision are visible.
