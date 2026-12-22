@@ -611,6 +611,9 @@ func TestDenialWritesAreBounded(t *testing.T) {
 	if c := cap(denialWriteSlots); c != 1 {
 		t.Fatalf("cap(denialWriteSlots) = %d, want 1 — an anonymous caller's refusal is no longer serialized", c)
 	}
+	saved := denialWriteBudget
+	denialWriteBudget = floodAuditBudget
+	t.Cleanup(func() { denialWriteBudget = saved })
 
 	for _, tc := range []struct {
 		name     string
