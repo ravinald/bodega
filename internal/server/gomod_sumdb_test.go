@@ -593,6 +593,9 @@ func TestB194ReviewExistingCachedPartial(t *testing.T) {
 			if rec.Code != http.StatusOK || rec.Body.String() != string(want) {
 				t.Fatalf("pre-upgrade fill = %d, want 200 with source bytes", rec.Code)
 			}
+			// A tile with no digest is sliced only on its cache origin row, which
+			// the audit queue writes and a clean stop drains.
+			s.drainAuditQueue()
 			cfg := *s.cfg
 			cfg.ProxyCacheEnabled = true
 			restarted := newServer(&cfg, s.store, s.stores, "127.0.0.1:0", nil)
