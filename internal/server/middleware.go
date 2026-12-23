@@ -437,9 +437,9 @@ func (s *Server) refuseVersionConstraint(w http.ResponseWriter, r *http.Request,
 // serial rate instead of the contended one.
 var denialWriteSlots = make(chan struct{}, 1)
 
-// auditWriteTimeout bounds a detached audit write. Long enough to outlast the
-// SQLite busy timeout under contention, short enough that a wedged database
-// cannot pin goroutines indefinitely.
+// auditWriteTimeout bounds a detached audit write, its wait for SQLite's lock
+// included: the driver stops waiting when the context ends. Short enough that a
+// wedged database cannot pin goroutines indefinitely.
 const auditWriteTimeout = 10 * time.Second
 
 // auditContext returns a context that carries the request's values but not its

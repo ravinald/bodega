@@ -546,7 +546,10 @@ func newServer(cfg *config.Config, store *manifest.Store, stores storage.Resolve
 	// enforcement off, as it did before.
 	if dbPath := resolveAuditDBPath(cfg); dbPath != "" {
 		sc := audit.SinkConfig{Kind: cfg.AuditSink, DSN: cfg.AuditSinkDSN}
-		if db, err := openAuditStore(dbPath, sc); err != nil {
+		stopExtending := extendStartTimeout(startExtendEvery)
+		db, err := openAuditStore(dbPath, sc)
+		stopExtending()
+		if err != nil {
 			s.auditErr = fmt.Errorf("audit store unavailable: %w\n"+
 				"  audit_db:   %s\n"+
 				"  audit_sink: %s\n"+
@@ -1247,6 +1250,36 @@ func sdNotify(state string) {
 	}
 	defer func() { _ = conn.Close() }()
 	_, _ = conn.Write([]byte(state))
+}
+
+// startExtendEvery leaves several messages inside the 180s TimeoutStartSec the
+// shipped unit sets.
+const startExtendEvery = 20 * time.Second
+
+// extendStartTimeout keeps systemd from killing a start that is still opening
+// the audit store, until the returned func is called. An upgrade can build an
+// index over a large trail, which on a slow disk outlasts TimeoutStartSec, and
+// a migration killed partway leaves the schema marked dirty for an operator to
+// repair by hand.
+func extendStartTimeout(every time.Duration) (stop func()) {
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-t.C:
+				sdNotify(fmt.Sprintf("EXTEND_TIMEOUT_USEC=%d", (3 * every).Microseconds()))
+			}
+		}
+	})
+	return func() {
+		close(done)
+		wg.Wait()
+	}
 }
 
 func sdNotifyReady()    { sdNotify("READY=1") }

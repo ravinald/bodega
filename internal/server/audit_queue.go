@@ -185,8 +185,7 @@ func (q *auditQueue) run() {
 
 // write stores batch's rows, then releases its flush markers. A failed attempt
 // is retried until auditWriteTimeout, measured from the first attempt, runs
-// out: SQLite's busy wait for an outside writer is shorter than that budget,
-// and the request that queued the row already has its answer, so nothing else
+// out: the request that queued the row already has its answer, so nothing else
 // will retry it. Each attempt resends only the rows the sink has not yet
 // acknowledged, and a batch that exhausts the budget reports only those: the
 // SQLite sink acknowledges a whole transaction or nothing, while the others

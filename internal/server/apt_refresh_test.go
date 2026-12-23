@@ -1123,3 +1123,18 @@ func TestUnsettledMirrorTrustWithheldUntilFirstRead(t *testing.T) {
 		t.Fatalf("after the first read status does not list the group with distro trust: %+v", src)
 	}
 }
+
+func TestSlowStoreOpenExtendsTheStartTimeout(t *testing.T) {
+	notify := notifySocket(t)
+	stop := extendStartTimeout(20 * time.Millisecond)
+	_ = notify.SetReadDeadline(time.Now().Add(10 * time.Second))
+	buf := make([]byte, 256)
+	n, err := notify.Read(buf)
+	stop()
+	if err != nil {
+		t.Fatalf("no notification while the store was opening: %v", err)
+	}
+	if got := string(buf[:n]); got != "EXTEND_TIMEOUT_USEC=60000" {
+		t.Errorf("notification = %q, want EXTEND_TIMEOUT_USEC=60000", got)
+	}
+}
