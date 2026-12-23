@@ -30,6 +30,7 @@ var linkedPages = []string{
 	"docs/design.md",
 	"docs/slsa.md",
 	"docs/sizing.md",
+	"docs/limits.md",
 	"docs/quarantine/README.md",
 	"docs/usage.md",
 }

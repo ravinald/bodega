@@ -138,6 +138,7 @@ Every command takes `--help`, with examples.
 ## Documentation
 
 - [Quick start](docs/quickstart.md): one package from nothing to a client install.
+- [Operating limits](docs/limits.md): what bodega does not do, or does only under a condition, and the workaround for each.
 - [Connecting clients](docs/clients.md): for each package manager and service, the configuration that puts bodega in its place, how to confirm it took, and what goes wrong.
 - [Operations runbook](docs/runbook.md): service setup, policy rollout, troubleshooting, backup, restore, upgrade, and rollback.
 - [Sizing](docs/sizing.md): storage, memory, concurrency and capacity planning.
