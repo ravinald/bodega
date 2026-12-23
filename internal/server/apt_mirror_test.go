@@ -1757,9 +1757,12 @@ func debianMirrorServer(t *testing.T, debPath string, onSecurity bool) (*Server,
 
 // restartedServer is a second Server over s's config, object store and audit
 // database: the cache holds what s fetched, and nothing in memory says which
-// archive it came from.
+// archive it came from. The audit queue is drained first, as a clean stop does:
+// s2 names that archive from the cache origin row, and records no discovery row
+// for a hit without it.
 func restartedServer(t *testing.T, s *Server) *Server {
 	t.Helper()
+	s.drainAuditQueue()
 	s2 := newServer(s.cfg, s.store, s.stores, "127.0.0.1:0", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	s2.cache = s.cache
 	ctx, cancel := context.WithCancel(context.Background())
