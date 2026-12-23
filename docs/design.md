@@ -1369,7 +1369,7 @@ So does the allow-list verdict itself: on a cold rule cache it is a database rea
 They did not always: only the CLI applied them, so the key limited nothing the server wrote and the display timezone never reached `GET /api/v1/audit`.
 
 **Concurrency.** `database/sql` pools connections, so several writers through one handle are several SQLite connections contending for the write lock.
-The DSN carries `busy_timeout=5000`, which makes the loser wait rather than take `SQLITE_BUSY` and lose its row.
+The DSN carries `busy_timeout=30000`, which makes the loser wait rather than take `SQLITE_BUSY` and lose its row.
 Serializing a shared handle with `SetMaxOpenConns(1)` would also work and is not used: it takes the concurrent reads WAL exists to allow, so a dashboard query would queue behind every write.
 On an M1 Ultra with an internal NVMe SSD, eight concurrent writers sustain ~2,600 inserts/sec through one handle.
 
@@ -1391,8 +1391,17 @@ The split holds only while exactly one of the two pools writes, and the way that
 So the read pool is opened `query_only` on every open, not just the read-only ones: a write that reaches it is a database error at the first call rather than a second unbounded set of connections back on the write lock, costing no error and no row and showing up later as the flake this section exists to remove.
 `TestReadPoolRefusesWrites` asserts the refusal against a control write through `DB.writer`.
 
-`busy_timeout` stays at 5s, because it still governs a writer this process cannot serialize away: `sqlite3` opened on the audit file, a second bodega on the same volume, a backup holding a read transaction while the WAL checkpoints.
-What changed is that the shipped value is no longer what stands between the fleet's own writes and a dropped row.
+`busy_timeout` is 30s, because it governs a writer this process cannot serialize away: the `bodega` CLI beside a running server, `sqlite3` opened on the audit file, a backup holding a read transaction while the WAL checkpoints.
+It was 5s, and a busy array of spinning disks held the lock longer than that, so [`bodega profile add`](usage.md#bodega-profile) lost its write.
+A server write still ends at its own deadline (10s for a detached audit write), because the driver stops waiting when the context does.
+
+The write handle also opens every transaction with `BEGIN IMMEDIATE`.
+SQLite skips the busy wait when a transaction that has already read asks for the write lock, and refuses it at once, whatever the timeout.
+
+**One index covers client, type and time.** `idx_events_client_type_time` answers [`bodega audit events`](usage.md#bodega-audit-events) with `--client` and `--type`.
+With only single-column indexes, SQLite read every row of the named client, which on a million-row trail was 550 MB for one answer.
+`idx_events_client` and `idx_events_type` stay beside it: a reader paging by `after_id` needs their entries in id order, and replacing them made a page take about 40 ms instead of 0.15 ms on 300,000 rows.
+`ANALYZE` was the alternative, and it leaves the choice of index to statistics that age as the trail grows.
 
 The conformance case that asserts this now sets its own budget, 1ms rather than 5s.
 At 5s it asserted two things: that the sink keeps every event, and that the machine finished inside the wait.

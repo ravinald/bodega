@@ -117,7 +117,9 @@ func (s *sqliteSink) RecordDiscovery(ctx context.Context, rows ...DiscoveryRow) 
 	return applied, nil
 }
 
-func (s *sqliteSink) QueryEvents(ctx context.Context, f Filter) ([]StoredEvent, error) {
+// eventQuery is the statement QueryEvents runs, apart so a test can read the
+// plan SQLite gives it.
+func eventQuery(f Filter) (string, []any, error) {
 	var where []string
 	var args []interface{}
 
@@ -147,7 +149,7 @@ func (s *sqliteSink) QueryEvents(ctx context.Context, f Filter) ([]StoredEvent, 
 	}
 	kind, err := fetchKindWhere(f.Kind, func(v any) string { args = append(args, v); return "?" })
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	if kind != "" {
 		where = append(where, kind)
@@ -173,7 +175,14 @@ func (s *sqliteSink) QueryEvents(ctx context.Context, f Filter) ([]StoredEvent, 
 	query += eventOrder(f)
 	//nolint:gosec // G202: LIMIT clause built from a clamped int literal, no user-controlled string interpolation.
 	query += fmt.Sprintf(" LIMIT %d", effectiveLimit(f.Limit))
+	return query, args, nil
+}
 
+func (s *sqliteSink) QueryEvents(ctx context.Context, f Filter) ([]StoredEvent, error) {
+	query, args, err := eventQuery(f)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.rdb.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err

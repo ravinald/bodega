@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -110,7 +111,16 @@ func main() {
 	}
 
 	if err := newRootCmd().Execute(); err != nil {
+		adviseLocked(os.Stderr, err)
 		os.Exit(1)
+	}
+}
+
+// adviseLocked follows an error cobra has already printed with what to do
+// about it, when the cause is the audit database's lock.
+func adviseLocked(w io.Writer, err error) {
+	if audit.IsLocked(err) {
+		_, _ = fmt.Fprintln(w, audit.LockedAdvice())
 	}
 }
 

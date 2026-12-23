@@ -169,6 +169,8 @@ Record the restored build, backup time, commands and results before switching cl
 2. Take the coordinated pre-upgrade backup above, including the current binary.
    Rehearse on an isolated copy with your package types, policies, identities and storage placement.
 3. Pause independent writers, stop the service, install the verified binary, apply documented configuration migrations, then start it.
+   The first start can take minutes on a large audit trail and a slow disk, because an upgrade can build an index over every event.
+   Let it finish: the server asks systemd for more time while it works, and killing it partway leaves a schema you have to repair by hand.
    Check the journal and repeat native installs and a refusal.
    Repeat native publishing and OCI collection checks for the formats you use.
 4. Resume clients and jobs after those checks pass.

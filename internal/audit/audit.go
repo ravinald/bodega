@@ -43,7 +43,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	_ "modernc.org/sqlite" // pure-Go SQLite driver
+	"modernc.org/sqlite" // pure-Go SQLite driver
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // CurrentActor returns the human invoking the process. $SUDO_USER wins so
@@ -574,18 +575,23 @@ func (a *DB) DisplayLocation() *time.Location {
 // one connection cannot race itself. It removes the concurrent reads too,
 // which is the thing WAL mode is turned on for — a dashboard query would then
 // queue behind every write. Waiting for the lock keeps both.
-const busyTimeout = 5 * time.Second
+//
+// 30s because the other writer is usually a second bodega process, the CLI
+// beside the server, and each commit waits on the disk: a busy spinning array
+// held the lock past 5s and the command lost its write. A caller whose context
+// ends sooner stops waiting then, so this does not extend a request's own
+// deadline.
+const busyTimeout = 30 * time.Second
 
 // lockBudget is what dsn writes into the busy_timeout pragma. It is a variable
 // so a test can shrink it and drive the no-row-lost guarantee against a lock
 // wait it controls, rather than against however fast the machine happens to
 // be. Production never changes it.
 //
-// It stays at 5s even though the write path can no longer contend with itself:
-// busy_timeout still governs a writer outside this process. `sqlite3` on the
-// audit file, a second bodega on the same volume, or a backup holding a read
-// transaction while the WAL checkpoints are all real, and each is a wait this
-// process cannot serialize away.
+// The write path cannot contend with itself, so this governs a writer outside
+// this process: the bodega CLI beside a running server, `sqlite3` on the audit
+// file, or a backup holding a read transaction while the WAL checkpoints. This
+// process cannot serialize any of those away.
 var lockBudget = busyTimeout
 
 // dsn attaches the busy_timeout pragma to a database path, and query_only
@@ -598,9 +604,25 @@ func dsn(path string, queryOnly bool) string {
 	}
 	out := fmt.Sprintf("%s?_pragma=busy_timeout(%d)", path, lockBudget.Milliseconds())
 	if queryOnly {
-		out += "&_pragma=query_only(true)"
+		return out + "&_pragma=query_only(true)"
 	}
-	return out
+	// SQLite skips the busy wait when a transaction that has already read asks
+	// for the write lock, and refuses it at once. Taking the lock at BEGIN is
+	// what makes a read-then-write transaction wait like any other write.
+	return out + "&_txlock=immediate"
+}
+
+// IsLocked reports whether err is SQLite refusing a lock that another
+// connection still held when the wait for it ran out.
+func IsLocked(err error) bool {
+	var se *sqlite.Error
+	return errors.As(err, &se) && se.Code()&0xff == sqlite3.SQLITE_BUSY
+}
+
+// LockedAdvice is what an operator does about an IsLocked error.
+func LockedAdvice() string {
+	return fmt.Sprintf("Another process held the audit database for %s, so this write was not made. "+
+		"Run the command again. If it keeps happening, look for a slow disk, or a backup or sqlite3 session holding the file open.", lockBudget)
 }
 
 // Open opens (or creates) the audit database at path and runs migrations.
