@@ -6,7 +6,7 @@ name: CodeQL
 # catch it well before a tag.
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/*']
   schedule:
     - cron: '17 4 * * 1'   # weekly Monday 04:17 UTC
 

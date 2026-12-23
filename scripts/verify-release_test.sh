@@ -37,6 +37,14 @@ case "$1 $2" in
 		exit 1
 	fi
 	;;
+"api repos/"*)
+	case "$2" in
+	*/actions/workflows/ci.yml/runs*) body=$STUB_CI_RUNS ;;
+	*/actions/runs/*/jobs) body=$STUB_CI_JOBS ;;
+	*) exit 99 ;;
+	esac
+	[ "$3" = --jq ] && jq -r "$4" <<<"$body"
+	;;
 *)
 	echo "gh stub: unexpected call: $*" >&2
 	exit 99
@@ -463,6 +471,52 @@ for f in release-build.yml release.yml release-verify.yml; do
 	check "$f: one cosign installer, pinned to cosign v3.0.6 (installers, pinned: $pinned)" test "$pinned" = "1 1"
 	check "$f: cosign installer pin matches release-build.yml" grep -qF "$COSIGN_PIN" "$WF/$f"
 done
+
+# ci_runs <branch>... prints the runs API's answer, newest first, ids from 1.
+ci_runs() {
+	printf '%s\n' "$@" | jq -Rn '{workflow_runs: [inputs | {head_branch: .}] | to_entries | map({id: (.key + 1)} + .value)}'
+}
+ci_jobs() { jq -n --arg s "$1" --arg c "$2" '{jobs: [{name: "lint", status: "completed", conclusion: "success"}, {name: "gate", status: $s, conclusion: $c}]}'; }
+ci_gate=$(run_block "$WF/release.yml" "Wait for ci.yml's gate to pass on the tagged commit")
+ci_gate_step() {
+	export STUB_CI_RUNS=$1 STUB_CI_JOBS=$2
+	REPO=ravinald/bodega SHA=abc123 run_step "$ci_gate"
+}
+# The step polls until its deadline, so a sleep that fails ends it at the
+# first wait.
+printf '#!/bin/sh\nexit 1\n' >"$STUBS/sleep"
+chmod +x "$STUBS/sleep"
+
+case_start "the release gate takes a push run on main or release/*"
+for branch in main release/v0.2; do
+	ci_gate_step "$(ci_runs "$branch")" "$(ci_jobs completed success)"
+	exit_is 0
+	says "ci.yml gate passed for abc123 (run 1)"
+done
+check "asks for push runs of the tagged commit alone" grep -qF "head_sha=abc123&event=push" "$STUB_LOG"
+
+case_start "the release gate ignores a run on any other branch"
+for branch in topic release release/v0.2/topic my-release/v0.2 main-copy; do
+	ci_gate_step "$(ci_runs "$branch")" "$(ci_jobs completed success)"
+	check "$branch is refused, got $rc" test "$rc" -ne 0
+	says "no run yet"
+done
+ci_gate_step "$(ci_runs topic release/v0.2 main)" "$(ci_jobs completed success)"
+exit_is 0
+says "(run 2)"
+
+case_start "the release gate refuses a failed gate and waits on an unfinished one"
+ci_gate_step "$(ci_runs release/v0.2)" "$(ci_jobs completed failure)"
+exit_is 1
+says "::error::ci.yml gate concluded 'failure' for abc123"
+ci_gate_step "$(ci_runs release/v0.2)" "$(ci_jobs in_progress "")"
+check "an unfinished gate is waited on, got $rc" test "$rc" -ne 0
+says "waiting on ci.yml gate for abc123: 1 in_progress"
+rm -f "$STUBS/sleep"
+
+case_start "ci.yml and codeql.yml run for release/* as for main"
+check "ci.yml: push and pull_request" test "$(grep -cxF "    branches: [main, 'release/*']" "$WF/ci.yml")" -eq 2
+check "codeql.yml: push" test "$(grep -cxF "    branches: [main, 'release/*']" "$WF/codeql.yml")" -eq 1
 
 case_start "R12: release.yml publishes the draft only after the script passes"
 pub=$(section "$WF/release.yml" '^  publish:$')
