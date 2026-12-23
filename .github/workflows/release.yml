@@ -10,9 +10,12 @@ permissions: {}
 
 jobs:
   # ci.yml does not run on a tag, so this asks its gate about the tagged
-  # commit instead. event=push and branch=main are what tie the answer to
-  # main: ci.yml runs on push for main alone, and a pull_request run reports a
-  # branch commit that may never have merged. The commit and its tag can land
+  # commit instead. event=push and the head_branch filter are what tie the
+  # answer to main or a release/* branch, which only admins can create or
+  # update: a pull_request run reports a branch commit that may never have
+  # merged. The API's branch parameter takes one exact name, so the filter is
+  # in jq. A release branch starts at a commit main already ran, so the newest
+  # of the two runs decides. The commit and its tag can land
   # minutes apart, so a run still in progress is waited on, not failed.
   ci-gate:
     runs-on: ubuntu-latest
@@ -28,8 +31,8 @@ jobs:
         run: |
           deadline=$(( $(date +%s) + 55 * 60 ))
           while :; do
-            run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push&branch=main&per_page=1" \
-              --jq '.workflow_runs[0].id // empty')
+            run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$SHA&event=push&per_page=100" \
+              --jq '[.workflow_runs[] | select(.head_branch | test("^(main|release/[^/]+)$"))][0].id // empty')
             state=
             if [ -n "$run" ]; then
               state=$(gh api "repos/$REPO/actions/runs/$run/jobs" \
@@ -40,12 +43,12 @@ jobs:
                 echo "ci.yml gate passed for $SHA (run $run)"
                 exit 0 ;;
               completed*)
-                echo "::error::ci.yml gate concluded '${state#completed }' for $SHA (run $run); fix main and tag a commit whose gate passed"
+                echo "::error::ci.yml gate concluded '${state#completed }' for $SHA (run $run); fix the branch and tag a commit whose gate passed"
                 exit 1 ;;
             esac
             if [ "$(date +%s)" -ge "$deadline" ]; then
               if [ -z "$run" ]; then
-                echo "::error::no ci.yml push run on main for $SHA; a release tag must name a commit on main"
+                echo "::error::no ci.yml push run on main or release/* for $SHA; a release tag must name a commit on one of them"
               else
                 echo "::error::ci.yml gate for $SHA (run $run) did not finish in time: '${state:-not started}'"
               fi

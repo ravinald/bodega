@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/*']
   pull_request:
-    branches: [main]
+    branches: [main, 'release/*']
 
 permissions:
   contents: read
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   # Which jobs a change needs: scripts/ci-gate.sh sorts the diff into config
   # (no job reads it), docs (the jobs whose tests read Markdown) or code
-  # (every job). A push to main always runs every job.
+  # (every job). A push always runs every job.
   changes:
     runs-on: ubuntu-latest
     outputs:
