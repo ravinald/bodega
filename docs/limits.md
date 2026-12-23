@@ -66,11 +66,11 @@ Policy, profiles and tokens stay in SQLite with every sink.
 
 ## Memory for hidden apt versions
 
-Hiding one version of a mirrored apt package makes bodega rewrite that release's index at startup, which takes about four times the memory of a normal start.
-That was about 1.3 GB for one Ubuntu release and 4.1 GB for three.
+Hiding one version of a mirrored apt package makes bodega rewrite that release's index at startup, which takes two to three times the memory of a normal start.
+That was about 0.8 GB for one Ubuntu release and 1.9 GB for three, as reported on [#469](https://github.com/ravinald/bodega/issues/469).
 
 Size the host for it before you need it, because a [quarantine](quarantine/README.md) hides a version.
-[Hiding a mirrored version](sizing.md#hiding-a-mirrored-version) has the measurements, and [#469](https://github.com/ravinald/bodega/issues/469) tracks reducing it.
+[Hiding a mirrored version](sizing.md#hiding-a-mirrored-version) has the details, and the same issue tracks reducing it further.
 
 ## Client setup beside vendor archives
 
@@ -82,10 +82,11 @@ Pass the spelling the server lists for the base distribution with `--codename`; 
 
 Two reports can mislead:
 
-- **Affected hosts:** the web advisories page counts hosts recorded when a version was cataloged, not hosts that have it installed.
+- **Affected hosts:** the Captures number beside an advisory on the web dashboard counts hosts recorded when a version was cataloged, not hosts that have it installed.
   Use [`bodega inventory by-package`](usage.md#bodega-inventory) during an incident ([#473](https://github.com/ravinald/bodega/issues/473)).
 - **Similar names:** the [name similarity check](usage.md#bodega-policy-similarity) flags some short, legitimate npm names, such as `bun` and `moo`.
-  Keep it in `warn`, or add an exact allow-list rule for each name you trust ([#468](https://github.com/ravinald/bodega/issues/468)).
+  Keep it in `warn`, or add an exact allow-list rule for each name you trust.
+  Run [`bodega policy mode set npm open`](usage.md#bodega-policy-mode) before the first rule, because a type with a rule and no mode set admits only what its rules match ([#468](https://github.com/ravinald/bodega/issues/468)).
 
 ## High availability
 
