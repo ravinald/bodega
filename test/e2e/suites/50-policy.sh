@@ -183,7 +183,7 @@ REF_HOST="${E2E_BASE_URL#*://}"
 REF_HOST="${REF_HOST%%[:/]*}"
 
 E2E_HOST=client
-e2e_on client "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq npm python3-pip python3-venv cargo golang-go >/dev/null && \
+e2e_on client "sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq npm python3-pip python3-venv cargo golang-go >/dev/null && \
 	mkdir -p $REF_DIR && rm -rf $REF_DIR/venv && python3 -m venv $REF_DIR/venv" || true
 check_eq POL-REF-04 "the client has npm, pip, go and cargo" 0 "$E2E_RC" \
 	"test/e2e/README.md" "apt-get install npm python3-pip python3-venv cargo golang-go" "$E2E_RC"

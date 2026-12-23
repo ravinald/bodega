@@ -45,7 +45,7 @@ CLIENT_ROOT="${E2E_CLIENT_ROOT:-/var/tmp/bodega-e2e-clients}"
 E2E_HOST=client
 e2e_on client "mkdir -p $CLIENT_ROOT" || true
 e2e_on client "sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && \
-	sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq npm python3-pip python3-venv cargo" || true
+	sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq npm python3-pip python3-venv cargo" || true
 check_eq CLI-00 "the client takes npm, pip and cargo from the archive" 0 "$E2E_RC" \
 	"test/e2e/README.md" "apt-get install npm python3-pip cargo" "$E2E_RC"
 
@@ -155,7 +155,7 @@ e2e_on client "apt-cache policy hello 2>&1 | head -6" || true
 check_contains CLI-APT-06 "apt sees the bodega-served candidate" \
 	"$E2E_APT_VERSION" "$E2E_OUT" "internal/server/apt.go:231" "apt-cache policy hello"
 
-e2e_on client "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y hello 2>&1 | tail -6" || true
+e2e_on client "sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y hello 2>&1 | tail -6" || true
 check_eq CLI-APT-07 "apt-get installs a package served only by bodega" 0 "$E2E_RC" \
 	"internal/server/apt.go:34" "apt-get install -y hello" "$E2E_RC"
 
@@ -502,7 +502,7 @@ cli_since() {
 # also every request a first `mvn package` on a fresh host makes.
 
 E2E_HOST=client
-e2e_on client "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq maven default-jdk-headless" || true
+e2e_on client "sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq maven default-jdk-headless" || true
 check_eq CLI-MVN-01 "the client takes maven and a JDK from the archive" 0 "$E2E_RC" \
 	"test/e2e/README.md" "apt-get install maven default-jdk-headless" "$E2E_RC"
 
@@ -577,7 +577,7 @@ gradle_ver=9.1.0
 gradle_sha=a17ddd85a26b6a7f5ddb71ff8b05fc5104c0202c6e64782429790c933686c806
 gradle_url="$E2E_BASE_URL/binaries/gradle/distributions/gradle-$gradle_ver-bin.zip"
 
-e2e_on client "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unzip default-jdk-headless" || true
+e2e_on client "sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq unzip default-jdk-headless" || true
 check_eq CLI-GRADLE-01 "the client takes unzip and a JDK from the archive" 0 "$E2E_RC" \
 	"test/e2e/README.md" "apt-get install unzip default-jdk-headless" "$E2E_RC"
 
@@ -662,7 +662,7 @@ cli_home_restore .m2 .gradle
 # rack-test because it declares rack, which the archive's Ruby does not ship,
 # so Bundler has to resolve a dependency through bodega to finish.
 
-e2e_on client "sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ruby-bundler" || true
+e2e_on client "sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq ruby-bundler" || true
 check_eq CLI-GEM-01 "the client takes ruby-bundler from the archive" 0 "$E2E_RC" \
 	"test/e2e/README.md" "apt-get install ruby-bundler" "$E2E_RC"
 
