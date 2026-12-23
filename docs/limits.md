@@ -52,13 +52,15 @@ Sending the audit trail to `syslog` or `jsonl` lets a log pipeline alert on it, 
 bodega keeps its policy, profiles, [tokens](usage.md#token) and, by default, its audit trail in one SQLite database, and every commit waits for the disk.
 On spinning disks, or on storage shared with other busy machines, two things follow.
 
-**Writes can fail.** A command waits 5 seconds for the database, then exits with `database is locked (5) (SQLITE_BUSY)`.
-The change was not made, so run the command again.
+**Writes can fail.** A command waits up to 30 seconds for another process to release the database, then exits 1 with `database is locked`.
+The write that met the lock was not made, so run the command again.
 A script that adds many entries needs to check each exit code.
-The server meets the same limit while a command holds the database, and logs the write it lost at error level.
+The server waits up to 10 seconds to record an audit event, and logs one it lost at error level.
 
-**Audit queries can take minutes.** On a database of about 1 million events (678 MB), one [`bodega audit events`](usage.md#bodega-audit-events) query filtered by client address read 550 MB.
+**Audit queries can take minutes.** [`bodega audit events`](usage.md#bodega-audit-events) with `--client` alone reads every event that client has.
+On a database of about 1 million events (678 MB), reading one client's events meant reading 550 MB.
 That took 5 seconds from an idle disk array and more than 5 minutes from the same array under load, measured in December 2026.
+Add `--type`: an index covers the two together, so the query reads only the events that match both.
 
 Put the database on an SSD or local NVMe.
 [Choosing a sink](usage.md#choosing-a-sink) has the measured rates, and when to move the audit trail to `postgres`.
