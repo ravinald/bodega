@@ -1225,19 +1225,27 @@ func TestClientAptPlanRefusesAPocketCodename(t *testing.T) {
 // running the test.
 func setupScriptAgainst(t *testing.T, s *Server, token string, env []string, args ...string) (string, []url.Values, error) {
 	t.Helper()
-	return setupScriptAgainstHost(t, s, token, "", env, args...)
+	return setupScriptAgainstHost(t, s, token, "", "", env, args...)
 }
 
 // setupScriptAgainstHost is setupScriptAgainst on a host whose
-// /etc/os-release holds osRelease.
-func setupScriptAgainstHost(t *testing.T, s *Server, token, osRelease string, env []string, args ...string) (string, []url.Values, error) {
+// /etc/os-release holds osRelease. A root other than "" moves every /etc/
+// path the plan names under it, so --apply writes there.
+func setupScriptAgainstHost(t *testing.T, s *Server, token, osRelease, root string, env []string, args ...string) (string, []url.Values, error) {
 	t.Helper()
 	var plans []url.Values
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/client/plan") {
 			plans = append(plans, r.URL.Query())
 		}
-		s.Handler().ServeHTTP(w, r)
+		if root == "" || r.URL.Path != "/client/plan.txt" {
+			s.Handler().ServeHTTP(w, r)
+			return
+		}
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, r)
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write([]byte(strings.ReplaceAll(rec.Body.String(), "\t/etc/", "\t"+root+"/etc/")))
 	}))
 	t.Cleanup(srv.Close)
 	s.cfg.PublicURL = srv.URL
@@ -1771,7 +1779,7 @@ func TestSetupScriptSendsTheHostsDistribution(t *testing.T) {
 	}
 	s.cfg.AptArchives = map[string][]string{"ubuntu": {"jammy"}}
 	osRelease := "NAME=\"Ubuntu\"\nVERSION_ID=\"22.04\"\nID=ubuntu\nID_LIKE=debian\nVERSION_CODENAME=jammy\n"
-	out, plans, err := setupScriptAgainstHost(t, s, f.token, osRelease, nil, "--systems", "apt")
+	out, plans, err := setupScriptAgainstHost(t, s, f.token, osRelease, "", nil, "--systems", "apt")
 	if err != nil {
 		t.Fatalf("sh setup.sh --systems apt on Ubuntu 22.04: %v\n%s", err, out)
 	}
@@ -1783,9 +1791,72 @@ func TestSetupScriptSendsTheHostsDistribution(t *testing.T) {
 	}
 
 	// ID without VERSION_ID is not an os-release pair, and sends neither.
-	_, plans, _ = setupScriptAgainstHost(t, s, f.token, "ID=ubuntu\nVERSION_CODENAME=jammy\n", nil, "--systems", "apt")
+	_, plans, _ = setupScriptAgainstHost(t, s, f.token, "ID=ubuntu\nVERSION_CODENAME=jammy\n", "", nil, "--systems", "apt")
 	if len(plans) != 1 || plans[0].Has("os_id") || plans[0].Has("os_version_id") {
 		t.Errorf("plan requests = %v, want neither os_id nor os_version_id without VERSION_ID", plans)
+	}
+}
+
+// #549 review: a host moving between bodega.sources and the one-line
+// bodega.list (set up by an older script, or upgraded across Ubuntu 24.04)
+// still holds the file the plan no longer writes, and apt would read both.
+// The dry run shows its removal and writes nothing; --apply writes the new
+// file, backs the old one up and removes it. Both directions.
+func TestSetupScriptRemovesTheOtherAptSourcesFile(t *testing.T) {
+	for _, tool := range []string{"sh", "awk", "diff", "cmp", "curl"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not on PATH", tool)
+		}
+	}
+	for _, c := range []struct {
+		name, versionID, stale, want string
+	}{
+		{"22.04 leaves bodega.sources for bodega.list", "22.04", clientconf.AptSourcesPath, clientconf.AptSourcesListPath},
+		{"24.04 leaves bodega.list for bodega.sources", "24.04", clientconf.AptSourcesListPath, clientconf.AptSourcesPath},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, f, _ := pairVendorServer(t)
+			s.cfg.AptUpstreams = map[string][]config.AptUpstream{"jammy": {{URL: "https://archive.ubuntu.com/ubuntu"}}}
+			root := t.TempDir()
+			stale := root + c.stale
+			if err := os.MkdirAll(filepath.Dir(stale), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			const old = "# written by an earlier bodega setup.sh\n"
+			if err := os.WriteFile(stale, []byte(old), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			osRelease := "ID=ubuntu\nVERSION_ID=\"" + c.versionID + "\"\nVERSION_CODENAME=jammy\n"
+
+			out, _, err := setupScriptAgainstHost(t, s, f.token, osRelease, root, nil, "--systems", "apt")
+			if err != nil {
+				t.Fatalf("dry run: %v\n%s", err, out)
+			}
+			if !strings.Contains(out, "+++ "+stale+" (removed: "+root+c.want+" replaces it)") || !strings.Contains(out, "-"+strings.TrimSuffix(old, "\n")) {
+				t.Errorf("the dry run does not show %s removed:\n%s", stale, out)
+			}
+			if _, err := os.Stat(stale); err != nil {
+				t.Errorf("the dry run removed %s: %v", stale, err)
+			}
+
+			out, _, err = setupScriptAgainstHost(t, s, f.token, osRelease, root, nil, "--systems", "apt", "--apply")
+			if err != nil {
+				t.Fatalf("--apply: %v\n%s", err, out)
+			}
+			if _, err := os.Stat(root + c.want); err != nil {
+				t.Errorf("--apply wrote no %s: %v\n%s", c.want, err, out)
+			}
+			if _, err := os.Stat(stale); !os.IsNotExist(err) {
+				t.Errorf("--apply left %s in place (stat: %v):\n%s", stale, err, out)
+			}
+			backups, _ := filepath.Glob(stale + ".bodega-*")
+			if len(backups) != 1 {
+				t.Fatalf("backups of %s = %v, want one:\n%s", stale, backups, out)
+			}
+			if got, _ := os.ReadFile(backups[0]); string(got) != old {
+				t.Errorf("backup %s = %q, want the removed file's %q", backups[0], got, old)
+			}
+		})
 	}
 }
 

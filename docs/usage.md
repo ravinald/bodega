@@ -9168,7 +9168,7 @@ Every `/client/` route answers 403 to a host no binding names, the script includ
    ```
 
 2. Check its digest.
-   This release serves SHA-256 `97070687ea4f5675a1293bb5a74e82687154aec2fdb8483156492ebf1455d4e2`, and the running server reports the one it serves as `client_setup_sha256` in `GET /api/v1/status`:
+   This release serves SHA-256 `71c4f052f9f7c3408ce9f88a1532689d976214309ceb4f11a7489e58da53f44d`, and the running server reports the one it serves as `client_setup_sha256` in `GET /api/v1/status`:
 
    ```sh
    sha256sum setup.sh              # FreeBSD: sha256 setup.sh
@@ -9198,6 +9198,7 @@ Every `/client/` route answers 403 to a host no binding names, the script includ
    apt reads every file in `sources.list.d/` and prints a notice for the backup's unknown extension on each `apt update` until you delete it.
 
    The script adds `bodega.sources` beside the host's own sources and changes none of them.
+   It writes the one-line `bodega.list` instead on Ubuntu before 24.04, and a run that plans one removes the other an earlier run left, after copying it beside itself the same way, so apt never reads bodega's suites twice: the dry run shows that file's removal as a diff.
    apt fetches from every enabled source, so the dry run prints a `note apt` line for each enabled source that does not read bodega, and the command that disables them: [`sudo bodega doctor --configure apt --apply`](#bodega-doctor), which records each edit so `--restore-apt-sources` can undo it.
 
 `--systems pypi,npm` narrows the run.
@@ -11233,6 +11234,7 @@ apt codename "noble" is mirrored in 2 archives, so it names none of them: write 
 ```
 
 So once `tailscale/noble` is configured, `--suite noble` and `codename=noble` are refused on that server; write `--suite /noble` for Ubuntu's.
+A value already stored, such as a profile's base, keeps naming the suite it named when it was written.
 
 A host describing itself is the exception, because its own release is its distribution's suite and never a vendor's.
 When the query carries `os_id`, which `bodega doctor` and the [setup script](#setup-script) send from `ID` in `/etc/os-release`, a bare codename mirrored in several archives names the archive called after that ID when it mirrors the codename, and the default archive's otherwise: `os_id=ubuntu&codename=noble` is `ubuntu/noble` on a server with `apt_archives.ubuntu`, and `/noble` on the layout above.
@@ -11242,9 +11244,9 @@ The same holds for `bodega doctor --suite noble` on an Ubuntu host.
 
 On `/client/plan` a codename that still names none of them refuses apt alone: the plan's apt record has action `refuse` and the text above, and every other system is planned as usual, so `setup.sh --systems osquery` is not stopped by it.
 `/client/apt` answers `400` with the same text.
-A value already stored, such as a profile's base, keeps naming the suite it named when it was written.
 
-A suite bodega generates from `apt_suites` also sits at the default archive's root, so the same rule covers it on a host's own stanza: with generated `noble` and mirrored `tailscale/noble`, `--suite /noble` and `codename=/noble` select the generated suite, and a bare `noble` is refused.
+A suite bodega generates from `apt_suites` also sits at the default archive's root, so the same rule covers it on a host's own stanza: with generated `noble` and mirrored `tailscale/noble`, `--suite /noble` and `codename=/noble` select the generated suite, and a bare `noble` is refused when the query carries no `os_id`.
+With `os_id` it names the archive called after that ID when one mirrors `noble`, and the generated suite otherwise, never `tailscale/noble`.
 `--archive` is refused only when its stanza names the same root and suite as the host's own stanza, since apt would then read two `Signed-By:` values for one archive: `--suite ubuntu/noble --archive tailscale/noble` writes two stanzas, and `--suite tailscale/noble --archive tailscale/noble` is refused.
 
 `{archive}/{codename}` also names a codename listed in `apt_archives`, so `ubuntu/noble` answers for `noble` in `apt_archives.ubuntu`.

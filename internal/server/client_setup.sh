@@ -1047,6 +1047,35 @@ while IFS=$tab read -r n system target <&3; do
 	printf '%s\t%s\t%s\n' "$n" "$system" "$target" >>"$work/writes"
 done 3<"$work/changes"
 
+# ---- bodega's other apt sources file ---------------------------------------
+#
+# bodega's apt sources are bodega.sources, or the one-line bodega.list on an
+# Ubuntu release before 24.04. A host that moves from one to the other, set up
+# by an older script or upgraded across 24.04, still holds the file the plan
+# no longer writes, and apt reads both: every target is configured twice. The
+# same apply that writes one backs up and removes the other, as doctor does.
+
+removed=0
+: >"$work/removes"
+while IFS=$tab read -r n system target <&3; do
+	[ "$system" = apt ] || continue
+	case $target in
+	*/sources.list.d/bodega.sources) other=${target%.sources}.list ;;
+	*/sources.list.d/bodega.list) other=${target%.list}.sources ;;
+	*) continue ;;
+	esac
+	[ -f "$other" ] || continue
+	redact "$other" >"$work/$n.other.shown"
+	printf '\n'
+	if diff -u -L "$other" -L "$other (removed: $target replaces it)" "$work/$n.other.shown" /dev/null; then
+		:
+	else
+		[ $? -eq 1 ] || die "diff could not compare $other with its removal"
+	fi
+	removed=$((removed + 1))
+	printf '%s\n' "$other" >>"$work/removes"
+done 3<"$work/changes"
+
 # ---- apt sources around bodega ---------------------------------------------
 #
 # bodega.sources is added beside the host's own sources, and apt fetches from
@@ -1157,7 +1186,7 @@ if [ -n "$osq_n" ]; then
 	fi
 fi
 
-if [ "$changed" -eq 0 ] && [ "$osq_steps" -eq 0 ] && [ "$osq_secret_missing" = no ]; then
+if [ "$changed" -eq 0 ] && [ "$removed" -eq 0 ] && [ "$osq_steps" -eq 0 ] && [ "$osq_secret_missing" = no ]; then
 	if [ "$skipped" -eq 0 ]; then
 		printf '\nNothing to change: every file already matches the plan.\n'
 	else
@@ -1167,6 +1196,7 @@ if [ "$changed" -eq 0 ] && [ "$osq_steps" -eq 0 ] && [ "$osq_secret_missing" = n
 fi
 if [ "$apply" != yes ]; then
 	printf '\nDry run: nothing was written. Re-run with --apply to back up and write the %s file(s) above' "$changed"
+	[ "$removed" -eq 0 ] || printf ', back up and remove the %s it replaces' "$removed"
 	[ "$osq_steps" -eq 0 ] || printf ' and take the %s osquery step(s)' "$osq_steps"
 	printf '.\n'
 	exit 0
@@ -1189,6 +1219,10 @@ while IFS=$tab read -r n system target <&3; do
 		die "cannot write $target as $(id -un). Nothing was written. Re-run as the account that owns it, or as root for paths under /etc and /usr/local/etc"
 	fi
 done 3<"$work/writes"
+while IFS= read -r other <&3; do
+	[ -w "$(dirname "$other")" ] ||
+		die "cannot remove $other as $(id -un). Nothing was written. Re-run as root"
+done 3<"$work/removes"
 
 # Reversed, because the plan lists a system's own file before the companion
 # it depends on: the keyring a Signed-By: line names, the check make.conf
@@ -1208,8 +1242,16 @@ while IFS=$tab read -r n system target <&3; do
 	written="$written $target"
 done 3<"$work/order"
 
-[ "$changed" -eq 0 ] ||
-	printf '\nApplied %s file(s). Each replaced file sits beside its backup, suffixed .bodega-%s.\n' "$changed" "$stamp"
+# Removed after its replacement is written, so apt never reads neither.
+while IFS= read -r other <&3; do
+	cp -p "$other" "$other.bodega-$stamp" || die "could not back up $other, so it was not removed.${written:+ Already written, each beside its backup:$written}"
+	printf 'backed up  %s -> %s\n' "$other" "$other.bodega-$stamp"
+	rm -f "$other" || die "removing $other failed; its backup is $other.bodega-$stamp.${written:+ Already written:$written}"
+	printf 'removed    %s\n' "$other"
+done 3<"$work/removes"
+
+[ "$changed" -eq 0 ] && [ "$removed" -eq 0 ] ||
+	printf '\nApplied %s file(s) and removed %s. Each replaced or removed file sits beside its backup, suffixed .bodega-%s.\n' "$changed" "$removed" "$stamp"
 
 if [ "$osq_secret_write" = yes ]; then
 	osq_dir=$(dirname "$osq_secret_path")
