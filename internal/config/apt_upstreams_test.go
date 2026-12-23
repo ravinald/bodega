@@ -570,6 +570,60 @@ func TestResolveAptSuiteRefusesAmbiguousBareCodename(t *testing.T) {
 	}
 }
 
+// A host's own codename resolves by its os-release ID: the archive named for
+// its distribution, then the default archive, and never a vendor's.
+func TestResolveHostAptSuitePicksTheHostsDistribution(t *testing.T) {
+	writeAptConfig(t, map[string]any{
+		"apt_codename": "house",
+		"apt_upstreams": map[string]any{
+			"noble":           []any{map[string]string{"url": "https://archive.ubuntu.com/ubuntu"}},
+			"debian/noble":    []any{map[string]string{"url": "https://deb.example/debian"}},
+			"tailscale/noble": []any{map[string]string{"url": "https://pkgs.tailscale.com/stable/ubuntu"}},
+			"tailscale/jammy": []any{map[string]string{"url": "https://pkgs.tailscale.com/stable/ubuntu"}},
+			"docker/jammy":    []any{map[string]string{"url": "https://download.docker.com/linux/ubuntu"}},
+		},
+		"apt_archives": map[string]any{"ubuntu": []string{"noble"}},
+	})
+	cfg, err := loadApt(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ osID, name, want, refusal string }{
+		{"ubuntu", "noble", "noble", ""},                         // apt_archives.ubuntu, over tailscale and debian
+		{"debian", "noble", "debian/noble", ""},                  // a qualified key in the host's archive
+		{"fedora", "jammy", "", "docker/jammy, tailscale/jammy"}, // vendors only: no publisher is chosen
+		{"", "noble", "", "tailscale/noble"},                     // no os_id refuses as ResolveAptSuite does
+		{"ubuntu", "tailscale/noble", "tailscale/noble", ""},     // a qualified name is the operator's choice
+	} {
+		got, err := cfg.ResolveHostAptSuite(c.osID, c.name)
+		if c.refusal != "" {
+			if err == nil || !strings.Contains(err.Error(), c.refusal) {
+				t.Errorf("ResolveHostAptSuite(%q, %q) = %q %v, want a refusal listing %s", c.osID, c.name, got, err, c.refusal)
+			}
+			continue
+		}
+		if err != nil || got != c.want {
+			t.Errorf("ResolveHostAptSuite(%q, %q) = %q %v, want %q", c.osID, c.name, got, err, c.want)
+		}
+	}
+
+	// With no archive named for the host, the default archive's suite is its
+	// distribution's.
+	writeAptConfig(t, map[string]any{
+		"apt_codename": "house",
+		"apt_upstreams": map[string]any{
+			"noble":           []any{map[string]string{"url": "https://archive.ubuntu.com/ubuntu"}},
+			"tailscale/noble": []any{map[string]string{"url": "https://pkgs.tailscale.com/stable/ubuntu"}},
+		},
+	})
+	if cfg, err = loadApt(t); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := cfg.ResolveHostAptSuite("ubuntu", "noble"); err != nil || got != "noble" {
+		t.Errorf("ResolveHostAptSuite(ubuntu, noble) = %q %v, want the default archive's noble", got, err)
+	}
+}
+
 func TestReviewF122DefaultArchiveAmbiguity(t *testing.T) {
 	writeAptConfig(t, map[string]any{
 		"apt_codename": "house",

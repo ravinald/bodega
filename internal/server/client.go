@@ -7,6 +7,7 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -101,6 +102,11 @@ type clientQuery struct {
 	// hands out: a spelling that resolves to the same apt_upstreams key.
 	// Empty writes Codename.
 	codenameParam string
+	// aptRefusal is why Codename names no suite this server can configure,
+	// when it names several archives' and the host stated nothing that picks
+	// one. It refuses apt alone: the plan's apt record says it, every other
+	// system plans as usual, and /client/apt answers 400 with it.
+	aptRefusal string
 	// Release is the FreeBSD major release whose repository tags the pkg
 	// overrides disable, for a host whose release is not the one its
 	// repository is named for. Zero keeps the repository's own.
@@ -215,13 +221,18 @@ func parseClientQuery(r *http.Request) (clientQuery, error) {
 // resolveAptQuery rewrites the apt suites a query names, codename, archives
 // and archive alike, to the apt_upstreams keys they resolve to
 // (config.ResolveAptSuite), so the plan compares one spelling of each. A
-// bare codename mirrored in several named archives is refused here.
+// bare codename mirrored in several archives resolves by the host's os_id
+// (config.ResolveHostAptSuite); one that still names none of them becomes
+// aptRefusal rather than an error, since only apt reads it. archive= and
+// archives= come only from an operator, and are refused here.
 func (s *Server) resolveAptQuery(q clientQuery) (clientQuery, error) {
-	var err error
-	if q.Codename, err = s.resolveAptSourceSuite(q.Codename); err != nil {
-		return q, fmt.Errorf("codename=: %w", err)
+	codename, err := s.resolveAptSourceSuite(q.OSID, q.Codename)
+	if err != nil {
+		q.Codename, q.aptRefusal = "", "codename="+q.Codename+": "+err.Error()
+	} else {
+		q.Codename = codename
+		q.codenameParam = s.aptSuiteParam(q.Codename)
 	}
-	q.codenameParam = s.aptSuiteParam(q.Codename)
 	if q.Archive, err = s.cfg.ResolveAptSuite(q.Archive); err != nil {
 		return q, fmt.Errorf("archive=: %w", err)
 	}
@@ -239,19 +250,28 @@ func (s *Server) resolveAptQuery(q clientQuery) (clientQuery, error) {
 	return q, nil
 }
 
-// resolveAptSourceSuite is config.ResolveAptSuite for the suite a host's
+// resolveAptSourceSuite is config.ResolveHostAptSuite for the suite a host's
 // own stanza names, which may also be a generated suite. Generated suites
 // live at the default archive root, so /{codename} names one, and a bare
 // codename both generated and mirrored in a named archive names neither:
 // resolving it to the mirror would move a host that named the generated
-// suite onto a vendor's publisher the moment that vendor is added.
-func (s *Server) resolveAptSourceSuite(name string) (string, error) {
+// suite onto a vendor's publisher the moment that vendor is added. A host
+// that states its os_id resolves it as a mirrored codename does: the archive
+// named for its distribution first, then the default archive, which here is
+// the generated suite.
+func (s *Server) resolveAptSourceSuite(osID, name string) (string, error) {
 	codename, rooted := strings.CutPrefix(name, "/")
 	if !s.aptGeneratedSuite(codename) {
-		return s.cfg.ResolveAptSuite(name)
+		return s.cfg.ResolveHostAptSuite(osID, name)
 	}
 	mirrors := s.cfg.AptKeysMirroring(codename)
 	if rooted || len(mirrors) == 0 {
+		return codename, nil
+	}
+	if osID != "" {
+		if key, ok := s.cfg.AptSuiteAt(osID, codename); ok {
+			return key, nil
+		}
 		return codename, nil
 	}
 	qualified := []string{"/" + codename}
@@ -399,6 +419,9 @@ func (s *Server) clientHostFor(w http.ResponseWriter, r *http.Request, subject s
 	}
 	if err == nil {
 		err = s.checkAptArchives(q)
+	}
+	if err == nil && q.aptRefusal != "" && subject == manifest.TypeApt {
+		err = errors.New(q.aptRefusal)
 	}
 	if err != nil {
 		s.writeClientError(w, r, subject, http.StatusBadRequest, "", err.Error())
@@ -693,6 +716,9 @@ func (s *Server) planApt(r *http.Request, h *clientHost, one func(clientconf.Fil
 	}
 	if h.q.OS != clientconf.OSLinux {
 		return skip("apt runs on Debian-family Linux, not " + h.q.OS)
+	}
+	if h.q.aptRefusal != "" {
+		return refuse(h.q.aptRefusal)
 	}
 	st := s.aptStatusFor(r)
 	var src *aptsources.Sources

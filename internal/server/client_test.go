@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -1219,8 +1220,17 @@ func TestClientAptPlanRefusesAPocketCodename(t *testing.T) {
 }
 
 // setupScriptAgainst runs the served setup script as a Linux host against s,
-// recording the query of every plan request it makes.
+// recording the query of every plan request it makes. The host's
+// /etc/os-release is empty, so the plan does not depend on the machine
+// running the test.
 func setupScriptAgainst(t *testing.T, s *Server, token string, env []string, args ...string) (string, []url.Values, error) {
+	t.Helper()
+	return setupScriptAgainstHost(t, s, token, "", env, args...)
+}
+
+// setupScriptAgainstHost is setupScriptAgainst on a host whose
+// /etc/os-release holds osRelease.
+func setupScriptAgainstHost(t *testing.T, s *Server, token, osRelease string, env []string, args ...string) (string, []url.Values, error) {
 	t.Helper()
 	var plans []url.Values
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1236,8 +1246,16 @@ func setupScriptAgainst(t *testing.T, s *Server, token string, env []string, arg
 	if err := os.WriteFile(stub+"/uname", []byte("#!/bin/sh\necho Linux\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	osReleasePath := t.TempDir() + "/os-release"
+	if err := os.WriteFile(osReleasePath, []byte(osRelease), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const line = "\nos_release=/etc/os-release\n"
+	if !bytes.Contains(clientSetupScript, []byte(line)) {
+		t.Fatalf("setup.sh no longer names /etc/os-release on a line of its own: %q", line)
+	}
 	script := t.TempDir() + "/setup.sh"
-	if err := os.WriteFile(script, clientSetupScript, 0o644); err != nil {
+	if err := os.WriteFile(script, bytes.Replace(clientSetupScript, []byte(line), []byte("\nos_release="+osReleasePath+"\n"), 1), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("sh", append([]string{script, "--url", srv.URL, "--allow-plaintext"}, args...)...)
@@ -1732,6 +1750,42 @@ func TestSetupScriptNamesASuiteSeveralArchivesMirror(t *testing.T) {
 	}
 	if !strings.Contains(out, "Suites: noble") {
 		t.Errorf("the dry run does not configure the default archive's noble:\n%s", out)
+	}
+}
+
+// #486: with no --codename the script sends the host's own ID and VERSION_ID
+// beside its codename, so a codename a vendor archive also mirrors resolves
+// to the host's distribution archive instead of refusing apt. ID and
+// VERSION_ID also change what an Ubuntu host before 24.04 gets: the one-line
+// bodega.list in place of bodega.sources.
+func TestSetupScriptSendsTheHostsDistribution(t *testing.T) {
+	for _, tool := range []string{"sh", "awk", "diff", "cmp"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not on PATH", tool)
+		}
+	}
+	s, f, _ := pairVendorServer(t)
+	s.cfg.AptUpstreams = map[string][]config.AptUpstream{
+		"jammy":           {{URL: "https://archive.ubuntu.com/ubuntu"}},
+		"tailscale/jammy": {{URL: "https://pkgs.tailscale.com/stable/ubuntu", Components: []string{"main"}}},
+	}
+	s.cfg.AptArchives = map[string][]string{"ubuntu": {"jammy"}}
+	osRelease := "NAME=\"Ubuntu\"\nVERSION_ID=\"22.04\"\nID=ubuntu\nID_LIKE=debian\nVERSION_CODENAME=jammy\n"
+	out, plans, err := setupScriptAgainstHost(t, s, f.token, osRelease, nil, "--systems", "apt")
+	if err != nil {
+		t.Fatalf("sh setup.sh --systems apt on Ubuntu 22.04: %v\n%s", err, out)
+	}
+	if len(plans) != 1 || plans[0].Get("codename") != "jammy" || plans[0].Get("os_id") != "ubuntu" || plans[0].Get("os_version_id") != "22.04" {
+		t.Fatalf("plan requests = %v, want one carrying codename=jammy, os_id=ubuntu and os_version_id=22.04", plans)
+	}
+	if !strings.Contains(out, clientconf.AptSourcesListPath) || !strings.Contains(out, "/apt/ubuntu/ jammy") || strings.Contains(out, "/apt/tailscale/") {
+		t.Errorf("the dry run does not write Ubuntu's jammy at /apt/ubuntu/ to %s:\n%s", clientconf.AptSourcesListPath, out)
+	}
+
+	// ID without VERSION_ID is not an os-release pair, and sends neither.
+	_, plans, _ = setupScriptAgainstHost(t, s, f.token, "ID=ubuntu\nVERSION_CODENAME=jammy\n", nil, "--systems", "apt")
+	if len(plans) != 1 || plans[0].Has("os_id") || plans[0].Has("os_version_id") {
+		t.Errorf("plan requests = %v, want neither os_id nor os_version_id without VERSION_ID", plans)
 	}
 }
 

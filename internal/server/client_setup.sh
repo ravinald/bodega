@@ -148,14 +148,39 @@ esac
 # from minimal images; /etc/os-release is not.
 
 os=$(uname -s | tr '[:upper:]' '[:lower:]')
+os_release=/etc/os-release
 abi=
 codename=
+os_id=
+os_version_id=
+
+# os_release_value KEY: KEY's value in $os_release, unquoted, or nothing when
+# it is unset or is not an os-release value (the server's own rule). bodega
+# doctor sends the same.
+os_release_value() {
+	v=$(sed -n "s/^$1=//p" "$os_release" | tr -d "\"'" | sed -n 1p)
+	case $v in
+	'' | [!a-z0-9]* | *[!a-z0-9._-]*) return 0 ;;
+	esac
+	[ "${#v}" -gt 64 ] || printf '%s' "$v"
+}
+
 case $os in
 linux)
+	if [ -r "$os_release" ]; then
+		# ID picks this host's distribution archive when its codename is
+		# mirrored in several, and ID with VERSION_ID the files that depend on
+		# the release. Sent as a pair, as doctor sends them.
+		os_id=$(os_release_value ID)
+		os_version_id=$(os_release_value VERSION_ID)
+		if [ -z "$os_id" ] || [ -z "$os_version_id" ]; then
+			os_id='' os_version_id=''
+		fi
+	fi
 	if [ -n "$codename_set" ]; then
 		codename=$codename_set
-	elif [ -r /etc/os-release ]; then
-		codename=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release | tr -d "\"'" | sed -n 1p)
+	elif [ -r "$os_release" ]; then
+		codename=$(sed -n 's/^VERSION_CODENAME=//p' "$os_release" | tr -d "\"'" | sed -n 1p)
 		case $codename in
 		*[!a-z0-9.+-]*)
 			printf '%s: ignoring VERSION_CODENAME=%s from /etc/os-release, which is not an apt suite name\n' "$prog" "$codename" >&2
@@ -182,6 +207,7 @@ query="os=$os"
 [ "$(id -u)" != 0 ] || query="$query&root=1"
 [ -z "$abi" ] || query="$query&abi=$abi"
 [ -z "$codename" ] || query="$query&codename=$(printf '%s' "$codename" | sed 's/+/%2B/g')"
+[ -z "$os_id" ] || query="$query&os_id=$os_id&os_version_id=$os_version_id"
 
 # ---- tools -----------------------------------------------------------------
 
