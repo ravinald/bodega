@@ -107,9 +107,10 @@ The paragraph counts are lower than in the table above, because these runs took 
 | One Ubuntu release (noble, 3 pockets) | 104,008    | 291 MB  | 1,296 MB | 1,340 MB                          |
 | Three Ubuntu releases, 4 pockets each | 366,142    | 974 MB  | 4,074 MB | 4,363 MB                          |
 
-The rewrite multiplies the cold peak by about four.
+The rewrite multiplies the cold peak by about four on that commit.
+[#482](https://github.com/ravinald/bodega/pull/482) has since cut it: the reported peak with one hidden version is 790 MB for the one-release case and 1,891 MB for the three-release case, against 286 MB and 956 MB with none ([#469](https://github.com/ravinald/bodega/issues/469)).
 Running the build alongside it would add 3% for one release and 7% for three.
-Size a server that hides a mirrored version from the hide column, not from the formula above.
+Size a server that hides a mirrored version from those newer figures or, for a margin, from the hide column, not from the formula above.
 
 ## Memory limit
 

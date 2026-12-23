@@ -76,6 +76,7 @@ type source struct{ group, src, section string }
 
 var contents = []source{
 	{"Install and deploy", "docs/quickstart.md", ""},
+	{"Install and deploy", "docs/limits.md", ""},
 	{"Install and deploy", "docs/usage.md", "Platforms"},
 	{"Install and deploy", "docs/usage.md", "Configuration"},
 	{"Install and deploy", "docs/clients.md", ""},

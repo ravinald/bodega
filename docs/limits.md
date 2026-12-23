@@ -1,0 +1,101 @@
+# Operating limits
+
+This page lists what bodega does not do, or does only under a condition, so you can decide whether it fits before you put a fleet behind it.
+Each limit names the workaround, and links to the page that covers it in full.
+
+The Package support page on the project website lists what each package type supports and how its latest real-client tests went.
+
+## Workflows by package type
+
+All fifteen types serve their native clients through the proxy.
+Two ways of getting a new package into bodega cover fewer of them:
+
+| Workflow                          | Types                                                                          | What to do for the rest                                                                      |
+| --------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
+| Fetch a name nobody has cataloged | Every type except pypi and helm; git and binary only under an `open` namespace | Catalog it first; see [Python and Helm](#python-and-helm)                                    |
+| Upload with the native client     | npm, pypi, maven, and oci, which takes Helm charts as well                     | Add a manifest entry and run the [build pipeline](usage.md#pipeline), where the type has one |
+
+[Publishing](usage.md#publishing) has the routes and the clients.
+OCI push is off until [`oci_local_registry`](usage.md#oci-push) is set.
+The Package support page's Hosted column says `no` for oci because it scores packages bodega builds itself, not images pushed to it.
+
+## Python and Helm
+
+bodega never fetches an uncataloged pypi distribution or Helm chart, whatever [`proxy_cache_enabled`](usage.md#configuration) says.
+`pip install` needs its whole dependency closure in the catalog, and each new chart version needs its own entry.
+[Proxy/Cache](usage.md#proxycache) explains why.
+
+To build the catalog from what clients request, use [`bodega discover generate-manifests`](usage.md#bodega-discover) and [`bodega pkg import`](usage.md#bodega-pkg-import).
+Expect to repeat the round for each level of dependencies: `pip install requests` took three.
+[#463](https://github.com/ravinald/bodega/issues/463) and [#464](https://github.com/ravinald/bodega/issues/464) track opening these up.
+
+## One operator
+
+An [override](usage.md#bodega-override) of a blocked version needs two people.
+[`override_quorum`](usage.md#bodega-override) cannot go below 2, and an approval does not count when the requester minted the approver's [token](usage.md#token).
+If one person mints every token, no override can be approved.
+
+Run the checks in `warn` instead of `block`, or arrange a second approver before you enforce.
+[Rolling out enforcement](usage.md#rolling-out-enforcement) covers the order, and [#465](https://github.com/ravinald/bodega/issues/465) tracks a single-operator mode.
+
+## Alerting
+
+bodega sends nothing when it refuses a package or when someone requests an override.
+The client sees its install fail, and the operator finds out by looking.
+
+Poll [`bodega queue list`](usage.md#bodega-queue) and [`bodega policy report`](usage.md#bodega-policy-report) from your monitoring.
+Sending the audit trail to `syslog` or `jsonl` lets a log pipeline alert on it, but the policy report then has no table to read and exits with an error; see [Choosing a sink](usage.md#choosing-a-sink).
+[#466](https://github.com/ravinald/bodega/issues/466) tracks a webhook.
+
+## Slow disks
+
+bodega keeps its policy, profiles, [tokens](usage.md#token) and, by default, its audit trail in one SQLite database, and every commit waits for the disk.
+On spinning disks, or on storage shared with other busy machines, two things follow.
+
+**Writes can fail.** A command waits 5 seconds for the database, then exits with `database is locked (5) (SQLITE_BUSY)`.
+The change was not made, so run the command again.
+A script that adds many entries needs to check each exit code.
+The server meets the same limit while a command holds the database, and logs the write it lost at error level.
+
+**Audit queries can take minutes.** On a database of about 1 million events (678 MB), one [`bodega audit events`](usage.md#bodega-audit-events) query filtered by client address read 550 MB.
+That took 5 seconds from an idle disk array and more than 5 minutes from the same array under load, measured in December 2026.
+
+Put the database on an SSD or local NVMe.
+[Choosing a sink](usage.md#choosing-a-sink) has the measured rates, and when to move the audit trail to `postgres`.
+Policy, profiles and tokens stay in SQLite with every sink.
+
+## Memory for hidden apt versions
+
+Hiding one version of a mirrored apt package makes bodega rewrite that release's index at startup, which takes two to three times the memory of a normal start.
+That was about 0.8 GB for one Ubuntu release and 1.9 GB for three, as reported on [#469](https://github.com/ravinald/bodega/issues/469).
+
+Size the host for it before you need it, because a [quarantine](quarantine/README.md) hides a version.
+[Hiding a mirrored version](sizing.md#hiding-a-mirrored-version) has the details, and the same issue tracks reducing it further.
+
+## Client setup beside vendor archives
+
+When a vendor archive in [`apt_archives`](usage.md#apt_archives) mirrors the same codename as the base distribution, for example `noble` for both Docker and Ubuntu, the client setup script cannot tell which one the host means.
+Pass the spelling the server lists for the base distribution with `--codename`; see [One codename in two archives](usage.md#one-codename-in-two-archives).
+[#486](https://github.com/ravinald/bodega/issues/486) tracks choosing it automatically.
+
+## Known inaccuracies
+
+Two reports can mislead:
+
+- **Affected hosts:** the Captures number beside an advisory on the web dashboard counts hosts recorded when a version was cataloged, not hosts that have it installed.
+  Use [`bodega inventory by-package`](usage.md#bodega-inventory) during an incident ([#473](https://github.com/ravinald/bodega/issues/473)).
+- **Similar names:** the [name similarity check](usage.md#bodega-policy-similarity) flags some short, legitimate npm names, such as `bun` and `moo`.
+  Keep it in `warn`, or add an exact allow-list rule for each name you trust.
+  Run [`bodega policy mode set npm open`](usage.md#bodega-policy-mode) before the first rule, because a type with a rule and no mode set admits only what its rules match ([#468](https://github.com/ravinald/bodega/issues/468)).
+
+## High availability
+
+bodega runs as one server and has no failover or replication.
+Several servers can share a `postgres` audit trail, but each keeps its own policy, profiles and [tokens](usage.md#token).
+Plan for a maintenance window when you upgrade, and keep a tested backup; the [runbook](runbook.md) covers both.
+
+## Support
+
+bodega is pre-1.0, so commands, the manifest schema and the config format still change between versions.
+Only the latest release gets fixes, except for critical vulnerabilities.
+[Supported versions](../SECURITY.md#supported-versions) has the policy.
