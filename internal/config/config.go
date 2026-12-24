@@ -1740,6 +1740,27 @@ func (c *Config) ResolveAptSuite(name string) (string, error) {
 		name, len(keys), strings.Join(qualified, ", "), root)
 }
 
+// ResolveHostAptSuite is ResolveAptSuite for a codename a host states about
+// itself, beside osID, the ID its /etc/os-release reads. A bare codename
+// mirrored in several archives names the archive called osID when that
+// archive mirrors it, and the default archive's otherwise: a host's own
+// release is its distribution's suite, never a vendor's, so no publisher is
+// chosen for it. With neither mirroring it, or with no osID, it is refused as
+// ResolveAptSuite refuses it. Every other name resolves as there.
+func (c *Config) ResolveHostAptSuite(osID, name string) (string, error) {
+	key, err := c.ResolveAptSuite(name)
+	if err == nil || osID == "" {
+		return key, err
+	}
+	if key, ok := c.AptSuiteAt(osID, name); ok {
+		return key, nil
+	}
+	if key, ok := c.AptSuiteAt("", name); ok {
+		return key, nil
+	}
+	return "", err
+}
+
 func orNoneList(items []string) string {
 	if len(items) == 0 {
 		return "none configured"

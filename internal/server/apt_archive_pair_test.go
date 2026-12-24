@@ -214,16 +214,32 @@ func TestClientPlanQualifiedVendorArchive(t *testing.T) {
 	}
 }
 
-// F122 requirement 2: a bare codename mirrored in two named archives is
-// refused on the client query, naming the qualified forms.
+// F122 requirement 2, #486: a bare codename mirrored in two named archives
+// refuses apt alone when the host states no os_id, naming the qualified
+// forms, and plans every other system. /client/apt answers 400 with it.
 func TestClientPlanRefusesAmbiguousBareCodename(t *testing.T) {
 	s, f, _ := pairVendorServer(t)
 	s.cfg.AptArchives = map[string][]string{"ubuntu": {"noble"}}
-	code, body := clientGet(t, s, f.token, "/client/plan?os=linux&codename=noble")
-	if code != http.StatusBadRequest || !strings.Contains(body, "ubuntu/noble, vendor/noble") {
-		t.Fatalf("plan for codename=noble = %d %s, want 400 naming ubuntu/noble, vendor/noble", code, body)
+	recs := planJSON(t, s, f.token, "os=linux&codename=noble")
+	apt := planRecordFor(recs, manifest.TypeApt)
+	if len(apt) != 1 || apt[0].Action != planRefuse || !strings.Contains(apt[0].Reason, "ubuntu/noble, vendor/noble") {
+		t.Fatalf("apt records for codename=noble = %+v, want one refusal naming ubuntu/noble, vendor/noble", apt)
 	}
-	recs := planRecordFor(planJSON(t, s, f.token, "os=linux&codename=ubuntu/noble"), manifest.TypeApt)
+	if pypi := planRecordFor(recs, manifest.TypePypi); len(pypi) == 0 || pypi[0].Action != planInstall {
+		t.Errorf("pypi records = %+v, want the install the plan makes without the codename", pypi)
+	}
+	if code, body := clientGet(t, s, f.token, "/client/apt?os=linux&codename=noble"); code != http.StatusBadRequest || !strings.Contains(body, "ubuntu/noble, vendor/noble") {
+		t.Errorf("GET /client/apt?codename=noble = %d %s, want 400 naming ubuntu/noble, vendor/noble", code, body)
+	}
+	// The host's distribution picks its archive, never the vendor's.
+	recs = planRecordFor(planJSON(t, s, f.token, "os=linux&codename=noble&os_id=ubuntu&os_version_id=24.04"), manifest.TypeApt)
+	if len(recs) == 0 || !strings.Contains(fetchRecord(t, s, f.token, recs[0]), "URIs: http://bodega.example.com:8080/apt/ubuntu/\nSuites: noble\n") {
+		t.Errorf("codename=noble with os_id=ubuntu does not plan Ubuntu's noble at /apt/ubuntu/: %+v", recs)
+	}
+	if apt := planRecordFor(planJSON(t, s, f.token, "os=linux&codename=noble&os_id=fedora&os_version_id=41"), manifest.TypeApt); len(apt) != 1 || apt[0].Action != planRefuse {
+		t.Errorf("codename=noble with os_id=fedora = %+v, want a refusal: neither a fedora archive nor the default archive mirrors noble", apt)
+	}
+	recs = planRecordFor(planJSON(t, s, f.token, "os=linux&codename=ubuntu/noble"), manifest.TypeApt)
 	if len(recs) == 0 || !strings.Contains(fetchRecord(t, s, f.token, recs[0]), "URIs: http://bodega.example.com:8080/apt/ubuntu/\nSuites: noble\n") {
 		t.Errorf("codename=ubuntu/noble does not plan Ubuntu's noble at /apt/ubuntu/: %+v", recs)
 	}
@@ -293,14 +309,20 @@ func TestMixedSpellingQualifiedBaseKeepsBarePocket(t *testing.T) {
 	}
 }
 
-// F122 requirement 2: with noble mirrored in the default archive and in a
-// vendor's, a plan naming bare noble is refused with both spellings, and a
-// stored default-archive key is written back as /noble so it resolves again.
+// F122 requirement 2, #486: with noble mirrored in the default archive and
+// in a vendor's, a plan naming bare noble with no os_id refuses apt with both
+// spellings; a host stating an os_id no archive is named for reads the
+// default archive's. A stored default-archive key is written back as /noble
+// so it resolves again.
 func TestClientPlanRefusesBareCodenameBesideDefault(t *testing.T) {
 	s, f, _ := pairVendorServer(t)
-	code, body := clientGet(t, s, f.token, "/client/plan?os=linux&codename=noble")
-	if code == http.StatusOK || !strings.Contains(body, "/noble, vendor/noble") {
-		t.Errorf("GET /client/plan?codename=noble = %d %s; want a refusal listing /noble, vendor/noble", code, body)
+	apt := planRecordFor(planJSON(t, s, f.token, "os=linux&codename=noble"), manifest.TypeApt)
+	if len(apt) != 1 || apt[0].Action != planRefuse || !strings.Contains(apt[0].Reason, "/noble, vendor/noble") {
+		t.Errorf("apt records for codename=noble = %+v; want a refusal listing /noble, vendor/noble", apt)
+	}
+	recs := planRecordFor(planJSON(t, s, f.token, "os=linux&codename=noble&os_id=ubuntu&os_version_id=24.04"), manifest.TypeApt)
+	if len(recs) == 0 || !strings.Contains(fetchRecord(t, s, f.token, recs[0]), "URIs: http://bodega.example.com:8080/apt/\nSuites: noble\n") {
+		t.Errorf("codename=noble with os_id=ubuntu does not plan the default archive's noble at /apt/: %+v", recs)
 	}
 	if got := s.aptSuiteParam("noble"); got != "/noble" {
 		t.Errorf("aptSuiteParam(noble) = %q, want /noble", got)
@@ -418,6 +440,16 @@ func TestReviewF122GeneratedDefaultBesideVendor(t *testing.T) {
 	code, body := clientGet(t, s, f.token, "/client/apt?os=linux&codename=/noble")
 	if code != http.StatusOK || !strings.Contains(body, want) {
 		t.Fatalf("GET /client/apt?os=linux&codename=/noble = %d %s; want generated noble at the default root", code, body)
+	}
+	// #486: a bare noble from a host stating its distribution, with no
+	// archive named for it, is the generated suite at the root, not the
+	// vendor's; with no os_id it is still refused.
+	code, body = clientGet(t, s, f.token, "/client/apt?os=linux&codename=noble&os_id=ubuntu&os_version_id=24.04")
+	if code != http.StatusOK || !strings.Contains(body, want) {
+		t.Errorf("GET /client/apt?codename=noble&os_id=ubuntu = %d %s; want generated noble at the default root", code, body)
+	}
+	if code, body = clientGet(t, s, f.token, "/client/apt?os=linux&codename=noble"); code != http.StatusBadRequest || !strings.Contains(body, "/noble, vendor/noble") {
+		t.Errorf("GET /client/apt?codename=noble = %d %s; want 400 listing /noble, vendor/noble", code, body)
 	}
 }
 

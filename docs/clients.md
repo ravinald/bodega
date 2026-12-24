@@ -117,8 +117,8 @@ Each row names the path under `/apt/` the host fetched: `dists/noble/InRelease`,
 
 ### Traps
 
-- **A bare codename after a vendor mirrors the same one.** `--suite noble` and `codename=noble` are refused once `tailscale/noble` exists.
-  You see `apt codename "noble" is mirrored in 2 archives, so it names none of them: write one of /noble, tailscale/noble`.
+- **A bare codename after a vendor mirrors the same one.** `codename=noble` with no `os_id` is refused once `tailscale/noble` exists; doctor and the setup script send `os_id`, which resolves it to the host's distribution archive.
+  You see `apt codename "noble" is mirrored in 2 archives, so it names none of them: write one of /noble, tailscale/noble`, on [the plan](usage.md#client-plan)'s apt record or from `/client/apt`.
   Write `--suite /noble`.
 - **A vendor stanza for the host's own suite.** Two stanzas naming one root and suite with different `Signed-By:` values stop every update.
   You see `Conflicting values set for option Signed-By` from `apt-get update`, and doctor refuses the `--archive` before it writes.

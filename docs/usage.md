@@ -9168,7 +9168,7 @@ Every `/client/` route answers 403 to a host no binding names, the script includ
    ```
 
 2. Check its digest.
-   This release serves SHA-256 `cefc18a34452099b5534c1bfcc5a94d23489ed10726a9e3a7fc4fc69373504fc`, and the running server reports the one it serves as `client_setup_sha256` in `GET /api/v1/status`:
+   This release serves SHA-256 `71c4f052f9f7c3408ce9f88a1532689d976214309ceb4f11a7489e58da53f44d`, and the running server reports the one it serves as `client_setup_sha256` in `GET /api/v1/status`:
 
    ```sh
    sha256sum setup.sh              # FreeBSD: sha256 setup.sh
@@ -9198,6 +9198,7 @@ Every `/client/` route answers 403 to a host no binding names, the script includ
    apt reads every file in `sources.list.d/` and prints a notice for the backup's unknown extension on each `apt update` until you delete it.
 
    The script adds `bodega.sources` beside the host's own sources and changes none of them.
+   It writes the one-line `bodega.list` instead on Ubuntu before 24.04, and a run that plans one removes the other an earlier run left, after copying it beside itself the same way, so apt never reads bodega's suites twice: the dry run shows that file's removal as a diff.
    apt fetches from every enabled source, so the dry run prints a `note apt` line for each enabled source that does not read bodega, and the command that disables them: [`sudo bodega doctor --configure apt --apply`](#bodega-doctor), which records each edit so `--restore-apt-sources` can undo it.
 
 `--systems pypi,npm` narrows the run.
@@ -9257,6 +9258,8 @@ The diff redacts before it prints:
 The files themselves are written unredacted, and a backup of a file that held a secret carries it too, with the original's mode.
 
 What the script states about the host: `os` from `uname -s`, which must be `linux` or `freebsd`; `abi` from `pkg config abi` on FreeBSD; and `codename` on Linux, from `VERSION_CODENAME` in `/etc/os-release` since `lsb_release` is absent from minimal images.
+On Linux it also sends `os_id` and `os_version_id` from `ID` and `VERSION_ID` there, as a pair and only when both are os-release values, the same two `bodega doctor` sends.
+They pick the host's distribution archive for a codename several archives mirror ([One codename in two archives](#one-codename-in-two-archives)), and they plan the files that depend on the release: the Ubuntu release-upgrader files on a server mirroring a `-updates` pocket, a one-line `bodega.list` in place of `bodega.sources` on Ubuntu before 24.04, and the dnf repositories on a distribution the rpm table names.
 On an instance serving no apt suite by that codename, or serving several when the host states none, the plan skips apt and names the suites it does serve.
 
 `--codename <suite>` names the apt suite in place of `VERSION_CODENAME`, and so does `BODEGA_CODENAME`; the flag wins when both are set. A codename several archives mirror takes the spelling the server asks for, `{archive}/{codename}` or `/{codename}` ([One codename in two archives](#one-codename-in-two-archives)): `--codename ubuntu/noble`.
@@ -11233,7 +11236,17 @@ apt codename "noble" is mirrored in 2 archives, so it names none of them: write 
 So once `tailscale/noble` is configured, `--suite noble` and `codename=noble` are refused on that server; write `--suite /noble` for Ubuntu's.
 A value already stored, such as a profile's base, keeps naming the suite it named when it was written.
 
-A suite bodega generates from `apt_suites` also sits at the default archive's root, so the same rule covers it on a host's own stanza: with generated `noble` and mirrored `tailscale/noble`, `--suite /noble` and `codename=/noble` select the generated suite, and a bare `noble` is refused.
+A host describing itself is the exception, because its own release is its distribution's suite and never a vendor's.
+When the query carries `os_id`, which `bodega doctor` and the [setup script](#setup-script) send from `ID` in `/etc/os-release`, a bare codename mirrored in several archives names the archive called after that ID when it mirrors the codename, and the default archive's otherwise: `os_id=ubuntu&codename=noble` is `ubuntu/noble` on a server with `apt_archives.ubuntu`, and `/noble` on the layout above.
+`tailscale/noble` is never picked, since no host has `ID=tailscale`; with neither archive mirroring the codename it is refused as before.
+The same holds for `bodega doctor --suite noble` on an Ubuntu host.
+`archive=`, `archives=`, `profile set --base` and `--archives` describe no host and keep refusing a bare codename.
+
+On `/client/plan` a codename that still names none of them refuses apt alone: the plan's apt record has action `refuse` and the text above, and every other system is planned as usual, so `setup.sh --systems osquery` is not stopped by it.
+`/client/apt` answers `400` with the same text.
+
+A suite bodega generates from `apt_suites` also sits at the default archive's root, so the same rule covers it on a host's own stanza: with generated `noble` and mirrored `tailscale/noble`, `--suite /noble` and `codename=/noble` select the generated suite, and a bare `noble` is refused when the query carries no `os_id`.
+With `os_id` it names the archive called after that ID when one mirrors `noble`, and the generated suite otherwise, never `tailscale/noble`.
 `--archive` is refused only when its stanza names the same root and suite as the host's own stanza, since apt would then read two `Signed-By:` values for one archive: `--suite ubuntu/noble --archive tailscale/noble` writes two stanzas, and `--suite tailscale/noble --archive tailscale/noble` is refused.
 
 `{archive}/{codename}` also names a codename listed in `apt_archives`, so `ubuntu/noble` answers for `noble` in `apt_archives.ubuntu`.
