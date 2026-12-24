@@ -14603,10 +14603,10 @@ Every other row (denials, lifecycle, CRUD, builds, checksum pins) is still writt
   A refusal whose row is not written within 10 seconds, counting the wait for the slot, or whose write fails, still answers 403, and the loss is logged at `Error` as `audit write failed, denial not recorded`, naming the reason (`status`), the package type and name when known (`pkg_type`, `pkg_name`), the client address (`client_ip`) and the error.
 - **A refused batch is retried, not dropped.** When the write fails, the writer retries the batch for up to 10 seconds from its first attempt, and time spent waiting for another process to release the SQLite lock counts toward that.
   Only a batch still refused after that is lost, and each of its rows is logged at `Error` as above.
+  A discovery batch the database refuses is logged once at `Error` as `discovery batch write failed, observations lost`, naming how many rows it lost.
 - **A command waits for the database, then fails.** A `bodega` command run beside a server shares its SQLite file, so it waits up to 30 seconds for the lock.
   Past that it exits 1 with `database is locked`, and the write that met the lock was not made.
   Run it again, and check for a slow disk if it recurs.
-  A discovery batch the database refuses is logged once at `Error` as `discovery batch write failed, observations lost`, naming how many rows it lost.
 - **A stalled collector costs one budget per batch, not the queue.** Under `audit_sink: "syslog"`, a collector that accepts the connection and stops reading fills the socket buffer.
   The send gives up when the batch's 10 seconds run out, including time spent waiting for the writer or redialing, and the rows it had not sent are logged at `Error` as above.
   The connection stays open, so the queue moves again as soon as the collector reads.
