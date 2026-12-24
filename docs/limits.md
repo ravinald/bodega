@@ -76,9 +76,10 @@ Size the host for it before you need it, because a [quarantine](quarantine/READM
 
 ## Client setup beside vendor archives
 
-When a vendor archive in [`apt_archives`](usage.md#apt_archives) mirrors the same codename as the base distribution, for example `noble` for both Docker and Ubuntu, the client setup script cannot tell which one the host means.
-Pass the spelling the server lists for the base distribution with `--codename`; see [One codename in two archives](usage.md#one-codename-in-two-archives).
-[#486](https://github.com/ravinald/bodega/issues/486) tracks choosing it automatically.
+When several archives mirror the host's codename, for example `noble` for both Docker and Ubuntu, the client setup script picks the archive named after `ID` in the host's `/etc/os-release`, and otherwise the default archive.
+It cannot choose when neither of those mirrors the codename, for example when Ubuntu's `noble` is in an [`apt_archives`](usage.md#apt_archives) entry called `mirror`.
+[The plan](usage.md#client-plan) then refuses apt and lists the spellings that would work; pass the distribution's with `--codename`, here `mirror/noble`.
+See [One codename in two archives](usage.md#one-codename-in-two-archives).
 
 ## Known inaccuracies
 
