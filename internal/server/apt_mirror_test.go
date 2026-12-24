@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"runtime"
 	"runtime/debug"
+	"runtime/metrics"
 	"slices"
 	"strings"
 	"sync"
@@ -4312,19 +4313,54 @@ func TestPoolBuildWarnsOfALimitBelowTheLiveHeap(t *testing.T) {
 	}
 }
 
-// assertPeakStreamed fails when a pool index build's peak heap, over what the
-// finished index keeps, reached three quarters of the decompressed Packages
-// body. A build that buffers the body holds all of it at once, so it lands at
-// or past the whole body; one that streams measured 238-240 MB of a 437 MB
-// body on the FreeBSD CI runner, where a bound at half failed it about one run
-// in two.
+// peakLiveHeap runs build and returns the largest live heap any collection
+// marked while it ran, and the live heap once it finished. HeapInuse is the
+// wrong reading here: it counts garbage the collector has not reached, so it
+// grows with how far the collector falls behind on a busy runner. The low GC
+// percentage makes collections frequent enough that a buffered body cannot
+// come and go between two of them.
+func peakLiveHeap[T any](build func() T) (result T, peak, retained uint64) {
+	defer debug.SetGCPercent(debug.SetGCPercent(10))
+	live := func() uint64 {
+		sample := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+		metrics.Read(sample)
+		return sample[0].Value.Uint64()
+	}
+	runtime.GC()
+	stop, sampled := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(sampled)
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
+		for {
+			peak = max(peak, live())
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+			}
+		}
+	}()
+	result = build()
+	close(stop)
+	<-sampled
+	runtime.GC()
+	retained = live()
+	runtime.KeepAlive(result)
+	return result, peak, retained
+}
+
+// assertPeakStreamed fails when a pool index build's peak live heap, over what
+// the finished index keeps, reached half of the decompressed Packages body. A
+// build that buffers the body holds all of it at once, so it lands at or past
+// the whole body.
 func assertPeakStreamed(t *testing.T, peak, retained uint64, size int) {
 	t.Helper()
 	const mb = 1 << 20
 	over := (float64(peak) - float64(retained)) / mb
-	t.Logf("decompressed Packages %d MB; peak HeapInuse %d MB, %.0f MB over the retained index", size/mb, peak/mb, over)
-	if limit := float64(size) * 3 / 4 / mb; over >= limit {
-		t.Errorf("peak HeapInuse ran %.0f MB over the retained index, want under %.0f MB, three quarters of the %d MB decompressed body", over, limit, size/mb)
+	t.Logf("decompressed Packages %d MB; peak live heap %d MB, %.0f MB over the retained index", size/mb, peak/mb, over)
+	if limit := float64(size) / 2 / mb; over >= limit {
+		t.Errorf("peak live heap ran %.0f MB over the retained index, want under %.0f MB, half of the %d MB decompressed body", over, limit, size/mb)
 	}
 }
 
@@ -4352,38 +4388,9 @@ func TestPoolIndexStreamsThePackagesBody(t *testing.T) {
 	// bounded at, which is the size of index this test exists to stream.
 	shrinkUpstreamCap(t, 1<<30)
 
-	// HeapInuse counts garbage the collector has not reached yet, and at
-	// the default GOGC that is allowed to equal the live heap: about 300 MB
-	// here, more than the bound below. A low percentage holds the reading
-	// to what the build keeps reachable, which is what streaming bounds.
-	defer debug.SetGCPercent(debug.SetGCPercent(10))
-	runtime.GC()
-	var peak atomic.Uint64
-	stop := make(chan struct{})
-	sampled := make(chan struct{})
-	go func() {
-		defer close(sampled)
-		tick := time.NewTicker(time.Millisecond)
-		defer tick.Stop()
-		var ms runtime.MemStats
-		for {
-			runtime.ReadMemStats(&ms)
-			if ms.HeapInuse > peak.Load() {
-				peak.Store(ms.HeapInuse)
-			}
-			select {
-			case <-stop:
-				return
-			case <-tick.C:
-			}
-		}
-	}()
-	idx := s.buildAptPoolIndex(t.Context(), []string{mirroredCodename})
-	close(stop)
-	<-sampled
-	runtime.GC()
-	var after runtime.MemStats
-	runtime.ReadMemStats(&after)
+	idx, peak, retained := peakLiveHeap(func() *aptPoolIndex {
+		return s.buildAptPoolIndex(t.Context(), []string{mirroredCodename})
+	})
 
 	if len(idx.failed) > 0 {
 		t.Fatalf("build failed: %v", idx.failed)
@@ -4391,7 +4398,7 @@ func TestPoolIndexStreamsThePackagesBody(t *testing.T) {
 	if got := len(idx.byKey); got != paragraphs {
 		t.Fatalf("index holds %d paths, want %d", got, paragraphs)
 	}
-	assertPeakStreamed(t, peak.Load(), after.HeapInuse, size)
+	assertPeakStreamed(t, peak, retained, size)
 	runtime.KeepAlive(idx)
 }
 
@@ -4435,38 +4442,9 @@ func TestReviewF123PoolStreamsWithAudit(t *testing.T) {
 	// bounded at, which is the size of index this test exists to stream.
 	shrinkUpstreamCap(t, 1<<30)
 
-	// HeapInuse counts garbage the collector has not reached yet, and at
-	// the default GOGC that is allowed to equal the live heap: about 300 MB
-	// here, more than the bound below. A low percentage holds the reading
-	// to what the build keeps reachable, which is what streaming bounds.
-	defer debug.SetGCPercent(debug.SetGCPercent(10))
-	runtime.GC()
-	var peak atomic.Uint64
-	stop := make(chan struct{})
-	sampled := make(chan struct{})
-	go func() {
-		defer close(sampled)
-		tick := time.NewTicker(time.Millisecond)
-		defer tick.Stop()
-		var ms runtime.MemStats
-		for {
-			runtime.ReadMemStats(&ms)
-			if ms.HeapInuse > peak.Load() {
-				peak.Store(ms.HeapInuse)
-			}
-			select {
-			case <-stop:
-				return
-			case <-tick.C:
-			}
-		}
-	}()
-	idx := s.buildAptPoolIndex(t.Context(), []string{mirroredCodename})
-	close(stop)
-	<-sampled
-	runtime.GC()
-	var after runtime.MemStats
-	runtime.ReadMemStats(&after)
+	idx, peak, retained := peakLiveHeap(func() *aptPoolIndex {
+		return s.buildAptPoolIndex(t.Context(), []string{mirroredCodename})
+	})
 
 	if len(idx.failed) > 0 {
 		t.Fatalf("build failed: %v", idx.failed)
@@ -4474,7 +4452,7 @@ func TestReviewF123PoolStreamsWithAudit(t *testing.T) {
 	if got := len(idx.byKey); got != paragraphs {
 		t.Fatalf("index holds %d paths, want %d", got, paragraphs)
 	}
-	assertPeakStreamed(t, peak.Load(), after.HeapInuse, size)
+	assertPeakStreamed(t, peak, retained, size)
 	runtime.KeepAlive(idx)
 }
 
