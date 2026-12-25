@@ -698,6 +698,60 @@ func TestRpmSignatureSharedTokenKeepsEachAddressesRevision(t *testing.T) {
 	}
 }
 
+func TestRpmExchangedCredentialsKeepTheirOwnRevision(t *testing.T) {
+	for _, samePrincipal := range []bool{false, true} {
+		name := "different principals"
+		if samePrincipal {
+			name = "same principal"
+		}
+		t.Run(name, func(t *testing.T) {
+			m := newRPMMirror(t)
+			s, kr := rpmServer(t, m)
+			s.cache.MetadataTTL = time.Nanosecond
+			principal := audit.Principal{Subject: "build-job", Issuer: "https://idp.example"}
+			var tokens [2]string
+			for i := range tokens {
+				token, id, err := mintToken()
+				if err != nil {
+					t.Fatal(err)
+				}
+				p := principal
+				if i == 1 && !samePrincipal {
+					p.Subject = "other-job"
+				}
+				if err := s.auditDB.InsertExchangedToken(t.Context(), id, "rpm-client", audit.HashToken(token, s.pepper), "read:rpm", time.Now().Add(time.Hour), p); err != nil {
+					t.Fatal(err)
+				}
+				tokens[i] = token
+			}
+			first := rpmRequestWithToken(s, "192.0.2.10:40000", tokens[0], rpmRepoPath+"repodata/repomd.xml")
+			if first.Code != http.StatusOK {
+				t.Fatalf("first repomd: %d %s", first.Code, first.Body.String())
+			}
+			moved := strings.ReplaceAll(first.Body.String(), rpmPrimaryGz, "repodata/0000-primary.xml.gz") + "<!-- new revision -->"
+			m.set("repodata/0000-primary.xml.gz", rpmFixture(t, rpmPrimaryGz))
+			m.set("repodata/repomd.xml", []byte(moved))
+			second := rpmRequestWithToken(s, "192.0.2.20:40000", tokens[1], rpmRepoPath+"repodata/repomd.xml")
+			if second.Code != http.StatusOK || second.Body.String() != moved {
+				t.Fatalf("second credential did not move the cache: %d %s", second.Code, second.Body.String())
+			}
+			sig := rpmRequestWithToken(s, "192.0.2.11:40000", tokens[0], rpmRepoPath+"repodata/repomd.xml.asc")
+			if sig.Code != http.StatusOK {
+				t.Fatalf("signature: %d %s", sig.Code, sig.Body.String())
+			}
+			if err := rpmVerifySignature(kr, first.Body.String(), sig.Body.String()); err != nil {
+				t.Errorf("first credential at a new address: signature does not cover its document: %v", err)
+			}
+			if rpmVerifySignature(kr, moved, sig.Body.String()) == nil {
+				t.Error("first credential received the signature for the other credential's document")
+			}
+			if got := rpmRequestWithToken(s, "192.0.2.11:40000", tokens[0], rpmRepoPath+rpmPrimaryGz); got.Code != http.StatusOK {
+				t.Errorf("metadata named by the first credential's document: %d %s", got.Code, got.Body.String())
+			}
+		})
+	}
+}
+
 // Two hosts behind one address with no identity of their own are one client
 // key, and the .asc request says nothing about which repomd.xml its reader
 // got. So the key keeps the revision it holds while any reader may still be

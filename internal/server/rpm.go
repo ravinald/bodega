@@ -309,19 +309,32 @@ func rpmClientKey(r *http.Request) string {
 }
 
 // rpmCredentialKey names the credential a request carried: a token bound to
-// an identity, or an exchanged token's principal. "" for a request with none,
+// an identity, or an exchanged token by its id. "" for a request with none,
 // or one named by a CIDR binding alone, whose address is all that tells its
 // hosts apart. A host behind a NAT gateway with several outbound addresses
 // can send dnf's two requests from different ones (#554), and this is what
 // still ties the second to the first.
+//
+// An exchanged token is keyed by its id, not its principal: two hosts that
+// each exchanged a token for one subject would otherwise be handed each
+// other's revision.
 func rpmCredentialKey(r *http.Request) string {
 	if m := identityMatchOf(r); m.Kind == audit.BindToken && m.Identity != "" {
 		return "token\x00" + m.Key
 	}
-	if p, ok := audit.PrincipalFrom(r.Context()); ok {
-		return "principal\x00" + p.Identity()
+	if _, ok := audit.PrincipalFrom(r.Context()); !ok {
+		return ""
 	}
-	return ""
+	id := tokenIDOf(r)
+	if id == "" {
+		if tok, ok := principalTokenOf(r); ok {
+			id = tok.ID
+		}
+	}
+	if id == "" {
+		return ""
+	}
+	return "exchanged\x00" + id
 }
 
 // rpmServedRepomds is the repomd.xml each client key holds, per repository
