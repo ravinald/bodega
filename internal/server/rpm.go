@@ -210,7 +210,7 @@ func (s *Server) handleRpmRepomd(w http.ResponseWriter, r *http.Request, t rpmTr
 			served, p = filtered, granted
 			s.rpmServed.retire(rpmProfileView(t, p), rpmViewID(t, p))
 		}
-		if held := s.rpmServed.publish(rpmViewID(t, p), rpmClientKey(r), served, s.rpmServed.now()); !bytes.Equal(held, body) {
+		if held := s.rpmServed.publish(rpmViewID(t, p), rpmClientKey(r), rpmCredentialKey(r), served, s.rpmServed.now()); !bytes.Equal(held, body) {
 			body = held
 			for _, h := range []string{"ETag", "Last-Modified"} {
 				w.Header().Del(h)
@@ -235,7 +235,7 @@ func (s *Server) handleRpmRepomdSignature(w http.ResponseWriter, r *http.Request
 		return
 	}
 	p := s.profileFor(r)
-	doc, ok := s.rpmServed.held(rpmViewID(t, p), rpmClientKey(r), s.rpmServed.now())
+	doc, ok := s.rpmServed.held(rpmViewID(t, p), rpmClientKey(r), rpmCredentialKey(r), s.rpmServed.now())
 	if !ok {
 		var err error
 		if rpmFilters(p) {
@@ -296,9 +296,9 @@ const rpmSignatureWait = 30 * time.Second
 // lets any client trail the upstream.
 const rpmRolloverGrace = 10 * time.Minute
 
-// rpmServedClients bounds the clients remembered per repository tree. A
-// client past the bound is handed the cached copy and signed it, as one
-// arriving after rpmServedWindow is.
+// rpmServedClients bounds the clients remembered per repository tree, and
+// separately the credentials. A client past the bound is handed the cached
+// copy and signed it, as one arriving after rpmServedWindow is.
 const rpmServedClients = 1 << 16
 
 // rpmClientKey is who a repomd.xml was served to: the address and the
@@ -306,6 +306,35 @@ const rpmServedClients = 1 << 16
 // of their own share a key, and so share a revision; see rpmServedRepomds.
 func rpmClientKey(r *http.Request) string {
 	return ClientIP(r) + "\x00" + callerName(r)
+}
+
+// rpmCredentialKey names the credential a request carried: a token bound to
+// an identity, or an exchanged token by its id. "" for a request with none,
+// or one named by a CIDR binding alone, whose address is all that tells its
+// hosts apart. A host behind a NAT gateway with several outbound addresses
+// can send dnf's two requests from different ones (#554), and this is what
+// still ties the second to the first.
+//
+// An exchanged token is keyed by its id, not its principal: two hosts that
+// each exchanged a token for one subject would otherwise be handed each
+// other's revision.
+func rpmCredentialKey(r *http.Request) string {
+	if m := identityMatchOf(r); m.Kind == audit.BindToken && m.Identity != "" {
+		return "token\x00" + m.Key
+	}
+	if _, ok := audit.PrincipalFrom(r.Context()); !ok {
+		return ""
+	}
+	id := tokenIDOf(r)
+	if id == "" {
+		if tok, ok := principalTokenOf(r); ok {
+			id = tok.ID
+		}
+	}
+	if id == "" {
+		return ""
+	}
+	return "exchanged\x00" + id
 }
 
 // rpmServedRepomds is the repomd.xml each client key holds, per repository
@@ -321,6 +350,11 @@ func rpmClientKey(r *http.Request) string {
 // is the race this design accepts: a reader whose two requests straddle that
 // forced move gets a signature over the newer revision, fails repo_gpgcheck
 // once, and its next dnf makecache verifies.
+//
+// A request carrying a credential whose own key holds nothing is answered
+// with what that credential was last handed from any address. The key is
+// never the credential alone: hosts sharing a token at different addresses
+// would become one key that is never quiet, and trail the cache.
 type rpmServedRepomds struct {
 	mu    sync.Mutex
 	trees map[string]*rpmServedTree
@@ -336,9 +370,17 @@ func (c *rpmServedRepomds) now() time.Time {
 }
 
 type rpmServedTree struct {
-	latest    []byte
-	clients   map[string]*rpmServedClient
-	lastPrune time.Time
+	latest      []byte
+	clients     map[string]*rpmServedClient
+	credentials map[string]rpmServedCredential
+	lastPrune   time.Time
+}
+
+// rpmServedCredential is the revision last handed to one credential, from
+// whichever address asked.
+type rpmServedCredential struct {
+	doc []byte
+	at  time.Time
 }
 
 // rpmServedClient is the revision one client key holds, when it was last
@@ -349,23 +391,40 @@ type rpmServedClient struct {
 	newerSince time.Time
 }
 
-// publish records that client was served fetched and returns the revision
-// to hand it: the one it holds, until rpmServedRepomds says it moves.
-func (c *rpmServedRepomds) publish(tree, client string, fetched []byte, now time.Time) []byte {
+// publish records that client, carrying credential ("" for none), was served
+// fetched and returns the revision to hand it: the one it holds, until
+// rpmServedRepomds says it moves.
+func (c *rpmServedRepomds) publish(tree, client, credential string, fetched []byte, now time.Time) []byte {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	doc := c.publishClient(tree, client, fetched, now)
+	if credential != "" {
+		t := c.trees[tree]
+		if _, ok := t.credentials[credential]; ok || len(t.credentials) < rpmServedClients {
+			t.credentials[credential] = rpmServedCredential{doc: doc, at: now}
+		}
+	}
+	return doc
+}
+
+func (c *rpmServedRepomds) publishClient(tree, client string, fetched []byte, now time.Time) []byte {
 	if c.trees == nil {
 		c.trees = map[string]*rpmServedTree{}
 	}
 	t := c.trees[tree]
 	if t == nil {
-		t = &rpmServedTree{clients: map[string]*rpmServedClient{}}
+		t = &rpmServedTree{clients: map[string]*rpmServedClient{}, credentials: map[string]rpmServedCredential{}}
 		c.trees[tree] = t
 	}
 	if now.Sub(t.lastPrune) > rpmServedWindow {
 		for k, d := range t.clients {
 			if now.Sub(d.at) > rpmServedWindow {
 				delete(t.clients, k)
+			}
+		}
+		for k, d := range t.credentials {
+			if now.Sub(d.at) > rpmServedWindow {
+				delete(t.credentials, k)
 			}
 		}
 		t.lastPrune = now
@@ -396,20 +455,26 @@ func (c *rpmServedRepomds) publish(tree, client string, fetched []byte, now time
 	return cl.doc
 }
 
-// held returns the revision client holds, changing nothing: the .asc route
-// and the metadata routes both read it.
-func (c *rpmServedRepomds) held(tree, client string, now time.Time) ([]byte, bool) {
+// held returns the revision client holds, else the one credential was last
+// handed from any address, changing nothing: the .asc route and the metadata
+// routes both read it.
+func (c *rpmServedRepomds) held(tree, client, credential string, now time.Time) ([]byte, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t := c.trees[tree]
 	if t == nil {
 		return nil, false
 	}
-	cl := t.clients[client]
-	if cl == nil || now.Sub(cl.at) > rpmServedWindow {
+	if cl := t.clients[client]; cl != nil && now.Sub(cl.at) <= rpmServedWindow {
+		return cl.doc, true
+	}
+	if credential == "" {
 		return nil, false
 	}
-	return cl.doc, true
+	if cr, ok := t.credentials[credential]; ok && now.Sub(cr.at) <= rpmServedWindow {
+		return cr.doc, true
+	}
+	return nil, false
 }
 
 // retire forgets every tree whose key starts with prefix except keep: the
@@ -556,7 +621,7 @@ func (s *Server) rpmMetadataEntry(r *http.Request, t rpmTree, match func(rpmRepo
 // rpmHeldEntry is the first entry match accepts in the repomd.xml this
 // client holds, or errRpmNotListed when it holds none or that one names none.
 func (s *Server) rpmHeldEntry(r *http.Request, t rpmTree, match func(rpmRepomdData) bool) (rpmRepomdData, error) {
-	doc, ok := s.rpmServed.held(rpmViewID(t, s.profileFor(r)), rpmClientKey(r), s.rpmServed.now())
+	doc, ok := s.rpmServed.held(rpmViewID(t, s.profileFor(r)), rpmClientKey(r), rpmCredentialKey(r), s.rpmServed.now())
 	if !ok {
 		return rpmRepomdData{}, errRpmNotListed
 	}

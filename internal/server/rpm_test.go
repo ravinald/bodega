@@ -580,6 +580,178 @@ func TestRpmSignatureFollowsEachClientsRevision(t *testing.T) {
 	}
 }
 
+// rpmBindToken binds a new token to identity and returns the token.
+func rpmBindToken(t *testing.T, s *Server, identity string) string {
+	t.Helper()
+	token, tokenID := "bodega_ak_"+identity, "tok-"+identity
+	if err := s.auditDB.InsertToken(t.Context(), tokenID, identity, audit.HashToken(token, s.pepper), "", nil); err != nil {
+		t.Fatalf("insert token for %s: %v", identity, err)
+	}
+	if _, err := s.auditDB.AddIdentityBinding(t.Context(), audit.IdentityBinding{Kind: audit.BindToken, Key: tokenID, Identity: identity}); err != nil {
+		t.Fatalf("bind identity %s: %v", identity, err)
+	}
+	if err := s.refreshIdentities(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return token
+}
+
+func rpmRequestWithToken(s *Server, remoteAddr, token, target string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	req.RemoteAddr = remoteAddr
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	rec := httptest.NewRecorder()
+	s.handler().ServeHTTP(rec, req)
+	return rec
+}
+
+// rpmMoveCache has another client, with a token and address of its own,
+// fetch a newer repomd.xml that no longer names the primary the first one
+// did, and returns it.
+func rpmMoveCache(t *testing.T, s *Server, m *rpmMirror, first string) string {
+	t.Helper()
+	moved := strings.ReplaceAll(first, rpmPrimaryGz, "repodata/0000-primary.xml.gz") + "<!-- new revision -->"
+	m.set("repodata/repomd.xml", []byte(moved))
+	token := rpmBindToken(t, s, "cache-mover")
+	if got := rpmRequestWithToken(s, "198.51.100.99:40000", token, rpmRepoPath+"repodata/repomd.xml").Body.String(); got != moved {
+		t.Fatal("the cache did not move to the newer revision")
+	}
+	return moved
+}
+
+// A host with a token behind a NAT gateway with several outbound addresses
+// sends dnf's two requests from different ones (#554). The second is signed
+// over the document its token was handed, and served the metadata that
+// document names, after the cache moved on.
+func TestRpmSignatureFollowsATokenAcrossAddresses(t *testing.T) {
+	m := newRPMMirror(t)
+	s, kr := rpmServer(t, m)
+	s.cache.MetadataTTL = time.Nanosecond
+	token := rpmBindToken(t, s, "nat-host")
+	const addr1, addr2 = "192.0.2.10:40000", "192.0.2.11:40000"
+	first := rpmRequestWithToken(s, addr1, token, rpmRepoPath+"repodata/repomd.xml").Body.String()
+	moved := rpmMoveCache(t, s, m, first)
+	sig := rpmRequestWithToken(s, addr2, token, rpmRepoPath+"repodata/repomd.xml.asc")
+	if err := rpmVerifySignature(kr, first, sig.Body.String()); err != nil {
+		t.Errorf("signature at the second address does not cover the repomd.xml the token was served: %v", err)
+	}
+	if rpmVerifySignature(kr, moved, sig.Body.String()) == nil {
+		t.Error("signature at the second address covers the cached copy")
+	}
+	if got := rpmRequestWithToken(s, addr2, token, rpmRepoPath+rpmPrimaryGz); got.Code != http.StatusOK {
+		t.Errorf("primary named by the revision the token holds: %d %s", got.Code, got.Body.String())
+	}
+}
+
+// A host known only by its address has nothing to tie its second address to
+// its first, with no credential and with one CIDR identity covering both: it
+// is signed the cached copy, as before.
+func TestRpmSignatureWithoutACredentialFollowsTheAddress(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cidr bool
+	}{{"no credential", false}, {"cidr identity", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newRPMMirror(t)
+			s, kr := rpmServer(t, m)
+			s.cache.MetadataTTL = time.Nanosecond
+			if tc.cidr {
+				if _, err := s.auditDB.AddIdentityBinding(t.Context(), audit.IdentityBinding{Kind: audit.BindCIDR, Key: "192.0.2.0/24", Identity: "lab"}); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.refreshIdentities(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			const addr1, addr2 = "192.0.2.10:40000", "192.0.2.11:40000"
+			first := rpmRequestFrom(s, addr1, rpmRepoPath+"repodata/repomd.xml").Body.String()
+			moved := rpmMoveCache(t, s, m, first)
+			sig := rpmRequestFrom(s, addr2, rpmRepoPath+"repodata/repomd.xml.asc")
+			if err := rpmVerifySignature(kr, moved, sig.Body.String()); err != nil {
+				t.Errorf("signature at the second address does not cover the cached copy: %v", err)
+			}
+		})
+	}
+}
+
+// Hosts sharing one token at different addresses each have a record of their
+// own, and that record wins over what the token was handed last.
+func TestRpmSignatureSharedTokenKeepsEachAddressesRevision(t *testing.T) {
+	m := newRPMMirror(t)
+	s, kr := rpmServer(t, m)
+	s.cache.MetadataTTL = time.Nanosecond
+	token := rpmBindToken(t, s, "fleet")
+	const hostA, hostB = "192.0.2.10:40000", "192.0.2.20:40000"
+	first := rpmRequestWithToken(s, hostA, token, rpmRepoPath+"repodata/repomd.xml").Body.String()
+	m.set("repodata/repomd.xml", []byte(first+"<!-- new revision -->"))
+	second := rpmRequestWithToken(s, hostB, token, rpmRepoPath+"repodata/repomd.xml").Body.String()
+	if first == second {
+		t.Fatal("the second host was not served the new revision")
+	}
+	for _, c := range []struct{ addr, doc string }{{hostA, first}, {hostB, second}} {
+		sig := rpmRequestWithToken(s, c.addr, token, rpmRepoPath+"repodata/repomd.xml.asc")
+		if err := rpmVerifySignature(kr, c.doc, sig.Body.String()); err != nil {
+			t.Errorf("host %s: signature does not cover the repomd.xml it was served: %v", c.addr, err)
+		}
+	}
+}
+
+func TestRpmExchangedCredentialsKeepTheirOwnRevision(t *testing.T) {
+	for _, samePrincipal := range []bool{false, true} {
+		name := "different principals"
+		if samePrincipal {
+			name = "same principal"
+		}
+		t.Run(name, func(t *testing.T) {
+			m := newRPMMirror(t)
+			s, kr := rpmServer(t, m)
+			s.cache.MetadataTTL = time.Nanosecond
+			principal := audit.Principal{Subject: "build-job", Issuer: "https://idp.example"}
+			var tokens [2]string
+			for i := range tokens {
+				token, id, err := mintToken()
+				if err != nil {
+					t.Fatal(err)
+				}
+				p := principal
+				if i == 1 && !samePrincipal {
+					p.Subject = "other-job"
+				}
+				if err := s.auditDB.InsertExchangedToken(t.Context(), id, "rpm-client", audit.HashToken(token, s.pepper), "read:rpm", time.Now().Add(time.Hour), p); err != nil {
+					t.Fatal(err)
+				}
+				tokens[i] = token
+			}
+			first := rpmRequestWithToken(s, "192.0.2.10:40000", tokens[0], rpmRepoPath+"repodata/repomd.xml")
+			if first.Code != http.StatusOK {
+				t.Fatalf("first repomd: %d %s", first.Code, first.Body.String())
+			}
+			moved := strings.ReplaceAll(first.Body.String(), rpmPrimaryGz, "repodata/0000-primary.xml.gz") + "<!-- new revision -->"
+			m.set("repodata/0000-primary.xml.gz", rpmFixture(t, rpmPrimaryGz))
+			m.set("repodata/repomd.xml", []byte(moved))
+			second := rpmRequestWithToken(s, "192.0.2.20:40000", tokens[1], rpmRepoPath+"repodata/repomd.xml")
+			if second.Code != http.StatusOK || second.Body.String() != moved {
+				t.Fatalf("second credential did not move the cache: %d %s", second.Code, second.Body.String())
+			}
+			sig := rpmRequestWithToken(s, "192.0.2.11:40000", tokens[0], rpmRepoPath+"repodata/repomd.xml.asc")
+			if sig.Code != http.StatusOK {
+				t.Fatalf("signature: %d %s", sig.Code, sig.Body.String())
+			}
+			if err := rpmVerifySignature(kr, first.Body.String(), sig.Body.String()); err != nil {
+				t.Errorf("first credential at a new address: signature does not cover its document: %v", err)
+			}
+			if rpmVerifySignature(kr, moved, sig.Body.String()) == nil {
+				t.Error("first credential received the signature for the other credential's document")
+			}
+			if got := rpmRequestWithToken(s, "192.0.2.11:40000", tokens[0], rpmRepoPath+rpmPrimaryGz); got.Code != http.StatusOK {
+				t.Errorf("metadata named by the first credential's document: %d %s", got.Code, got.Body.String())
+			}
+		})
+	}
+}
+
 // Two hosts behind one address with no identity of their own are one client
 // key, and the .asc request says nothing about which repomd.xml its reader
 // got. So the key keeps the revision it holds while any reader may still be
@@ -732,42 +904,90 @@ func TestRpmServedRepomdsHold(t *testing.T) {
 	t0 := time.Unix(1_800_000_000, 0)
 
 	var c rpmServedRepomds
-	if got := c.publish(tree, key, r1, t0); !bytes.Equal(got, r1) {
+	if got := c.publish(tree, key, "", r1, t0); !bytes.Equal(got, r1) {
 		t.Fatalf("first publish handed %q", got)
 	}
-	if got := c.publish(tree, key, r2, t0.Add(time.Second)); !bytes.Equal(got, r1) {
+	if got := c.publish(tree, key, "", r2, t0.Add(time.Second)); !bytes.Equal(got, r1) {
 		t.Errorf("a reader may still be owed a signature: handed %q, want the held revision", got)
 	}
 	for range 10 {
-		if got, _ := c.held(tree, key, t0.Add(2*time.Second)); !bytes.Equal(got, r1) {
+		if got, _ := c.held(tree, key, "", t0.Add(2*time.Second)); !bytes.Equal(got, r1) {
 			t.Fatalf("held %q, want the held revision", got)
 		}
 	}
-	if got := c.publish(tree, key, r2, t0.Add(3*time.Second)); !bytes.Equal(got, r1) {
+	if got := c.publish(tree, key, "", r2, t0.Add(3*time.Second)); !bytes.Equal(got, r1) {
 		t.Errorf("reading the signature moved the key: handed %q", got)
 	}
 	quiet := t0.Add(3*time.Second + rpmSignatureWait + time.Second)
-	if got := c.publish(tree, key, r2, quiet); !bytes.Equal(got, r2) {
+	if got := c.publish(tree, key, "", r2, quiet); !bytes.Equal(got, r2) {
 		t.Errorf("quiet for rpmSignatureWait: handed %q, want the new revision", got)
 	}
-	if got, ok := c.held(tree, key, quiet); !ok || !bytes.Equal(got, r2) {
+	if got, ok := c.held(tree, key, "", quiet); !ok || !bytes.Equal(got, r2) {
 		t.Errorf("held %q, %v", got, ok)
 	}
 
 	var busy rpmServedRepomds
-	busy.publish(tree, key, r1, t0)
+	busy.publish(tree, key, "", r1, t0)
 	newer := t0.Add(rpmSignatureWait / 2)
 	at := newer
 	for ; at.Sub(newer) < rpmRolloverGrace; at = at.Add(rpmSignatureWait / 2) {
-		if got := busy.publish(tree, key, r2, at); !bytes.Equal(got, r1) {
+		if got := busy.publish(tree, key, "", r2, at); !bytes.Equal(got, r1) {
 			t.Fatalf("busy key moved %v after the newer revision appeared", at.Sub(newer))
 		}
 	}
-	if got := busy.publish(tree, key, r2, at); !bytes.Equal(got, r2) {
+	if got := busy.publish(tree, key, "", r2, at); !bytes.Equal(got, r2) {
 		t.Errorf("busy key at rpmRolloverGrace: handed %q", got)
 	}
-	if _, ok := busy.held(tree, key, at.Add(rpmServedWindow+2*time.Second)); ok {
+	if _, ok := busy.held(tree, key, "", at.Add(rpmServedWindow+2*time.Second)); ok {
 		t.Error("a record older than rpmServedWindow still answered the signature")
+	}
+}
+
+// A lookup through a credential changes nothing that is held, and the
+// records it reads are bounded, pruned after rpmServedWindow and retired with
+// their tree.
+func TestRpmServedRepomdsCredentialFallback(t *testing.T) {
+	const tree, cred = "rocky-baseos/9/x86_64", "token\x00tok-a"
+	const addr1, addr2 = "192.0.2.10\x00a", "192.0.2.11\x00a"
+	r1 := []byte("revision 1")
+	t0 := time.Unix(1_800_000_000, 0)
+
+	var c rpmServedRepomds
+	c.publish(tree, addr1, cred, r1, t0)
+	if got, ok := c.held(tree, addr2, cred, t0.Add(time.Second)); !ok || !bytes.Equal(got, r1) {
+		t.Fatalf("credential fallback: %q, %v", got, ok)
+	}
+	if _, ok := c.held(tree, addr2, "", t0.Add(time.Second)); ok {
+		t.Error("a fallback lookup recorded the second address")
+	}
+	if _, ok := c.held("other/9/x86_64", addr2, cred, t0.Add(time.Second)); ok {
+		t.Error("the fallback crossed into another repository view")
+	}
+	if n := len(c.trees[tree].clients); n != 1 {
+		t.Errorf("%d client records after fallback lookups, want 1", n)
+	}
+	if _, ok := c.held(tree, addr2, cred, t0.Add(rpmServedWindow+time.Second)); ok {
+		t.Error("a credential record older than rpmServedWindow still answered")
+	}
+
+	later := t0.Add(2*rpmServedWindow + time.Second)
+	c.publish(tree, "198.51.100.1\x00", "token\x00tok-b", r1, later)
+	if _, ok := c.trees[tree].credentials[cred]; ok {
+		t.Error("a credential record past rpmServedWindow survived the prune")
+	}
+
+	var full rpmServedRepomds
+	for i := range rpmServedClients {
+		full.publish(tree, addr1, fmt.Sprintf("token\x00%d", i), r1, t0)
+	}
+	full.publish(tree, addr1, cred, r1, t0)
+	if n := len(full.trees[tree].credentials); n != rpmServedClients {
+		t.Errorf("%d credential records, want the bound %d", n, rpmServedClients)
+	}
+
+	c.retire("rocky-baseos", "")
+	if _, ok := c.held(tree, addr2, "token\x00tok-b", later); ok {
+		t.Error("a retired tree's credential record still answered")
 	}
 }
 

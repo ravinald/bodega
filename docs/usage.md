@@ -10219,6 +10219,10 @@ Until then a reader behind that address is handed the revision the address holds
 
 An address busy enough never to go 30 seconds quiet therefore trails the cache by up to 10 minutes, and when it moves, a reader whose two requests straddle that moment is signed the newer revision: dnf reports a bad signature for that one refresh, and the next `dnf makecache` verifies.
 Giving hosts an identity (a token per host) makes each its own client and removes both.
+
+A host with a token keeps its revision when its address changes between the two requests, as one behind a NAT gateway with several outbound addresses can: a request whose address and identity have nothing on record is signed over the `repomd.xml` last handed to the same token, from any address, within 10 minutes, and served the metadata files that one names.
+A host known only by its address, with no credential or named by a CIDR binding alone, has nothing to carry over and is signed the cached copy at its new address.
+Hosts sharing one token are still separate clients at separate addresses, so behind changing addresses one of them can be handed the revision another was handed last, and fail `repo_gpgcheck` for that refresh.
 A `GET` for `repomd.xml` is always answered in full, ignoring `If-None-Match`, `If-Modified-Since` and `Range`, so a host never keeps a revision through a `304` bodega did not record.
 
 A client with nothing on record (its `repomd.xml` came from another bodega process, or more than 10 minutes ago) is signed the cached copy, read without refreshing it.
