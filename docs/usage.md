@@ -16245,8 +16245,14 @@ The dashboard carries a short form of it: a **Traffic, last 24h** row of pulls, 
 
 The page opens on the last 24 hours; the buttons above it switch to 7 or 30 days, and the window travels in the URL (`/stats?window=7d`).
 Below them sit cards for pulls, bytes served, the cache hit ratio, active hosts and unbound clients, then a bar per hour (or per day) of pulls, then a table per type of pulls, cache hits and misses, refusals, bytes served and bytes held in storage.
-The pulls chart's y axis runs from 0 to the window's largest pull count, and its x axis is labeled in UTC every 6 hours over 24h, every day over 7d and every 5 days over 30d; hovering a bar shows its start, pulls and bytes.
 Active hosts counts distinct identities plus the client addresses that sent pulls with no identity.
+
+The **Linear** and **Log** buttons after the window buttons pick the pulls chart's scale, and linear is the default.
+On the linear scale the chart's y axis runs from 0 to the window's largest pull count, and a bar's height is its share of that count.
+On the log scale a bar's height is ln(1 + pulls) / ln(1 + the largest count), the heading says "log scale", and the y axis labels 0, the largest count and each power of ten below it that has room.
+On either scale any hour (or day) with a pull draws a bar at least 2px high, so a quiet hour beside a busy one never reads as an empty one.
+The browser remembers the choice in its local storage; one that keeps no site data opens on linear.
+The x axis is labeled in UTC every 6 hours over 24h, every day over 7d and every 5 days over 30d; hovering a bar shows its start, pulls and bytes.
 
 The **Hosts** table needs an admin sign-in, because `/api/v1/stats/hosts` is admin-gated; signed out, the page says so in place of the table.
 When the server refuses the read (HTTP 403), the table's place holds the cause the server gave and nothing else: an address outside `admin_permit_cidr`, with the address the server saw and [`bodega acl admin add {cidr}`](#bodega-acl) to run on the bodega host; a sign-in that no longer reaches the server, with a prompt to sign in again; or the scope the token lacks.

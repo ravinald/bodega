@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -220,7 +222,17 @@ globalThis.document = {
   addEventListener() {},
   querySelectorAll() { return []; },
 };
-globalThis.localStorage = { getItem() { return null; }, setItem() {} };
+// HARNESS_STORAGE seeds localStorage from a JSON object, or makes every access
+// throw when it is "refuse", as a browser blocking site data does.
+globalThis.localStorage = (function() {
+  const spec = process.env.HARNESS_STORAGE || '{}';
+  if (spec === 'refuse') {
+    const refuse = () => { throw new Error('SecurityError: storage refused'); };
+    return { getItem: refuse, setItem: refuse };
+  }
+  const m = JSON.parse(spec);
+  return { getItem(k) { return k in m ? m[k] : null; }, setItem(k, v) { m[k] = String(v); } };
+})();
 globalThis.window = { innerWidth: 1280, addEventListener() {} };
 globalThis.location = { hash: process.env.HARNESS_HASH || '', origin: 'http://127.0.0.1', protocol: 'http:', reloads: 0, reload() { this.reloads++; } };
 const __base = process.env.HARNESS_BASE;
@@ -1984,10 +1996,13 @@ globalThis.fetch = async function(url) {
     if (st.search !== undefined) await statsSearch(st.search);
     if (st.show) await showStats(st.show);
     if (st.kind !== undefined) await statsKind(st.kind);
+    if (st.scale !== undefined) await setStatsScale(st.scale);
   }
   await new Promise(setImmediate);
   const d = document.getElementById('detail');
-  console.log(JSON.stringify({html: d._html, text: d.textContent, asked: __asked, url: statsLocation}));
+  let stored;
+  try { stored = localStorage.getItem(statsScaleKey); } catch (_) { stored = 'refused'; }
+  console.log(JSON.stringify({html: d._html, text: d.textContent, asked: __asked, scale: statsScale, stored: stored, url: statsLocation}));
 })().catch(e => { console.error(e); process.exit(1); });
 `
 
@@ -2001,13 +2016,24 @@ type statsPage struct {
 	Text  string   `json:"text"`
 	Asked []string `json:"asked"`
 	URL   string   `json:"url"`
+	// Scale is the chart scale in force, and Stored what localStorage holds
+	// for it ("refused" when storage throws).
+	Scale  string  `json:"scale"`
+	Stored *string `json:"stored"`
 }
 
 func runStatsPage(t *testing.T, path, search string, routes map[string]statsRoute, steps ...map[string]any) statsPage {
 	t.Helper()
+	return runStatsPageStorage(t, "", path, search, routes, steps...)
+}
+
+// runStatsPageStorage is runStatsPage in a browser whose localStorage holds
+// storage, a HARNESS_STORAGE value.
+func runStatsPageStorage(t *testing.T, storage, path, search string, routes map[string]statsRoute, steps ...map[string]any) statsPage {
+	t.Helper()
 	r, _ := json.Marshal(routes)
 	st, _ := json.Marshal(steps)
-	out := runScript(t, statsProbe, "STATS_PATH="+path, "STATS_SEARCH="+search, "STATS_ROUTES="+string(r), "STATS_STEPS="+string(st))
+	out := runScript(t, statsProbe, "STATS_PATH="+path, "STATS_SEARCH="+search, "STATS_ROUTES="+string(r), "STATS_STEPS="+string(st), "HARNESS_STORAGE="+storage)
 	var got statsPage
 	if err := json.Unmarshal(out, &got); err != nil {
 		t.Fatalf("decode probe output %q: %v", out, err)
@@ -2702,6 +2728,166 @@ func TestWebStatsSeriesAxes(t *testing.T) {
 		if n := strings.Count(html, `class="stats-bar" title="2026-12-`); n != tc.max {
 			t.Errorf("%s: %d bars keep a title, want %d", tc.w, n, tc.max)
 		}
+	}
+}
+
+// seriesScaleProbe prints what seriesHtml draws over 24h for each series in
+// SERIES_CASES, a name to pull-count list map, on each scale.
+const seriesScaleProbe = `
+const __out = {};
+for (const [name, pulls] of Object.entries(JSON.parse(process.env.SERIES_CASES))) {
+  const pts = pulls.map((n, i) => ({start: new Date(Date.UTC(2026, 11, 1) + i * 3600000).toISOString().replace('.000', ''), pulls: n, bytes: 0}));
+  for (const scale of ['linear', 'log']) __out[name + '/' + scale] = seriesHtml(pts, '24h', scale);
+}
+console.log(JSON.stringify(__out));
+`
+
+// seriesBars reads each bar of a drawn chart as its fill height in px, or -1
+// for a bar that draws no fill, and counts the bars that keep a title.
+func seriesBars(t *testing.T, html string) (heights []int, titled int) {
+	t.Helper()
+	re := regexp.MustCompile(`<div class="stats-bar" title="[^"]+">(?:<div class="stats-bar-fill" style="height:(\d+)px"></div>)?</div>`)
+	for _, m := range re.FindAllStringSubmatch(html, -1) {
+		titled++
+		if m[1] == "" {
+			heights = append(heights, -1)
+			continue
+		}
+		h, err := strconv.Atoi(m[1])
+		if err != nil {
+			t.Fatalf("bar height %q: %v", m[1], err)
+		}
+		heights = append(heights, h)
+	}
+	return heights, titled
+}
+
+// On pkg.cow.org one 24h window held 9, 10, 9, 9, 3 and 787 pulls, and the
+// linear chart drew the 3 the same as an hour with nothing (#553). Any hour
+// with a pull draws at least 2px on either scale, an empty hour draws
+// nothing, and the log scale places 0, the largest count and the powers of
+// ten below it at the height ln(1 + n) / ln(1 + max) gives.
+func TestWebStatsSeriesQuietHourDrawsABar(t *testing.T) {
+	out := runScript(t, seriesScaleProbe, `SERIES_CASES={"busy":[0,3,10,787],"empty":[0,0,0]}`)
+	var got map[string]string
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decode probe output %q: %v", out, err)
+	}
+	for _, tc := range []struct {
+		name    string
+		heights []int
+		yAxis   string
+		heading string
+	}{
+		{"busy/linear", []int{-1, 2, 2, 80}, `<div class="stats-y-axis"><span>787</span><span>0</span></div>`, "Pulls per hour (UTC)</h3>"},
+		{"busy/log", []int{-1, 17, 29, 80},
+			`<div class="stats-y-axis log" style="width:3ch"><span style="bottom:80px">787</span><span style="bottom:55.4px">100</span><span style="bottom:28.8px">10</span><span style="bottom:0px">0</span></div>`,
+			"Pulls per hour (UTC, log scale)</h3>"},
+		{"empty/linear", []int{-1, -1, -1}, `<div class="stats-y-axis"><span>0</span><span>0</span></div>`, "Pulls per hour (UTC)</h3>"},
+		{"empty/log", []int{-1, -1, -1}, `<div class="stats-y-axis log" style="width:1ch"><span style="bottom:0px">0</span></div>`, "Pulls per hour (UTC, log scale)</h3>"},
+	} {
+		html := got[tc.name]
+		heights, titled := seriesBars(t, html)
+		if !slices.Equal(heights, tc.heights) {
+			t.Errorf("%s: bar heights %v, want %v (-1 is no fill):\n%s", tc.name, heights, tc.heights, html)
+		}
+		if titled != len(tc.heights) {
+			t.Errorf("%s: %d bars keep a title, want %d", tc.name, titled, len(tc.heights))
+		}
+		if !strings.Contains(html, tc.yAxis) {
+			t.Errorf("%s: y axis is not %s:\n%s", tc.name, tc.yAxis, html)
+		}
+		if !strings.Contains(html, tc.heading) {
+			t.Errorf("%s: heading is not %q:\n%s", tc.name, tc.heading, html)
+		}
+	}
+}
+
+// The log axis leaves out a power of ten whose label would sit within 12px
+// of one already placed: over a largest count of 787 the 1 would sit 8.3px
+// above the 0, and over 200 the 100 would sit 10.4px below the 200.
+func TestWebStatsSeriesLogAxisSpacing(t *testing.T) {
+	for _, tc := range []struct {
+		max  int
+		want string
+	}{
+		{787, `<span style="bottom:80px">787</span><span style="bottom:55.4px">100</span><span style="bottom:28.8px">10</span><span style="bottom:0px">0</span>`},
+		{200, `<span style="bottom:80px">200</span><span style="bottom:36.2px">10</span><span style="bottom:0px">0</span>`},
+		{5, `<span style="bottom:80px">5</span><span style="bottom:30.9px">1</span><span style="bottom:0px">0</span>`},
+		{1, `<span style="bottom:80px">1</span><span style="bottom:0px">0</span>`},
+	} {
+		out := runScript(t, `console.log(seriesLogAxis(`+fmt.Sprint(tc.max)+`));`)
+		if !strings.Contains(string(out), tc.want) {
+			t.Errorf("max %d: log axis %s, want labels %s", tc.max, out, tc.want)
+		}
+	}
+	for v, want := range map[int]float64{3: 16.6, 10: 28.8, 100: 55.4} {
+		if got := math.Round(math.Log1p(float64(v))/math.Log1p(787)*80*10) / 10; got != want {
+			t.Errorf("ln(1 + %d) / ln(1 + 787) of 80px = %v, want %v", v, got, want)
+		}
+	}
+}
+
+// The overview carries Linear and Log after the window buttons, linear by
+// default; pressing Log redraws the chart on that scale in the same window
+// and keeps the choice. A host's view draws no chart and carries neither.
+func TestWebStatsScaleToggle(t *testing.T) {
+	routes := statsRoutes(true)
+	linear := `<button class="tree-action-btn active" aria-pressed="true" onclick="setStatsScale('linear')">Linear</button><button class="tree-action-btn" aria-pressed="false" onclick="setStatsScale('log')">Log</button>`
+	logOn := `<button class="tree-action-btn" aria-pressed="false" onclick="setStatsScale('linear')">Linear</button><button class="tree-action-btn active" aria-pressed="true" onclick="setStatsScale('log')">Log</button>`
+
+	got := runStatsPage(t, "/stats", "?window=7d", routes)
+	if !strings.Contains(got.HTML, `>30d</button>`+linear) {
+		t.Errorf("the overview does not carry Linear (pressed) and Log after the window buttons:\n%s", got.HTML)
+	}
+	if got.Scale != "linear" || strings.Contains(got.HTML, "log scale") {
+		t.Errorf("the overview opens on scale %q, want linear:\n%s", got.Scale, got.HTML)
+	}
+
+	got = runStatsPage(t, "/stats", "?window=7d", routes, map[string]any{"scale": "log"})
+	if !strings.Contains(got.HTML, logOn) || !strings.Contains(got.HTML, "Pulls per day (UTC, log scale)") {
+		t.Errorf("pressing Log does not redraw on the log scale with Log pressed:\n%s", got.HTML)
+	}
+	if !strings.Contains(got.HTML, `class="stats-y-axis log"`) {
+		t.Errorf("pressing Log leaves the linear axis:\n%s", got.HTML)
+	}
+	if asked := got.asked("/api/v1/stats?"); len(asked) != 2 || asked[1] != "/api/v1/stats?window=7d" {
+		t.Errorf("pressing Log read %v, want the 7d window again", asked)
+	}
+	if got.Stored == nil || *got.Stored != "log" {
+		t.Errorf("pressing Log stored %v, want log", got.Stored)
+	}
+
+	got = runStatsPage(t, "/stats", "?host=web-01", routes)
+	if strings.Contains(got.HTML, "setStatsScale") {
+		t.Errorf("a host's view carries the scale buttons:\n%s", got.HTML)
+	}
+}
+
+// The page opens on the scale the browser stored. A value that is neither
+// scale, or a browser whose storage throws, opens on linear with no error,
+// and pressing Log there still redraws.
+func TestWebStatsScaleStoredChoice(t *testing.T) {
+	routes := statsRoutes(true)
+	for _, tc := range []struct{ name, storage, want string }{
+		{"stored log", `{"bodega-stats-scale":"log"}`, "log"},
+		{"stored linear", `{"bodega-stats-scale":"linear"}`, "linear"},
+		{"invalid", `{"bodega-stats-scale":"sqrt"}`, "linear"},
+		{"refused", "refuse", "linear"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runStatsPageStorage(t, tc.storage, "/stats", "", routes)
+			if got.Scale != tc.want {
+				t.Errorf("opened on scale %q, want %q", got.Scale, tc.want)
+			}
+			if logged := strings.Contains(got.HTML, "(UTC, log scale)"); logged != (tc.want == "log") {
+				t.Errorf("heading says log scale = %v, want %v:\n%s", logged, tc.want == "log", got.HTML)
+			}
+		})
+	}
+	got := runStatsPageStorage(t, "refuse", "/stats", "", routes, map[string]any{"scale": "log"})
+	if got.Scale != "log" || !strings.Contains(got.HTML, "(UTC, log scale)") {
+		t.Errorf("pressing Log with storage refused does not redraw on the log scale:\n%s", got.HTML)
 	}
 }
 
