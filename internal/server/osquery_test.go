@@ -233,6 +233,7 @@ func TestOsquerySystemFlagsFile(t *testing.T) {
 			"set\tconfig_plugin\ttls\n" +
 			"set\tconfig_tls_endpoint\t/b/api/v1/inventory/sources/osq/config\n" +
 			"set\tconfig_refresh\t1800\n" +
+			"default\tconfig_enable_backup\ttrue\n" +
 			"default\thost_identifier\tuuid\n" +
 			"default\tlogger_plugin\tfilesystem,tls\n" +
 			"include\tlogger_plugin\ttls\n" +

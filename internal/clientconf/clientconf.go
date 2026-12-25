@@ -629,6 +629,12 @@ type OsqueryFlag struct {
 // distributed_interval rather than one schedule interval, and on
 // `bodega inventory refresh`. bodega queues no other query.
 //
+// config_enable_backup defaults to true because osqueryd's refresh thread
+// sleeps a full config_refresh before its first retry, even when the fetch at
+// start fails: a host that boots before bodega answers would otherwise run
+// with no schedule for one whole interval. With it, osqueryd keeps the last
+// config bodega served and starts from that.
+//
 // logger_plugin is merged rather than set because a deployed host may feed
 // its filesystem log, osquery's default, to something else. host_identifier
 // defaults to uuid because osquery's own default, hostname, changes when a
@@ -660,6 +666,7 @@ func OsqueryFlags(base string, src OsqueryPlan, goos string) []OsqueryFlag {
 		out = append(out, set("config_refresh", strconv.FormatInt(src.Interval, 10)))
 	}
 	out = append(out,
+		OsqueryFlag{OsqueryFlagDefault, "config_enable_backup", "true"},
 		OsqueryFlag{OsqueryFlagDefault, "host_identifier", "uuid"},
 		OsqueryFlag{OsqueryFlagDefault, "logger_plugin", "filesystem,tls"},
 		OsqueryFlag{OsqueryFlagInclude, "logger_plugin", "tls"},

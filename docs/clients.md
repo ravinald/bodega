@@ -1154,6 +1154,7 @@ A Linux host with no flagfile ends up with the following, and one that has a fla
 --config_plugin=tls
 --config_tls_endpoint=/api/v1/inventory/sources/osq/config
 --config_refresh=3600
+--config_enable_backup=true
 --host_identifier=uuid
 --logger_plugin=filesystem,tls
 --logger_tls_endpoint=/api/v1/inventory/sources/osq/log
@@ -1177,6 +1178,7 @@ On FreeBSD:
 --config_plugin=tls
 --config_tls_endpoint=/api/v1/inventory/sources/osq/config
 --config_refresh=3600
+--config_enable_backup=true
 --host_identifier=uuid
 --logger_plugin=filesystem,tls
 --logger_tls_endpoint=/api/v1/inventory/sources/osq/log

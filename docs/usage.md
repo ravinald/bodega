@@ -15169,6 +15169,7 @@ For a Linux host with [`public_url`](#public_url) set to `https://bodega.example
 --config_plugin=tls
 --config_tls_endpoint=/api/v1/inventory/sources/osq/config
 --config_refresh=3600
+--config_enable_backup=true
 --host_identifier=uuid
 --logger_plugin=filesystem,tls
 --logger_tls_endpoint=/api/v1/inventory/sources/osq/log
@@ -15193,6 +15194,8 @@ The merge keeps the host's file and changes only what bodega needs:
   A line setting one of them, as `--flag=value` or `--flag value`, is replaced in place by bodega's `--flag=value`; one the file lacks is appended, in the order above.
 - `--logger_plugin` keeps the host's plugins and gains `tls`, last, when it lacks it: `filesystem` becomes `filesystem,tls`, and `filesystem,tls` is left alone.
   A file without it gets `filesystem,tls`, osquery's default logger plus bodega's, so a host feeding its filesystem log elsewhere keeps doing so.
+- `--config_enable_backup` is the operator's.
+  A file without it gets `true`, so `osqueryd` keeps the last config bodega served and starts from it when the fetch at start fails, as on a host that boots before bodega answers. Without it the schedule stays empty until the next `--config_refresh`, because `osqueryd` waits one full interval before it retries.
 - `--host_identifier` is the operator's.
   A file without it gets `uuid`, which survives a rename where osquery's default, `hostname`, does not.
 - Every other line, comments and blank lines included, is kept as it was and where it was.

@@ -343,6 +343,7 @@ func TestOsqueryFlagsNameCertsOnlyOverTLS(t *testing.T) {
 			OsqueryFlag{OsqueryFlagSet, "config_plugin", "tls"},
 			OsqueryFlag{OsqueryFlagSet, "config_tls_endpoint", ep + "/config"},
 			OsqueryFlag{OsqueryFlagSet, "config_refresh", "600"},
+			OsqueryFlag{OsqueryFlagDefault, "config_enable_backup", "true"},
 			OsqueryFlag{OsqueryFlagDefault, "host_identifier", "uuid"},
 			OsqueryFlag{OsqueryFlagDefault, "logger_plugin", "filesystem,tls"},
 			OsqueryFlag{OsqueryFlagInclude, "logger_plugin", "tls"},
