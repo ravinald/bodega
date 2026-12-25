@@ -308,6 +308,29 @@ func TestUsageDocStatsFetchNames(t *testing.T) {
 	}
 }
 
+// TestUsageDocStatsChartScale holds the Stats page section to the pulls
+// chart's two scales: what each draws, the default, that the browser keeps
+// the choice, and that any hour with a pull draws a bar.
+func TestUsageDocStatsChartScale(t *testing.T) {
+	usage := readDoc(t, "usage.md")
+	i := strings.Index(usage, "### Stats page")
+	if i < 0 || !strings.Contains(usage[i:], "## Manifest Integrity") {
+		t.Fatal("docs/usage.md has no Stats page section ending before Manifest Integrity")
+	}
+	page := usage[i : i+strings.Index(usage[i:], "## Manifest Integrity")]
+	for _, term := range []string{
+		"**Linear** and **Log** buttons", "linear is the default",
+		"a bar's height is its share of that count",
+		"ln(1 + pulls) / ln(1 + the largest count)", "each power of ten below it",
+		"any hour (or day) with a pull draws a bar at least 2px high",
+		"The browser remembers the choice", "opens on linear",
+	} {
+		if !strings.Contains(page, term) {
+			t.Errorf("the Stats page section does not mention %s", term)
+		}
+	}
+}
+
 // TestUsageDocStatsRefusal holds the Stats page section to what the page shows
 // when the server refuses the hosts read, and to where the operator finds the
 // address the server saw. Mentions elsewhere in usage.md do not count.
