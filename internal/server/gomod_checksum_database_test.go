@@ -202,9 +202,11 @@ func TestReviewConcurrentGomodFillsCannotBorrowVerifiedEvidence(t *testing.T) {
 	forged := sumdbtest.NewModule(t, honest.Path, honest.Version, "different bytes")
 	log := sumdbtest.New(t, sumdbtest.NewKey(t))
 	log.AddModule(honest)
+	// The outage covers the first check's read and the one retry the checker
+	// makes after a 5xx, so the first fill sees the outage.
 	var lookups atomic.Int32
 	log.Wrap = func(w http.ResponseWriter, r *http.Request, db http.Handler) {
-		if strings.HasPrefix(r.URL.Path, "/lookup/") && lookups.Add(1) == 1 {
+		if strings.HasPrefix(r.URL.Path, "/lookup/") && lookups.Add(1) <= 2 {
 			http.Error(w, "temporary outage", http.StatusServiceUnavailable)
 			return
 		}
