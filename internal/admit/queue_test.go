@@ -1,6 +1,7 @@
 package admit
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -342,5 +343,230 @@ func TestApproveAllowListReportsAnUnreadPopularList(t *testing.T) {
 	events, _ := adb.Query(t.Context(), audit.Filter{EventType: audit.EventCreate})
 	if len(events) != 1 || !strings.Contains(events[0].Details, "near_popular_check=failed") {
 		t.Errorf("create events = %+v", events)
+	}
+}
+
+var singleOperatorAge = &config.Config{OverrideSingleOperator: []string{config.SingleOperatorAge}}
+
+// ageBlock is the age refusal a queue row for minimist 1.2.0 answers.
+var ageBlock = policy.Result{Check: audit.CheckAge, Action: policy.ActionBlock, Reason: "published 2d ago, minimum 14d"}
+
+func ageRow(t *testing.T, adb *audit.DB) audit.QueueRow {
+	t.Helper()
+	return queued(t, adb, audit.QueueRefusal{PkgType: manifest.TypeNpm, PkgName: "minimist", PkgVersion: "1.2.0", Check: QueueAge})
+}
+
+func fetchAge(t *testing.T, adb *audit.DB) FetchResult {
+	t.Helper()
+	return Fetch(t.Context(), adb, []policy.VersionChecker{fixed{ageBlock}}, manifest.TypeNpm, "minimist",
+		manifest.VersionEntry{Version: "1.2.0"}, AllowListCheck(false, "minimist", nil), Who{}, "")
+}
+
+// With override_single_operator listing age, approving an age row releases
+// the version at once: one approved override, decided at the call, requested
+// by the approver, carrying the reason and the expiry and marked as one
+// operator's, never on file as pending. The next admission records age
+// overridden with the mark and the operator named, one override event says
+// the same, and a re-vet past the expiry refuses the version again.
+func TestSingleOperatorReleaseAdmitsAgeUntilExpiry(t *testing.T) {
+	f := newRevetFixture(t, manifest.VersionEntry{})
+	f.osv.action = policy.ActionPass
+	if got := fetchAge(t, f.adb); got.Block == nil {
+		t.Fatalf("fixture does not refuse on age: %+v", got.Admission)
+	}
+	row := ageRow(t, f.adb)
+	now := time.Now()
+	res, err := ApproveQueued(t.Context(), f.adb, singleOperatorAge, row.ID, "alice", QueueApproval{Reason: "INC-9: needed today", Expires: "2d"}, now)
+	if err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	o := res.Override
+	if o == nil || !o.SingleOperator || o.State != audit.OverrideApproved || o.Status != audit.OverrideStatusActive ||
+		o.RequestedBy != "alice" || o.Check != QueueAge || o.PkgVersion != "1.2.0" || o.DecidedAt == nil ||
+		!o.DecidedAt.Equal(now.UTC()) || !o.RequestedAt.Equal(now.UTC()) || !o.ExpiresAt.Equal(now.Add(48*time.Hour).UTC()) ||
+		!strings.Contains(o.Reason, "INC-9: needed today") || o.Quorum != 2 {
+		t.Fatalf("release = %+v", o)
+	}
+	if res.Row.State != audit.QueueApproved {
+		t.Errorf("row = %s, want approved", res.Row.State)
+	}
+	stored, err := f.adb.GetOverride(t.Context(), o.ID)
+	if err != nil || !stored.SingleOperator || stored.State != audit.OverrideApproved || stored.Remaining() != 0 || len(stored.Votes) != 0 {
+		t.Fatalf("stored = %+v, %v; want approved, single_operator, no votes", stored, err)
+	}
+	if all, _ := f.adb.ListOverrides(t.Context(), audit.OverrideFilter{}); len(all) != 1 {
+		t.Errorf("overrides on file = %+v, want the one release", all)
+	}
+	if pending, _ := f.adb.ListOverrides(t.Context(), audit.OverrideFilter{State: audit.OverridePending}); len(pending) != 0 {
+		t.Errorf("a release is on file as pending: %+v", pending)
+	}
+
+	events, _ := f.adb.Query(t.Context(), audit.Filter{EventType: audit.EventOverride})
+	if len(events) != 1 || events[0].Status != "approve" || events[0].Actor != "alice" {
+		t.Fatalf("override events = %+v, want one approve by alice", events)
+	}
+	var details map[string]any
+	if err := json.Unmarshal([]byte(events[0].Details), &details); err != nil || details["single_operator"] != true ||
+		!strings.Contains(fmt.Sprint(details["reason"]), "INC-9: needed today") {
+		t.Errorf("event details = %s (%v), want single_operator and the reason", events[0].Details, err)
+	}
+
+	got := fetchAge(t, f.adb)
+	if got.Block != nil {
+		t.Fatalf("still refused after the release: %+v", got.Admission)
+	}
+	c := checkOf(t, got.Admission, audit.CheckAge)
+	if c.Status != audit.CheckOverridden || c.Override != o.ID || !c.SingleOperator ||
+		!strings.Contains(c.Detail, "released by one operator, alice") || strings.Contains(c.Detail, "approved by") {
+		t.Errorf("age check = %+v, want overridden by %s, marked, naming alice", c, o.ID)
+	}
+	blob, _ := json.Marshal(c)
+	if !strings.Contains(string(blob), `"single_operator":true`) {
+		t.Errorf("admission check JSON %s carries no single_operator", blob)
+	}
+
+	r := f.revetter(config.RevetReport)
+	r.Age = func() policy.VersionChecker { return &ageVerdict{action: policy.ActionBlock} }
+	r.Now = func() time.Time { return now.Add(49 * time.Hour) }
+	if out := r.One(t.Context(), target(), "schedule"); !out.Blocked() {
+		t.Errorf("re-vet past the release's expiry = %+v, want policy_blocked", out)
+	}
+}
+
+// A single-operator release keeps every refusal RequestOverride makes, and
+// each leaves the row open: no reason, an expiry past override_max_ttl, and
+// a version whose newest admission row records an unwaivable check. An
+// omitted expiry means override_max_ttl.
+func TestSingleOperatorReleaseKeepsRequestRefusals(t *testing.T) {
+	adb := openQueueStore(t)
+	row := ageRow(t, adb)
+	for name, a := range map[string]QueueApproval{
+		"blank reason": {Reason: "   "},
+		"past the cap": {Reason: "needed", Expires: "31d"},
+		"bad duration": {Reason: "needed", Expires: "soon"},
+	} {
+		if _, err := ApproveQueued(t.Context(), adb, singleOperatorAge, row.ID, "alice", a, queueT0); err == nil {
+			t.Errorf("%s: released", name)
+		}
+	}
+	if err := adb.RecordAdmission(t.Context(), audit.Admission{
+		PkgType: manifest.TypeNpm, PkgName: "minimist", PkgVersion: "1.2.0", Decision: audit.AdmissionPolicyBlocked,
+		Actor: "ravi", DecidedAt: queueT0,
+		Checks: []audit.AdmissionCheck{
+			{Check: audit.CheckAge, Action: policy.ActionBlock, Status: audit.CheckBlock},
+			{Check: audit.CheckOSV, Action: policy.ActionBlock, Status: audit.CheckBlock, Unwaivable: "known malware is never overridden"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApproveQueued(t.Context(), adb, singleOperatorAge, row.ID, "alice", QueueApproval{Reason: "needed"}, queueT0); !errors.Is(err, ErrInvalidOverride) ||
+		!strings.Contains(err.Error(), "also refused by osv") {
+		t.Errorf("beside an unwaivable osv block: %v, want the request's refusal", err)
+	}
+	if got, _ := adb.GetQueueRow(t.Context(), row.ID); got.State != audit.QueueOpen {
+		t.Errorf("row left %s after refused releases", got.State)
+	}
+	if list, _ := adb.ListOverrides(t.Context(), audit.OverrideFilter{}); len(list) != 0 {
+		t.Errorf("a refused release filed overrides: %+v", list)
+	}
+
+	other := queued(t, adb, audit.QueueRefusal{PkgType: manifest.TypeNpm, PkgName: "leftpad", PkgVersion: "1.0.0", Check: QueueAge})
+	res, err := ApproveQueued(t.Context(), adb, singleOperatorAge, other.ID, "alice", QueueApproval{Reason: "needed"}, queueT0)
+	if err != nil || !res.Override.ExpiresAt.Equal(queueT0.Add(config.DefaultOverrideMaxTTL)) {
+		t.Errorf("omitted expiry: %+v, %v; want override_max_ttl", res.Override, err)
+	}
+}
+
+// A request filed before the key was set stays pending and does not stand in
+// for the release, so it cannot keep the version refused; an active override
+// is handed back as before.
+func TestSingleOperatorReleaseLeavesPendingRequest(t *testing.T) {
+	adb := openQueueStore(t)
+	f := audit.QueueRefusal{PkgType: manifest.TypeNpm, PkgName: "minimist", PkgVersion: "1.2.0", Check: QueueAge}
+	row := queued(t, adb, f)
+	before, err := ApproveQueued(t.Context(), adb, &config.Config{}, row.ID, "alice", QueueApproval{Reason: "needed"}, queueT0)
+	if err != nil || before.Override.Status != audit.OverrideStatusPending || before.Override.SingleOperator {
+		t.Fatalf("before the key: %+v, %v; want a pending two-person request", before.Override, err)
+	}
+	if err := adb.RecordRefusal(t.Context(), f, queueT0.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ApproveQueued(t.Context(), adb, singleOperatorAge, row.ID, "alice", QueueApproval{Reason: "needed"}, queueT0.Add(2*time.Minute))
+	if err != nil || res.Override.ID == before.Override.ID || !res.Override.SingleOperator || res.Override.Status != audit.OverrideStatusActive {
+		t.Fatalf("with the key: %+v, %v; want a new active release", res.Override, err)
+	}
+	if o, _ := adb.GetOverride(t.Context(), before.Override.ID); o.State != audit.OverridePending || len(o.Votes) != 0 {
+		t.Errorf("the pending request = %+v, want it left as it was", o)
+	}
+	if active, _, _ := ActiveOverride(t.Context(), adb, manifest.TypeNpm, "minimist", "1.2.0", QueueAge, queueT0.Add(3*time.Minute)); active.ID != res.Override.ID {
+		t.Errorf("the override admission reads = %s, want the release %s", active.ID, res.Override.ID)
+	}
+
+	if err := adb.RecordRefusal(t.Context(), f, queueT0.Add(4*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	again, err := ApproveQueued(t.Context(), adb, singleOperatorAge, row.ID, "bob", QueueApproval{Reason: "again"}, queueT0.Add(5*time.Minute))
+	if err != nil || again.Override.ID != res.Override.ID {
+		t.Errorf("reapproving under an active release: %+v, %v; want %s handed back", again.Override, err, res.Override.ID)
+	}
+}
+
+// With the key set, every check but age keeps the two-person flow from the
+// queue, and so does an age override requested directly. A config naming
+// osv that never went through Load releases nothing either.
+func TestSingleOperatorKeepsOtherChecksTwoPerson(t *testing.T) {
+	forged := &config.Config{OverrideSingleOperator: []string{config.SingleOperatorAge, QueueOSV, QueueProvenance}}
+	for _, cfg := range []*config.Config{singleOperatorAge, forged} {
+		for _, check := range []string{QueueOSV, QueueProvenance, QueueChecksumDB, QueueSimilarity, "integration:socket"} {
+			adb := openQueueStore(t)
+			row := queued(t, adb, audit.QueueRefusal{PkgType: manifest.TypeNpm, PkgName: "minimist", PkgVersion: "1.2.0", Check: check})
+			res, err := ApproveQueued(t.Context(), adb, cfg, row.ID, "alice", QueueApproval{Reason: "needed"}, queueT0)
+			if err != nil || res.Override.SingleOperator || res.Override.Status != audit.OverrideStatusPending || res.Override.ApprovalsNeeded != 1 {
+				t.Errorf("%v %s: %+v, %v; want pending on a second approver", cfg.OverrideSingleOperator, check, res.Override, err)
+			}
+		}
+	}
+	adb := openQueueStore(t)
+	req := OverrideRequest{Type: manifest.TypeNpm, Name: "minimist", Version: "1.2.0", Check: audit.CheckAge, Reason: "needed", Expires: "1d"}
+	o, err := RequestOverride(t.Context(), adb, singleOperatorAge, req, audit.LocalOverrideCaller("alice"), queueT0)
+	if err != nil || o.SingleOperator || o.State != audit.OverridePending {
+		t.Errorf("override request naming age: %+v, %v; want pending", o, err)
+	}
+}
+
+// The operator who released a version ends the release by rejecting it, and
+// removing the key stops new releases while the recorded one runs to its
+// expiry.
+func TestSingleOperatorReleaseEndsOnReject(t *testing.T) {
+	adb := openQueueStore(t)
+	f := audit.QueueRefusal{PkgType: manifest.TypeNpm, PkgName: "minimist", PkgVersion: "1.2.0", Check: QueueAge}
+	row := queued(t, adb, f)
+	res, err := ApproveQueued(t.Context(), adb, singleOperatorAge, row.ID, "alice", QueueApproval{Reason: "needed", Expires: "1d"}, queueT0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := adb.RecordRefusal(t.Context(), f, queueT0.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	later, err := ApproveQueued(t.Context(), adb, &config.Config{}, row.ID, "alice", QueueApproval{Reason: "again"}, queueT0.Add(2*time.Minute))
+	if err != nil || later.Override.ID != res.Override.ID {
+		t.Fatalf("key removed: %+v, %v; want the recorded release handed back while it runs", later.Override, err)
+	}
+	if _, ok, _ := ActiveOverride(t.Context(), adb, manifest.TypeNpm, "minimist", "1.2.0", QueueAge, queueT0.Add(time.Hour)); !ok {
+		t.Error("removing the key ended the recorded release")
+	}
+
+	o := vote(t, adb, res.Override.ID, "alice", false, queueT0.Add(3*time.Minute))
+	if o.State != audit.OverrideRejected {
+		t.Fatalf("after alice rejects: %+v", o)
+	}
+	if _, ok, _ := ActiveOverride(t.Context(), adb, manifest.TypeNpm, "minimist", "1.2.0", QueueAge, queueT0.Add(time.Hour)); ok {
+		t.Error("a rejected release still applies")
+	}
+
+	other := queued(t, adb, audit.QueueRefusal{PkgType: manifest.TypeNpm, PkgName: "leftpad", PkgVersion: "1.0.0", Check: QueueAge})
+	res, err = ApproveQueued(t.Context(), adb, &config.Config{}, other.ID, "alice", QueueApproval{Reason: "needed"}, queueT0)
+	if err != nil || res.Override.SingleOperator || res.Override.Status != audit.OverrideStatusPending {
+		t.Errorf("a new row with the key removed: %+v, %v; want a pending request", res.Override, err)
 	}
 }

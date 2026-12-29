@@ -773,6 +773,7 @@ A verifier has to drop the stolen key ID, and from then on it rejects every stat
 ## Two-person overrides
 
 An override admits one version past one failed check once identities other than the requester approve it, until it expires (see [usage.md](usage.md#bodega-override)).
+The one exception is opt-in and covered below: a single operator releasing an `age` refusal.
 It replaces a y/N prompt that let one operator at a terminal admit past the allow-list with a row indistinguishable from any other create.
 What it adds is that one identity cannot do it alone, that every request names a reason and an expiry, and that the request, every vote and the admission it changed are recorded: the `overrides` and `override_votes` tables, an `override` event per action, and an admission row whose check says `overridden` with the override's id.
 
@@ -808,6 +809,15 @@ Treat a CLI vote as a record of who claimed to cast it.
 The two-person rule is a control against one identity acting alone through the API, and against an exception nobody wrote down.
 It is not a control against the host's administrators or an attacker holding root.
 Keep `superadmin` and host access with fewer people than the quorum, bind each person their own token, and read [`bodega audit events --type override`](usage.md#bodega-audit-events) the way you read token creation.
+
+**One operator can release an age refusal.** With [`override_single_operator`](usage.md#bodega-override) listing `age`, approving an `age` row in the [queue](usage.md#bodega-queue) records an override the approver alone releases, applied at once.
+It is for an install one person runs, where no second approver exists and the alternatives, loosening the age policy or a baseline import, leave a weaker record.
+The release still names a reason, an actor and an expiry no later than [`override_max_ttl`](usage.md#configuration), and every record of it says one operator made it: `single_operator` on the override and on the admission row's `overridden` entry, and in the `override` event.
+`age` is the only check the key accepts, and the config load refuses any other.
+
+An age refusal says only that a version is new; every other check's refusal says something about the package itself, so `osv`, `upstream_provenance`, `checksum_database`, `name_similarity` and integration checks keep the two-person rule with the key set, as does [`bodega override request`](usage.md#bodega-override) naming `age`.
+A quorum of 1 for every check, an override that applies itself after a delay, and requiring a notification target before the key loads were each rejected: the first drops the second person where the refusal is about the package, the second admits with nobody acting, and the third would let a webhook added later stop an existing config from loading.
+[`bodega doctor`](usage.md#bodega-doctor) warns while the key is set.
 
 **Three verdicts are never overridden:** an OSV malware record, an integration verdict that flags a version as malware, and upstream provenance that fails to verify.
 All three say the bytes are hostile, and a vote does not change what the bytes are.
@@ -978,7 +988,7 @@ For a host that is supposed to fetch software exclusively through a bodega insta
 set npm 7d block`](usage.md#bodega-policy-age) turns the shipped `warn` into a refusal once you have watched it for a release cycle; [`bodega policy add <type> <pattern>`](usage.md#bodega-policy-add) constrains what may be fetched at all.
   Run them on the server, not on the clients: they are the install's own posture, and they take effect without a restart.
 
-On the bodega host itself, `doctor` adds five checks that read the audit database rather than the machine.
+On the bodega host itself, `doctor` adds six checks that read the audit database rather than the machine.
 They report `N/A` on a client host with no install, and `SKIPPED` where this account cannot read what they read:
 
 - `policy-coverage`: no allow-list rule and no publish-age or OSV gate, so every upstream fetch is admitted.
@@ -989,6 +999,7 @@ They report `N/A` on a client host with no install, and `SKIPPED` where this acc
   It lists as active policy and is read by nothing.
 - `policy-mode`: the ecosystems in open admission mode because they have no allow-list rules, not because anyone ran `policy mode set`.
   It reports OK and names them: open is how a type without rules has always behaved, so it is a decision to record rather than a defect.
+- `override-single-operator`: a warning while [`override_single_operator`](usage.md#bodega-override) lists a check, naming the key and the check, and saying to remove the key once a second person holds `approve`.
 - `token-scope`: one warning for each unexpired [token](usage.md#token) that holds `read`, `write` and `admin` on every package type, as every token minted before [scopes](usage.md#scope) does, or that holds `superadmin` with `approve`, so its holder can mint a token for a second identity and vote alongside it.
   It also warns when fewer than [`override_quorum`](usage.md#configuration) identities can reach `approve` over the API, so no override can ever be approved there.
 

@@ -71,6 +71,9 @@ type AdmissionCheck struct {
 	// Override is the ID of the override that admitted past this check's
 	// failure, set when Status is CheckOverridden.
 	Override string `json:"override,omitempty"`
+	// SingleOperator is set with Override when one operator released the
+	// version alone under override_single_operator.
+	SingleOperator bool `json:"single_operator,omitempty"`
 	// Unwaivable is why no override or queue approval may admit past this
 	// check's block, set when the result named a version as hostile. An
 	// override request reads it here rather than re-deriving it from config

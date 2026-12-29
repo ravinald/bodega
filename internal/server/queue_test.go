@@ -307,3 +307,68 @@ func TestQueueAPIConfirmsANearPopularName(t *testing.T) {
 		t.Errorf("confirmed approve = %d %s, want 200", rec.Code, rec.Body)
 	}
 }
+
+// With override_single_operator listing age, the queue approve route
+// releases an age row for a token holding approve, through ApproveQueued and
+// with the mark in the answer, and refuses the same call for a token holding
+// only write, leaving the row open and nothing on file.
+func TestQueueApproveRouteReleasesAgeForOneApprover(t *testing.T) {
+	s := newOverrideServer(t)
+	s.cfg.OverrideSingleOperator = []string{"age"}
+	const approverToken = "bodega_ak_approver" //nolint:gosec // G101: a test fixture, not a credential.
+	ctx := t.Context()
+	if err := s.auditDB.InsertScopedToken(ctx, "p1", "p1", audit.HashToken(approverToken, invPepper), "", audit.ScopeApprove, "test-operator", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.auditDB.AddIdentityBinding(ctx, audit.IdentityBinding{Kind: audit.BindToken, Key: "p1", Identity: "erin"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = s.refreshIdentities(ctx)
+	if err := s.auditDB.RecordRefusal(ctx, audit.QueueRefusal{PkgType: manifest.TypeNpm, PkgName: "minimist", PkgVersion: "1.2.0", Check: admit.QueueAge}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	q := oneQueueRow(t, s)
+	path := "/api/v1/queue/" + strconv.FormatInt(q.ID, 10) + "/approve"
+	body := `{"reason":"INC-9: needed today","expires":"2d"}`
+
+	if rec := send(s, http.MethodPost, path, localAddr, writerToken, body); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "approve") {
+		t.Errorf("write-only token: %d %s, want 403 naming approve", rec.Code, rec.Body)
+	}
+	if got := oneQueueRow(t, s); got.ID != q.ID {
+		t.Fatalf("row after the refused call = %+v", got)
+	}
+	if list, _ := s.auditDB.ListOverrides(ctx, audit.OverrideFilter{}); len(list) != 0 {
+		t.Fatalf("the refused call filed %+v", list)
+	}
+
+	rec := send(s, http.MethodPost, path, localAddr, approverToken, body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve token: %d %s", rec.Code, rec.Body)
+	}
+	var res admit.QueueResolution
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	o := res.Override
+	if o == nil || !o.SingleOperator || o.Status != audit.OverrideStatusActive || o.RequestedBy != "erin" || res.Row.State != audit.QueueApproved {
+		t.Fatalf("resolution = %+v", res)
+	}
+	if !strings.Contains(strings.Join(strings.Fields(rec.Body.String()), ""), `"single_operator":true`) {
+		t.Errorf("answer %s carries no single_operator", rec.Body)
+	}
+}
+
+// With the key set, POST /api/v1/overrides naming age still files a pending
+// two-person request.
+func TestOverrideRouteNamingAgeStaysTwoPerson(t *testing.T) {
+	s := newOverrideServer(t)
+	s.cfg.OverrideSingleOperator = []string{"age"}
+	body := strings.Replace(overrideBody, `"check":"osv"`, `"check":"age"`, 1)
+	rec := send(s, http.MethodPost, "/api/v1/overrides", localAddr, aliceToken, body)
+	if rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
+		t.Fatalf("request: %d %s", rec.Code, rec.Body)
+	}
+	if o := decodeOverride(t, rec.Body.Bytes()); o.SingleOperator || o.State != audit.OverridePending || o.Check != "age" {
+		t.Errorf("override = %+v, want a pending two-person request", o)
+	}
+}

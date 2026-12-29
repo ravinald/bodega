@@ -115,6 +115,10 @@ func (v *queueView) resolve() {
 			v.status = "Not approved: " + err.Error()
 		} else {
 			v.status = fmt.Sprintf("Approved %d: %s.", row.ID, res.Row.Resolution)
+			if o := res.Override; o != nil && o.SingleOperator && o.Status == audit.OverrideStatusActive {
+				v.status = fmt.Sprintf("Approved %d: released past %s as override %s by %s alone under override_single_operator, until %s.",
+					row.ID, o.Check, o.ID, o.RequestedBy, o.ExpiresAt.Format(time.RFC3339))
+			}
 			if res.Override != nil && res.Override.Status == audit.OverrideStatusPending {
 				v.status += fmt.Sprintf(" It applies once another identity runs: bodega override approve %s", res.Override.ID)
 			}

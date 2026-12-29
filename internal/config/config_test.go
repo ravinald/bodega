@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -229,6 +230,8 @@ func fillConfig(t *testing.T, cfg *config.Config) {
 		// Load parses the first and holds the second to 2 or more.
 		"override_max_ttl": "14d",
 		"override_quorum":  3,
+		// Load accepts age alone.
+		"override_single_operator": []string{"age"},
 		// Load runs every instance through the source registry, so the
 		// filled value has to be one a registered type accepts. Numbers are
 		// float64 because that is what a JSON object decodes them to.
@@ -895,6 +898,48 @@ func TestOverrideKeys(t *testing.T) {
 		if _, err := config.Load("", "", "", "", false, false); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: Load = %v, want %q", body, err, want)
 		}
+	}
+}
+
+// TestOverrideSingleOperatorKey holds override_single_operator to age alone:
+// unset and [] are off, ["age"] is on, and any other entry fails the load
+// naming the key, the value and that only age may be listed.
+func TestOverrideSingleOperatorKey(t *testing.T) {
+	isolateConfig(t)
+	for body, on := range map[string]bool{
+		`{}`:                                    false,
+		`{"override_single_operator": []}`:      false,
+		`{"override_single_operator": ["age"]}`: true,
+	} {
+		writeConfig(t, body)
+		cfg, err := config.Load("", "", "", "", false, false)
+		if err != nil {
+			t.Fatalf("%s: Load: %v", body, err)
+		}
+		if got := cfg.SingleOperator("age"); got != on {
+			t.Errorf("%s: SingleOperator(age) = %v, want %v", body, got, on)
+		}
+		if cfg.SingleOperator("osv") {
+			t.Errorf("%s: SingleOperator(osv) = true", body)
+		}
+	}
+	for _, value := range []string{"osv", "upstream_provenance", "name_similarity", "checksum_database", "integration:aikido", "allow-list", "Age", ""} {
+		data, _ := json.Marshal(map[string]any{"override_single_operator": []string{"age", value}})
+		writeConfig(t, string(data))
+		_, err := config.Load("", "", "", "", false, false)
+		if err == nil {
+			t.Errorf("%q: Load accepted it", value)
+			continue
+		}
+		for _, want := range []string{"override_single_operator", strconv.Quote(value), `only "age" may be listed`} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%q: Load = %v, want it to contain %s", value, err, want)
+			}
+		}
+	}
+	writeConfig(t, `{"override_single_operator": ["age"], "override_quorum": 1}`)
+	if _, err := config.Load("", "", "", "", false, false); err == nil || !strings.Contains(err.Error(), "invalid override_quorum 1") {
+		t.Errorf("quorum 1 with the key set: Load = %v, want the quorum refused", err)
 	}
 }
 

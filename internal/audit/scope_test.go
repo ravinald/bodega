@@ -15,6 +15,7 @@ const (
 	tokenScopesVersion     = 36
 	approveScopesVersion   = 37
 	requesterCountsVersion = 38
+	singleOperatorVersion  = 52
 )
 
 // migrationBefore is the version the source holds immediately below v. The
@@ -419,5 +420,69 @@ func TestRequesterCountsMigration(t *testing.T) {
 	}
 	if err := raw.QueryRow(`SELECT state FROM overrides WHERE id = 'old'`).Scan(&state); err != nil || state != OverrideApproved {
 		t.Errorf("after down: old is %s (%v), want approved, untouched", state, err)
+	}
+}
+
+// Migration 052 marks every override on file as approved by a quorum, and
+// a single-operator release written after it reads back marked. Going back
+// down rejects the release, since an older binary would read it as approved
+// by its quorum, and leaves the quorum-approved row as it was.
+func TestSingleOperatorMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	before := migrationBefore(t, singleOperatorVersion)
+	if err := migrator(t, raw).Migrate(before); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	at, until := formatOverrideTime(now), formatOverrideTime(now.Add(time.Hour))
+	if _, err := raw.Exec(`INSERT INTO overrides (id, pkg_type, pkg_name, pkg_version, check_name, reason,
+		requested_by, requested_at, expires_at, quorum, state, decided_at) VALUES
+		('old', 'npm', 'minimist', '1.2.0', 'age', 'r', 'alice', ?, ?, 2, 'approved', ?)`, at, until, at); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	adb, err := Open(path)
+	if err != nil {
+		t.Fatalf("open (migrates to latest): %v", err)
+	}
+	if o, err := adb.GetOverride(t.Context(), "old"); err != nil || o.SingleOperator || o.State != OverrideApproved {
+		t.Fatalf("after 052: %+v, %v; want approved by its quorum, unmarked", o, err)
+	}
+	release := Override{ID: "solo", PkgType: "npm", PkgName: "minimist", PkgVersion: "1.2.1", Check: CheckAge, Reason: "r",
+		RequestedBy: "alice", RequestedAt: now, ExpiresAt: now.Add(time.Hour), Quorum: 2}
+	if err := adb.InsertSingleOperatorOverride(t.Context(), release, now); err != nil {
+		t.Fatal(err)
+	}
+	o, err := adb.GetOverride(t.Context(), "solo")
+	if err != nil || !o.SingleOperator || o.State != OverrideApproved || o.DecidedAt == nil || !o.Active(now) || o.Quorum != 2 {
+		t.Fatalf("release = %+v, %v; want approved, marked, quorum 2 kept", o, err)
+	}
+	if err := adb.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err = sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = raw.Close() }()
+	if err := migrator(t, raw).Migrate(before); err != nil {
+		t.Fatalf("down: %v", err)
+	}
+	for id, want := range map[string]string{"solo": OverrideRejected, "old": OverrideApproved} {
+		var state string
+		if err := raw.QueryRow(`SELECT state FROM overrides WHERE id = ?`, id).Scan(&state); err != nil || state != want {
+			t.Errorf("after down: %s is %s (%v), want %s", id, state, err, want)
+		}
+	}
+	if _, err := raw.Exec(`SELECT single_operator FROM overrides`); err == nil {
+		t.Error("after down: single_operator is still a column")
 	}
 }

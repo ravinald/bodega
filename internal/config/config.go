@@ -259,8 +259,13 @@ type Config struct {
 	// Overrides. override_max_ttl caps the --expires an override request may
 	// ask for (default 30d); override_quorum is how many distinct identities,
 	// the requester included, must agree before one applies (default 2).
-	OverrideMaxTTL string `json:"override_max_ttl,omitempty"`
-	OverrideQuorum int    `json:"override_quorum,omitempty"`
+	// override_single_operator lists the checks whose queue rows one operator
+	// may release alone; age is the only one, because an age refusal says
+	// only that a version is new, where every other check's says something
+	// about the package itself.
+	OverrideMaxTTL         string   `json:"override_max_ttl,omitempty"`
+	OverrideQuorum         int      `json:"override_quorum,omitempty"`
+	OverrideSingleOperator []string `json:"override_single_operator,omitempty"`
 
 	// Proxy spool. spool_dir is where an upstream artifact is copied on its
 	// way to storage and the client; see ResolveSpoolDir for the default. The
@@ -2009,6 +2014,15 @@ func (c *Config) ResolveOverrideQuorum() int {
 	return c.OverrideQuorum
 }
 
+// SingleOperatorAge is the one check override_single_operator accepts.
+const SingleOperatorAge = "age"
+
+// SingleOperator reports whether override_single_operator lets one operator
+// release a queue row refused by check.
+func (c *Config) SingleOperator(check string) bool {
+	return c != nil && slices.Contains(c.OverrideSingleOperator, check)
+}
+
 // ParseTTL reads a positive Go duration, or a whole number of days written
 // <N>d, which is how an expiry is usually said and which time.ParseDuration
 // does not accept.
@@ -2264,8 +2278,9 @@ func Load(manifestDir, flagBucket, flagRegion, flagBuildRoot string, localConfig
 		return nil, fmt.Errorf("invalid revet_on_block %q (want %q or %q)", cfg.RevetOnBlock, RevetReport, RevetHide)
 	}
 
-	// A quorum of one is the single-operator override this setting exists
-	// to replace, so it is refused rather than honored.
+	// A quorum of one would drop the second person for every check, so it is
+	// refused; override_single_operator is the exception, and age the only
+	// check it may name.
 	if cfg.OverrideMaxTTL != "" {
 		if _, err := ParseTTL(cfg.OverrideMaxTTL); err != nil {
 			return nil, fmt.Errorf("override_max_ttl: %w", err)
@@ -2273,6 +2288,11 @@ func Load(manifestDir, flagBucket, flagRegion, flagBuildRoot string, localConfig
 	}
 	if cfg.OverrideQuorum != 0 && cfg.OverrideQuorum < 2 {
 		return nil, fmt.Errorf("invalid override_quorum %d (want 2 or more: the requester plus at least one other identity)", cfg.OverrideQuorum)
+	}
+	for _, check := range cfg.OverrideSingleOperator {
+		if check != SingleOperatorAge {
+			return nil, fmt.Errorf("invalid override_single_operator entry %q: only %q may be listed, because every other check's refusal needs a second person to release", check, SingleOperatorAge)
+		}
 	}
 
 	// Discover mode: "" or "observe" — typo'd values fail loudly so operators

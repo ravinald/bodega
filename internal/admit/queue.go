@@ -85,8 +85,9 @@ type QueueResolution struct {
 
 // ApproveQueued resolves open row id by the action its check calls for: an
 // allow-list rule for allow-list, an exact pin in every profile that refused
-// it for profile, and an override request through the two-person flow for
-// every other check. A row whose refusal no override could waive is refused
+// it for profile, an override the actor releases alone for age when
+// override_single_operator lists it, and an override request through the
+// two-person flow for every other check. A row whose refusal no override could waive is refused
 // and the row left open.
 func ApproveQueued(ctx context.Context, adb *audit.DB, cfg *config.Config, id int64, actor string, a QueueApproval, now time.Time) (QueueResolution, error) {
 	if adb == nil {
@@ -268,7 +269,10 @@ func approveProfile(ctx context.Context, adb *audit.DB, cfg *config.Config, row 
 // approveOverride requests an override for the row's version and check, or
 // hands back the one already pending or active for it, so a row that
 // reopened while its override waited for a second approver does not file a
-// second request.
+// second request. Under a single-operator release only an active one is
+// handed back: a pending request filed before override_single_operator was
+// set would otherwise keep the version refused, so it is left as it was and
+// the release recorded beside it.
 func approveOverride(ctx context.Context, adb *audit.DB, cfg *config.Config, row audit.QueueRow, actor string, a QueueApproval, now time.Time) (audit.Override, error) {
 	if !slices.Contains(allChecks, row.Check) && !isIntegrationCheck(row.Check) {
 		return audit.Override{}, fmt.Errorf("%w: no approval is defined for check %q; `bodega queue dismiss %d` closes the row",
@@ -278,10 +282,11 @@ func approveOverride(ctx context.Context, adb *audit.DB, cfg *config.Config, row
 	if err != nil {
 		return audit.Override{}, err
 	}
+	single := row.Check == QueueAge && cfg.SingleOperator(QueueAge)
 	key := overrideNameKey(row.PkgType, row.PkgName)
 	for _, o := range existing {
 		if o.PkgType == row.PkgType && overrideNameKey(o.PkgType, o.PkgName) == key && o.PkgVersion == row.PkgVersion &&
-			o.Check == row.Check && (o.Status == audit.OverrideStatusPending || o.Status == audit.OverrideStatusActive) {
+			o.Check == row.Check && (o.Status == audit.OverrideStatusActive || o.Status == audit.OverrideStatusPending && !single) {
 			return o, nil
 		}
 	}
@@ -289,12 +294,16 @@ func approveOverride(ctx context.Context, adb *audit.DB, cfg *config.Config, row
 	if expires == "" {
 		expires = formatTTL(cfg.ResolveOverrideMaxTTL())
 	}
-	// Approving a queue row takes approve on the API and runs as the host's
-	// CLI otherwise, so the actor filing this request always counts.
-	return RequestOverride(ctx, adb, cfg, OverrideRequest{
+	req := OverrideRequest{
 		Type: row.PkgType, Name: row.PkgName, Version: row.PkgVersion, Check: row.Check,
 		Reason: fmt.Sprintf("queue #%d: %s", row.ID, a.Reason), Expires: expires,
-	}, audit.OverrideCaller{Identity: actor, Scope: audit.ScopeApprove}, now)
+	}
+	if single {
+		return releaseOverride(ctx, adb, cfg, req, actor, now)
+	}
+	// Approving a queue row takes approve on the API and runs as the host's
+	// CLI otherwise, so the actor filing this request always counts.
+	return RequestOverride(ctx, adb, cfg, req, audit.OverrideCaller{Identity: actor, Scope: audit.ScopeApprove}, now)
 }
 
 func recordQueueEvent(ctx context.Context, adb *audit.DB, row audit.QueueRow, actor string) {

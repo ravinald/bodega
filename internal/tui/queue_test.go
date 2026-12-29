@@ -70,6 +70,30 @@ func TestQueueViewDismissesAndRefusesMalware(t *testing.T) {
 	}
 }
 
+// With override_single_operator listing age, approving an age row in the Q
+// view says the version is released, by whom and until when, and names no
+// second approver.
+func TestQueueViewReleasesAgeForOneOperator(t *testing.T) {
+	adb, err := audit.Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = adb.Close() })
+	t.Setenv("SUDO_USER", "alice")
+	if err := adb.RecordRefusal(t.Context(), audit.QueueRefusal{PkgType: "npm", PkgName: "minimist", PkgVersion: "1.2.0", Check: admit.QueueAge},
+		time.Now().Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	v := newQueueView(adb, &config.Config{OverrideSingleOperator: []string{config.SingleOperatorAge}})
+	v.handleKey(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	typeKeys(v, "needed today")
+	v.handleKey(tea.KeyMsg{Type: tea.KeyEnter})
+	if !strings.Contains(v.status, "released past age") || !strings.Contains(v.status, "by alice alone") ||
+		!strings.Contains(v.status, "until ") || strings.Contains(v.status, "another identity") {
+		t.Errorf("status = %q", v.status)
+	}
+}
+
 // Q from the Sources pane opens the view, and Esc closes it.
 func TestQKeyOpensTheQueue(t *testing.T) {
 	m := newAppModel(&config.Config{}, nil, nil, nil, nil)

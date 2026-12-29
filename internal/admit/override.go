@@ -39,6 +39,16 @@ var ErrInvalidOverride = errors.New("invalid override request")
 // requester counts toward it is whether they hold approve now; both are
 // recorded with the request.
 func RequestOverride(ctx context.Context, adb *audit.DB, cfg *config.Config, req OverrideRequest, requester audit.OverrideCaller, now time.Time) (audit.Override, error) {
+	return fileOverride(ctx, adb, cfg, req, requester, false, now)
+}
+
+// releaseOverride records req as an override releaser approved alone at now,
+// under override_single_operator. Every refusal RequestOverride makes holds.
+func releaseOverride(ctx context.Context, adb *audit.DB, cfg *config.Config, req OverrideRequest, releaser string, now time.Time) (audit.Override, error) {
+	return fileOverride(ctx, adb, cfg, req, audit.OverrideCaller{Identity: releaser, Scope: audit.ScopeApprove}, true, now)
+}
+
+func fileOverride(ctx context.Context, adb *audit.DB, cfg *config.Config, req OverrideRequest, requester audit.OverrideCaller, single bool, now time.Time) (audit.Override, error) {
 	identity := requester.Identity
 	if adb == nil {
 		return audit.Override{}, errors.New("no audit store is open; overrides are recorded there")
@@ -91,6 +101,16 @@ func RequestOverride(ctx context.Context, adb *audit.DB, cfg *config.Config, req
 		RequestedAt: now.UTC(), ExpiresAt: now.Add(ttl).UTC(),
 		Quorum: cfg.ResolveOverrideQuorum(), RequesterCounts: requester.HoldsApprove(),
 		State: audit.OverridePending, Votes: []audit.OverrideVote{},
+	}
+	if single {
+		o.SingleOperator, o.RequesterCounts, o.State = true, true, audit.OverrideApproved
+		decided := now.UTC()
+		o.DecidedAt = &decided
+		if err := adb.InsertSingleOperatorOverride(ctx, o, now); err != nil {
+			return audit.Override{}, fmt.Errorf("record override: %w", err)
+		}
+		recordOverrideEvent(ctx, adb, o, identity, "approve", map[string]any{"reason": o.Reason, "single_operator": true})
+		return withStatus(o, now), nil
 	}
 	if err := adb.InsertOverride(ctx, o); err != nil {
 		return audit.Override{}, fmt.Errorf("record override: %w", err)
@@ -280,13 +300,21 @@ func ActiveOverride(ctx context.Context, adb *audit.DB, typ, name, version, chec
 
 // OverriddenCheck renders c, a failed check, as the entry an override admits
 // it under: status overridden, the override's id, and a detail naming the
-// failure, the approvers and the expiry. Every path that admits past a
-// failure through an override writes it this way.
+// failure, the approvers and the expiry. A single-operator release is
+// marked and names the one operator in place of the approvers. Every path
+// that admits past a failure through an override writes it this way.
 func OverriddenCheck(c audit.AdmissionCheck, o audit.Override) audit.AdmissionCheck {
 	c.Status = audit.CheckOverridden
 	c.Override = o.ID
+	expires := o.ExpiresAt.UTC().Format(time.RFC3339)
+	if o.SingleOperator {
+		c.SingleOperator = true
+		c.Detail = fmt.Sprintf("%s; overridden by %s (released by one operator, %s, under override_single_operator; expires %s)",
+			c.Detail, o.ID, o.RequestedBy, expires)
+		return c
+	}
 	c.Detail = fmt.Sprintf("%s; overridden by %s (approved by %s; expires %s)",
-		c.Detail, o.ID, strings.Join(o.Approvers(), ", "), o.ExpiresAt.UTC().Format(time.RFC3339))
+		c.Detail, o.ID, strings.Join(o.Approvers(), ", "), expires)
 	return c
 }
 
