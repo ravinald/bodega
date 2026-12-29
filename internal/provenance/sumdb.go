@@ -295,31 +295,53 @@ type sumdbOps struct {
 	hash string
 }
 
+// remoteReadAttempts is how many times ReadRemote asks for one path. A
+// single read that stalls past Timeout, drops or answers 5xx would otherwise
+// make the version unknown and refuse it, though the next request is served.
+const remoteReadAttempts = 2
+
+// ReadRemote reads path, asking again when the failure is one a second
+// request can get past: a transport error, a timeout or a 5xx. Any other
+// status and an oversized answer are the database's answer, returned at once.
 func (o *sumdbOps) ReadRemote(path string) ([]byte, error) {
+	var (
+		body  []byte
+		again bool
+		err   error
+	)
+	for range remoteReadAttempts {
+		if body, again, err = o.readRemoteOnce(path); err == nil || !again {
+			break
+		}
+	}
+	return body, err
+}
+
+func (o *sumdbOps) readRemoteOnce(path string) (body []byte, again bool, err error) {
 	d := o.d
 	url := d.cfg.URL + path
 	ctx, cancel := context.WithTimeout(context.Background(), d.cfg.Timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, fmt.Errorf("%s%s: %s: %v", errRemoteRead, o.tag, url, err)
+		return nil, false, fmt.Errorf("%s%s: %s: %v", errRemoteRead, o.tag, url, err)
 	}
 	resp, err := d.cfg.HTTP.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("%s%s: %s: %v", errRemoteRead, o.tag, url, err)
+		return nil, true, fmt.Errorf("%s%s: %s: %v", errRemoteRead, o.tag, url, err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s%s: %s answered %d %s", errRemoteRead, o.tag, url, resp.StatusCode, http.StatusText(resp.StatusCode))
+		return nil, resp.StatusCode >= 500, fmt.Errorf("%s%s: %s answered %d %s", errRemoteRead, o.tag, url, resp.StatusCode, http.StatusText(resp.StatusCode))
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, d.cfg.MaxBytes+1))
+	body, err = io.ReadAll(io.LimitReader(resp.Body, d.cfg.MaxBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("%s%s: %s: %v", errRemoteRead, o.tag, url, err)
+		return nil, true, fmt.Errorf("%s%s: %s: %v", errRemoteRead, o.tag, url, err)
 	}
 	if int64(len(body)) > d.cfg.MaxBytes {
-		return nil, fmt.Errorf("%s%s: %s answered more than %d bytes", errRemoteRead, o.tag, url, d.cfg.MaxBytes)
+		return nil, false, fmt.Errorf("%s%s: %s answered more than %d bytes", errRemoteRead, o.tag, url, d.cfg.MaxBytes)
 	}
-	return body, nil
+	return body, false, nil
 }
 
 func (o *sumdbOps) latestFile() string { return o.d.name + "/latest" }

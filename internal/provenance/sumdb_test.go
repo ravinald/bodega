@@ -398,6 +398,63 @@ func TestChecksumDatabaseReplacesFailedClient(t *testing.T) {
 	}
 }
 
+// TestChecksumDatabaseAsksAgainAfterATransientFailure: one lookup that
+// stalls past the timeout, or answers 5xx, while the next request is served,
+// must not refuse the version. A 404 is the database's answer and is asked
+// once.
+func TestChecksumDatabaseAsksAgainAfterATransientFailure(t *testing.T) {
+	key := sumdbtest.NewKey(t)
+	m := sumdbtest.NewModule(t, testModule, "v1.2.3", "x")
+	lookup := "/lookup/" + testModule + "@v1.2.3"
+	for _, tc := range []struct {
+		name string
+		fail func(w http.ResponseWriter, r *http.Request)
+	}{
+		{"stall past the timeout", func(_ http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+		}},
+		{"503", func(w http.ResponseWriter, _ *http.Request) { http.Error(w, "busy", http.StatusServiceUnavailable) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := sumdbtest.New(t, key)
+			log.AddModule(m)
+			var mu sync.Mutex
+			failed := false
+			log.Wrap = func(w http.ResponseWriter, r *http.Request, db http.Handler) {
+				mu.Lock()
+				first := r.URL.Path == lookup && !failed
+				failed = failed || first
+				mu.Unlock()
+				if first {
+					tc.fail(w, r)
+					return
+				}
+				db.ServeHTTP(w, r)
+			}
+			d := NewChecksumDatabase(ChecksumDatabaseConfig{URL: log.URL, Key: key.Verifier, Store: &memTrees{}, Timeout: 200 * time.Millisecond})
+			pm, ve := gomodEntry("v1.2.3")
+			if r := d.Check(context.Background(), pm, ve); r.ChecksumDatabase.Outcome != audit.ProvenanceVerified || r.Action != policy.ActionPass {
+				t.Fatalf("outcome %q action %q, want verified after one failed read: %s", r.ChecksumDatabase.Outcome, r.Action, r.Reason)
+			}
+			if n := log.Hits(lookup); n != 2 {
+				t.Errorf("%d record fetches, want 2: the failed one and the one asked again", n)
+			}
+		})
+	}
+
+	log := sumdbtest.New(t, key)
+	pm, ve := gomodEntry("v1.2.3")
+	if r := newTestDatabase(log, &memTrees{}).Check(context.Background(), pm, ve); r.ChecksumDatabase.Outcome != audit.ProvenanceUnknown {
+		t.Fatalf("404: outcome %q, want unknown: %s", r.ChecksumDatabase.Outcome, r.Reason)
+	}
+	if n := log.Hits(lookup); n != 1 {
+		t.Errorf("404 asked %d times, want once", n)
+	}
+}
+
 // TestChecksumDatabaseReadOnlyWritesNoTreeHead: a read-only checker reads
 // the stored head and verifies against it, and moves nothing.
 func TestChecksumDatabaseReadOnlyWritesNoTreeHead(t *testing.T) {

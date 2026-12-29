@@ -318,9 +318,11 @@ func TestReviewSimulationDoesNotInventChecksumPolicyChanges(t *testing.T) {
 	log := sumdbtest.New(t, sumdbtest.NewKey(t))
 	m := sumdbtest.NewModule(t, "example.com/widget", "v1.2.3", "published")
 	log.AddModule(m)
+	// The outage covers the first check's read and the one retry the checker
+	// makes after a 5xx, so that check answers unknown.
 	var lookups atomic.Int32
 	log.Wrap = func(w http.ResponseWriter, r *http.Request, db http.Handler) {
-		if strings.HasPrefix(r.URL.Path, "/lookup/") && lookups.Add(1) == 1 {
+		if strings.HasPrefix(r.URL.Path, "/lookup/") && lookups.Add(1) <= 2 {
 			http.Error(w, "temporary outage", http.StatusServiceUnavailable)
 			return
 		}
@@ -345,8 +347,8 @@ func TestReviewSimulationDoesNotInventChecksumPolicyChanges(t *testing.T) {
 	if len(sim.Changes) != 0 {
 		t.Errorf("unchanged policy invented a decision change: %+v", sim.Changes)
 	}
-	if got := lookups.Load(); got != 1 {
-		t.Errorf("simulation fetched the same checksum record %d times, want one shared answer", got)
+	if got := lookups.Load(); got != 2 {
+		t.Errorf("simulation fetched the same checksum record %d times, want one shared answer (a read and its retry)", got)
 	}
 }
 
