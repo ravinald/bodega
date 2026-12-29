@@ -53,10 +53,14 @@ type Override struct {
 	// their token held approve at request time, or they requested on the
 	// host's CLI. Recorded with the request, so a later change to the token
 	// does not rewrite it.
-	RequesterCounts bool           `json:"requester_counts"`
-	State           string         `json:"state"`
-	DecidedAt       *time.Time     `json:"decided_at,omitempty"`
-	Votes           []OverrideVote `json:"votes"`
+	RequesterCounts bool `json:"requester_counts"`
+	// SingleOperator marks an override one operator released alone under
+	// override_single_operator: approved when it was requested, with Quorum
+	// still the override_quorum in force then and never met.
+	SingleOperator bool           `json:"single_operator"`
+	State          string         `json:"state"`
+	DecidedAt      *time.Time     `json:"decided_at,omitempty"`
+	Votes          []OverrideVote `json:"votes"`
 	// Status is StatusAt the moment a listing was taken. It is never stored.
 	Status string `json:"status,omitempty"`
 	// ApprovalsNeeded is Remaining when the override was read. It is never
@@ -141,8 +145,11 @@ func (o Override) Approvers() []string {
 }
 
 // Remaining is how many more counted approvals the override needs, zero
-// once it has the quorum.
+// once it has the quorum or when one operator released it.
 func (o Override) Remaining() int {
+	if o.SingleOperator {
+		return 0
+	}
 	return max(o.Quorum-len(o.Approvers()), 0)
 }
 
@@ -186,6 +193,20 @@ func (a *DB) InsertOverride(ctx context.Context, o Override) error {
 		o.ID, o.PkgType, o.PkgName, o.PkgVersion, o.Check, o.Reason,
 		o.RequestedBy, formatOverrideTime(o.RequestedAt), formatOverrideTime(o.ExpiresAt), o.Quorum, OverridePending,
 		o.RequesterCounts)
+	return err
+}
+
+// InsertSingleOperatorOverride records o as approved and decided at now, by
+// its requester alone, in the one statement that creates it: a release is
+// never on file as pending, where a crash between two writes could leave it.
+func (a *DB) InsertSingleOperatorOverride(ctx context.Context, o Override, now time.Time) error {
+	_, err := a.writer().ExecContext(ctx, `
+		INSERT INTO overrides (id, pkg_type, pkg_name, pkg_version, check_name, reason,
+			requested_by, requested_at, expires_at, quorum, state, decided_at, requester_counts, single_operator)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)`,
+		o.ID, o.PkgType, o.PkgName, o.PkgVersion, o.Check, o.Reason,
+		o.RequestedBy, formatOverrideTime(o.RequestedAt), formatOverrideTime(o.ExpiresAt), o.Quorum, OverrideApproved,
+		formatOverrideTime(now))
 	return err
 }
 
@@ -300,7 +321,7 @@ func (a *DB) ListOverrides(ctx context.Context, f OverrideFilter) ([]Override, e
 }
 
 const overrideColumns = `id, pkg_type, pkg_name, pkg_version, check_name, reason,
-	requested_by, requested_at, expires_at, quorum, state, decided_at, requester_counts`
+	requested_by, requested_at, expires_at, quorum, state, decided_at, requester_counts, single_operator`
 
 type queryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
@@ -327,7 +348,7 @@ func scanOverride(s rowScanner) (Override, error) {
 	var o Override
 	var requested, expires, decided string
 	if err := s.Scan(&o.ID, &o.PkgType, &o.PkgName, &o.PkgVersion, &o.Check, &o.Reason,
-		&o.RequestedBy, &requested, &expires, &o.Quorum, &o.State, &decided, &o.RequesterCounts); err != nil {
+		&o.RequestedBy, &requested, &expires, &o.Quorum, &o.State, &decided, &o.RequesterCounts, &o.SingleOperator); err != nil {
 		return o, err
 	}
 	var err error

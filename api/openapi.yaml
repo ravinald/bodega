@@ -2351,7 +2351,11 @@ paths:
         rule for `allow-list`, an exact pin in every profile that refused it
         for `profile`, and a two-person override request for every other
         check, or the override already pending or active for that version
-        and check. Like the override routes it requires a token bound to an
+        and check. With `override_single_operator` listing `age`, an `age`
+        row is instead released at once by the caller alone: the answer's
+        override is approved, active and `single_operator`, and a pending
+        request for the version is left as it was (an active override is
+        still handed back). Every other check keeps the two-person request. Like the override routes it requires a token bound to an
         identity, which is recorded as the actor, and the token must hold
         `approve`: approving writes an allow-list rule or a profile pin. A row
         refused as known
@@ -3142,7 +3146,9 @@ components:
       description: |
         A request to admit one version past one check's failure. Identities
         are compared as plain strings: the CLI records the operator, the API
-        the identity a token is bound to.
+        the identity a token is bound to. A `single_operator` override was
+        released by its requester alone from the queue under
+        `override_single_operator`, and was approved when it was requested.
       properties:
         id:
           type: string
@@ -3173,6 +3179,13 @@ components:
             Whether the requester counts toward the quorum: their token held
             `approve` at request time, or they requested on the host's CLI.
             Recorded with the request.
+        single_operator:
+          type: boolean
+          description: |
+            One operator released the version alone, from an `age` queue row
+            under `override_single_operator`. `quorum` keeps the
+            `override_quorum` in force then, which this override did not need.
+            The admission row's `overridden` check entry carries the same mark.
         approvals_needed:
           type: integer
           description: How many more counted approvals a pending override needs; 0 once it is not pending
@@ -3250,7 +3263,12 @@ components:
           description: The reason the last refusal gave the client
         unwaivable:
           type: string
-          description: Why the row can never be approved; absent when it can
+          description: |
+            Why the row can never be approved; absent when it can. The
+            admission check entry the refusal came from carries the same
+            field. An approved `age` row is released by one approver alone
+            when `override_single_operator` lists `age`; every other
+            approvable row files a two-person override request.
         profiles:
           type: array
           items:

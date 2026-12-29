@@ -31,12 +31,16 @@ Expect to repeat the round for each level of dependencies: `pip install requests
 
 ## One operator
 
-An [override](usage.md#bodega-override) of a blocked version needs two people.
+An [override](usage.md#bodega-override) of a blocked version needs two people, with one exception.
 [`override_quorum`](usage.md#bodega-override) cannot go below 2, and an approval does not count when the requester minted the approver's [token](usage.md#token).
-If one person mints every token, no override can be approved.
+If one person mints every token, no two-person override can be approved.
 
-Run the checks in `warn` instead of `block`, or arrange a second approver before you enforce.
-[Rolling out enforcement](usage.md#rolling-out-enforcement) covers the order, and [#465](https://github.com/ravinald/bodega/issues/465) tracks a single-operator mode.
+The exception is [`override_single_operator`](usage.md#bodega-override).
+With `age` listed, the one operator approves an `age` row in [`bodega queue`](usage.md#bodega-queue) and the version is released at once, with a reason, an expiry and a `single_operator` mark on every record of it.
+It covers `age` and nothing else.
+The `osv`, `upstream_provenance`, `name_similarity` and integration refusals cannot be released alone, so with one operator set `age` to `block` and keep those checks on `warn` unless a second person can approve.
+[`bodega doctor`](usage.md#bodega-doctor) warns while the key is set; remove it once a second person holds `approve`.
+[Rolling out enforcement](usage.md#rolling-out-enforcement) covers the order.
 
 ## Alerting
 

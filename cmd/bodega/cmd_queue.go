@@ -39,6 +39,10 @@ approve does what the row's check calls for:
                and gomod, the suggested host or URL prefix for the others
   profile      pins the version in every profile that refused it, as
                'bodega profile pin' does, with the reason on the entry
+  age          with override_single_operator listing age, releases the
+               version at once: an override the approver alone records,
+               with the reason and the expiry, marked single_operator;
+               otherwise as every other check
   other checks requests a two-person override for the version (bodega
                override), which applies once override_quorum identities
                approve it; --expires defaults to override_max_ttl
@@ -143,6 +147,12 @@ func newQueueApproveCmd(gf *globalFlags) *cobra.Command {
 				fmt.Printf("Approved %d: pinned %s in profile %s.\n", q.ID, queueSubject(q), strings.Join(res.Profiles, ", "))
 			case res.Override != nil:
 				o := res.Override
+				if o.SingleOperator && o.Status == audit.OverrideStatusActive {
+					fmt.Printf("Approved %d: released %s past %s as %s, by %s alone under override_single_operator, until %s.\n",
+						q.ID, queueSubject(q), o.Check, o.ID, o.RequestedBy, o.ExpiresAt.Format(time.RFC3339))
+					fmt.Printf("bodega override reject %s ends it sooner.\n", o.ID)
+					break
+				}
 				if o.Status == audit.OverrideStatusActive {
 					fmt.Printf("Approved %d: override %s already applies to %s until %s.\n",
 						q.ID, o.ID, queueSubject(q), o.ExpiresAt.Format(time.RFC3339))

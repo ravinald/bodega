@@ -2043,7 +2043,7 @@ func isZeroJSON(raw json.RawMessage) bool {
 // postureChecks names the server-posture rows in the order doctor prints them.
 // The set is fixed so the table has the same shape on a host with an install
 // and one without, which is what lets a pipeline diff the output.
-var postureChecks = []string{"policy-coverage", "policy-ignored", "policy-ecosystem", "policy-mode", "token-scope"}
+var postureChecks = []string{"policy-coverage", "policy-ignored", "policy-ecosystem", "policy-mode", "override-single-operator", "token-scope"}
 
 // postureStore is the read surface the posture checks need. An interface so
 // they can be driven against a store built by hand, without a config file or
@@ -2158,6 +2158,7 @@ func serverPosture(ctx context.Context, store postureStore, cfg *config.Config) 
 		policyIgnored(ages, osvs, provs),
 		policyEcosystem(ages, osvs),
 		policyMode(rules, modes),
+		overrideSingleOperator(cfg),
 	}
 	tokens, err := store.ListTokens(ctx)
 	if err != nil {
@@ -2171,6 +2172,22 @@ func serverPosture(ctx context.Context, store postureStore, cfg *config.Config) 
 	}
 	now := time.Now()
 	return append(append(findings, tokenScope(tokens, now)...), approveReach(tokens, binds, cfg, now))
+}
+
+// overrideSingleOperator warns while override_single_operator lets one
+// operator release a check's refusals alone. It is meant for an install one
+// person runs, and outlives the day a second person can approve.
+func overrideSingleOperator(cfg *config.Config) host.Finding {
+	f := host.Finding{Check: "override-single-operator", Status: host.StatusOK,
+		Detail: "override_single_operator is off: every override needs override_quorum identities"}
+	if cfg == nil || len(cfg.OverrideSingleOperator) == 0 {
+		return f
+	}
+	f.Status = host.StatusWarn
+	f.Detail = fmt.Sprintf("override_single_operator lists %s: one operator can release a version refused by it from the queue alone",
+		strings.Join(cfg.OverrideSingleOperator, ", "))
+	f.Remediation = "remove override_single_operator from config.json once a second person holds approve"
+	return f
 }
 
 // tokenScope warns once for each unexpired token that is broader than one

@@ -5231,3 +5231,25 @@ func TestDoctorConfigureSkipsAbsentNpm(t *testing.T) {
 		})
 	}
 }
+
+// The override-single-operator row warns while the key lists a check, naming
+// the key, the check and when to remove it, and is OK while it is off. On a
+// host with no install it is N/A beside the other posture rows.
+func TestDoctorOverrideSingleOperatorRow(t *testing.T) {
+	for _, cfg := range []*config.Config{nil, {}, {OverrideSingleOperator: []string{}}} {
+		if f := findingFor(t, serverPosture(context.Background(), fakePosture{}, cfg), "override-single-operator"); f.Status != host.StatusOK {
+			t.Errorf("key off (%+v): %+v, want OK", cfg, f)
+		}
+	}
+	f := findingFor(t, serverPosture(context.Background(), fakePosture{}, &config.Config{OverrideSingleOperator: []string{"age"}}), "override-single-operator")
+	if f.Status != host.StatusWarn || !strings.Contains(f.Detail, "override_single_operator lists age") ||
+		!strings.Contains(f.Remediation, "remove override_single_operator") || !strings.Contains(f.Remediation, "second person holds approve") {
+		t.Errorf("key set: %+v, want WARN naming the key, the check and the remedy", f)
+	}
+	if na := findingFor(t, postureUnavailable("no bodega install"), "override-single-operator"); na.Status != host.StatusNA {
+		t.Errorf("no install: %+v, want N/A", na)
+	}
+	if skip := findingFor(t, postureSkipped("unreadable", "fix it"), "override-single-operator"); skip.Status != host.StatusSkip {
+		t.Errorf("unreadable store: %+v, want SKIP", skip)
+	}
+}

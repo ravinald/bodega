@@ -27,7 +27,7 @@ For clients configured to use it, bodega has a few jobs:
   Push images, Helm charts, and other artifacts into the configured OCI namespace.
   A published package name is served from bodega alone, never merged with a public package of the same name.
 - **Admits versions by policy.** A version can be held back by its publish age, an OSV advisory or malware record, failed upstream provenance, a source allow-list, a name close to a popular package, or an external feed such as a malware list.
-  An operator can lift a block, but only with a second approver and only for a limited time.
+  An operator can lift a block for a limited time, with a second approver, or alone for an age block on an install one person runs.
 - **Signs what it generates.** The apt and FreeBSD repositories bodega builds are signed with its own keys, and it can attest the artifacts it stores.
 - **Knows who fetched what.** [Tokens](docs/usage.md#token), OIDC sign-in, and network bindings tie each request to a host or a person, and [scopes](docs/usage.md#scope) separate reading, writing, administration, approvals, and token management.
 - **Checks the hosts too.** [`bodega doctor`](docs/usage.md#bodega-doctor) and a served `setup.sh` configure clients, and osquery inventory compares what each host installed with what bodega served it.

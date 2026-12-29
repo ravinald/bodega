@@ -6512,6 +6512,7 @@ bodega override <request|approve|reject|list>
 
 An override admits one version past one check's failure.
 One identity requests it, identities holding `approve` approve it, and it applies only until it expires.
+On an install one person runs, [`override_single_operator`](#bodega-override) lets that person release an `age` refusal from the queue alone.
 
 > **`bodega pkg create` no longer asks "Proceed anyway? [y/N]".** That prompt let the one operator at the terminal admit a version the allow-list refused, and the row it wrote looked like any other create. An allow-list refusal on `pkg create` is now final, like every other surface's, and the error prints the `bodega override request` command for that version and check. Older admission rows decided under the prompt keep their `override` check entry.
 
@@ -6542,12 +6543,23 @@ A pypi name matches in its PEP 503 form, so `Foo_Bar` and `foo-bar` are the same
 `--expires` is a duration from the request, `7d` or `72h`.
 It is required, and capped by [`override_max_ttl`](#configuration):
 
-| Key                | Default | Effect                                                                                                                                                             |
-| ------------------ | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `override_max_ttl` | `30d`   | The longest `--expires` a request may ask for. `<N>d` or a Go duration.                                                                                            |
-| `override_quorum`  | `2`     | How many distinct identities holding `approve` must approve, the requester included when they count. Below 2 fails the config load: 1 is the prompt this replaced. |
+| Key                        | Default | Effect                                                                                                                                                                                   |
+| -------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `override_max_ttl`         | `30d`   | The longest `--expires` a request may ask for. `<N>d` or a Go duration.                                                                                                                  |
+| `override_quorum`          | `2`     | How many distinct identities holding `approve` must approve, the requester included when they count. Below 2 fails the config load: 1 is the prompt this replaced.                       |
+| `override_single_operator` | `[]`    | The checks whose [queue](#bodega-queue) rows one operator may release alone. `age` is the only value accepted; any other fails the config load. Unset and `[]` both mean off. See below. |
 
 The quorum is recorded with each request when it is made, so changing `override_quorum` neither strands a request already half approved nor lets one through on fewer approvals than it was asked under.
+
+**One operator.** An override needs two people unless `override_single_operator` lists `age`, which is for an install one person runs.
+Then [`bodega queue approve`](#bodega-queue) on an `age` row, from the CLI, the TUI or `POST /api/v1/queue/{id}/approve`, records an override that applies at once: approved and decided when it is made, requested by the approver, for that one version and check, with the reason and an expiry (`--expires`, default `override_max_ttl`).
+The reason, expiry and unwaivable-check refusals of `request` still hold, and a refused release leaves the row open.
+
+The override keeps the configured `override_quorum` in its `quorum` field and carries `single_operator: true`; `list` shows `single operator` in its APPROVALS column.
+A pending request for the same version and check, filed before the key was set, is left as it was and does not keep the version refused.
+`bodega override request --check age`, `POST /api/v1/overrides` and every other check keep the two-person rule: their refusals say something about the package, where an age refusal says only that the version is new.
+The operator who released the version ends the release early with `bodega override reject <id>`.
+Removing the key stops new releases and leaves the recorded ones to their expiry; [`bodega doctor`](#bodega-doctor) warns under `override-single-operator` while it is set.
 
 **Who counts.** The quorum counts identities holding `approve`:
 
@@ -6597,6 +6609,7 @@ Identities are compared as plain strings across both surfaces, so `alice` at the
 See [the threat model](threat-model.md#two-person-overrides) for what that does and does not prove.
 
 **What an override does.** Once approved, the next admission of that version records the named check with status `overridden`, the override's id in its `override` field, and a detail naming the original failure, the approvers and the expiry.
+For a single-operator release the entry also carries `single_operator: true`, and the detail says one operator released the version and names them in place of the approvers.
 The check's `action` still says `block`.
 The other checks run as they always do: an allow-list override does not skip OSV, and no override admits a version another check refuses as unwaivable.
 It applies on every path that admits a version: `pkg import`, `pkg edit`, `pkg create`, `POST /api/v1/packages`, bulk import, a build's fetch, a proxy fill, and a [re-vet](#bodega-policy-revet).
@@ -6619,7 +6632,9 @@ A re-vet does not run `name_similarity` or integration checks, so an expired ove
 
 **Audit.** Each request, approval and rejection writes an `override` event (`bodega audit events --type override`) with status `requested`, `approve` or `reject` and the id, check, state, approvers, quorum and expiry in its details.
 A `requested` event also records `requester_counts` and `approvals_needed`; a vote event records the voter's `scope` and, for an approval that did not count, `not_counted`.
-The requests and votes themselves live in the `overrides` and `override_votes` tables of the embedded SQLite store (migrations 032 and 038), beside the allow-list.
+A single-operator release writes one `approve` event and no `requested` one, with `single_operator: true` and the reason in its details.
+The requests and votes themselves live in the `overrides` and `override_votes` tables of the embedded SQLite store (migrations 032, 038 and 052), beside the allow-list.
+Downgrading past migration 052 marks every single-operator release `rejected`, since an older binary would read it as approved by its quorum.
 
 An `allowlist` override admits past the allow-list a build's fetch and a proxy fill each run before admission, and the admission row records it `overridden`.
 On a proxy request for a package's index (a packument, a simple page, an `@v/list`), an `allowlist` override on any version of the package lets the index through, because a host pinned to that version reads the index before the artifact; the artifact of any other version is still refused.
@@ -6720,7 +6735,7 @@ bodega queue dismiss 14 --reason "typo of lodash"
 | Check                    | Written by                                                                                      | `approve` does                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------------------------ | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `allow-list`             | The proxy's upstream allow-list gate, and the apt pool when every configured archive is refused | Adds an allow-list rule. For npm, pypi, cargo and gomod it is the exact name refused; for the host and URL-prefix types it is the host or prefix `bodega discover` would suggest. An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits of a popular one is refused and the row left open, naming the popular package; rerun with `--confirm-near-popular <that name>` to add the rule. |
-| `age`                    | The proxy fill's age gate                                                                       | Requests an override (below)                                                                                                                                                                                                                                                                                                                                                                                        |
+| `age`                    | The proxy fill's age gate                                                                       | Requests an override (below), or with `override_single_operator` listing `age` releases the version at once                                                                                                                                                                                                                                                                                                         |
 | `osv`                    | The proxy fill's OSV gate, for an advisory                                                      | Requests an override                                                                                                                                                                                                                                                                                                                                                                                                |
 | `malware`                | The proxy's malware gate, and the OSV gate when the record is `MAL-`                            | Refused; dismiss it                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `upstream_provenance`    | The proxy fill's provenance gate                                                                | Requests an override, or is refused when the provenance was `invalid`                                                                                                                                                                                                                                                                                                                                               |
@@ -6731,6 +6746,10 @@ bodega queue dismiss 14 --reason "typo of lodash"
 An override request goes through [`bodega override`](#bodega-override): the operator who approves the row is the requester, and the version is admitted once `override_quorum` identities have approved it, so with the default quorum a second person runs [`bodega override approve <id>`](#bodega-override), which `approve` prints.
 `--expires` defaults to `override_max_ttl`.
 Approving a row whose version already has a pending or active override for that check resolves it into that override rather than filing a second request.
+
+With [`override_single_operator`](#bodega-override) listing `age`, approving an `age` row instead records an override the approver alone releases, applied at once with the reason and the expiry and marked `single_operator`; `approve` prints who released it and until when, and names no second approver.
+A pending request for that version is left as it was; an active override is still handed back.
+Every other check keeps the two-person flow with the key set.
 A profile has no two-person flow, so a profile row is a single-operator exception recorded with its reason.
 
 `approve` refuses a `malware` row, an `integration:<instance>` row from a malware-list `MALWARE` hit, and an `upstream_provenance` row whose outcome was `invalid`, naming the check: these say the version is hostile, and an override never admits them either.
@@ -7219,6 +7238,7 @@ All fields are optional.
   "revet_webhook_secret": "",
   "override_max_ttl": "30d",
   "override_quorum": 2,
+  "override_single_operator": [],
   "apt_codename": "noble",
   "apt_suites": ["noble"],
   "apt_signing_name": "",

@@ -16,13 +16,15 @@ import (
 
 // newOverrideCmd is the two-person exception process: one identity requests
 // an override for one check on one version, and it applies only once enough
-// other identities approve it.
+// other identities approve it. The single-operator release of an age row is
+// filed through the queue, not here.
 func newOverrideCmd(gf *globalFlags) *cobra.Command {
 	parent := &cobra.Command{
 		Use:   "override <request|approve|reject|list>",
 		Short: "Request and approve time-limited, two-person overrides of a blocked admission",
 		Long: `override admits one version past one check's failure, once identities other
-than the requester approve it, until it expires.
+than the requester approve it, until it expires. The one-operator exception
+for age is below.
 
   request <type> <name> <version> --check <check> --reason <text> --expires <duration>
   approve <id>
@@ -36,7 +38,16 @@ while a write-only API token (a CI pipeline) needs two approvers. The requester
 can never approve their own request, and one identity voting twice counts once.
 An approval from a token the requester minted, or through an identity binding
 the requester made, is recorded but does not count. A rejection cancels it for
-good, an approved one included. Rejecting needs approve like approving does, so
+good, an approved one included.
+
+The one exception is override_single_operator, for an install one person
+runs. With age listed there, 'bodega queue approve' on an age row records an
+override the approver alone releases at once, with the reason and the
+expiry, marked single_operator in every record and shown as "single
+operator" in list. 'bodega override request --check age' and every other
+check keep the two-person rule: their refusals say something about the
+package, where an age refusal says only that the version is new. The
+releaser ends a release early with 'bodega override reject <id>'. Rejecting needs approve like approving does, so
 a requester holding only write (CI) withdraws a request from the host's CLI or
 through someone holding approve, not with its own token.
 
@@ -156,6 +167,15 @@ func newOverrideVoteCmd(gf *globalFlags, approve bool) *cobra.Command {
 	return c
 }
 
+// overrideApprovals is o's APPROVALS cell: counted approvers against the
+// quorum, or "single operator" for a release no quorum decided.
+func overrideApprovals(o audit.Override) string {
+	if o.SingleOperator {
+		return "single operator"
+	}
+	return fmt.Sprintf("%d/%d", len(o.Approvers()), o.Quorum)
+}
+
 // requesterCounted says whether o's requester counts toward its quorum.
 func requesterCounted(o audit.Override) string {
 	if o.RequesterCounts {
@@ -209,8 +229,8 @@ func newOverrideListCmd(gf *globalFlags) *cobra.Command {
 			tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 			fmt.Fprintln(tw, "ID\tSTATUS\tPACKAGE\tCHECK\tAPPROVALS\tREQUESTED BY\tEXPIRES\tREASON")
 			for _, o := range list {
-				fmt.Fprintf(tw, "%s\t%s\t%s/%s@%s\t%s\t%d/%d\t%s\t%s\t%s\n", o.ID, o.Status,
-					o.PkgType, o.PkgName, o.PkgVersion, o.Check, len(o.Approvers()), o.Quorum,
+				fmt.Fprintf(tw, "%s\t%s\t%s/%s@%s\t%s\t%s\t%s\t%s\t%s\n", o.ID, o.Status,
+					o.PkgType, o.PkgName, o.PkgVersion, o.Check, overrideApprovals(o),
 					o.RequestedBy+" ("+requesterCounted(o)+")", o.ExpiresAt.Format(time.RFC3339), o.Reason)
 			}
 			return tw.Flush()
