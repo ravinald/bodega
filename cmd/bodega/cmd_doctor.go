@@ -2355,17 +2355,29 @@ func policyMode(rules []audit.PolicyInfo, modes []audit.AdmissionMode) host.Find
 			byDefault = append(byDefault, eco)
 		}
 	}
+	// A set pypi mode proxies distributions no entry names, which it did not
+	// before #463, so an install that set one earlier starts fetching on
+	// upgrade. The row says so for as long as it holds.
+	pypi := ""
+	switch {
+	case set[manifest.TypePypi] == audit.ModeOpen:
+		pypi = "; pypi is set open, so a distribution no manifest entry names is fetched from pypi_upstream"
+	case set[manifest.TypePypi] == audit.ModeListed && hasRules[manifest.TypePypi]:
+		pypi = "; pypi is set listed, so a distribution no manifest entry names is fetched from pypi_upstream when an allow-list rule names it"
+	}
 	if len(byDefault) == 0 {
 		f.Detail = "every open ecosystem was set open with `bodega policy mode set`"
 		if len(chosen) == 0 {
 			f.Detail = "no ecosystem is in open admission mode"
 		}
+		f.Detail += pypi
 		return f
 	}
 	f.Detail = "open because it has no allow-list rules, not because a mode was set: " + strings.Join(byDefault, ", ")
 	if len(chosen) > 0 {
 		f.Detail += "; set open: " + strings.Join(chosen, ", ")
 	}
+	f.Detail += pypi
 	f.Remediation = "bodega policy mode set " + byDefault[0] + " open to record the choice, or listed to admit only allow-listed names"
 	return f
 }

@@ -16,6 +16,7 @@ import (
 
 	"net/http"
 
+	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/builder"
 	"github.com/ravinald/bodega/internal/manifest"
 )
@@ -146,13 +147,16 @@ func (s *Server) handlePypiPackage(w http.ResponseWriter, r *http.Request) {
 	// which every client asking for JSON also accepts. The value goes out
 	// unescaped: pypi.org matches the raw query, and answers HTML to
 	// format=application%2Fvnd.pypi.simple.v1%2Bjson.
-	if pkg != nil && packageMode(pkg) == manifest.ModeProxy {
+	//
+	// A distribution no entry names takes the same path when an operator
+	// opened pypi to it; see pypiOpenFor.
+	if (pkg != nil && packageMode(pkg) == manifest.ModeProxy) || (pkg == nil && s.pypiOpenFor(r.Context(), normalized)) {
 		w.Header().Add("Vary", "Accept")
 		upstream := s.pypiSimpleURL(normalized)
-		fetch, key := upstream, "pypi/simple/"+normalized+"/index.html"
 		wantJSON := pypiWantsJSON(r.Header.Get("Accept"))
+		fetch, key := upstream, pypiSimpleKey(normalized, wantJSON)
 		if wantJSON {
-			fetch, key = upstream+"?format="+pypiSimpleJSON, "pypi/simple/"+normalized+"/index.json"
+			fetch = upstream + "?format=" + pypiSimpleJSON
 		}
 		rw := &pypiIndexWriter{ResponseWriter: w, indexURL: upstream, pkg: pkgName, permit: permit, wantJSON: wantJSON,
 			withhold: s.indexWithholdFor(r, manifest.TypePypi, normalized)}
@@ -408,7 +412,7 @@ func (s *Server) handlePypiWheel(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if pkg != nil && packageMode(pkg) == manifest.ModeProxy {
+		if (pkg != nil && packageMode(pkg) == manifest.ModeProxy) || (pkg == nil && s.pypiOpenFor(r.Context(), normalized)) {
 			if s.refuseWithheld(w, r, manifest.TypePypi, normalized, distVersion) {
 				return
 			}
@@ -426,14 +430,16 @@ func (s *Server) handlePypiWheel(w http.ResponseWriter, r *http.Request) {
 			index := s.pypiSimpleURL(normalized)
 			s.recordNoManifest(r.Context(), r, manifest.TypePypi, normalized, distVersion, index)
 
-			// pypi wheels stay catalog-only where npm tarballs proxy, and the
-			// index read is only half the reason. The other half is that no
-			// client is refused by it: /pypi/simple/{dist}/ republishes an
-			// upstream index for a proxy-mode distribution only, and lists
-			// stored wheels otherwise, so an uncatalogued distribution never
-			// acquires a wheel URL for anything to follow. Opening this route
+			// pypi wheels stay catalog-only by default where npm tarballs
+			// proxy, and the index read is only half the reason. The other
+			// half is that no client is refused by it: /pypi/simple/{dist}/
+			// republishes an upstream index for a proxy-mode distribution, or
+			// for one pypiOpenFor admits, and lists stored wheels otherwise,
+			// so an uncatalogued distribution outside both never acquires a
+			// wheel URL for anything to follow. Opening this route alone
 			// would pay a simple-index fetch per request for addresses only a
-			// guess produces, which is the opposite trade to npm's.
+			// guess produces, which is the opposite trade to npm's; the two
+			// routes open together or not at all.
 			//
 			// The body goes to any caller, token or not, so it names the index
 			// the way a manifest url is published: pypi_upstream may carry a
@@ -453,6 +459,38 @@ func (s *Server) handlePypiWheel(w http.ResponseWriter, r *http.Request) {
 // configured index root.
 func (s *Server) pypiSimpleURL(normalized string) string {
 	return strings.TrimRight(s.cfg.PypiUpstream, "/") + "/simple/" + normalized + "/"
+}
+
+// pypiSimpleKey is the cache key one distribution's upstream simple page is
+// stored under, in its JSON or its HTML form.
+func pypiSimpleKey(normalized string, asJSON bool) string {
+	if asJSON {
+		return "pypi/simple/" + normalized + "/index.json"
+	}
+	return "pypi/simple/" + normalized + "/index.html"
+}
+
+// pypiOpenFor reports whether a distribution no manifest entry names is
+// proxied as if it had a version-less proxy entry: its simple page republished
+// from pypi_upstream and its files filled through every gate a proxy entry's
+// pass. That holds only once an operator has set pypi's admission mode with
+// `bodega policy mode set`, and then for every name in open mode and for a name
+// a rule matches in listed mode.
+//
+// A set mode rather than the mode in effect, because an ecosystem with no rules
+// and no mode set is open too, and pypi stayed catalog-only there for every
+// install before this existed. A name the allow-list refuses, or a mode that
+// cannot be read, keeps the catalog-only 404, which names the entry to create.
+func (s *Server) pypiOpenFor(ctx context.Context, normalized string) bool {
+	m, err := s.policy.ModeFor(ctx, manifest.TypePypi)
+	if err != nil {
+		s.logFor(ctx).Error("pypi admission mode lookup failed, serving the catalog only", "package", normalized, "error", err)
+		return false
+	}
+	if !m.Set {
+		return false
+	}
+	return m.Mode == audit.ModeOpen || s.policy.Check(ctx, manifest.TypePypi, normalized) == nil
 }
 
 // redactedURL masks a URL's password for the operator log and keeps the rest,
@@ -829,43 +867,104 @@ var pypiHrefPattern = regexp.MustCompile(`href="([^"]*)"`)
 // The entry's #sha256= fragment comes back as indexSHA256, for the fill to
 // hold the bytes to. PEP 503 lets an index name another hash or none; that
 // file fills unchecked, and the log says so.
+//
+// The page the index route cached for this distribution is read first, in
+// either form, while it is inside metadata_ttl: a client resolves through that
+// page before it asks for a file, so one install costs one index fetch per
+// distribution rather than one per file. A cached page that does not list the
+// file falls through to the upstream, since a release published after the
+// page was stored is what the fetch is for.
 func (s *Server) resolvePypiWheel(ctx context.Context, normalized, filename string) (resolvedUpstream, error) {
 	indexURL := s.pypiSimpleURL(normalized)
-	body, _, err := fetchUpstream(ctx, indexURL)
-	if err != nil {
-		return resolvedUpstream{}, fmt.Errorf("read the pypi simple index %s: %w", indexURL, err)
-	}
 	base, err := url.Parse(indexURL)
 	if err != nil {
 		return resolvedUpstream{}, fmt.Errorf("parse the pypi simple index URL %s: %w", indexURL, err)
 	}
+	found := func(raw, sha256 string) (resolvedUpstream, error) {
+		res := resolvedUpstream{url: raw, indexSHA256: sha256, indexURL: indexURL, filename: filename}
+		if sha256 == "" {
+			s.logFor(ctx).Warn("the pypi index named no sha256 for this file, filling it without comparing", "file", filename, "index", redactedURL(indexURL))
+		}
+		return res, nil
+	}
+	if store := s.typeStore(manifest.TypePypi); store != nil {
+		for _, key := range []string{pypiSimpleKey(normalized, true), pypiSimpleKey(normalized, false)} {
+			st, err := store.Head(ctx, key)
+			if err != nil || st == nil || !st.Exists || s.isCacheStale(st) {
+				continue
+			}
+			body, err := store.Get(ctx, key)
+			if err != nil || body == nil {
+				continue
+			}
+			if raw, sha256, _, ok := pypiIndexFile(body, base, filename); ok {
+				return found(raw, sha256)
+			}
+		}
+	}
 
-	listed := 0
+	body, _, err := fetchUpstream(ctx, indexURL)
+	if err != nil {
+		return resolvedUpstream{}, fmt.Errorf("read the pypi simple index %s: %w", indexURL, err)
+	}
+	raw, sha256, listed, ok := pypiIndexFile(body, base, filename)
+	if ok {
+		return found(raw, sha256)
+	}
+	return resolvedUpstream{}, fmt.Errorf("%w: %s lists %d file(s) and none of them is %s — the index is authoritative for what pypi publishes, so check the filename and the version against it",
+		errUpstreamNotFound, indexURL, listed, filename)
+}
+
+// pypiIndexFile finds filename on an upstream simple page, the PEP 691 JSON
+// form or the PEP 503 HTML one, and returns the URL to fetch it from, resolved
+// against base, with the sha256 the page lists for it ("" when it lists none).
+// listed is how many files the page carries, for the refusal. The cached JSON
+// page is the upstream's document, so it is read by its first byte rather than
+// by the key it was stored under: an index that ignored the format parameter
+// answered HTML there.
+func pypiIndexFile(body []byte, base *url.URL, filename string) (raw, sha256 string, listed int, ok bool) {
+	if bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) {
+		var page struct {
+			Files []struct {
+				URL    string            `json:"url"`
+				Hashes map[string]string `json:"hashes"`
+			} `json:"files"`
+		}
+		if json.Unmarshal(body, &page) != nil {
+			return "", "", 0, false
+		}
+		for _, f := range page.Files {
+			u, err := base.Parse(f.URL)
+			if err != nil {
+				continue
+			}
+			listed++
+			if name, err := url.PathUnescape(path.Base(u.Path)); err != nil || name != filename {
+				continue
+			}
+			u.Fragment = ""
+			return u.String(), f.Hashes["sha256"], listed, true
+		}
+		return "", "", listed, false
+	}
 	for _, m := range pypiHrefPattern.FindAllSubmatch(body, -1) {
-		href := html.UnescapeString(string(m[1]))
-		u, err := base.Parse(href)
+		u, err := base.Parse(html.UnescapeString(string(m[1])))
 		if err != nil {
 			continue
 		}
 		listed++
-		name, err := url.PathUnescape(path.Base(u.Path))
-		if err != nil || name != filename {
+		if name, err := url.PathUnescape(path.Base(u.Path)); err != nil || name != filename {
 			continue
 		}
 		// The fragment is the publisher's checksum, not part of the object;
 		// dropping it from the URL keeps the logged URL the thing fetched.
-		res := resolvedUpstream{indexURL: indexURL, filename: filename}
-		if algo, sum, ok := strings.Cut(u.Fragment, "="); ok && algo == "sha256" && sum != "" {
-			res.indexSHA256 = sum
-		} else {
-			s.logFor(ctx).Warn("the pypi index named no sha256 for this file, filling it without comparing", "file", filename, "index", redactedURL(indexURL))
+		if algo, sum, cut := strings.Cut(u.Fragment, "="); cut && algo == "sha256" {
+			sha256 = sum
 		}
 		u.Fragment = ""
-		res.url = u.String()
-		return res, nil
+		return u.String(), sha256, listed, true
 	}
-	return resolvedUpstream{}, fmt.Errorf("%w: %s lists %d file(s) and none of them is %s — the index is authoritative for what pypi publishes, so check the filename and the version against it",
-		errUpstreamNotFound, indexURL, listed, filename)
+	return "", "", listed, false
 }
 
 // pypiSdistSuffixes are the archive extensions pypi publishes source

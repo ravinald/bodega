@@ -5232,6 +5232,39 @@ func TestDoctorConfigureSkipsAbsentNpm(t *testing.T) {
 	}
 }
 
+// #463: a set pypi mode proxies distributions no entry names, so the
+// policy-mode row says so while a mode set before the upgrade makes it fetch.
+// A listed mode with no pypi rule admits nothing and the default fetches
+// nothing, so neither is named. The row stays OK: it reports, not warns.
+func TestDoctorPolicyModeNamesAPypiModeThatFetches(t *testing.T) {
+	pypiRule := []audit.PolicyInfo{{RegistryType: manifest.TypePypi, Pattern: "flask"}}
+	for _, tc := range []struct {
+		name  string
+		store fakePosture
+		want  string
+	}{
+		{"default", fakePosture{rules: pypiRule}, ""},
+		{"listed without a rule", fakePosture{modes: []audit.AdmissionMode{{Ecosystem: manifest.TypePypi, Mode: audit.ModeListed}}}, ""},
+		{"listed with a rule", fakePosture{rules: pypiRule, modes: []audit.AdmissionMode{{Ecosystem: manifest.TypePypi, Mode: audit.ModeListed}}},
+			"pypi is set listed, so a distribution no manifest entry names is fetched from pypi_upstream when an allow-list rule names it"},
+		{"open", fakePosture{modes: []audit.AdmissionMode{{Ecosystem: manifest.TypePypi, Mode: audit.ModeOpen}}},
+			"pypi is set open, so a distribution no manifest entry names is fetched from pypi_upstream"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := findingFor(t, serverPosture(context.Background(), tc.store, nil), "policy-mode")
+			if f.Status != host.StatusOK {
+				t.Errorf("%+v, want OK", f)
+			}
+			if tc.want == "" && strings.Contains(f.Detail, "pypi is set") {
+				t.Errorf("detail = %q, names a pypi mode that fetches nothing", f.Detail)
+			}
+			if tc.want != "" && !strings.Contains(f.Detail, tc.want) {
+				t.Errorf("detail = %q, want it to say %q", f.Detail, tc.want)
+			}
+		})
+	}
+}
+
 // The override-single-operator row warns while the key lists a check, naming
 // the key, the check and when to remove it, and is OK while it is off. On a
 // host with no install it is N/A beside the other posture rows.

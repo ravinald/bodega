@@ -209,3 +209,108 @@ func TestRepublishedIndexSurvivesTheFirstCachedWheel(t *testing.T) {
 		t.Errorf("upstream saw %v, want nothing after %d: the cached wheel must serve from storage", after[before:], before)
 	}
 }
+
+// Issue #463: a distribution no entry names proxies as a version-less proxy
+// entry would, but only once an operator set pypi's admission mode, and then
+// for a name that mode admits. With no mode set pypi is open by the allow-list's
+// reading and still catalog-only, which is why the default with a rule naming
+// six is a case: deciding on the mode in effect would open it.
+func TestPypiUncatalogedDistributionFollowsTheSetMode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mode     string // "" sets none
+		rule     string // "" adds none
+		open     bool
+		decision string
+	}{
+		{name: "default", open: false},
+		{name: "default with a rule naming it", rule: "six", open: false},
+		{name: "listed without a rule naming it", mode: audit.ModeListed, rule: "flask", open: false},
+		{name: "listed with a rule naming it", mode: audit.ModeListed, rule: "six", open: true, decision: audit.DecisionAllowed},
+		{name: "open", mode: audit.ModeOpen, open: true, decision: audit.DecisionNoPolicy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := proxyingServer(t)
+			up := newRecordingUpstream(t)
+			up.route("/simple/six/", upstreamSimpleIndex(up.ts.URL))
+			up.route(testWheelRel, wheelBytes)
+			s.cfg.PypiUpstream = up.ts.URL
+			if tc.mode != "" {
+				if err := s.auditDB.SetAdmissionMode(t.Context(), audit.AdmissionMode{Ecosystem: manifest.TypePypi, Mode: tc.mode}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.rule != "" {
+				if err := s.auditDB.InsertPolicy(t.Context(), audit.PolicyInfo{
+					ID: "pypi-allow-" + tc.rule, RegistryType: manifest.TypePypi, RuleKind: policy.KindPackage, Pattern: tc.rule,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.policy.Invalidate()
+
+			indexStatus, index := getStatusAndBody(t, s, "/pypi/simple/six/")
+			wheelStatus, wheel := getStatusAndBody(t, s, "/pypi/wheels/"+testWheel)
+			if !tc.open {
+				if indexStatus != http.StatusNotFound || wheelStatus != http.StatusNotFound {
+					t.Fatalf("index = %d, wheel = %d, want 404 for both: pypi stays catalog-only here", indexStatus, wheelStatus)
+				}
+				if !strings.Contains(index, "bodega pkg create pypi six") {
+					t.Errorf("index body = %q, want the catalog command", index)
+				}
+				if got := up.paths(); len(got) != 0 {
+					t.Errorf("upstream saw %v, want nothing", got)
+				}
+				return
+			}
+			if indexStatus != http.StatusOK {
+				t.Fatalf("index = %d, want 200 (body %q)", indexStatus, index)
+			}
+			if want := `href="/pypi/wheels/` + testWheel + `#sha256=` + wheelSHA256() + `"`; !strings.Contains(index, want) {
+				t.Errorf("index = %q, want the republished href %s", index, want)
+			}
+			if wheelStatus != http.StatusOK || wheel != wheelBytes {
+				t.Fatalf("wheel = %d %q, want 200 and the fixture's bytes; upstream saw %v", wheelStatus, wheel, up.paths())
+			}
+			waitForBinaryRows(t, s, tc.decision, 1)
+		})
+	}
+}
+
+// Ravi on #463: a wheel fill reads the simple page the index route cached
+// rather than fetching it again, so an install costs one index fetch per
+// distribution. The JSON case serves only JSON, the form pip and uv ask for,
+// so the fill can resolve the file only from the cached page.
+func TestPypiWheelFillReadsTheCachedIndex(t *testing.T) {
+	jsonPage := func(fixtureURL string) string {
+		return `{"meta":{"api-version":"1.1"},"name":"six","files":[{"filename":"` + testWheel + `","url":"` +
+			fixtureURL + testWheelRel + `","hashes":{"sha256":"` + wheelSHA256() + `"}}]}`
+	}
+	for _, tc := range []struct {
+		name   string
+		accept string
+		page   func(string) string
+	}{
+		{"html", "text/html", upstreamSimpleIndex},
+		{"json", pypiSimpleJSON, jsonPage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := proxyingServer(t)
+			up := newRecordingUpstream(t)
+			up.route("/simple/six/", tc.page(up.ts.URL))
+			up.route(testWheelRel, wheelBytes)
+			s.cfg.PypiUpstream = up.ts.URL
+			seedProxyPypi(t, s, "six", up.ts.URL)
+
+			if rec := getPath(s, "/pypi/simple/six/", "Accept", tc.accept); rec.Code != http.StatusOK {
+				t.Fatalf("index = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+			}
+			if rec := getPath(s, "/pypi/wheels/"+testWheel); rec.Code != http.StatusOK || rec.Body.String() != wheelBytes {
+				t.Fatalf("wheel = %d %q, want 200 and the fixture's bytes; upstream saw %v", rec.Code, rec.Body.String(), up.paths())
+			}
+			if n := up.hits("/simple/six/"); n != 1 {
+				t.Errorf("upstream served the simple index %d times, want 1: the fill must read the cached page (saw %v)", n, up.paths())
+			}
+		})
+	}
+}
