@@ -251,9 +251,13 @@ paths:
         Aggregates the advisories the OSV gate stamped on cataloged versions
         (`vetting.osv.vulns` and `vetting.osv.severity`). Each one carries the
         worst distribution priority any version records for it, a CVSS vector
-        when OSV gives one, how many hosts (from `_origin`) run a version that
-        lists it, and how many versions list it. Sorted by priority, then
-        hosts, then versions. Hidden versions are left out.
+        when OSV gives one, how many captures (the hosts a version's `_origin`
+        names) recorded a version that lists it, and how many versions list
+        it. Sorted by priority, then captures, then versions. Hidden versions
+        are left out. A capture is what an import recorded, not what a host
+        runs: the hosts that report a flagged version installed are an admin
+        read, `GET /api/v1/advisories/installed`, and never part of this
+        public answer.
       operationId: listAdvisories
       tags: [packages]
       parameters:
@@ -269,14 +273,18 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [flagged_versions, hosts, total, advisories]
+                required: [flagged_versions, captures, hosts, total, advisories]
                 properties:
                   flagged_versions:
                     type: integer
                     description: Versions with at least one advisory
-                  hosts:
+                  captures:
                     type: integer
                     description: Distinct hosts named by any version's `_origin`
+                  hosts:
+                    type: integer
+                    deprecated: true
+                    description: The same number as `captures`, under its earlier name
                   total:
                     type: integer
                     description: Distinct advisories, before `limit`
@@ -284,7 +292,7 @@ paths:
                     type: array
                     items:
                       type: object
-                      required: [id, hosts, versions, packages]
+                      required: [id, captures, hosts, versions, packages]
                       properties:
                         id:
                           type: string
@@ -295,8 +303,13 @@ paths:
                         cvss:
                           type: string
                           example: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+                        captures:
+                          type: integer
+                          description: Distinct hosts named by the `_origin` of a version listing it
                         hosts:
                           type: integer
+                          deprecated: true
+                          description: The same number as `captures`, under its earlier name
                         versions:
                           type: integer
                         packages:
@@ -304,6 +317,56 @@ paths:
                           items:
                             type: string
                           description: Up to five package names listing it
+
+  /api/v1/advisories/installed:
+    get:
+      summary: How many hosts run a version each advisory flags
+      description: >
+        For every advisory `GET /api/v1/advisories` ranks, the number of
+        mapped hosts whose latest inventory report from some source holds a
+        version listing it, matched the way `by-package` matches names and
+        versions. Each host's latest reports are read once for the whole
+        answer. Hidden versions are left out, as on the public list. Needs the
+        admin scope and an address in admin_permit_cidr, and writes an audit
+        row naming the reader, because which vulnerable versions the fleet
+        runs is an inventory read.
+      operationId: listAdvisoriesInstalled
+      tags: [inventory]
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Every advisory, most installed first, then by id
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hosts, advisories]
+                properties:
+                  hosts:
+                    type: integer
+                    description: Distinct mapped hosts holding any flagged version
+                  advisories:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, installed]
+                      properties:
+                        id:
+                          type: string
+                          example: UBUNTU-CVE-2026-75803
+                        installed:
+                          type: integer
+                          description: Mapped hosts whose latest report holds a version listing it
+        "403":
+          description: >-
+            Caller is not in admin_permit_cidr, presented no token or web
+            session, or its token lacks admin. No address stands in for a
+            token, loopback included.
+        "500":
+          description: The inventory could not be read
+        "503":
+          description: Audit database not configured
 
   /api/v1/packages/import:
     post:
