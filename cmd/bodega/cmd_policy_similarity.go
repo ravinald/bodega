@@ -23,7 +23,8 @@ func newPolicySimilarityCmd(gf *globalFlags) *cobra.Command {
 ecosystem's most-downloaded names. A name one or two edits (Damerau-
 Levenshtein: insert, delete, substitute, swap two adjacent characters) from a
 popular name it is not equal to fails, and the admission row names the
-popular name and the distance. pypi names are compared after PEP 503
+popular name and the distance. An npm pair whose shorter name has five
+characters or fewer after its scope is near at one edit only. pypi names are compared after PEP 503
 normalization; npm names are lowercased, with the scope and the bare name
 compared separately; cargo treats - and _ as one character.
 

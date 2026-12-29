@@ -121,8 +121,8 @@ Examples:
   bodega policy add gomod example.com/example-corp/
   bodega policy add binary https://downloads.example.com/
 
-An exact npm, pypi or cargo name within two edits of a popular package it is
-not equal to is a likely typo, and an exact rule exempts the name from the
+An exact npm, pypi or cargo name within two edits (one for a short npm name)
+of a popular package it is not equal to is a likely typo, and an exact rule exempts the name from the
 name similarity check, so add names both and asks before writing the rule.`,
 		Args: cobra.MinimumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {

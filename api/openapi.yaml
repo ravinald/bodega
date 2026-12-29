@@ -1941,8 +1941,8 @@ paths:
         produced rules that matched nothing. Adding a rule invalidates the
         checker's cache, so it takes effect on the next fetch.
 
-        An exact npm, pypi or cargo pattern within two edits of a popular
-        name is refused with 409: the rule would exempt the name from the
+        An exact npm, pypi or cargo pattern within two edits (one for a short
+        npm name) of a popular name is refused with 409: the rule would exempt the name from the
         name similarity check. Repeat the popular name from the refusal in
         `confirm_near_popular` to add it anyway. The `create` audit event of
         a confirmed rule records `near_popular`, `distance` and
@@ -1996,8 +1996,8 @@ paths:
           description: |
             No rule was written. Either a rule with this type, kind and
             pattern already exists (`id` names it), or the pattern is an exact
-            name within two edits of a popular one and `confirm_near_popular`
-            is absent or names another package (`near_popular` and `distance`
+            name within two edits (one for a short npm name) of a popular one
+            and `confirm_near_popular` is absent or names another package (`near_popular` and `distance`
             are set). An existing rule is reported first, so a client is never
             asked to confirm a name it cannot insert.
           content:
@@ -2385,7 +2385,7 @@ paths:
                   description: For a row approved into an override, a duration from now such as `7d`; defaults to `override_max_ttl`
                 confirm_near_popular:
                   type: string
-                  description: For an allow-list row whose exact name sits within two edits of a popular one, that popular name, as the 400 named it. Without it the row is refused and stays open.
+                  description: For an allow-list row whose exact name sits within two edits (one for a short npm name) of a popular one, that popular name, as the 400 named it. Without it the row is refused and stays open.
       responses:
         "200":
           description: Row approved; what the approval did
