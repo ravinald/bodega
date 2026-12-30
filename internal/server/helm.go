@@ -209,13 +209,27 @@ func (s *Server) handleHelmRepoIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	noSharedCache(w)
 	// covers is never nil here, so filterHelmIndex always runs and drops a
-	// chart key whose every release was left out.
+	// chart key whose every release was left out. Each chart's entry is read
+	// once per request and shared with permit: the store records no miss, so
+	// a read per release cost one backend read for every release of every
+	// uncataloged chart.
 	profileCovers, profilePermit := helmProfileFilter(s.profileFor(r))
-	covers := func(chart string) bool {
-		pm, _ := s.store.GetPackage(r.Context(), manifest.TypeHelm, chart)
-		if pm != nil && pm.Name != chart {
-			pm = nil
+	entries := map[string]*manifest.PackageManifest{}
+	var readErr error
+	entry := func(chart string) *manifest.PackageManifest {
+		pm, seen := entries[chart]
+		if seen {
+			return pm
 		}
+		pm, err := s.helmEntry(r.Context(), chart)
+		if err != nil && readErr == nil {
+			readErr = err
+		}
+		entries[chart] = pm
+		return pm
+	}
+	covers := func(chart string) bool {
+		pm := entry(chart)
 		switch {
 		case pm == nil && hu.Mode != config.UpstreamModeOpen:
 			return false
@@ -225,7 +239,7 @@ func (s *Server) handleHelmRepoIndex(w http.ResponseWriter, r *http.Request) {
 		return profileCovers == nil || profileCovers(chart)
 	}
 	permit := func(chart, version string) bool {
-		if pm, _ := s.store.GetPackage(r.Context(), manifest.TypeHelm, chart); pm != nil && pm.Name == chart && isVersionHidden(pm, version) {
+		if pm := entry(chart); pm != nil && isVersionHidden(pm, version) {
 			return false
 		}
 		return profilePermit == nil || profilePermit(chart, version)
@@ -233,15 +247,23 @@ func (s *Server) handleHelmRepoIndex(w http.ResponseWriter, r *http.Request) {
 	rw := &indexFilterWriter{
 		ResponseWriter: w,
 		subject:        "the index of helm_upstreams[" + strconv.Quote(repo) + "]",
-		parse: func(b []byte) ([]byte, error) {
-			out, _, err := scanHelmIndex(b, helmRepoChartURL)
-			if err != nil {
-				return nil, err
-			}
-			return filterHelmIndex(out, covers, permit), nil
-		},
-		rewrite:     "rewrite of its chart URLs to bodega's",
-		passThrough: "send helm to the upstream for every chart, past bodega's checks",
+		rewrite:        "rewrite of its chart URLs to bodega's",
+		passThrough:    "send helm to the upstream for every chart, past bodega's checks",
+	}
+	rw.parse = func(b []byte) ([]byte, error) {
+		out, _, err := scanHelmIndex(b, helmRepoChartURL)
+		if err != nil {
+			return nil, err
+		}
+		out = filterHelmIndex(out, covers, permit)
+		if readErr != nil {
+			// A failed read is not a chart no entry names: in open mode that
+			// reading lists a hidden chart.
+			s.logFor(r.Context()).Error("helm catalog read failed", "repository", repo, "error", readErr)
+			rw.rewrite, rw.passThrough = "catalog read that decides which of its charts are listed", "list charts an operator hid"
+			return nil, errHelmCatalogRead
+		}
+		return out, nil
 	}
 	s.proxyOrCache(rw, r, s.typeStore(manifest.TypeHelm), manifest.HelmRepoKey(repo, "index.yaml"), hu.URL+"index.yaml",
 		manifest.TypeHelm, "", "", false, true)
@@ -250,11 +272,21 @@ func (s *Server) handleHelmRepoIndex(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// helmCataloged reports whether a helm manifest entry names chart, compared
-// by its recorded name for the reason handleBinaryUpstream gives.
-func (s *Server) helmCataloged(ctx context.Context, chart string) bool {
-	pm, _ := s.store.GetPackage(ctx, manifest.TypeHelm, chart)
-	return pm != nil && pm.Name == chart
+// errHelmCatalogRead is what a helm_upstreams route answers a failed catalog
+// read with. The cause stays in the log: it can name the backend.
+var errHelmCatalogRead = errors.New("catalog read failed")
+
+// helmEntry is the helm manifest entry naming chart, compared by its recorded
+// name for the reason handleBinaryUpstream gives; nil when none does.
+func (s *Server) helmEntry(ctx context.Context, chart string) (*manifest.PackageManifest, error) {
+	pm, err := s.store.GetPackage(ctx, manifest.TypeHelm, chart)
+	if err != nil {
+		return nil, err
+	}
+	if pm == nil || pm.Name != chart {
+		return nil, nil
+	}
+	return pm, nil
 }
 
 // handleHelmRepoChart serves /helm/{repo}/charts/{file} for a helm_upstreams
@@ -279,17 +311,16 @@ func (s *Server) handleHelmRepoChart(w http.ResponseWriter, r *http.Request) {
 	if !s.entitleGate(w, r, manifest.TypeHelm, chartName, chartVersion) {
 		return
 	}
-	if pm, _ := s.store.GetPackage(ctx, manifest.TypeHelm, chartName); pm != nil && pm.Name == chartName {
-		if isPackageHidden(pm) {
-			s.refuseHidden(w, r, manifest.TypeHelm, chartName, "")
-			return
-		}
-		if isVersionHidden(pm, chartVersion) {
-			s.refuseHidden(w, r, manifest.TypeHelm, chartName, chartVersion)
-			return
-		}
+	pm, err := s.helmEntry(ctx, chartName)
+	if err != nil {
+		s.logFor(ctx).Error("helm catalog read failed", "repository", repo, "chart", chartName, "error", err)
+		http.Error(w, errHelmCatalogRead.Error(), http.StatusBadGateway)
+		return
 	}
-	if hu.Mode != config.UpstreamModeOpen && !s.helmCataloged(ctx, chartName) {
+	if s.refuseIfHidden(w, r, pm, chartVersion, pm != nil && isVersionHidden(pm, chartVersion)) {
+		return
+	}
+	if hu.Mode != config.UpstreamModeOpen && pm == nil {
 		s.recordNoManifest(ctx, r, manifest.TypeHelm, chartName, chartVersion, strings.TrimSuffix(hu.URL, "/"))
 		http.Error(w, "helm_upstreams["+strconv.Quote(repo)+"] is in catalog mode and no manifest entry names helm chart "+chartName+
 			"; catalog it (bodega pkg create helm "+chartName+") or set the repository's mode to open", http.StatusNotFound)
@@ -510,6 +541,16 @@ func scanHelmIndex(body []byte, rewrite func(string) (string, error)) ([]byte, [
 			releases = append(releases, helmRelease{})
 			start = i
 		} else if helmChartKeyPattern.MatchString(line) {
+			if err := closeRelease(i); err != nil {
+				return nil, nil, err
+			}
+		} else if len(line) > 2 && line[2] != ' ' && strings.TrimSpace(line) != "" {
+			// A line at the chart key's indent that is not a bare key holds
+			// the chart's releases inline, as a flow list, where no URL is
+			// on a line of its own to rewrite. An empty list has none.
+			if _, v, _ := strings.Cut(line, ":"); strings.TrimSpace(v) != "[]" {
+				return nil, nil, fmt.Errorf("line %d: a chart whose releases are written inline rather than as a block list, which bodega cannot rewrite", i+1)
+			}
 			if err := closeRelease(i); err != nil {
 				return nil, nil, err
 			}

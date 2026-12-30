@@ -1,8 +1,11 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ravinald/bodega/internal/audit"
@@ -162,6 +165,7 @@ func TestHelmUpstreamsIndexFailsClosed(t *testing.T) {
 		"quoted-entries":  {"apiVersion: v1\n\"entries\":\n  podinfo:\n" + release, http.StatusBadGateway},
 		"entries-comment": {"apiVersion: v1\nentries: # charts\n  podinfo:\n" + release, http.StatusBadGateway},
 		"quoted-urls":     {"apiVersion: v1\nentries:\n  podinfo:\n  - name: podinfo\n    \"urls\":\n    - https://charts.example.com/podinfo-6.7.0.tgz\n    version: 6.7.0\n", http.StatusBadGateway},
+		"flow-releases":   {"apiVersion: v1\nentries:\n  podinfo: [{name: podinfo, urls: [https://charts.example.com/podinfo-6.7.0.tgz], version: 6.7.0}]\n", http.StatusBadGateway},
 		"crlf":            {strings.ReplaceAll("apiVersion: v1\nentries:\n  podinfo:\n"+release, "\n", "\r\n"), http.StatusOK},
 		"empty":           {"apiVersion: v1\nentries: {}\n", http.StatusOK},
 	} {
@@ -237,5 +241,72 @@ func TestHelmUpstreamsRefuseHiddenCharts(t *testing.T) {
 		if up.sawPath("/charts/podinfo-6.7.0.tgz") || up.sawPath("/redis-1.2.0.tgz") {
 			t.Errorf("%s: a hidden chart was fetched", mode)
 		}
+	}
+}
+
+// helmCountedCatalog is a manifest backend that counts reads.
+type helmCountedCatalog struct {
+	manifest.Backend
+	reads atomic.Int32
+}
+
+func (c *helmCountedCatalog) Read(ctx context.Context, name string) ([]byte, error) {
+	c.reads.Add(1)
+	return c.Backend.Read(ctx, name)
+}
+
+// helmFailedCatalog is a manifest backend whose every read fails.
+type helmFailedCatalog struct{ manifest.Backend }
+
+func (helmFailedCatalog) Read(context.Context, string) ([]byte, error) {
+	return nil, errors.New("503 SlowDown")
+}
+
+// An index request reads each chart's entry once, however many releases the
+// chart lists: the store keeps no record of a miss, so a read per release
+// is a backend read per release of every uncataloged chart.
+func TestHelmUpstreamsIndexReadsEachChartOnce(t *testing.T) {
+	s := proxyingServer(t)
+	catalog := &helmCountedCatalog{Backend: &manifest.LocalBackend{Dir: t.TempDir()}}
+	s.store = manifest.NewStore(catalog)
+	up := newRecordingUpstream(t)
+	var index strings.Builder
+	index.WriteString("apiVersion: v1\nentries:\n")
+	for _, chart := range []string{"alpha", "beta", "gamma"} {
+		index.WriteString("  " + chart + ":\n")
+		for _, v := range []string{"1.0.0", "1.1.0", "1.2.0", "2.0.0"} {
+			index.WriteString("  - name: " + chart + "\n    urls:\n    - " + chart + "-" + v + ".tgz\n    version: " + v + "\n")
+		}
+	}
+	up.route("/index.yaml", index.String())
+	s.cfg.HelmUpstreams = map[string]config.HelmUpstream{"acme": {URL: up.ts.URL + "/", Mode: config.UpstreamModeOpen}}
+
+	catalog.reads.Store(0)
+	if status, body := getStatusAndBody(t, s, "/helm/acme/index.yaml"); status != http.StatusOK || strings.Count(body, "version:") != 12 {
+		t.Fatalf("GET = %d, want 200 listing all 12 releases:\n%s", status, body)
+	}
+	if n := catalog.reads.Load(); n != 3 {
+		t.Errorf("one index request read the catalog %d times, want 3, one per chart", n)
+	}
+}
+
+// A catalog read that fails is not a chart no entry names: in open mode that
+// reading would list and serve a chart an operator hid.
+func TestHelmUpstreamsFailedCatalogReadIs502(t *testing.T) {
+	s := proxyingServer(t)
+	s.store = manifest.NewStore(helmFailedCatalog{Backend: &manifest.LocalBackend{Dir: t.TempDir()}})
+	up := newRecordingUpstream(t)
+	up.route("/charts/podinfo-6.7.0.tgz", "podinfo bytes")
+	up.route("/index.yaml", helmRepoIndex(sha256Hex("podinfo bytes"), "redis-1.2.0.tgz", sha256Hex("")))
+	s.cfg.HelmUpstreams = map[string]config.HelmUpstream{"acme": {URL: up.ts.URL + "/", Mode: config.UpstreamModeOpen}}
+
+	for _, path := range []string{"/helm/acme/index.yaml", "/helm/acme/charts/podinfo-6.7.0.tgz"} {
+		status, body := getStatusAndBody(t, s, path)
+		if status != http.StatusBadGateway || strings.Contains(body, "podinfo bytes") || strings.Contains(body, "SlowDown") {
+			t.Errorf("GET %s = %d %q, want 502 naming no backend error", path, status, body)
+		}
+	}
+	if up.sawPath("/charts/podinfo-6.7.0.tgz") {
+		t.Error("a chart was fetched past a failed catalog read")
 	}
 }

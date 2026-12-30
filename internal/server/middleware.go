@@ -929,7 +929,6 @@ func aptByHashName(archive, codename, under string, releaseFile func(archive, co
 	return codename + "/" + rel
 }
 
-// parsePackagePath extracts package type, name, and version from a request path.
 // helmChartPath is parsePackagePath for a chart archive's filename, by the same
 // two lines handleHelmChart runs, so the serve_fetch event names the chart and
 // version the request path resolved. A rule of its own here recorded
@@ -944,6 +943,7 @@ func helmChartPath(filename string) (pkgType, pkgName, pkgVersion string) {
 	return "helm", name, version
 }
 
+// parsePackagePath extracts package type, name, and version from a request path.
 func parsePackagePath(path string) (pkgType, pkgName, pkgVersion string) {
 	switch {
 	case strings.HasPrefix(path, "/apt/"):

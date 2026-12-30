@@ -8439,9 +8439,11 @@ The `url` follows a git namespace's rules: https, ending in `/`, with no userinf
 
 `GET /helm/{name}/index.yaml` fetches `{url}index.yaml` and caches it for [`metadata_ttl`](#configuration).
 Every chart URL in it is rewritten to `charts/{file}`, relative to the index, so helm fetches each chart from bodega whatever host the repository publishes it on, and the charts and releases this host's [profile](#bodega-profile) refuses are removed, as on `/helm/index.yaml`.
-bodega reads the index in the layout `helm repo index` writes, CRLF line endings included, and refuses with `502`, rather than serve an upstream URL, an index it cannot rewrite: one with no plain `entries:` line (the JSON `helm repo index --json` writes, a quoted key, a comment after it), a release with no `urls` it can read item by item (a quoted key, a flow list), or a URL naming no file.
+bodega reads the index in the layout `helm repo index` writes, CRLF line endings included, and refuses with `502`, rather than serve an upstream URL, an index it cannot rewrite: one with no plain `entries:` line (the JSON `helm repo index --json` writes, a quoted key, a comment after it), a release with no `urls` it can read item by item (a quoted key, a flow list), a chart whose releases are written inline as a flow list, or a URL naming no file.
 A release whose URL is `oci://` is left out, since this route serves chart archives; pull those charts through the OCI routes, as [Charts from an OCI registry](#helm-specific-fields) describes.
+
 A chart or release hidden with [`bodega pkg hide`](#bodega-pkg-hide) is left out of the index and refused on the chart route, in either mode.
+A catalog read that fails is a `502` on both routes rather than read as a chart no entry names, which in `open` mode would list and serve a hidden chart.
 
 `GET /helm/{name}/charts/{file}` fills from the URL the index lists for that file, and holds the bytes to the `digest` the index lists for it; bytes that differ are refused and not cached.
 The chart URL is put to the [allow-list](#upstream-allow-list) as a helm candidate, and the fill runs the checks a helm proxy entry's runs: the `.prov` beside that URL against [`helm_keyrings`](#helm_keyrings), and [name similarity](#bodega-policy-similarity).
