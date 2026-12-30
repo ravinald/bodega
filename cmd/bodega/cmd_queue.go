@@ -130,7 +130,7 @@ func newQueueApproveCmd(gf *globalFlags) *cobra.Command {
 				return err
 			}
 			defer adb.Close()
-			defer startNotify(cfg, adb)()
+			defer startNotify(cfg, adb, os.Stderr)()
 			res, err := admit.ApproveQueued(backgroundCtx(), adb, cfg, id, audit.CurrentActor(), a, time.Now())
 			if err != nil {
 				return queueError(id, err)

@@ -6829,12 +6829,17 @@ The receiver learns which hosts and tokens install what; point the block only at
 `X-Bodega-Event` names the event and `X-Bodega-Delivery` carries an id unique to the delivery, the same on each retry, for a receiver that de-duplicates.
 
 **Delivery.** Events wait in an in-memory queue of 256, drained by one sender, so a refusal only enqueues.
-A delivery succeeds on a 2xx; anything else, a redirect included, or no answer within 10 seconds, is retried after 10 s, 40 s, 160 s and 10 min, up to five attempts in all.
-An event that is never delivered, because the queue was full, all five attempts failed, or the process stopped first, is dropped and writes a `notify` audit event (`bodega audit events --type notify`) with status `dropped` and the event, delivery id, attempts and reason in its details.
+A delivery succeeds on a 2xx.
+A 4xx other than 408 and 429 is final: the receiver refused that delivery and would refuse it again.
+Anything else, a 408, a 429, a 5xx, a redirect, or no answer within 10 seconds, is retried after 10s, 40s, 160s and 10m, up to five attempts in all.
+An event waiting for a retry does not hold up the ones behind it: they go out as they arrive.
+An event that is never delivered, because the queue was full, the receiver refused it, all five attempts failed, or the process stopped first, is dropped and writes a `notify` audit event (`bodega audit events --type notify`) with status `dropped` and the event, delivery id, attempts and reason in its details.
+The reason names the webhook by its scheme and host only, since a webhook URL often carries the receiver's credential in its path or query.
 Nothing is persisted: the queue and the overrides tables stay the record, and a restart loses only what was not yet delivered.
 
 The server sends the events its refusals and API calls make, and waits up to 5 seconds on shutdown.
-`bodega override request`, `approve` and `reject`, `bodega queue approve` and the TUI write the audit store themselves, so each sends its own events and waits up to 12 seconds, one attempt, before it exits; a secret it cannot read is a warning and the write still happens.
+`bodega override request`, `approve` and `reject`, `bodega queue approve` and the TUI write the audit store themselves, so each sends its own events and waits up to 12 seconds for them before it exits; a secret it cannot read is a warning and the write still happens.
+The TUI discards delivery warnings rather than print them over its screen; the `notify` audit row records a dropped event either way.
 
 ### bodega discover
 

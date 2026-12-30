@@ -1077,11 +1077,6 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 }
 
-// drainAuditQueue writes every queued audit row. The process exits after
-// Start returns without closing the audit database, so this is the only
-// point the queue is emptied on a clean stop. It has no total deadline: the
-// queue bounds each batch's write and holds at most its capacity, so it
-// returns once every accepted row is stored or reported lost.
 // notifyStopWait is how long a stopping server waits for queued
 // notifications.
 const notifyStopWait = 5 * time.Second
@@ -1094,6 +1089,11 @@ func closeNotifier(n *notify.Sender) {
 	n.Close(ctx)
 }
 
+// drainAuditQueue writes every queued audit row. The process exits after
+// Start returns without closing the audit database, so this is the only
+// point the queue is emptied on a clean stop. It has no total deadline: the
+// queue bounds each batch's write and holds at most its capacity, so it
+// returns once every accepted row is stored or reported lost.
 func (s *Server) drainAuditQueue() {
 	if s.auditQueue == nil {
 		return

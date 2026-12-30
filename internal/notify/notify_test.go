@@ -1,16 +1,19 @@
 package notify
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -33,10 +36,12 @@ type delivery struct {
 }
 
 // receiver answers status to every POST and keeps what it was sent.
+// statusFor overrides status for the events naming a package.
 type receiver struct {
-	mu     sync.Mutex
-	got    []delivery
-	status int
+	mu        sync.Mutex
+	got       []delivery
+	status    int
+	statusFor map[string]int
 }
 
 func (rc *receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -46,6 +51,9 @@ func (rc *receiver) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	rc.mu.Lock()
 	rc.got = append(rc.got, delivery{header: r.Header.Clone(), body: body, payload: p})
 	status := rc.status
+	if c, ok := rc.statusFor[p.Package]; ok {
+		status = c
+	}
 	rc.mu.Unlock()
 	w.WriteHeader(status)
 }
@@ -60,23 +68,57 @@ func (rc *receiver) deliveries() []delivery {
 // receiver answering status.
 func fixture(t *testing.T, status int, events []string, backoff []time.Duration) (*audit.DB, *Sender, *receiver) {
 	t.Helper()
+	adb := openStore(t)
+	rc := &receiver{status: status}
+	srv := httptest.NewServer(rc)
+	t.Cleanup(srv.Close)
+	s, err := start(&config.Notify{WebhookURL: srv.URL + "/hook", WebhookSecretFile: keyFile(t), Events: events}, adb, nil, backoff)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	return adb, s, rc
+}
+
+func openStore(t *testing.T) *audit.DB {
+	t.Helper()
 	adb, err := audit.Open(filepath.Join(t.TempDir(), "audit.db"))
 	if err != nil {
 		t.Fatalf("open audit db: %v", err)
 	}
 	t.Cleanup(func() { _ = adb.Close() })
-	rc := &receiver{status: status}
-	srv := httptest.NewServer(rc)
-	t.Cleanup(srv.Close)
+	return adb
+}
+
+// keyFile writes the secret with a trailing newline, which start trims.
+func keyFile(t *testing.T) string {
+	t.Helper()
 	key := filepath.Join(t.TempDir(), "notify.key")
 	if err := os.WriteFile(key, []byte(testSecret+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s, err := start(&config.Notify{WebhookURL: srv.URL + "/hook", WebhookSecretFile: key, Events: events}, adb, nil, backoff)
+	return key
+}
+
+// dropped returns the details of every notify audit event, oldest first.
+func dropped(t *testing.T, adb *audit.DB) []map[string]any {
+	t.Helper()
+	evs, err := adb.Query(t.Context(), audit.Filter{EventType: audit.EventNotify})
 	if err != nil {
-		t.Fatalf("start: %v", err)
+		t.Fatal(err)
 	}
-	return adb, s, rc
+	var out []map[string]any
+	for i := len(evs) - 1; i >= 0; i-- {
+		if evs[i].Status != "dropped" {
+			t.Errorf("notify event status %q, want dropped", evs[i].Status)
+		}
+		var d map[string]any
+		if err := json.Unmarshal([]byte(evs[i].Details), &d); err != nil {
+			t.Fatal(err)
+		}
+		d["package"] = evs[i].PkgName
+		out = append(out, d)
+	}
+	return out
 }
 
 // drain closes s, waiting for what it queued.
@@ -214,39 +256,131 @@ func TestOverrideEventsAndTheEventsList(t *testing.T) {
 	}
 }
 
-// A delivery the webhook refuses is retried, then dropped after the last
-// attempt with a notify audit event naming the event, the attempts and the
-// webhook's answer; every attempt carries the same delivery id.
+// A delivery the webhook answers with a 5xx, a 408 or a 429 is retried, then
+// dropped after the last attempt with a notify audit event naming the event,
+// the attempts and the webhook's answer; every attempt carries the same
+// delivery id.
 func TestFailedDeliveryIsRetriedThenDropped(t *testing.T) {
-	adb, s, rc := fixture(t, http.StatusServiceUnavailable, nil, []time.Duration{time.Millisecond, time.Millisecond})
+	for _, status := range []int{http.StatusServiceUnavailable, http.StatusRequestTimeout, http.StatusTooManyRequests} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			adb, s, rc := fixture(t, status, nil, []time.Duration{time.Millisecond, time.Millisecond})
+			if err := adb.RecordRefusal(t.Context(), audit.QueueRefusal{PkgType: "npm", PkgName: "left-pad",
+				PkgVersion: "1.3.0", Check: admit.QueueAge}, t0); err != nil {
+				t.Fatal(err)
+			}
+			drain(t, s)
+
+			got := rc.deliveries()
+			if len(got) != 3 {
+				t.Fatalf("got %d attempts, want 3", len(got))
+			}
+			id := got[0].header.Get(DeliveryHeader)
+			for _, d := range got {
+				if d.header.Get(DeliveryHeader) != id {
+					t.Errorf("retry delivery id %q, want %q", d.header.Get(DeliveryHeader), id)
+				}
+			}
+			ds := dropped(t, adb)
+			if len(ds) != 1 {
+				t.Fatalf("notify events = %v, want one", ds)
+			}
+			d := ds[0]
+			if d["package"] != "left-pad" || d["event"] != audit.NoticeQueueOpen || d["delivery"] != id ||
+				d["attempts"] != float64(3) || !strings.Contains(d["reason"].(string), strconv.Itoa(status)) {
+				t.Errorf("dropped event details %v", d)
+			}
+		})
+	}
+}
+
+// One event the receiver cannot take holds up nothing behind it. A 4xx
+// other than 408 and 429 is final: dropped after its one attempt. A 503 waits
+// for its retry beside the queue while the next event goes out, and a stop
+// during that wait drops only the waiting one.
+func TestOneBadEventHoldsUpNothing(t *testing.T) {
+	for _, tc := range []struct {
+		status   int
+		reason   string
+		waitNext bool
+	}{
+		{http.StatusBadRequest, "400 Bad Request, which is not retried", false},
+		{http.StatusServiceUnavailable, "the process stopped before a retry", true},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			adb, s, rc := fixture(t, http.StatusNoContent, nil, []time.Duration{time.Hour})
+			rc.statusFor = map[string]int{"bad-pkg": tc.status}
+			for i, name := range []string{"bad-pkg", "next-pkg"} {
+				if err := adb.RecordRefusal(t.Context(), audit.QueueRefusal{PkgType: "npm", PkgName: name,
+					PkgVersion: "1.0.0", Check: admit.QueueAge}, t0.Add(time.Duration(i)*time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.waitNext {
+				// The stop comes while bad-pkg waits an hour for its retry,
+				// after next-pkg has gone out without waiting for it.
+				deadline := time.Now().Add(10 * time.Second)
+				for len(rc.deliveries()) < 2 && time.Now().Before(deadline) {
+					time.Sleep(10 * time.Millisecond)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+				s.Close(ctx)
+				cancel()
+			} else {
+				drain(t, s)
+			}
+
+			var sent []string
+			for _, d := range rc.deliveries() {
+				sent = append(sent, d.payload.Package)
+			}
+			if strings.Join(sent, ",") != "bad-pkg,next-pkg" {
+				t.Fatalf("deliveries = %v, want one attempt at bad-pkg then next-pkg", sent)
+			}
+			ds := dropped(t, adb)
+			if len(ds) != 1 || ds[0]["package"] != "bad-pkg" || ds[0]["attempts"] != float64(1) ||
+				!strings.Contains(ds[0]["reason"].(string), tc.reason) {
+				t.Errorf("dropped = %v, want bad-pkg alone after 1 attempt, reason containing %q", ds, tc.reason)
+			}
+		})
+	}
+}
+
+// A webhook URL often carries the receiver's credential in its path or
+// query. A delivery that cannot connect logs and records the scheme and host
+// and neither of them.
+func TestUnreachableWebhookNamesTheHostOnly(t *testing.T) {
+	adb := openStore(t)
+	srv := httptest.NewServer(http.NotFoundHandler())
+	base := srv.URL
+	srv.Close()
+	var log bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&log, nil))
+	s, err := start(&config.Notify{WebhookURL: base + "/services/T0/B0/PATHTOKEN?key=QUERYTOKEN", WebhookSecretFile: keyFile(t)},
+		adb, logger, []time.Duration{time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := adb.RecordRefusal(t.Context(), audit.QueueRefusal{PkgType: "npm", PkgName: "left-pad",
 		PkgVersion: "1.3.0", Check: admit.QueueAge}, t0); err != nil {
 		t.Fatal(err)
 	}
 	drain(t, s)
 
-	got := rc.deliveries()
-	if len(got) != 3 {
-		t.Fatalf("got %d attempts, want 3", len(got))
+	ds := dropped(t, adb)
+	if len(ds) != 1 {
+		t.Fatalf("notify events = %v, want one", ds)
 	}
-	id := got[0].header.Get(DeliveryHeader)
-	for _, d := range got {
-		if d.header.Get(DeliveryHeader) != id {
-			t.Errorf("retry delivery id %q, want %q", d.header.Get(DeliveryHeader), id)
+	reason := ds[0]["reason"].(string)
+	if !strings.Contains(reason, "POST to "+base+":") {
+		t.Errorf("reason %q does not name %s", reason, base)
+	}
+	for _, secret := range []string{"PATHTOKEN", "QUERYTOKEN", "/services/"} {
+		if strings.Contains(reason, secret) || strings.Contains(log.String(), secret) {
+			t.Errorf("%q leaked: reason %q, log %q", secret, reason, log.String())
 		}
 	}
-	evs, err := adb.Query(t.Context(), audit.Filter{EventType: audit.EventNotify})
-	if err != nil || len(evs) != 1 {
-		t.Fatalf("notify events = %+v, %v; want one", evs, err)
-	}
-	ev := evs[0]
-	var d map[string]any
-	if err := json.Unmarshal([]byte(ev.Details), &d); err != nil {
-		t.Fatal(err)
-	}
-	if ev.Status != "dropped" || ev.PkgName != "left-pad" || d["event"] != audit.NoticeQueueOpen || d["delivery"] != id ||
-		d["attempts"] != float64(3) || !strings.Contains(d["reason"].(string), "503") {
-		t.Errorf("dropped event = %+v, details %v", ev, d)
+	if !strings.Contains(log.String(), "notify delivery failed, retrying") {
+		t.Errorf("log %q has no retry warning, so it proves nothing", log.String())
 	}
 }
 

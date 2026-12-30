@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 
 	"github.com/spf13/cobra"
 
@@ -39,8 +40,10 @@ Press ? for keybinding help, q to quit.`,
 			if auditDB != nil {
 				defer auditDB.Close()
 				// The queue view approves rows, which can request or
-				// apply an override.
-				defer startNotify(cfg, auditDB)()
+				// apply an override. Its warnings would print over the
+				// full-screen TUI, so they are discarded; a dropped event
+				// still writes its notify audit row.
+				defer startNotify(cfg, auditDB, io.Discard)()
 			}
 
 			// The status pane resolves each entry to the backend its manifest

@@ -50,7 +50,7 @@ Without it, bodega sends nothing, and the operator finds out by looking.
 The webhook does not cover everything:
 
 - A check in `warn` mode refuses nothing and opens no queue row, so it sends no event; read it in [`bodega policy report`](usage.md#bodega-policy-report).
-- Deliveries wait in memory, so a restart loses those not yet sent, and an event still failing after five attempts is dropped. Each drop writes a `notify` audit event, and the queue still holds the row.
+- Deliveries wait in memory, so a restart loses those not yet sent, and an event the receiver refuses with a 4xx, or still failing after five attempts, is dropped. Each drop writes a `notify` audit event, and the queue still holds the row.
 - There is no email; bridge the webhook to mail on the receiving side.
 
 Poll [`bodega queue list`](usage.md#bodega-queue) and [`bodega policy report`](usage.md#bodega-policy-report) from your monitoring for what the webhook does not send.
