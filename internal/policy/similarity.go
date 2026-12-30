@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/manifest"
@@ -25,6 +26,37 @@ import (
 // separator added or removed) without reaching far enough to make every short
 // name near every other.
 const MaxSimilarityDistance = 2
+
+// ShortNpmName is the longest npm name, counted after its scope, that is
+// near a popular name at one edit only. Two edits change most of a name this
+// short: 90% of three-letter names are within 2 of a top-1000 npm name,
+// and 8% within 1. A pair is short when the shorter of its two names is, so
+// @example/bun is short, and a one-edit squat of a short name (rect for
+// react) is still caught.
+const ShortNpmName = 5
+
+// maxDistance is the furthest normalized names a and b may be apart and
+// still count as near: 1 for an npm pair whose shorter name is short,
+// MaxSimilarityDistance for every other pair.
+func maxDistance(ecosystem, a, b string) int {
+	if ecosystem == manifest.TypeNpm {
+		_, an := splitNpmScope(a)
+		_, bn := splitNpmScope(b)
+		if min(utf8.RuneCountInString(an), utf8.RuneCountInString(bn)) <= ShortNpmName {
+			return 1
+		}
+	}
+	return MaxSimilarityDistance
+}
+
+// NearReach says how far the check reaches for ecosystem, for a detail an
+// operator reads.
+func NearReach(ecosystem string) string {
+	if ecosystem == manifest.TypeNpm {
+		return fmt.Sprintf("within distance 1 of a name of %d characters or fewer after its scope, %d of a longer one", ShortNpmName, MaxSimilarityDistance)
+	}
+	return fmt.Sprintf("within distance %d", MaxSimilarityDistance)
+}
 
 //go:embed popular/*.txt
 var popularFS embed.FS
@@ -376,18 +408,30 @@ func (p PopularNames) Nearest(name string) (popular string, distance int, ok boo
 	return popular, best, best >= 0
 }
 
-// Near returns the popular name within MaxSimilarityDistance of name that
-// name is not equal to, and the distance; ok is false when there is none, or
-// when name is itself popular.
+// Near returns the closest popular name that name is not equal to and is
+// within reach of (maxDistance for the pair), and the distance. Ties go to
+// the more popular. ok is false when there is none, or when name is itself
+// popular. The reach depends on the pair, so the nearest name overall may be
+// out of reach while a further one is not: a short npm name 2 from bun is
+// not near it, and is still near a longer name 2 away.
 func (p PopularNames) Near(name string) (popular string, distance int, ok bool) {
 	if p.Contains(name) {
 		return "", 0, false
 	}
-	popular, distance, ok = p.Nearest(name)
-	if !ok || distance > MaxSimilarityDistance {
+	key := NormalizeName(p.Ecosystem, name)
+	best := MaxSimilarityDistance + 1
+	for i, k := range p.keys {
+		if distanceFloor(p.Ecosystem, key, k) >= best {
+			continue
+		}
+		if d := nameDistance(p.Ecosystem, key, k, p.sharedArtifacts); d < best && d <= maxDistance(p.Ecosystem, key, k) {
+			best, popular, ok = d, p.Names[i], true
+		}
+	}
+	if !ok {
 		return "", 0, false
 	}
-	return popular, distance, true
+	return popular, best, true
 }
 
 // Label says which list this is, for a detail an operator reads.
@@ -576,6 +620,7 @@ type SimilarityStore interface {
 	GetPoliciesByType(ctx context.Context, registryType string) ([]Rule, error)
 	NameBaseline(ctx context.Context) (audit.NameBaselineState, error)
 	InNameBaseline(ctx context.Context, pkgType, key string) (bool, error)
+	GetSimilarityExemption(ctx context.Context, ecosystem, key string) (audit.SimilarityExemption, error)
 }
 
 // SimilarityAction returns the configured action for an ecosystem: warn when
@@ -667,11 +712,12 @@ func NewNameSimilarityChecker(store SimilarityStore) *NameSimilarityChecker {
 	return &NameSimilarityChecker{Store: store}
 }
 
-// Check compares pm's name with the ecosystem's popular names. A name within
-// MaxSimilarityDistance of one it is not equal to fails under the configured
-// action, unless an exact allow-list rule names it or the store held it when
-// the baseline was taken. A git entry is compared by its version's upstream
-// URL (GitSimilarityName) and exempted under its catalog name.
+// Check compares pm's name with the ecosystem's popular names. A name near
+// one it is not equal to (PopularNames.Near) fails under the configured
+// action, unless an exact allow-list rule names it, an operator exempted it,
+// or the store held it when the baseline was taken. A git entry is compared
+// by its version's upstream URL (GitSimilarityName) and exempted under its
+// catalog name.
 func (c *NameSimilarityChecker) Check(ctx context.Context, pm *manifest.PackageManifest, ve *manifest.VersionEntry) Result {
 	r := Result{Check: audit.CheckNameSimilarity, Action: ActionPass}
 	if pm == nil {
@@ -736,7 +782,7 @@ func (c *NameSimilarityChecker) check(ctx context.Context, typ, name, compared s
 	}
 	popular, distance, near := list.Near(compared)
 	if !near {
-		r.Reason = fmt.Sprintf("no popular %s name within distance %d (%s)", typ, MaxSimilarityDistance, list.Label())
+		r.Reason = fmt.Sprintf("no popular %s name %s (%s)", typ, NearReach(typ), list.Label())
 		return r
 	}
 	hit := fmt.Sprintf("%s is distance %d from the popular %s name %s (%s)", subject, distance, typ, popular, list.Label())
@@ -764,9 +810,10 @@ func (c *NameSimilarityChecker) check(ctx context.Context, typ, name, compared s
 }
 
 // exemption says why a near name is exempt, or "" when it is not. An exact
-// allow-list rule is an operator having named this package on purpose; the
-// baseline is a name already in use when the check arrived, which refusing
-// now would break rather than protect.
+// allow-list rule is an operator having named this package on purpose; so is
+// a per-name exemption, which records who and why and leaves the admission
+// mode alone; the baseline is a name already in use when the check arrived,
+// which refusing now would break rather than protect.
 func (c *NameSimilarityChecker) exemption(ctx context.Context, typ, name string) (string, error) {
 	rules, err := c.Store.GetPoliciesByType(ctx, typ)
 	if err != nil {
@@ -776,6 +823,13 @@ func (c *NameSimilarityChecker) exemption(ctx context.Context, typ, name string)
 		if ExactRule(typ, rule.Pattern) && NormalizeName(typ, rule.Pattern) == NormalizeName(typ, name) {
 			return "allow-listed by an exact rule", nil
 		}
+	}
+	e, err := c.Store.GetSimilarityExemption(ctx, typ, NormalizeName(typ, name))
+	switch {
+	case err == nil:
+		return fmt.Sprintf("exempted by %s on %s (%q)", e.Actor, e.CreatedAt.UTC().Format("2006-01-02"), e.Reason), nil
+	case !errors.Is(err, audit.ErrSimilarityExemptionNotFound):
+		return "", err
 	}
 	baseline, err := c.Store.NameBaseline(ctx)
 	if err != nil {
@@ -795,8 +849,8 @@ func (c *NameSimilarityChecker) exemption(ctx context.Context, typ, name string)
 }
 
 // NearPopularName runs the check's comparison alone, for `bodega policy add`:
-// the popular name an exact rule for name would sit within
-// MaxSimilarityDistance of, and the distance. ok is false when there is none.
+// the popular name an exact rule for name would sit near
+// (PopularNames.Near), and the distance. ok is false when there is none.
 func NearPopularName(ctx context.Context, store SimilarityStore, typ, name string) (popular string, distance int, ok bool, err error) {
 	if !slices.Contains(SimilarityEcosystems(), typ) || !ExactRule(typ, name) {
 		return "", 0, false, nil
@@ -809,8 +863,8 @@ func NearPopularName(ctx context.Context, store SimilarityStore, typ, name strin
 	return popular, distance, ok, nil
 }
 
-// NearPopularError refuses an exact rule for a name within
-// MaxSimilarityDistance of a popular one. The rule would exempt the name from
+// NearPopularError refuses an exact rule for a name near a popular one
+// (PopularNames.Near). The rule would exempt the name from
 // the check that exists to catch it, so a caller with no prompt to answer
 // lifts the refusal by repeating the popular name, which shows it read this
 // refusal for this name rather than setting a flag once for every name.

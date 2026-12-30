@@ -848,8 +848,9 @@ func TestWebPageSignInControl(t *testing.T) {
 
 // inventoryPageProbe loads the page signed out, signed in without admin or
 // signed in with admin (HARNESS_AUTH), under the hash HARNESS_HASH, then opens
-// the hosts view and a version's detail directly. It reports what the pane
-// and the navigation show and every URL the page requested.
+// the hosts view, a version's detail and the dashboard's Vulnerabilities
+// table directly. It reports what the pane and the navigation show and every
+// URL the page requested.
 // HARNESS_CIDR=1 answers every inventory read with the admin_permit_cidr 403.
 const inventoryPageProbe = `
 const __calls = [];
@@ -876,6 +877,9 @@ globalThis.fetch = async (url) => {
       components: [{ecosystem: 'apt', name: 'adduser', version: '3.137', class: 'unknown', sources: ['cdx'], reason: 'r1'},
                    {ecosystem: 'apt', name: 'openssl', version: '3.0.13', class: 'served', sources: ['cdx'], reason: 'r2'}]});
   }
+  if (url === '/api/v1/advisories/installed') return __ok({hosts: 7, advisories: [{id: 'UBUNTU-CVE-2026-1', installed: 7}]});
+  if (url.startsWith('/api/v1/advisories')) return __ok({flagged_versions: 1, captures: 2, hosts: 2, total: 1,
+    advisories: [{id: 'UBUNTU-CVE-2026-1', priority: 'high', captures: 2, hosts: 2, versions: 1, packages: ['openssl']}]});
   if (url.startsWith('/api/v1/packages')) return __ok({apt: [{name: 'openssl', type: 'apt', versions: [
     {version: '3.0.13', metadata: {'vetting.osv.vulns': 'UBUNTU-CVE-2026-1'}}]}]});
   if (url.startsWith('/api/v1/status')) return __ok({entry_count: {apt: 1}});
@@ -895,7 +899,8 @@ const __tick = async () => { for (let i = 0; i < 5; i++) await new Promise(setIm
   const hosts = __d.textContent + __d._html;
   showDetail('apt', {name: 'openssl', type: 'apt', version: '3.0.13', metadata: {'vetting.osv.vulns': 'UBUNTU-CVE-2026-1'}});
   await __tick();
-  console.log(JSON.stringify({deep, nav, signIn, hosts, running: __hosts._html, calls: __calls}));
+  const fleet = await fleetSection();
+  console.log(JSON.stringify({deep, nav, signIn, hosts, running: __hosts._html, fleet, calls: __calls}));
 })().catch(e => { console.error(e); process.exit(1); });
 `
 
@@ -907,10 +912,10 @@ const __tick = async () => { for (let i = 0; i < 5; i++) await new Promise(setIm
 // hosts, and a refusal for the address names admin_permit_cidr.
 func TestWebPageHostViewsOnlyForAdmin(t *testing.T) {
 	type result struct {
-		Deep, Hosts, Running string
-		Nav                  []string
-		SignIn               bool
-		Calls                []string
+		Deep, Hosts, Running, Fleet string
+		Nav                         []string
+		SignIn                      bool
+		Calls                       []string
 	}
 	run := func(t *testing.T, auth, cidr string) result {
 		t.Helper()
@@ -925,9 +930,12 @@ func TestWebPageHostViewsOnlyForAdmin(t *testing.T) {
 		t.Run("signed "+auth, func(t *testing.T) {
 			got := run(t, auth, "")
 			for _, u := range got.Calls {
-				if strings.HasPrefix(u, "/api/v1/inventory") {
+				if strings.HasPrefix(u, "/api/v1/inventory") || strings.HasPrefix(u, "/api/v1/advisories/installed") {
 					t.Errorf("the page requested %s", u)
 				}
+			}
+			if strings.Contains(got.Fleet, "Installed") || !strings.Contains(got.Fleet, "<td>2</td>") {
+				t.Errorf("Vulnerabilities table = %.600s, want the 2 captures and no Installed column", got.Fleet)
 			}
 			if len(got.Nav) != 0 {
 				t.Errorf("navigation offers %v", got.Nav)
@@ -967,6 +975,9 @@ func TestWebPageHostViewsOnlyForAdmin(t *testing.T) {
 		}
 		if !byPackage {
 			t.Errorf("no by-package request with the version: %v", got.Calls)
+		}
+		if !strings.Contains(got.Fleet, "<th>Installed</th>") || !strings.Contains(got.Fleet, ">7</a>") || !strings.Contains(got.Fleet, "<td>2</td>") {
+			t.Errorf("Vulnerabilities table = %.600s, want 2 captures and an Installed column of 7", got.Fleet)
 		}
 	})
 	t.Run("admin from outside admin_permit_cidr", func(t *testing.T) {

@@ -112,10 +112,20 @@ func (s *Server) handleHelmChart(w http.ResponseWriter, r *http.Request) {
 	// cert-manager at 1.14.0-rc.1, not cert-manager-1.14.0 at rc.1.
 	key := manifest.HelmChartKey(strings.TrimSuffix(file, ".tgz"), "")
 	_, chartName, chartVersion := manifest.ParseKey(key)
+	pm, _ := s.store.GetPackage(ctx, manifest.TypeHelm, chartName)
+	if pm != nil {
+		if isPackageHidden(pm) {
+			s.refuseHidden(w, r, manifest.TypeHelm, chartName, "")
+			return
+		}
+		if isVersionHidden(pm, chartVersion) {
+			s.refuseHidden(w, r, manifest.TypeHelm, chartName, chartVersion)
+			return
+		}
+	}
 	if !s.entitleGate(w, r, manifest.TypeHelm, chartName, chartVersion) {
 		return
 	}
-	pm, _ := s.store.GetPackage(ctx, manifest.TypeHelm, chartName)
 	if pm != nil && packageMode(pm) == manifest.ModeProxy {
 		// Use the URL from the first version that has one.
 		for _, ve := range pm.Versions {

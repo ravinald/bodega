@@ -538,7 +538,7 @@ func TestBinaryHostedServesTheSameBesideANamespace(t *testing.T) {
 	}
 
 	without, with := statuses(t, false), statuses(t, true)
-	want := []int{http.StatusOK, http.StatusNotFound, http.StatusOK, http.StatusNotFound, http.StatusForbidden}
+	want := []int{http.StatusOK, http.StatusNotFound, http.StatusNotFound, http.StatusNotFound, http.StatusForbidden}
 	for i := range want {
 		if without[i] != want[i] || with[i] != without[i] {
 			t.Errorf("case %d: without namespace %d, with namespace %d, want %d both", i, without[i], with[i], want[i])

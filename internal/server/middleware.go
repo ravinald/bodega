@@ -1423,7 +1423,7 @@ func bearerOf(r *http.Request) (string, bool) {
 
 // adminPrefixes are the routes the admin scope reaches: policies, the audit
 // trail, the resolved configuration, the per-host inventory, traffic and
-// profile views, and anything under the override and queue paths that is neither a
+// profile views, the installed count of each advisory, and anything under the override and queue paths that is neither a
 // vote nor a list. Every route here, and every superadmin and approve route,
 // is also behind admin_permit_cidr.
 //
@@ -1432,7 +1432,7 @@ func bearerOf(r *http.Request) (string, bool) {
 var adminPrefixes = []string{
 	"/api/v1/policies", "/api/v1/audit", "/api/v1/config",
 	"/api/v1/inventory", "/api/v1/profiles/", "/api/v1/overrides/", "/api/v1/queue",
-	"/api/v1/stats/hosts",
+	"/api/v1/stats/hosts", "/api/v1/advisories/installed",
 }
 
 // superadminPrefixes are token minting, listing and revocation. Whoever can

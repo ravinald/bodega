@@ -160,7 +160,7 @@ func newDiscoverPromoteCmd(gf *globalFlags) *cobra.Command {
 		Long: `--as policy (the default) inserts an allow-list rule with the type's natural
 rule kind and the captured pattern. Same write path as 'bodega policy add',
 including its prompt before an exact npm, pypi or cargo rule within two edits
-of a popular name.
+(one for a short npm name) of a popular name.
 
 --as manifest writes package manifest entries instead, one per no_manifest
 observation in the bucket, in proxy mode with the upstream URL the handler
@@ -251,8 +251,8 @@ func newDiscoverPromoteAllCmd(gf *globalFlags) *cobra.Command {
 pattern observed for the given type. Already-existing rules are skipped
 (duplicate-key on upstream_policies). Use this after an observe window to
 widen the allow-list to what clients actually reached for. An exact npm, pypi
-or cargo name within two edits of a popular one is held back, with the
-'bodega discover promote' command that asks about it.
+or cargo name within two edits (one for a short npm name) of a popular one is
+held back, with the 'bodega discover promote' command that asks about it.
 
 --as manifest writes a package manifest entry for every no_manifest
 observation of the type instead, and is idempotent: a second run adds

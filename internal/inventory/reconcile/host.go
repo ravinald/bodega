@@ -513,3 +513,40 @@ func (r *Reconciler) HostsRunning(ctx context.Context, eco, name, version string
 	})
 	return out, nil
 }
+
+// HostsHolding answers, for each key in want (built with Key), the mapped
+// hosts whose latest report from some source holds it, matched as
+// HostsRunning matches. It reads each host's latest reports once whatever the
+// number of keys, so a caller asking after every flagged version in the
+// catalog costs one pass over the fleet, not one per version. A key no host
+// holds is absent from the answer.
+func (r *Reconciler) HostsHolding(ctx context.Context, want map[string]bool) (map[string]map[string]bool, error) {
+	hosts, err := r.DB.ListInventoryHosts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	identities := map[string]bool{}
+	for _, h := range hosts {
+		identities[h.Identity] = true
+	}
+	out := map[string]map[string]bool{}
+	for _, id := range sortedKeys(identities) {
+		latest, err := r.DB.LatestInventoryReports(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", id, err)
+		}
+		for _, rep := range latest {
+			for _, c := range rep.Components {
+				k := Key(c.Ecosystem, c.Name, c.Version)
+				if !want[k] {
+					continue
+				}
+				if out[k] == nil {
+					out[k] = map[string]bool{}
+				}
+				out[k][id] = true
+			}
+		}
+	}
+	return out, nil
+}

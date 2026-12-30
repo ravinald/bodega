@@ -272,6 +272,7 @@ type digestStore struct {
 	provenance []audit.ProvenancePolicy
 	similarity []audit.SimilarityPolicy
 	lists      []audit.PopularList
+	exempt     []audit.SimilarityExemption
 	integ      []audit.IntegrationPolicy
 }
 
@@ -294,6 +295,9 @@ func (d *digestStore) ListSimilarityPolicies(context.Context) ([]audit.Similarit
 func (d *digestStore) ListPopularLists(context.Context) ([]audit.PopularList, error) {
 	return d.lists, nil
 }
+func (d *digestStore) ListSimilarityExemptions(context.Context) ([]audit.SimilarityExemption, error) {
+	return d.exempt, nil
+}
 func (d *digestStore) ListIntegrationPolicies(context.Context) ([]audit.IntegrationPolicy, error) {
 	return d.integ, nil
 }
@@ -314,6 +318,7 @@ func TestDigestTracksPolicyContent(t *testing.T) {
 			provenance: []audit.ProvenancePolicy{{Ecosystem: "npm", Action: ActionBlock, Actor: "ravi"}},
 			similarity: []audit.SimilarityPolicy{{Ecosystem: "pypi", Action: ActionBlock, Actor: "ravi"}},
 			lists:      []audit.PopularList{{Ecosystem: "cargo", SHA256: "sha256:aa", Source: "a.txt"}},
+			exempt:     []audit.SimilarityExemption{{Ecosystem: "npm", Key: "acme-ui", Name: "Acme-UI", Reason: "r", Actor: "ravi"}},
 		}
 	}
 	digest := func(s *digestStore) string {
@@ -341,6 +346,9 @@ func TestDigestTracksPolicyContent(t *testing.T) {
 		"provenance_set_by_someone_else":    func(s *digestStore) { s.provenance[0].Actor = "other" },
 		"similarity_set_by_someone_else":    func(s *digestStore) { s.similarity[0].Actor = "other" },
 		"same_list_loaded_from_elsewhere":   func(s *digestStore) { s.lists[0].Source, s.lists[0].Actor = "b.txt", "other" },
+		"exemption_reason_reworded": func(s *digestStore) {
+			s.exempt[0].Reason, s.exempt[0].Actor, s.exempt[0].Name = "other", "other", "acme-ui"
+		},
 	}
 	for name, edit := range same {
 		s := base()
@@ -373,6 +381,11 @@ func TestDigestTracksPolicyContent(t *testing.T) {
 			s.lists = append(s.lists, audit.PopularList{Ecosystem: "npm", SHA256: "sha256:cc"})
 		},
 		"popular_list_unloaded": func(s *digestStore) { s.lists = nil },
+		"exemption_removed":     func(s *digestStore) { s.exempt = nil },
+		"exemption_added": func(s *digestStore) {
+			s.exempt = append(s.exempt, audit.SimilarityExemption{Ecosystem: "npm", Key: "acme-cli", Reason: "r"})
+		},
+		"exemption_moved_to_another_ecosystem": func(s *digestStore) { s.exempt[0].Ecosystem = "pypi" },
 		"osv_policy_added": func(s *digestStore) {
 			s.osvs = append(s.osvs, audit.OSVPolicy{Ecosystem: "npm", Action: ActionBlock})
 		},

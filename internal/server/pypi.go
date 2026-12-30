@@ -122,7 +122,7 @@ func (s *Server) handlePypiPackage(w http.ResponseWriter, r *http.Request) {
 	if !s.entitleGate(w, r, manifest.TypePypi, pkgName, "") {
 		return
 	}
-	permit := profileVersionFilter(s.profileFor(r), manifest.TypePypi, pkgName)
+	permit := withoutHidden(pkg, profileVersionFilter(s.profileFor(r), manifest.TypePypi, pkgName))
 	normalized := manifest.CanonicalPypiName(pkgName)
 
 	// Proxy the simple index from upstream PyPI, republished onto bodega's own
@@ -391,6 +391,16 @@ func (s *Server) handlePypiWheel(w http.ResponseWriter, r *http.Request) {
 	// django-cors-headers its simple index and 404d every wheel that index
 	// listed: 40 of the 101 distributions in a widget install.
 	normalized := manifest.CanonicalPypiName(dist)
+	var pkg *manifest.PackageManifest
+	if dist != "" {
+		pkg, _ = s.store.GetPackage(r.Context(), manifest.TypePypi, normalized)
+		// The version as the index places it, so a file the index dropped for
+		// a hidden version is the file refused here.
+		version := pypiPageVersion(normalized, file)
+		if s.refuseIfHidden(w, r, pkg, version, isVersionHidden(pkg, version)) {
+			return
+		}
+	}
 	gateName, gateVersion := normalized, distVersion
 	if gateName == "" {
 		gateName, gateVersion = file, ""
@@ -400,7 +410,6 @@ func (s *Server) handlePypiWheel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if dist != "" {
-		pkg, _ := s.store.GetPackage(r.Context(), manifest.TypePypi, normalized)
 		if holdsPublished(pkg) {
 			version := pypiPageVersion(normalized, file)
 			if pub, sent := pypiPublishedFile(pkg, version, key); !pypiHoldsVersion(pkg, version) || (pub && !sent) {

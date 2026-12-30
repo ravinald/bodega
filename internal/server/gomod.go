@@ -72,8 +72,13 @@ func (s *Server) handleGomod(w http.ResponseWriter, r *http.Request) {
 	immutable := file != "list" && !strings.HasSuffix(file, "latest")
 
 	pm, _ := s.store.GetPackage(ctx, manifest.TypeGomod, module)
-	if pm != nil && isPackageHidden(pm) {
-		s.refuseHidden(w, r, manifest.TypeGomod, module, "")
+	// An entry spells a version as go.mod does, and the wire escapes its
+	// uppercase letters as it does the module path's.
+	version := gomodVersionFromFile(file)
+	if v, err := modulepath.UnescapeVersion(version); err == nil {
+		version = v
+	}
+	if s.refuseIfHidden(w, r, pm, version, isVersionHidden(pm, version)) {
 		return
 	}
 
@@ -101,7 +106,7 @@ func (s *Server) handleGomod(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if file == "list" || file == "@latest" {
-		permit := profileVersionFilter(s.profileFor(r), manifest.TypeGomod, module)
+		permit := withoutHidden(pm, profileVersionFilter(s.profileFor(r), manifest.TypeGomod, module))
 		var withhold *indexWithhold
 		if proxied {
 			withhold = s.indexWithholdFor(r, manifest.TypeGomod, module)
@@ -127,7 +132,11 @@ func (s *Server) handleGomod(w http.ResponseWriter, r *http.Request) {
 				// command reads @latest only when the list offers nothing
 				// suitable, and a 404 there is the same answer the filtered
 				// list already gave.
-				if v := gomodLatestVersion(rw.body.Bytes()); v != "" && len(bytes.TrimSpace(filterList([]byte(v+"\n")))) == 0 {
+				v := gomodLatestVersion(rw.body.Bytes())
+				if s.refuseIfHidden(w, r, pm, v, isVersionHidden(pm, v)) {
+					return
+				}
+				if v != "" && len(bytes.TrimSpace(filterList([]byte(v+"\n")))) == 0 {
 					http.Error(w, module+"/@latest names "+v+", which this host may not fetch; no other version is offered in its place", http.StatusNotFound)
 					return
 				}

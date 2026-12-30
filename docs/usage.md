@@ -699,6 +699,14 @@ Hidden packages are not served to clients but remain in the manifest for record-
 When VERSION is given, only that specific version is toggled.
 Without VERSION, all versions of the package are toggled.
 
+A request for a hidden package or version is answered 404 and writes a `denied` audit row with status `hidden`, whether the bytes are cached, hosted or still upstream.
+A `.deb` that comes from a mirrored codename is hidden differently: see [Mirrored apt versions](#mirrored-apt-versions).
+The PyPI simple index and the Go `@v/list` leave a hidden version out, so `pip` and `go` resolve to another one.
+Go's `@latest` is refused when the version it names is hidden.
+
+A `git clone` through a [`git_upstreams`](#configuration) namespace carries every ref, so hiding one version of the entry does not withhold it from a clone.
+Hiding every version refuses the clone.
+
 ```bash
 bodega pkg hide apt libssl3                # hide all versions
 bodega pkg hide apt libssl3 3.0.0-ubuntu2  # hide specific version
@@ -2308,11 +2316,11 @@ Neither the pasted token nor the session id appears in any row or log line: trac
 The page never shows a real host to someone who has not signed in.
 Which host runs a package, and which packages a host runs, is reachable only to a caller holding `admin`:
 
-| Reader                                 | Packages, versions, advisories | Captures table, `host:` filter, capture pages | **Hosts** view, host reports, **Hosts running this version** |
-| -------------------------------------- | ------------------------------ | --------------------------------------------- | ------------------------------------------------------------ |
-| Anonymous                              | Yes                            | No: the read routes omit `_origin`            | No, and the page sends no request under `/api/v1/inventory`  |
-| Signed in with a `read` token          | Yes                            | No: the read routes omit `_origin`            | No, and the page sends no request under `/api/v1/inventory`  |
-| Signed in with a token holding `admin` | Yes                            | Yes                                           | Yes, from inside `admin_permit_cidr`                         |
+| Reader                                 | Packages, versions, advisories | Captures table, `host:` filter, capture pages | **Hosts** view, host reports, **Hosts running this version**, the **Installed** column           |
+| -------------------------------------- | ------------------------------ | --------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Anonymous                              | Yes                            | No: the read routes omit `_origin`            | No, and the page sends no request under `/api/v1/inventory` or to `/api/v1/advisories/installed` |
+| Signed in with a `read` token          | Yes                            | No: the read routes omit `_origin`            | No, and the page sends no request under `/api/v1/inventory` or to `/api/v1/advisories/installed` |
+| Signed in with a token holding `admin` | Yes                            | Yes                                           | Yes, from inside `admin_permit_cidr`                                                             |
 
 Signed in with `admin`, the tree gains a **Hosts** button.
 It lists every mapped host with its sources, its latest report, the sources that have gone silent (no report within twice their interval) and its finding counts by class, worst first.
@@ -4920,7 +4928,7 @@ An empty allow-list means enforcement is off for that registry type — everythi
 Add at least one rule to switch it on, or set the type's [admission mode](#bodega-policy-mode) to `listed` or `open` explicitly.
 PyPI names are normalized per PEP 503 (lowercased, `_` and `-` unified).
 
-An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits of a popular package it is not equal to asks before writing the rule, naming both, because an exact rule exempts the name from the [name similarity check](#bodega-policy-similarity) and a typo here admits the squat it was meant to keep out:
+An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits (one for a short npm name) of a popular package it is not equal to asks before writing the rule, naming both, because an exact rule exempts the name from the [name similarity check](#bodega-policy-similarity) and a typo here admits the squat it was meant to keep out:
 
 ```text
 $ bodega policy add pypi reqeusts
@@ -5918,7 +5926,7 @@ Verification itself reaches no network: the transparency-log inclusion proof and
 ### bodega policy similarity
 
 ```text
-bodega policy similarity <set|list|load>
+bodega policy similarity <set|list|load|exempt>
 ```
 
 Catches a typosquat the allow-list lets through.
@@ -5929,6 +5937,7 @@ This check compares every admitted npm, pypi, cargo, rubygems, maven, composer, 
 bodega policy similarity set pypi block
 bodega policy similarity list
 bodega policy similarity load npm ./top-npm.txt
+bodega policy similarity exempt npm acme-ui --reason "our design system, not a squat"
 ```
 
 The check runs at the same points as the age, OSV and upstream provenance checks: import (`bodega pkg import`, `bodega pkg edit`, `bodega pkg create`, `POST /api/v1/packages`), a build's fetch, every proxy cache miss for a versioned npm, pypi, cargo, rubygems, maven, composer, rpm or helm artifact, every oci manifest request by tag, and the first smart-HTTP request for a git repository bodega has not mirrored yet, after the allow-list and before the clone.
@@ -5951,7 +5960,10 @@ Its verdict is the admission row's `name_similarity` check.
 | `git`      | lowercase; the `{owner}/{repo}` path of the upstream URL (the last two path segments, host and `.git` dropped) is compared, not the catalog name, split and counted as a composer name is, owner for vendor: `kubernetse/kubernetes` and `acme/kubernetes` are each 1 from `kubernetes/kubernetes`. Exemptions read the catalog name |
 | `oci`      | lowercase; the last two segments of the repository path are compared whole, with the registry left out, so `docker.io/library/ngnix` is 1 from `library/nginx` and `ghcr.io/acme/mirror/library/ngnix` is too                                                                                                                        |
 
-A distance of 1 or 2 to a popular name the candidate is not equal to fails, and the detail names the nearest popular name and the distance:
+A distance of 1 or 2 to a popular name the candidate is not equal to fails, and the detail names the nearest popular name and the distance.
+An npm pair reaches one edit only when the shorter of its two names has five characters or fewer, counted after the scope, so `rect` is 1 from `react` and fails, while `moo` is 2 from `ms` and passes, and so does `@example/bun` against `@example/bl`.
+Two edits change most of a name that short: against the embedded npm list, 90% of three-letter names are within 2 of a popular name and 8% within 1.
+Other ecosystems reach two edits at every length.
 
 ```text
 reqeusts is distance 1 from the popular pypi name requests (embedded list of 1000, 2026-10-01)
@@ -5987,7 +5999,8 @@ gomod, binary, apt, freebsd and distfiles record `not_evaluated`, because no lis
 
 **Exemptions.** So that turning the check on refuses nothing already in use, a near name passes, with the reason in the detail, when:
 
-- an exact allow-list rule names it (a pypi, cargo, rubygems or composer rule, an npm rule that is not `@scope/*`, an oci rule that is not a `/*` prefix, or a maven rule that is not `<groupId>:*`), compared under the same normalization; or
+- an exact allow-list rule names it (a pypi, cargo, rubygems or composer rule, an npm rule that is not `@scope/*`, an oci rule that is not a `/*` prefix, or a maven rule that is not `<groupId>:*`), compared under the same normalization;
+- an operator exempted it by name with `exempt`, compared under the same normalization; or
 - it was in use when the name baseline was taken: the manifest store held it, or the `admissions` table held an `admitted` row for it.
 
 The admissions source covers the pass-through proxy, whose fills write an admission row and no manifest, so a name clients have been pulling through the proxy is in use even though the store has never listed it.
@@ -5997,6 +6010,18 @@ The baseline is taken once per audit database, by the first process to hold both
 It records every package name the store lists and every name with an admitted row, and `list` prints how many came from each source and when.
 
 It is never retaken: a name admitted after it is judged like any other, including a squat admitted under `warn`, so the baseline cannot launder one in.
+
+**Exempting one name.** `exempt` is the reviewed, named alternative to a retake: one name in one ecosystem, recorded with the operator who ran it and the `--reason` it requires.
+The admission row of a near name it exempts passes and cites it, for example `exempt, exempted by alice on 2026-12-29 ("our design system, not a squat"): acme-ui is distance 1 ...`.
+It writes no allow-list rule, so unlike an exact rule it leaves the [admission mode](#bodega-policy-mode) alone: an ecosystem with no rules stays `open`.
+A git exemption names the catalog entry, as an exact rule does.
+Exempting a name again replaces its reason; `--remove` takes the exemption away.
+Both write a `policy` audit event naming who ran it, `list` prints every exemption, and the exemptions are part of the [policy digest](#audit-trail).
+
+```bash
+bodega policy similarity exempt npm acme-ui --reason "our design system, not a squat"
+bodega policy similarity exempt npm acme-ui --remove
+```
 
 **Actions.** One row per ecosystem in `name_similarity_policy`; `set` overwrites, and `list` prints all ten, with the unset ones at their default:
 
@@ -6033,7 +6058,7 @@ The SHA-256 of each list in force is part of the [policy digest](#audit-trail), 
 
 - **A squat of an unpopular name is not caught.** The check knows only the names on its list.
   `internal-widgett` is not near anything on it, and neither is a squat of the 1001st most-downloaded package.
-- **Short names collide.** Two edits is most of a three-letter name.
+- **Short names collide.** Two edits is most of a three-letter name, which is why npm reaches one edit for a name of five characters or fewer; the other ecosystems still reach two.
   Run against pypi's 1001st to 3000th most-downloaded projects, 208 of the 2000 (10%) were near a top-1000 name, nearly all of them short: `ray` is 2 from `rsa`, `pox` 1 from `tox`.
   Run against every name in Rocky Linux 9 BaseOS and AppStream and EPEL 9 on 2026-10-28, 1029 of 32616 (3%) were near an rpm list name they are not, again mostly short: `ack` is 1 from `acl`.
   Read a few weeks of `warn` rows before choosing `block`, and allow-list the legitimate near names exactly.
@@ -6734,7 +6759,7 @@ bodega queue dismiss 14 --reason "typo of lodash"
 
 | Check                    | Written by                                                                                      | `approve` does                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------------------------ | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `allow-list`             | The proxy's upstream allow-list gate, and the apt pool when every configured archive is refused | Adds an allow-list rule. For npm, pypi, cargo and gomod it is the exact name refused; for the host and URL-prefix types it is the host or prefix `bodega discover` would suggest. An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits of a popular one is refused and the row left open, naming the popular package; rerun with `--confirm-near-popular <that name>` to add the rule. |
+| `allow-list`             | The proxy's upstream allow-list gate, and the apt pool when every configured archive is refused | Adds an allow-list rule. For npm, pypi, cargo and gomod it is the exact name refused; for the host and URL-prefix types it is the host or prefix `bodega discover` would suggest. An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits (one for a short npm name) of a popular one is refused and the row left open, naming the popular package; rerun with `--confirm-near-popular <that name>` to add the rule. |
 | `age`                    | The proxy fill's age gate                                                                       | Requests an override (below), or with `override_single_operator` listing `age` releases the version at once                                                                                                                                                                                                                                                                                                         |
 | `osv`                    | The proxy fill's OSV gate, for an advisory                                                      | Requests an override                                                                                                                                                                                                                                                                                                                                                                                                |
 | `malware`                | The proxy's malware gate, and the OSV gate when the record is `MAL-`                            | Refused; dismiss it                                                                                                                                                                                                                                                                                                                                                                                                 |
@@ -6901,7 +6926,7 @@ bodega discover promote <type> <pattern> [comment] [--as policy|manifest]
 ```
 
 `--as policy` (the default) writes an allow-list rule for the pattern, through the same path as `bodega policy add`, and records the same `create` audit event.
-An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits of a popular package asks before writing, with the [`policy add` prompt](#bodega-policy-add): anything but `y` or `yes`, or a stdin that ends first, writes nothing and exits non-zero.
+An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits (one for a short npm name) of a popular package asks before writing, with the [`policy add` prompt](#bodega-policy-add): anything but `y` or `yes`, or a stdin that ends first, writes nothing and exits non-zero.
 
 `--as manifest` writes package manifest entries instead, through the same path as `bodega pkg create`.
 It reads only the `no_manifest` rows in the bucket and, for each one, adds a version entry in `proxy` mode carrying the upstream URL the handler would have fetched.
@@ -6953,7 +6978,7 @@ The same two targets, applied to every bucket of the type at once.
 This is the command to run against an `observe` window, once you have a catalog and want to close the gaps in it.
 It writes as it goes; [`generate-manifests`](#bodega-discover-generate-manifests) is the same bulk work with a review step in the middle.
 
-`--as policy` never writes an exact npm, pypi or cargo rule within two edits of a popular name, since a typo a client requested is the likeliest thing an observe window holds.
+`--as policy` never writes an exact npm, pypi or cargo rule within two edits (one for a short npm name) of a popular name, since a typo a client requested is the likeliest thing an observe window holds.
 It holds each one back on its own line and promotes the rest, and the summary counts them apart from the skipped and no-namespace rows.
 A name already a rule is skipped before the comparison, so one confirmed earlier is never held back again.
 The run still exits 0.
@@ -12963,7 +12988,7 @@ The operator who sets policy does not also approve exceptions to it, and nobody 
 | ------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `read`       | Every `GET` and `HEAD` that is not an admin route: the package routes (`/apt/`, `/pypi/`, `/npm/`, `/go/` and the rest), the `/api/v1/packages` reads, `/client/`, status, metrics, git clone                                                                                                                                                                                                                                                           |
 | `write`      | `POST /api/v1/packages/{type}`, `POST /api/v1/packages/import`, `DELETE /api/v1/packages/{type}/{name}`, the hide and freeze toggles, `POST /api/v1/overrides` (requesting an override), and the [publish routes](#publishing) `PUT /npm/{package}`, `POST /pypi/legacy/` and `PUT /maven/{path}`, and the [OCI push](#oci-push) routes under [`oci_local_registry`](#oci-push), whose token also reaches `GET /v2/` and the reads under that namespace |
-| `admin`      | `/api/v1/policies`, read and write; `GET` on `/api/v1/audit`, `/api/v1/config`, `/api/v1/inventory`, `/api/v1/inventory/{identity}`, `/api/v1/inventory/by-package/{type}/{name}` and `/api/v1/profiles/{name}/pins`, which take no write; `GET /api/v1/overrides` and `GET /api/v1/queue`; the `_origin` metadata key on the package reads                                                                                                             |
+| `admin`      | `/api/v1/policies`, read and write; `GET` on `/api/v1/audit`, `/api/v1/config`, `/api/v1/inventory`, `/api/v1/inventory/{identity}`, `/api/v1/inventory/by-package/{type}/{name}`, `/api/v1/advisories/installed` and `/api/v1/profiles/{name}/pins`, which take no write; `GET /api/v1/overrides` and `GET /api/v1/queue`; the `_origin` metadata key on the package reads                                                                             |
 | `approve`    | `POST /api/v1/overrides/{id}/approve` and `/reject`, `POST /api/v1/queue/{id}/approve` and `/dismiss`; `GET /api/v1/overrides` and `GET /api/v1/queue`                                                                                                                                                                                                                                                                                                  |
 | `superadmin` | `/api/v1/tokens`: minting, listing and revoking tokens                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `inventory`  | Reads, plus the push routes inventory sources register. Combines with no other scope; see [Inventory token scope](#inventory-token-scope)                                                                                                                                                                                                                                                                                                               |
@@ -13639,7 +13664,7 @@ It reads the whole catalog from storage in the background at start and again aft
 | Method | Path                                                   | Description                                                                                                                                                                                                                                                                                                                                          |
 | ------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | GET    | `/api/v1/packages`                                     | All entries across all types; `summary=true` leaves out each version's `vetting.osv.severity`                                                                                                                                                                                                                                                        |
-| GET    | `/api/v1/advisories`                                   | OSV advisories across the catalog, ranked by priority then hosts; `limit` (default 50) caps the list                                                                                                                                                                                                                                                 |
+| GET    | `/api/v1/advisories`                                   | OSV advisories across the catalog, ranked by priority then captures; `limit` (default 50) caps the list. `captures` counts the hosts a flagged version's `_origin` names; `hosts` is the same number under its earlier name, deprecated. No installed count: that is `/api/v1/advisories/installed`                                                  |
 | GET    | `/api/v1/packages/{type}`                              | Entries for one type                                                                                                                                                                                                                                                                                                                                 |
 | GET    | `/api/v1/packages/{type}/{name}`                       | Single entry details, with `client_config`: what a client of the package installs. See [`client_config`](#client_config-on-get-apiv1packagestypename)                                                                                                                                                                                                |
 | GET    | `/api/v1/packages/{type}/{name}/{version}`             | One version, as a manifest scoped to it. Carries the `vetting.osv.*` keys on `metadata`                                                                                                                                                                                                                                                              |
@@ -13660,6 +13685,7 @@ It reads the whole catalog from storage in the background at start and again aft
 | GET    | `/api/v1/inventory`                                    | Every mapped host: sources, staleness, counts by class. Needs `admin`; see [Inventory](#inventory)                                                                                                                                                                                                                                                   |
 | GET    | `/api/v1/inventory/{identity}`                         | One host's classified current set. Needs `admin`; see [Inventory](#inventory)                                                                                                                                                                                                                                                                        |
 | GET    | `/api/v1/inventory/by-package/{type}/{name}`           | Each host and source whose latest report holds the package (`?version=` narrows it). Needs `admin`; see [Inventory](#inventory)                                                                                                                                                                                                                      |
+| GET    | `/api/v1/advisories/installed`                         | Per advisory, the mapped hosts whose latest report holds a version it flags. Needs `admin`; see [Inventory reads](#inventory-reads)                                                                                                                                                                                                                  |
 
 #### `version` on `/api/v1/status`
 
@@ -13958,7 +13984,7 @@ Minting also needs that token bound to an identity, or minted by an exchange or 
 | Method | Path                           | Description                                                                                                                                                                                                                                                                                                                                                                  |
 | ------ | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | GET    | `/api/v1/policies[?type=TYPE]` | List allow-list rules (optionally scoped to one registry type)                                                                                                                                                                                                                                                                                                               |
-| POST   | `/api/v1/policies`             | Add a rule (JSON body: `{registry_type, pattern, comment, confirm_near_popular}`). An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits of a popular one answers 409 with `near_popular` and `distance` and writes nothing; resend with `confirm_near_popular` set to that `near_popular`. A rule that already exists answers 409 with its `id` |
+| POST   | `/api/v1/policies`             | Add a rule (JSON body: `{registry_type, pattern, comment, confirm_near_popular}`). An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits (one for a short npm name) of a popular one answers 409 with `near_popular` and `distance` and writes nothing; resend with `confirm_near_popular` set to that `near_popular`. A rule that already exists answers 409 with its `id` |
 | DELETE | `/api/v1/policies/{id}`        | Remove a rule by ID                                                                                                                                                                                                                                                                                                                                                          |
 | GET    | `/api/v1/policies/report`      | What the gates flagged over `?since=` (default `7d`) and the baseline debt; the JSON [`bodega policy report --json`](#bodega-policy-report) prints. See [`bodega policy report`](#bodega-policy-report)                                                                                                                                                                      |
 
@@ -14023,7 +14049,7 @@ Approving a `malware` row or an `invalid` provenance row answers `409` naming th
 `POST /api/v1/policy/revet` is the threat-feed webhook.
 It sits outside `admin_permit_cidr` and the bearer-token requirement, and is authenticated by an HMAC over its body instead; see [Re-vet webhook](#re-vet-webhook).
 
-Mutation endpoints and the ten admin reads (`/api/v1/audit`, `/api/v1/config`, `/api/v1/policies`, `/api/v1/tokens`, `/api/v1/inventory`, `/api/v1/inventory/{identity}`, `/api/v1/inventory/by-package/{type}/{name}`, `/api/v1/profiles/{name}/pins`, `/api/v1/overrides` and `/api/v1/queue`) are restricted by `admin_permit_cidr`, which defaults to localhost only (`127.0.0.0/8`, `::1/128`).
+Mutation endpoints and the eleven admin reads (`/api/v1/audit`, `/api/v1/config`, `/api/v1/policies`, `/api/v1/tokens`, `/api/v1/inventory`, `/api/v1/inventory/{identity}`, `/api/v1/inventory/by-package/{type}/{name}`, `/api/v1/advisories/installed`, `/api/v1/profiles/{name}/pins`, `/api/v1/overrides` and `/api/v1/queue`) are restricted by `admin_permit_cidr`, which defaults to localhost only (`127.0.0.0/8`, `::1/128`).
 Requests from IPs outside the permit list get a 403 whose body names `admin_permit_cidr`, and an empty list permits nobody.
 An admin read also needs a token or web session holding its scope, from every address including localhost, and answers `403` naming the missing token without one.
 
@@ -14833,7 +14859,7 @@ An object cached before bodega kept origins, filled by a path that fetches nothi
 | `session_refused`          | A web sign-in at `POST /api/v1/auth/session`, or a browser sign-in through an OIDC provider, was refused. `details.reason` says why and `details.token_id` names the token when one matched; the token itself is never recorded. See [Web sign-in](#web-sign-in)                                                   |
 | `session_csrf`             | A `POST`, `PATCH` or `DELETE` authorized by a session cookie arrived without this server's `Origin` or the session's `X-Bodega-CSRF` value. `details.reason` says which                                                                                                                                            |
 | `signature_invalid`        | A `POST /api/v1/policy/revet` body that is unsigned, mis-signed, stale or replayed. `details.reason` says which. See [Re-vet webhook](#re-vet-webhook)                                                                                                                                                             |
-| `admin_only`               | One of the ten admin reads (audit, config, policies, tokens, `inventory`, `inventory/{identity}`, `inventory/by-package/...`, `profiles/{name}/pins`, overrides, queue) from outside `admin_permit_cidr`                                                                                                           |
+| `admin_only`               | One of the eleven admin reads (audit, config, policies, tokens, `inventory`, `inventory/{identity}`, `inventory/by-package/...`, `advisories/installed`, `profiles/{name}/pins`, overrides, queue) from outside `admin_permit_cidr`                                                                                |
 | `entry_frozen`             | `DELETE` on a package whose every version is frozen. The caller cleared the admin gate, which is what makes the attempt worth a row                                                                                                                                                                                |
 | `version_constraint`       | An npm, gomod, maven, rubygems or cargo request for a version outside the entry's `version_constraint`. `pkg_version` carries the version that was refused, `details` the constraint and the entry's own version                                                                                                   |
 | `push_refused`             | A git smart-HTTP push against a read-only mirror, on the `info/refs?service=git-receive-pack` probe or the `git-receive-pack` POST. `pkg_name` is the namespace, `details` the repository path. The POST reaches this only from inside `admin_permit_cidr`; from anywhere else `ip_not_permitted` refuses it first |
@@ -14958,7 +14984,7 @@ The table goes wherever the events go: SQLite migration 024 and postgres migrati
 | `object_key`    | NULL until the artifact's digest is pinned, then the key the bytes are stored under                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `decision`      | `admitted`, `policy_blocked` or `invalid`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `checks`        | A JSON array of `{check, action, status, detail}`, one entry each for `allowlist`, `age`, `osv`, `upstream_provenance` and `name_similarity`, one `integration:<instance>` entry per enabled [integration](#integrations), plus `override` on a row the retired `pkg create` prompt decided; the `upstream_provenance` entry adds a `provenance` object (`outcome`, `source_repository_uri`, `workflow_ref`, `builder_id`, `bundle_digest`) when the check ran, an `overridden` entry adds `override`, the override's id, and a `block` entry may add `unwaivable`, the reason no override or queue approval admits past it, set when the result named the version as hostile |
-| `policy_digest` | `sha256:` over the allow-list rules, the `age_policy`, `osv_policy`, `osv_malware_policy`, `upstream_provenance_policy`, `name_similarity_policy` and `integration_policy` rows, and the SHA-256 of each popular-name list, in force at the decision                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `policy_digest` | `sha256:` over the allow-list rules, the `age_policy`, `osv_policy`, `osv_malware_policy`, `upstream_provenance_policy`, `name_similarity_policy`, `name_similarity_exemptions` and `integration_policy` rows, and the SHA-256 of each popular-name list, in force at the decision                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `actor`         | The OS user, for a CLI decision                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `identity`      | The host an identity binding resolved the request to, for an API decision or a proxy fill                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `decided_at`    | When the decision was made                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
@@ -15639,13 +15665,14 @@ What reconciliation can and cannot prove about a host, and why it is not SLSA De
 
 ### Inventory reads
 
-Three admin reads answer what the CLI answers, for a tool or the web page:
+Four admin reads answer for a tool or the web page, three of them what the CLI answers:
 
 | Route                                                        | Answers                                                                                      | CLI equivalent                                                          |
 | ------------------------------------------------------------ | -------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------- |
 | `GET /api/v1/inventory`                                      | Every mapped host: sources, staleness, counts by class                                       | [`bodega inventory hosts --json`](#bodega-inventory)                    |
 | `GET /api/v1/inventory/{identity}`                           | One host's classified current set                                                            | `bodega inventory report <identity> --json`                             |
 | `GET /api/v1/inventory/by-package/{type}/{name}[?version=v]` | Each host and source whose latest report holds the package, with the version and report time | [`bodega inventory by-package <type> <name> --json`](#bodega-inventory) |
+| `GET /api/v1/advisories/installed`                           | Per advisory, how many mapped hosts' latest report holds a version it flags                  | None; the web page's **Installed** column                               |
 
 ```bash
 curl -s -H "Authorization: Bearer $BODEGA_TOKEN" \
@@ -15655,6 +15682,10 @@ curl -s -H "Authorization: Bearer $BODEGA_TOKEN" \
 ```json
 [{"identity": "web-01", "ecosystem": "apt", "name": "openssl", "version": "3.0.13-0ubuntu3.4", "source": "osq", "report_id": 412, "reported_at": "2026-12-04T09:58:11Z"}]
 ```
+
+`/api/v1/advisories/installed` answers `{"hosts": 3, "advisories": [{"id": "UBUNTU-CVE-2026-75803", "installed": 3}]}`: every advisory the public [`/api/v1/advisories`](#read-endpoints) ranks, most installed first, with `hosts` the distinct hosts holding any flagged version.
+It matches names and versions as `by-package` does and reads each host's latest reports once for the whole answer, not once per flagged version.
+It is a route of its own, not a parameter on the public list, so that list stays catalog-only for every reader: how many hosts run each vulnerable version is the fleet's exposure, an inventory read.
 
 Each needs the `admin` scope and an address in `admin_permit_cidr`.
 A token without `admin` gets `403` naming the scope, an address outside the list gets `403` naming `admin_permit_cidr`, and a tokenless request gets `403` naming the missing token, from localhost under the default loopback-only list too.
@@ -16272,8 +16303,12 @@ The **! counts** button beside expand and collapse hides those red counts and sh
 A version's `_origin` shows as "Captured on", with the hosts whose imports recorded it.
 Up to three hosts are listed inline; more are behind a disclosure, sorted, so a version a few hundred machines report is one line until it is opened.
 
-The dashboard's Vulnerabilities section counts the flagged versions and the hosts they were captured on, and lists the fifteen worst advisories from [`/api/v1/advisories`](#read-endpoints): worst distribution priority first, then the most hosts.
+The dashboard's Vulnerabilities section counts the flagged versions and the captures that recorded them, and lists the fifteen worst advisories from [`/api/v1/advisories`](#read-endpoints): worst distribution priority first, then the most captures.
 The flagged-versions total and each advisory's version count filter the tree to the versions behind them.
+A capture is the host an import recorded a version from, not a host that runs it.
+Signed in with `admin`, the table gains an **Installed** column from [`/api/v1/advisories/installed`](#inventory-reads): the hosts whose latest inventory report holds a version the advisory flags.
+Its count filters the tree to the same versions, and each version's detail lists the **Hosts running this version**.
+Signed out or without `admin`, the column is absent and the page never requests the route.
 
 Below it, a Captures table lists up to 50 hosts that any version's `_origin` names, with how many versions its capture put in the catalog and how many are flagged, worst first, and says how many more there are.
 Only a reader holding `admin` sees it, because only that reader is sent `_origin` (see [What each reader sees](#what-each-reader-sees)).

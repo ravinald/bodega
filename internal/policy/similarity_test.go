@@ -55,7 +55,7 @@ func list(t *testing.T, eco string, names ...string) PopularNames {
 // popular one after normalization, or further than two edits, is not one.
 func TestNearHitsAndMisses(t *testing.T) {
 	pypi := list(t, manifest.TypePypi, "requests", "python-dateutil", "numpy")
-	npm := list(t, manifest.TypeNpm, "lodash", "@types/node", "express")
+	npm := list(t, manifest.TypeNpm, "lodash", "@types/node", "express", "@types/express")
 	cargo := list(t, manifest.TypeCargo, "serde_json", "tokio")
 	cases := []struct {
 		name    string
@@ -72,7 +72,7 @@ func TestNearHitsAndMisses(t *testing.T) {
 		{"npm uppercase", npm, "Lodahs", "lodash", 1},
 		{"npm scope typo", npm, "@typse/node", "@types/node", 1},
 		{"npm scoped name typo", npm, "@types/nodee", "@types/node", 1},
-		{"npm scope and name", npm, "@type/nod", "@types/node", 2},
+		{"npm scope and name", npm, "@type/expres", "@types/express", 2},
 		{"npm one-letter scope on an unscoped name", npm, "@a/lodash", "lodash", 1},
 		{"npm two-letter scope on an unscoped name", npm, "@ab/lodash", "lodash", 2},
 		{"cargo separator is not an edit", cargo, "Serde-Jsno", "serde_json", 1},
@@ -100,12 +100,51 @@ func TestNearHitsAndMisses(t *testing.T) {
 		// 4, so `@evil/lodash` is 4 from `lodash`, while `@a/lodash` is 1.
 		{"npm foreign scope", npm, "@evil/lodash"},
 		{"npm unscoped against scoped", npm, "types-node"},
+		// node is four characters, so @types/node reaches one edit only.
+		{"npm scope and short name", npm, "@type/nod"},
 		{"cargo equal after separator", cargo, "serde-json"},
 	}
 	for _, c := range misses {
 		if popular, dist, ok := c.list.Near(c.cand); ok {
 			t.Errorf("%s: Near(%q) = %q at %d, want no hit", c.name, c.cand, popular, dist)
 		}
+	}
+}
+
+// An npm pair whose shorter name, counted after its scope, has five
+// characters or fewer is near at one edit; a longer pair at two. The short
+// names here are real ones the flat distance of 2 flagged.
+func TestNearNpmShortNamesReachOneEdit(t *testing.T) {
+	npm := list(t, manifest.TypeNpm, "react", "axios", "chalk", "lodash", "ms", "sax", "bl", "arg", "is-obj", "@example/bl", "chalkxyzw")
+	hits := []struct {
+		cand, popular string
+		dist          int
+	}{
+		{"rect", "react", 1},
+		{"axois", "axios", 1},
+		{"chalkk", "chalk", 1},
+		{"lodahs", "lodash", 1},
+		{"blu", "bl", 1},
+		{"@example/blu", "@example/bl", 1},
+		// Six characters each: two edits still reach.
+		{"is-odd", "is-obj", 2},
+		// chalk is 2 away and out of reach, so the nearest in reach wins.
+		{"chalkxy", "chalkxyzw", 2},
+	}
+	for _, c := range hits {
+		popular, dist, ok := npm.Near(c.cand)
+		if !ok || popular != c.popular || dist != c.dist {
+			t.Errorf("Near(%q) = %q, %d, %v; want %q, %d, true", c.cand, popular, dist, ok, c.popular, c.dist)
+		}
+	}
+	for _, cand := range []string{"bun", "moo", "asap", "prr", "@example/bun", "chalkxx"} {
+		if popular, dist, ok := npm.Near(cand); ok {
+			t.Errorf("Near(%q) = %q at %d, want no hit: two edits of a short name", cand, popular, dist)
+		}
+	}
+	// Other ecosystems keep two edits for every length.
+	if popular, dist, ok := list(t, manifest.TypePypi, "rsa").Near("ray"); !ok || popular != "rsa" || dist != 2 {
+		t.Errorf("pypi Near(%q) = %q, %d, %v; want %q, 2, true", "ray", popular, dist, ok, "rsa")
 	}
 }
 
@@ -228,6 +267,7 @@ type similarityStore struct {
 	rules    []Rule
 	taken    bool
 	baseline map[string]bool
+	exempt   map[string]audit.SimilarityExemption
 	err      error
 }
 
@@ -251,6 +291,12 @@ func (s *similarityStore) GetPoliciesByType(context.Context, string) ([]Rule, er
 }
 func (s *similarityStore) NameBaseline(context.Context) (audit.NameBaselineState, error) {
 	return audit.NameBaselineState{Taken: s.taken, TakenAt: time.Date(2026, 10, 13, 0, 0, 0, 0, time.UTC), Packages: len(s.baseline)}, nil
+}
+func (s *similarityStore) GetSimilarityExemption(_ context.Context, eco, key string) (audit.SimilarityExemption, error) {
+	if e, ok := s.exempt[eco+"/"+key]; ok {
+		return e, nil
+	}
+	return audit.SimilarityExemption{}, audit.ErrSimilarityExemptionNotFound
 }
 func (s *similarityStore) InNameBaseline(_ context.Context, typ, key string) (bool, error) {
 	return s.baseline[typ+"/"+key], nil
@@ -326,6 +372,28 @@ func TestNameSimilarityExemptions(t *testing.T) {
 	}
 	if r := checkName(t, inUse, manifest.TypePypi, "reqests"); r.Action != ActionBlock {
 		t.Errorf("a name outside the baseline = %+v, want a block", r)
+	}
+
+	// A per-name exemption is keyed by the normalized name, and the row
+	// cites who exempted it and why.
+	exempted := &similarityStore{action: ActionBlock, exempt: map[string]audit.SimilarityExemption{
+		"pypi/reqeusts": {Ecosystem: manifest.TypePypi, Key: "reqeusts", Reason: "an internal fork, not a squat", Actor: "ravi",
+			CreatedAt: time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)},
+	}}
+	r := checkName(t, exempted, manifest.TypePypi, "Reqeusts")
+	if r.Action != ActionPass {
+		t.Errorf("exempted name = %+v, want a pass", r)
+	}
+	for _, want := range []string{"exempted by ravi on 2026-12-23", "an internal fork, not a squat", "distance 1 from the popular pypi name requests"} {
+		if !strings.Contains(r.Reason, want) {
+			t.Errorf("exempted reason %q does not cite %q", r.Reason, want)
+		}
+	}
+	if r := checkName(t, exempted, manifest.TypePypi, "reqests"); r.Action != ActionBlock {
+		t.Errorf("a name the exemption does not name = %+v, want a block", r)
+	}
+	if r := checkName(t, exempted, manifest.TypeNpm, "reqeusts"); r.Action == ActionPass && strings.Contains(r.Reason, "exempted") {
+		t.Errorf("a pypi exemption exempted an npm name: %+v", r)
 	}
 }
 

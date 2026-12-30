@@ -85,6 +85,12 @@ func (s *Server) serveAptPoolPath(w http.ResponseWriter, r *http.Request, archiv
 	if s.aptPoolHidden(w, r, archive, poolPath) {
 		return
 	}
+	if archive == "" {
+		if name, version, hidden := s.aptPoolEntryHidden(r.Context(), poolPath); hidden {
+			s.refuseHidden(w, r, manifest.TypeApt, name, version)
+			return
+		}
+	}
 	// The backstop, and the one route where the profile predicate is not the
 	// control: apt_profile.go states why the filtered index carries that
 	// weight for apt and this does not.
@@ -538,6 +544,11 @@ type aptSnapshot struct {
 	// anything and the type rule applies.
 	poolStorage map[string]string
 
+	// poolOwners maps a pool path to the packages whose entries record it, so
+	// a pool request can read the entry's hidden flag as it stands now: the
+	// flag is not copied here, because a hide would then wait for a rebuild.
+	poolOwners map[string][]string
+
 	// profilesScopeApt records whether any profile scoped apt at the moment
 	// this snapshot was built, before the withdrawals that decide
 	// profileSuites. A profile whose codename a rebuild withdrew still has
@@ -758,7 +769,7 @@ func (s *Server) buildAptSnapshotReading(ctx context.Context, upstream bool) (*a
 		builtAt:    time.Now().UTC(),
 		validUntil: date.Add(aptValidity),
 	}
-	snap.poolStorage = s.aptPoolStorage(ctx)
+	snap.poolStorage, snap.poolOwners = s.aptPoolEntries(ctx)
 	// Resolved before the suites are built, because a manifest-built suite is
 	// generated once per profile that governs apt as well as once unfiltered.
 	views := s.aptProfileViews(ctx)
@@ -1020,17 +1031,57 @@ func aptPoolMap(keys []string, mirrored map[string]bool) map[string]string {
 	return poolMap
 }
 
-// aptPoolStorage maps each pooled path to the backend its version entry names,
-// resolving an unrecorded name to the default rather than omitting it. Omitting
-// it would send a pre-existing .deb down the type rule, which is precisely the
-// hierarchy consultation the empty-means-default rule forbids.
+// aptPoolEntryHidden reports whether the entries owning a pool path in the
+// default archive are hidden, and the version they name.
+//
+// Before the first snapshot nothing says who owns a path, so every package is
+// read rather than serving a withdrawn .deb until the first build ends. An
+// entry with no _pool_path is found by filename, as the index finds it, on an
+// instance that mirrors nothing; on one that does, a filename match cannot
+// tell bodega's .deb from the archive's, and the archive's is hidden through
+// aptPoolHidden.
+func (s *Server) aptPoolEntryHidden(ctx context.Context, poolPath string) (name, version string, hidden bool) {
+	var names []string
+	if snap := s.aptSnap.Load(); snap != nil {
+		names = snap.poolOwners[poolPath]
+	} else {
+		names = s.store.ListPackages(manifest.TypeApt)
+	}
+	key := manifest.AptKey(poolPath)
+	for _, n := range names {
+		pm, _ := s.store.GetPackage(ctx, manifest.TypeApt, n)
+		if v, h := hiddenAtKey(pm, key); h {
+			return pm.Name, v, true
+		}
+	}
+	debName, debVersion := manifest.AptDebIdentity(path.Base(poolPath))
+	if len(s.cfg.AptUpstreams) > 0 || debName == "" {
+		return "", "", false
+	}
+	pm, _ := s.store.GetPackage(ctx, manifest.TypeApt, debName)
+	if pm == nil {
+		return "", "", false
+	}
+	for _, ve := range pm.Versions {
+		if ve.Hidden && ve.Metadata["_pool_path"] == "" && aptStripEpoch(ve.Version) == aptStripEpoch(debVersion) {
+			return pm.Name, ve.Version, true
+		}
+	}
+	return "", "", false
+}
+
+// aptPoolEntries maps each pooled path to the backend its version entry names
+// and to the packages whose entries record it. An unrecorded backend resolves
+// to the default rather than being left out: leaving it out would send a
+// pre-existing .deb down the type rule, which is precisely the hierarchy
+// consultation the empty-means-default rule forbids.
 //
 // Built over every apt entry rather than inside the per-suite generator: a
 // hidden entry and an entry in an unserved suite are both absent from the
-// index and both still served from /apt/pool/, so filtering here would send
-// their reads to the wrong backend.
-func (s *Server) aptPoolStorage(ctx context.Context) map[string]string {
-	var out map[string]string
+// index. The unserved one is still served from /apt/pool/, so filtering it out
+// would send its reads to the wrong backend, and the hidden one has to keep
+// its owner for aptPoolEntryHidden to refuse it.
+func (s *Server) aptPoolEntries(ctx context.Context) (backends map[string]string, owners map[string][]string) {
 	for _, name := range s.store.ListPackages(manifest.TypeApt) {
 		pm, _ := s.store.GetPackage(ctx, manifest.TypeApt, name)
 		if pm == nil {
@@ -1041,17 +1092,20 @@ func (s *Server) aptPoolStorage(ctx context.Context) map[string]string {
 			if poolPath == "" {
 				continue
 			}
-			if out == nil {
-				out = make(map[string]string)
+			if backends == nil {
+				backends, owners = map[string]string{}, map[string][]string{}
 			}
 			if ve.Storage == "" {
-				out[poolPath] = storage.DefaultName
+				backends[poolPath] = storage.DefaultName
 			} else {
-				out[poolPath] = ve.Storage
+				backends[poolPath] = ve.Storage
+			}
+			if !slices.Contains(owners[poolPath], name) {
+				owners[poolPath] = append(owners[poolPath], name)
 			}
 		}
 	}
-	return out
+	return backends, owners
 }
 
 // buildAptSuiteIndex generates one suite's Packages bodies and the Release

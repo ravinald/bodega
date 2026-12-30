@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -23,12 +24,15 @@ func newPolicySimilarityCmd(gf *globalFlags) *cobra.Command {
 ecosystem's most-downloaded names. A name one or two edits (Damerau-
 Levenshtein: insert, delete, substitute, swap two adjacent characters) from a
 popular name it is not equal to fails, and the admission row names the
-popular name and the distance. pypi names are compared after PEP 503
+popular name and the distance. An npm pair whose shorter name has five
+characters or fewer after its scope is near at one edit only. pypi names are compared after PEP 503
 normalization; npm names are lowercased, with the scope and the bare name
 compared separately; cargo treats - and _ as one character.
 
 Exempt, so turning the check on breaks nothing already in use:
   - a name an exact allow-list rule names (not an npm @scope/* wildcard)
+  - a name an operator exempted with 'bodega policy similarity exempt',
+    which records who and why and leaves the admission mode alone
   - a name in use when the check first ran here: one the manifest store
     held, or one with an admitted row in the admissions table (the only
     record a pass-through proxy fill leaves)
@@ -44,9 +48,11 @@ list is not caught.
 
   bodega policy similarity set pypi block
   bodega policy similarity list
-  bodega policy similarity load npm ./top-npm.txt`,
+  bodega policy similarity load npm ./top-npm.txt
+  bodega policy similarity exempt npm acme-ui --reason "our design system, not a squat"`,
 	}
-	cmd.AddCommand(newPolicySimilaritySetCmd(gf), newPolicySimilarityListCmd(gf), newPolicySimilarityLoadCmd(gf))
+	cmd.AddCommand(newPolicySimilaritySetCmd(gf), newPolicySimilarityListCmd(gf), newPolicySimilarityLoadCmd(gf),
+		newPolicySimilarityExemptCmd(gf))
 	return cmd
 }
 
@@ -122,6 +128,19 @@ func newPolicySimilarityListCmd(gf *globalFlags) *cobra.Command {
 				fmt.Fprintf(cmd.OutOrStdout(), "\nExempt as in use before the check: %d package names from the manifest store and %d more with an admitted row, recorded %s.\n",
 					baseline.Packages, baseline.Admitted, baseline.TakenAt.UTC().Format("2006-01-02"))
 			}
+			exemptions, err := adb.ListSimilarityExemptions(ctx)
+			if err != nil {
+				return err
+			}
+			if len(exemptions) > 0 {
+				fmt.Fprintln(cmd.OutOrStdout(), "\nExempt by name:")
+				w = tabwriter.NewWriter(cmd.OutOrStdout(), 0, 4, 2, ' ', 0)
+				fmt.Fprintln(w, "ECOSYSTEM\tNAME\tBY\tON\tREASON")
+				for _, e := range exemptions {
+					fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", e.Ecosystem, e.Name, e.Actor, e.CreatedAt.UTC().Format("2006-01-02"), e.Reason)
+				}
+				return w.Flush()
+			}
 			return nil
 		},
 	}
@@ -179,6 +198,87 @@ digest changes with it.`,
 			return nil
 		},
 	}
+}
+
+func newPolicySimilarityExemptCmd(gf *globalFlags) *cobra.Command {
+	var reason string
+	var remove bool
+	cmd := &cobra.Command{
+		Use:   "exempt <ecosystem> <name> --reason <why>",
+		Short: "Exempt one name in one ecosystem from the name similarity check",
+		Long: `Exempt one name in one ecosystem from the name similarity check, recording
+who exempted it and the reason. The admission row of a near name it exempts
+passes and cites the exemption. Nothing else changes: no allow-list rule is
+written, so an ecosystem with no rules stays open rather than turning listed.
+
+The name is compared under the check's normalization, so for pypi Acme_UI
+and acme-ui are one name. A git exemption names the catalog entry, as an
+exact allow-list rule does. Exempting a name again replaces the reason;
+--remove takes the exemption away. Both write a policy audit event, and the
+policy digest changes with the exemptions.`,
+		Example: `  bodega policy similarity exempt npm acme-ui --reason "our design system, not a squat"
+  bodega policy similarity exempt npm acme-ui --remove`,
+		Args: cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			eco, name := args[0], strings.TrimSpace(args[1])
+			if err := requireEcosystem(eco, policy.SimilarityEcosystems(), "name similarity check",
+				"it has no popular-name list"); err != nil {
+				return err
+			}
+			if name == "" || strings.ContainsAny(name, " \t\n") {
+				return fmt.Errorf("%q is not a package name", args[1])
+			}
+			reason = strings.TrimSpace(reason)
+			switch {
+			case remove && reason != "":
+				return errors.New("--remove takes no --reason")
+			case !remove && reason == "":
+				return errors.New("--reason is required: say why this name is not a squat")
+			}
+			ctx := cmd.Context()
+			adb, done, err := openSimilarityDB(ctx, gf)
+			if err != nil {
+				return err
+			}
+			defer done()
+			actor := audit.CurrentActor()
+			key := policy.NormalizeName(eco, name)
+			op := "exempt"
+			if remove {
+				op = "unexempt"
+				found, err := adb.DeleteSimilarityExemption(ctx, eco, key)
+				if err != nil {
+					return err
+				}
+				if !found {
+					return fmt.Errorf("%s %s has no name similarity exemption", eco, name)
+				}
+			} else if err := adb.SetSimilarityExemption(ctx, audit.SimilarityExemption{
+				Ecosystem: eco, Key: key, Name: name, Reason: reason, Actor: actor,
+			}); err != nil {
+				return err
+			}
+			fields := map[string]string{"gate": audit.CheckNameSimilarity, "op": op}
+			if !remove {
+				fields["reason"] = reason
+			}
+			details, _ := json.Marshal(fields)
+			if err := adb.Record(ctx, audit.Event{
+				EventType: audit.EventPolicy, PkgType: eco, PkgName: name, Actor: actor, Status: "success", Details: string(details),
+			}); err != nil {
+				return fmt.Errorf("%s %s %s, but the audit event was not written: %w", op, eco, name, err)
+			}
+			if remove {
+				fmt.Fprintf(cmd.OutOrStdout(), "Removed the name similarity exemption for %s %s\n", eco, name)
+			} else {
+				fmt.Fprintf(cmd.OutOrStdout(), "Exempted %s %s from the name similarity check\n", eco, name)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&reason, "reason", "", "Why the name is not a squat; recorded with the exemption")
+	cmd.Flags().BoolVar(&remove, "remove", false, "Remove the exemption instead")
+	return cmd
 }
 
 // openSimilarityDB opens the audit database for a similarity command that
