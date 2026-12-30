@@ -17,6 +17,7 @@ It fails when the operator allow-lists the typo, and a broad rule (a gomod or gi
 
 The `name_similarity` check covers that gap for npm, pypi and cargo: every admission compares the name with the ecosystem's top 1000 by downloads, and a name one or two Damerau-Levenshtein edits from a popular name it is not equal to warns, or refuses under [`bodega policy similarity set <eco> block`](usage.md#bodega-policy-similarity).
 pypi is compared after PEP 503 normalization, npm with the scope and the bare name compared separately.
+An npm pair whose shorter bare name has five characters or fewer is near at one edit only, since two edits reach most names that short; a one-edit squat of a short name is still caught.
 
 A name an exact allow-list rule names, or one in use when the check first ran (in the manifest store, or admitted, which is the only record a pass-through proxy fill leaves), is exempt, and [`bodega policy add`](usage.md#bodega-policy-add) asks before writing an exact rule near a popular name.
 The check knows only the names on its list: a squat of an unpopular package is not caught, nor is a squat of a gomod, git, helm or binary name, and short legitimate names collide often enough that `block` wants a few weeks of `warn` rows read first.

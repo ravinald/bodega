@@ -4920,7 +4920,7 @@ An empty allow-list means enforcement is off for that registry type — everythi
 Add at least one rule to switch it on, or set the type's [admission mode](#bodega-policy-mode) to `listed` or `open` explicitly.
 PyPI names are normalized per PEP 503 (lowercased, `_` and `-` unified).
 
-An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits of a popular package it is not equal to asks before writing the rule, naming both, because an exact rule exempts the name from the [name similarity check](#bodega-policy-similarity) and a typo here admits the squat it was meant to keep out:
+An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits (one for a short npm name) of a popular package it is not equal to asks before writing the rule, naming both, because an exact rule exempts the name from the [name similarity check](#bodega-policy-similarity) and a typo here admits the squat it was meant to keep out:
 
 ```text
 $ bodega policy add pypi reqeusts
@@ -5951,7 +5951,10 @@ Its verdict is the admission row's `name_similarity` check.
 | `git`      | lowercase; the `{owner}/{repo}` path of the upstream URL (the last two path segments, host and `.git` dropped) is compared, not the catalog name, split and counted as a composer name is, owner for vendor: `kubernetse/kubernetes` and `acme/kubernetes` are each 1 from `kubernetes/kubernetes`. Exemptions read the catalog name |
 | `oci`      | lowercase; the last two segments of the repository path are compared whole, with the registry left out, so `docker.io/library/ngnix` is 1 from `library/nginx` and `ghcr.io/acme/mirror/library/ngnix` is too                                                                                                                        |
 
-A distance of 1 or 2 to a popular name the candidate is not equal to fails, and the detail names the nearest popular name and the distance:
+A distance of 1 or 2 to a popular name the candidate is not equal to fails, and the detail names the nearest popular name and the distance.
+An npm pair reaches one edit only when the shorter of its two names has five characters or fewer, counted after the scope, so `rect` is 1 from `react` and fails, while `moo` is 2 from `ms` and passes, and so does `@example/bun` against `@example/bl`.
+Two edits change most of a name that short: against the embedded npm list, 90% of three-letter names are within 2 of a popular name and 8% within 1.
+Other ecosystems reach two edits at every length.
 
 ```text
 reqeusts is distance 1 from the popular pypi name requests (embedded list of 1000, 2026-10-01)
@@ -6033,7 +6036,7 @@ The SHA-256 of each list in force is part of the [policy digest](#audit-trail), 
 
 - **A squat of an unpopular name is not caught.** The check knows only the names on its list.
   `internal-widgett` is not near anything on it, and neither is a squat of the 1001st most-downloaded package.
-- **Short names collide.** Two edits is most of a three-letter name.
+- **Short names collide.** Two edits is most of a three-letter name, which is why npm reaches one edit for a name of five characters or fewer; the other ecosystems still reach two.
   Run against pypi's 1001st to 3000th most-downloaded projects, 208 of the 2000 (10%) were near a top-1000 name, nearly all of them short: `ray` is 2 from `rsa`, `pox` 1 from `tox`.
   Run against every name in Rocky Linux 9 BaseOS and AppStream and EPEL 9 on 2026-10-28, 1029 of 32616 (3%) were near an rpm list name they are not, again mostly short: `ack` is 1 from `acl`.
   Read a few weeks of `warn` rows before choosing `block`, and allow-list the legitimate near names exactly.
@@ -6734,7 +6737,7 @@ bodega queue dismiss 14 --reason "typo of lodash"
 
 | Check                    | Written by                                                                                      | `approve` does                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------------------------ | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `allow-list`             | The proxy's upstream allow-list gate, and the apt pool when every configured archive is refused | Adds an allow-list rule. For npm, pypi, cargo and gomod it is the exact name refused; for the host and URL-prefix types it is the host or prefix `bodega discover` would suggest. An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits of a popular one is refused and the row left open, naming the popular package; rerun with `--confirm-near-popular <that name>` to add the rule. |
+| `allow-list`             | The proxy's upstream allow-list gate, and the apt pool when every configured archive is refused | Adds an allow-list rule. For npm, pypi, cargo and gomod it is the exact name refused; for the host and URL-prefix types it is the host or prefix `bodega discover` would suggest. An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits (one for a short npm name) of a popular one is refused and the row left open, naming the popular package; rerun with `--confirm-near-popular <that name>` to add the rule. |
 | `age`                    | The proxy fill's age gate                                                                       | Requests an override (below), or with `override_single_operator` listing `age` releases the version at once                                                                                                                                                                                                                                                                                                         |
 | `osv`                    | The proxy fill's OSV gate, for an advisory                                                      | Requests an override                                                                                                                                                                                                                                                                                                                                                                                                |
 | `malware`                | The proxy's malware gate, and the OSV gate when the record is `MAL-`                            | Refused; dismiss it                                                                                                                                                                                                                                                                                                                                                                                                 |
@@ -6900,7 +6903,7 @@ bodega discover promote <type> <pattern> [comment] [--as policy|manifest]
 ```
 
 `--as policy` (the default) writes an allow-list rule for the pattern, through the same path as `bodega policy add`, and records the same `create` audit event.
-An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits of a popular package asks before writing, with the [`policy add` prompt](#bodega-policy-add): anything but `y` or `yes`, or a stdin that ends first, writes nothing and exits non-zero.
+An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits (one for a short npm name) of a popular package asks before writing, with the [`policy add` prompt](#bodega-policy-add): anything but `y` or `yes`, or a stdin that ends first, writes nothing and exits non-zero.
 
 `--as manifest` writes package manifest entries instead, through the same path as `bodega pkg create`.
 It reads only the `no_manifest` rows in the bucket and, for each one, adds a version entry in `proxy` mode carrying the upstream URL the handler would have fetched.
@@ -6952,7 +6955,7 @@ The same two targets, applied to every bucket of the type at once.
 This is the command to run against an `observe` window, once you have a catalog and want to close the gaps in it.
 It writes as it goes; [`generate-manifests`](#bodega-discover-generate-manifests) is the same bulk work with a review step in the middle.
 
-`--as policy` never writes an exact npm, pypi or cargo rule within two edits of a popular name, since a typo a client requested is the likeliest thing an observe window holds.
+`--as policy` never writes an exact npm, pypi or cargo rule within two edits (one for a short npm name) of a popular name, since a typo a client requested is the likeliest thing an observe window holds.
 It holds each one back on its own line and promotes the rest, and the summary counts them apart from the skipped and no-namespace rows.
 A name already a rule is skipped before the comparison, so one confirmed earlier is never held back again.
 The run still exits 0.
@@ -13921,7 +13924,7 @@ Minting also needs that token bound to an identity, or minted by an exchange or 
 | Method | Path                           | Description                                                                                                                                                                                                                                                                                                                                                                  |
 | ------ | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | GET    | `/api/v1/policies[?type=TYPE]` | List allow-list rules (optionally scoped to one registry type)                                                                                                                                                                                                                                                                                                               |
-| POST   | `/api/v1/policies`             | Add a rule (JSON body: `{registry_type, pattern, comment, confirm_near_popular}`). An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits of a popular one answers 409 with `near_popular` and `distance` and writes nothing; resend with `confirm_near_popular` set to that `near_popular`. A rule that already exists answers 409 with its `id` |
+| POST   | `/api/v1/policies`             | Add a rule (JSON body: `{registry_type, pattern, comment, confirm_near_popular}`). An exact npm, pypi, cargo, rubygems, maven, composer or oci name within two edits (one for a short npm name) of a popular one answers 409 with `near_popular` and `distance` and writes nothing; resend with `confirm_near_popular` set to that `near_popular`. A rule that already exists answers 409 with its `id` |
 | DELETE | `/api/v1/policies/{id}`        | Remove a rule by ID                                                                                                                                                                                                                                                                                                                                                          |
 | GET    | `/api/v1/policies/report`      | What the gates flagged over `?since=` (default `7d`) and the baseline debt; the JSON [`bodega policy report --json`](#bodega-policy-report) prints. See [`bodega policy report`](#bodega-policy-report)                                                                                                                                                                      |
 
