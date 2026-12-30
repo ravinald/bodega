@@ -6772,7 +6772,7 @@ The rows live in the `refusal_queue` and `refusal_queue_requesters` tables of th
 
 The TUI's `Q` key and [`/api/v1/queue`](#queue-endpoints) do the same, and the web UI dashboard shows the open rows read-only to a session signed in with `admin` or `approve`.
 
-**Notifications.** A `notify` block in config.json sends a signed webhook when a row opens or reopens and when an override is requested or applied, so whoever can release a version hears about the refusal without polling the queue.
+**Notifications.** A [`notify`](#configuration) block in config.json sends a signed webhook when a row opens or reopens and when an override is requested or applied, so whoever can release a version hears about the refusal without polling the queue.
 It is off when the block is absent:
 
 ```json
@@ -6789,12 +6789,12 @@ It is off when the block is absent:
 | `webhook_secret_file` | An absolute path to the file holding the HMAC key, read when the sender starts. Surrounding whitespace is trimmed; an unreadable or empty file stops `serve`. |
 | `events`              | Which of the four events to send. Empty or unset sends all four; any other name fails the config load.                                                        |
 
-| Event              | Sent when                                                                                                   |
-| ------------------ | ----------------------------------------------------------------------------------------------------------- |
-| `queue_open`       | A refusal writes a new queue row.                                                                           |
-| `queue_reopen`     | A refusal reopens a row that was approved or dismissed.                                                     |
-| `override_request` | An override is requested, from `bodega override request`, the API, or a queue approval of a two-person row. |
-| `override_applied` | An override starts to apply: its last needed approval, or a single-operator release from the queue.         |
+| Event              | Sent when                                                                                                                       |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| `queue_open`       | A refusal writes a new queue row.                                                                                               |
+| `queue_reopen`     | A refusal reopens a row that was approved or dismissed.                                                                         |
+| `override_request` | An override is requested, from [`bodega override request`](#bodega-override), the API, or a queue approval of a two-person row. |
+| `override_applied` | An override starts to apply: its last needed approval, or a single-operator release from the queue.                             |
 
 One event goes out per row open and per reopen, never per refused request, so a client retrying one refused version sends one event.
 A refusal of a row that is already open sends nothing.
