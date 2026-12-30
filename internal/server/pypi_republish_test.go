@@ -348,10 +348,10 @@ func TestPypiOpenModeFetchesNothingOnAFailedCatalogRead(t *testing.T) {
 	}
 }
 
-// Ravi on #564: an uncataloged distribution fetches only with
-// proxy_cache_enabled on, as npm's uncataloged path does, so an install that
-// keeps upstream fetching off and set pypi's mode earlier fetches nothing on
-// upgrade. The 404 names the setting. A cataloged proxy entry still fetches.
+// An uncataloged distribution fetches only with proxy_cache_enabled on, as
+// npm's uncataloged path does, so an install that keeps upstream fetching off
+// and set pypi's mode earlier fetches nothing on upgrade. The 404 names the
+// setting. A cataloged proxy entry still fetches.
 func TestPypiOpenModeFetchesNothingWithTheCacheOff(t *testing.T) {
 	s := proxyingServer(t)
 	s.cache.Enabled = false

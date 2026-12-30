@@ -1035,7 +1035,11 @@ function entryMatches(type, e, terms) {
 }
 
 // fleetSection lists the advisories /api/v1/advisories ranks across the
-// catalog: worst distribution priority first, then the most hosts.
+// catalog: worst distribution priority first, then the most captures. An
+// admin session also reads the installed counts and adds an Installed column:
+// the hosts whose latest inventory report holds a flagged version. Its count
+// opens the advisory's flagged versions, each of whose details lists the
+// hosts running it.
 async function fleetSection() {
   var f;
   try {
@@ -1043,15 +1047,24 @@ async function fleetSection() {
     f = resp.ok ? await resp.json() : null;
   } catch (e) { f = null; }
   if (!f || !f.flagged_versions) return '';
+  var installed = null;
+  var inv = await installedFetch();
+  if (inv) {
+    installed = {};
+    for (const a of inv.advisories || []) installed[a.id] = a.installed;
+  }
   var html = '<div class="dash-section"><h3>Vulnerabilities</h3><div class="dash-tiles-inline">' +
     filterLink(f.flagged_versions + ' flagged versions', 'is:flagged') + ' across ' +
-    f.hosts + ' captures, ' + f.total + ' distinct advisories. The worst ' + f.advisories.length + ':</div>' +
-    '<table class="advisories"><thead><tr><th>Advisory</th><th>Priority</th><th>CVSS</th><th>Captures</th><th>Versions</th><th>Packages</th></tr></thead><tbody>';
+    f.captures + ' captures, ' + f.total + ' distinct advisories. The worst ' + f.advisories.length + ':</div>' +
+    '<table class="advisories"><thead><tr><th>Advisory</th><th>Priority</th><th>CVSS</th><th>Captures</th>' +
+    (installed ? '<th>Installed</th>' : '') + '<th>Versions</th><th>Packages</th></tr></thead><tbody>';
   for (const a of f.advisories) {
     var score = cvss3Score(a.cvss);
     html += '<tr><td>' + advisoryLinks(a.id) + '</td><td>' + escapeHtml(a.priority || '') + '</td><td>' +
       (score === null ? '' : '<span class="sev sev-' + cvssRating(score).toLowerCase() + '">' + score.toFixed(1) + '</span>') +
-      '</td><td>' + a.hosts + '</td><td>' + filterLink(String(a.versions), 'adv:' + a.id) +
+      '</td><td>' + a.captures + '</td>' +
+      (installed ? '<td>' + filterLink(String(installed[a.id] || 0), 'adv:' + a.id) + '</td>' : '') +
+      '<td>' + filterLink(String(a.versions), 'adv:' + a.id) +
       '</td><td>' + escapeHtml((a.packages || []).join(', ')) + '</td></tr>';
   }
   return html + '</tbody></table></div>';
@@ -1179,6 +1192,17 @@ async function inventoryFetch(path) {
   if (res.ok) return {status: res.status, body: await res.json(), cidr: false};
   var text = res.text ? await res.text().catch(function() { return ''; }) : '';
   return {status: res.status, body: null, cidr: res.status === 403 && text.indexOf('admin_permit_cidr') >= 0, error: text};
+}
+
+// installedFetch reads /api/v1/advisories/installed, how many hosts run a
+// version each advisory flags. That is an inventory read, so it starts with
+// the same admin check as inventoryFetch, and a refusal leaves the column off.
+async function installedFetch() {
+  if (!isAdminSession()) return null;
+  try {
+    var res = await fetch('/api/v1/advisories/installed', { credentials: 'same-origin' });
+    return res.ok ? await res.json() : null;
+  } catch (e) { return null; }
 }
 
 // inventoryRefusal is the message for a refused inventory read.

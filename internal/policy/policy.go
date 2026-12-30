@@ -477,14 +477,16 @@ type DigestStore interface {
 	ListProvenancePolicies(ctx context.Context) ([]audit.ProvenancePolicy, error)
 	ListSimilarityPolicies(ctx context.Context) ([]audit.SimilarityPolicy, error)
 	ListPopularLists(ctx context.Context) ([]audit.PopularList, error)
+	ListSimilarityExemptions(ctx context.Context) ([]audit.SimilarityExemption, error)
 	ListIntegrationPolicies(ctx context.Context) ([]audit.IntegrationPolicy, error)
 }
 
 // Digest returns "sha256:<hex>" over a canonical serialization of the
 // allow-list rules, the age_policy, osv_policy, osv_malware_policy,
 // upstream_provenance_policy, name_similarity_policy and integration_policy
-// rows, and the SHA-256 of the popular-name list in force for each ecosystem,
-// which is what an admission row cites as the policy it was decided under.
+// rows, the SHA-256 of the popular-name list in force for each ecosystem, and
+// the name similarity exemptions, which is what an admission row cites as the
+// policy it was decided under.
 // The malware rows are in it because the OSV check refuses on them too, with
 // a default of block that an absent osv_policy row does not turn off. The
 // popular lists are in it because loading one changes which names fail.
@@ -523,6 +525,10 @@ func Digest(ctx context.Context, store DigestStore) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("policy digest: list popular-name lists: %w", err)
 	}
+	exemptions, err := store.ListSimilarityExemptions(ctx)
+	if err != nil {
+		return "", fmt.Errorf("policy digest: list name similarity exemptions: %w", err)
+	}
 	integrations, err := store.ListIntegrationPolicies(ctx)
 	if err != nil {
 		return "", fmt.Errorf("policy digest: list integration policies: %w", err)
@@ -555,6 +561,12 @@ func Digest(ctx context.Context, store DigestStore) (string, error) {
 		Ecosystem string `json:"ecosystem"`
 		Action    string `json:"action"`
 	}
+	// exemption is a name similarity exemption's ecosystem and normalized
+	// name; who exempted it and why change no verdict.
+	type exemption struct {
+		Ecosystem string `json:"ecosystem"`
+		Name      string `json:"name"`
+	}
 	canon := struct {
 		Version   int           `json:"v"`
 		AllowList []rule        `json:"allowlist"`
@@ -566,6 +578,9 @@ func Digest(ctx context.Context, store DigestStore) (string, error) {
 		Similarity []osv `json:"name_similarity"`
 		// Popular reuses osv's fields too: an ecosystem and the list's hash.
 		Popular []osv `json:"popular_lists"`
+		// Exemptions is omitted when empty, so an install with no
+		// exemption cites the digest it cited before the table existed.
+		Exemptions []exemption `json:"name_similarity_exemptions,omitempty"`
 		// Integrations is omitted when empty, so an install with no
 		// integration_policy row cites the digest it cited before the table
 		// existed.
@@ -589,6 +604,12 @@ func Digest(ctx context.Context, store DigestStore) (string, error) {
 	for _, p := range similarity {
 		canon.Similarity = append(canon.Similarity, osv{p.Ecosystem, p.Action})
 	}
+	for _, e := range exemptions {
+		canon.Exemptions = append(canon.Exemptions, exemption{e.Ecosystem, e.Key})
+	}
+	slices.SortFunc(canon.Exemptions, func(a, b exemption) int {
+		return strings.Compare(a.Ecosystem+"\x00"+a.Name, b.Ecosystem+"\x00"+b.Name)
+	})
 	for _, p := range integrations {
 		canon.Integrations = append(canon.Integrations, integration{p.Instance, p.Ecosystem, p.Action})
 	}

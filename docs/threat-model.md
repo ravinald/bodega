@@ -17,8 +17,9 @@ It fails when the operator allow-lists the typo, and a broad rule (a gomod or gi
 
 The `name_similarity` check covers that gap for npm, pypi and cargo: every admission compares the name with the ecosystem's top 1000 by downloads, and a name one or two Damerau-Levenshtein edits from a popular name it is not equal to warns, or refuses under [`bodega policy similarity set <eco> block`](usage.md#bodega-policy-similarity).
 pypi is compared after PEP 503 normalization, npm with the scope and the bare name compared separately.
+An npm pair whose shorter bare name has five characters or fewer is near at one edit only, since two edits reach most names that short; a one-edit squat of a short name is still caught.
 
-A name an exact allow-list rule names, or one in use when the check first ran (in the manifest store, or admitted, which is the only record a pass-through proxy fill leaves), is exempt, and [`bodega policy add`](usage.md#bodega-policy-add) asks before writing an exact rule near a popular name.
+A name an exact allow-list rule names, one an operator exempted by name with a recorded reason, or one in use when the check first ran (in the manifest store, or admitted, which is the only record a pass-through proxy fill leaves), is exempt, and [`bodega policy add`](usage.md#bodega-policy-add) asks before writing an exact rule near a popular name.
 The check knows only the names on its list: a squat of an unpopular package is not caught, nor is a squat of a gomod, git, helm or binary name, and short legitimate names collide often enough that `block` wants a few weeks of `warn` rows read first.
 See [`bodega policy similarity`](usage.md#bodega-policy-similarity).
 
@@ -292,7 +293,7 @@ What a caller sees depends on which of four boundaries the response sits behind,
   One anonymous body quotes a config value rather than a manifest one: the pypi 404 for a distribution no manifest names prints the distribution and the simple index under `pypi_upstream`, cut through `manifest.PublicURL`, so a private index's userinfo, query and fragment never reach the body; the refusal log names the index with the password masked.
 
 - **Admin range: an address and a token.** Inside `admin_permit_cidr` the `/api/v1/status` fields above are returned in full with no `Authorization` header.
-  `/api/v1/audit` is gated by the address too and returns the before and after manifest JSON a mutation recorded, as written; `/api/v1/config`, `/api/v1/policies`, the three `/api/v1/inventory` reads, `/api/v1/profiles/{name}/pins` and `GET /api/v1/queue` share the gate and emit no version `url`.
+  `/api/v1/audit` is gated by the address too and returns the before and after manifest JSON a mutation recorded, as written; `/api/v1/config`, `/api/v1/policies`, the three `/api/v1/inventory` reads, `/api/v1/advisories/installed`, `/api/v1/profiles/{name}/pins` and `GET /api/v1/queue` share the gate and emit no version `url`.
 
   Every one of those admin reads also needs a token or web session holding its [scope](usage.md#scope), from every address including loopback on a loopback-only server, and answers `403` without one, because each can name a host and a caller on the bodega host has not authenticated either.
   `admin_permit_cidr` and the token together are the boundary for the stored credential on reads.
@@ -518,7 +519,7 @@ Only `read` and `write` take package types; the other four reach the same routes
 `inventory` combines with no other scope.
 
 A token presented on a route its scopes do not reach is refused with `403` on reads and mutations alike, so a `read` token written to a client host by [`bodega doctor --write-credentials`](usage.md#bodega-doctor) cannot `POST` or `DELETE` from that host even inside [`admin_permit_cidr`](usage.md#bodega-acl).
-`admin` covers the policy, audit, config, inventory and profile routes: `/api/v1/policies`, `/api/v1/audit`, `/api/v1/config`, the three `/api/v1/inventory` reads and `/api/v1/profiles/{name}/pins`, and only a caller holding it gets the `_origin` key, the hosts a capture came from, on the package reads.
+`admin` covers the policy, audit, config, inventory and profile routes: `/api/v1/policies`, `/api/v1/audit`, `/api/v1/config`, the three `/api/v1/inventory` reads, `/api/v1/advisories/installed` (how many hosts run a version each advisory flags) and `/api/v1/profiles/{name}/pins`, and only a caller holding it gets the `_origin` key, the hosts a capture came from, on the package reads.
 The token routes (`/api/v1/tokens`) need `superadmin`.
 
 Override votes (`/api/v1/overrides/{id}/approve` and `/reject`) and queue approve and dismiss (`/api/v1/queue/{id}/approve` and `/dismiss`) need `approve`, so a CI token refused a package cannot approve its own queue row into an allow-list rule.
@@ -528,7 +529,7 @@ What scopes do not limit:
 
 - _A request that presents no token._ The read path stays open, without `_origin`.
   A loopback-only server takes mutations with no token from localhost, and `admin_permit_cidr` stays the boundary for those.
-  The admin reads (audit, config, policies, the inventory reads, `profiles/{name}/pins` and the queue list) answer `403` to a request with no token in either posture, from loopback too.
+  The admin reads (audit, config, policies, the inventory reads, `advisories/installed`, `profiles/{name}/pins` and the queue list) answer `403` to a request with no token in either posture, from loopback too.
   A token holding `approve` and not `admin` reads the queue list with every requester's identity and client address blank, and so does the row an approval or dismissal answers with.
 
   The token routes are the exception in either posture: listing, minting and revoking a token (`/api/v1/tokens`) answer `401` to a request with no token, one that matches no token or an expired one, because whoever reaches them can mint a second override voter.

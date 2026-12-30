@@ -9,6 +9,7 @@ import (
 
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/policy"
 )
 
 func runPolicy(t *testing.T, stdin string, args ...string) (stdout, stderr string, err error) {
@@ -230,5 +231,82 @@ func TestDiscoverPromoteAllSkipsAConfirmedNearPopularRule(t *testing.T) {
 	}
 	if got := pypiRules(t, env.auditDB); len(got) != 1 {
 		t.Errorf("rules = %v", got)
+	}
+}
+
+// exempt passes one near name under block, citing who and why, and writes no
+// allow-list rule, so the ecosystem's admission mode does not move.
+func TestPolicySimilarityExempt(t *testing.T) {
+	adbPath := admissionInstall(t, false)
+
+	if _, _, err := runPolicy(t, "", "similarity", "exempt", "pypi", "reqeusts"); err == nil {
+		t.Error("exempt without --reason succeeded")
+	}
+	if _, _, err := runPolicy(t, "", "similarity", "exempt", "gomod", "example.com/x", "--reason", "r"); err == nil {
+		t.Error("exempt accepted gomod, which has no popular list")
+	}
+	if _, _, err := runPolicy(t, "", "similarity", "set", "pypi", "block"); err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	if _, _, err := runPolicy(t, "", "similarity", "exempt", "pypi", "Reqeusts", "--reason", "an internal fork, not a squat"); err != nil {
+		t.Fatalf("exempt: %v", err)
+	}
+	out, _, err := runPolicy(t, "", "similarity", "list")
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	for _, want := range []string{"Exempt by name:", "Reqeusts", "an internal fork, not a squat"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("list does not show %q:\n%s", want, out)
+		}
+	}
+
+	check := func() policy.Result {
+		t.Helper()
+		adb, err := audit.Open(adbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer adb.Close()
+		pm := &manifest.PackageManifest{Type: manifest.TypePypi, Name: "reqeusts", Versions: []manifest.VersionEntry{{Version: "1.0.0"}}}
+		return policy.NewNameSimilarityChecker(adb).Check(t.Context(), pm, &pm.Versions[0])
+	}
+	if r := check(); r.Action != policy.ActionPass || !strings.Contains(r.Reason, "an internal fork, not a squat") || !strings.Contains(r.Reason, "requests") {
+		t.Errorf("exempted name = %+v, want a pass citing the exemption", r)
+	}
+
+	if got := pypiRules(t, adbPath); len(got) != 0 {
+		t.Errorf("exempt wrote allow-list rules %v", got)
+	}
+	adb, err := audit.Open(adbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, err := adb.GetAdmissionMode(t.Context(), manifest.TypePypi); err == nil {
+		t.Errorf("exempt set an admission mode: %+v", m)
+	}
+	events, err := adb.Query(t.Context(), audit.Filter{EventType: audit.EventPolicy})
+	_ = adb.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recorded bool
+	for _, e := range events {
+		if e.PkgName == "Reqeusts" && e.Actor != "" && strings.Contains(e.Details, `"op":"exempt"`) && strings.Contains(e.Details, "an internal fork") {
+			recorded = true
+		}
+	}
+	if !recorded {
+		t.Errorf("no policy event records the exemption with its actor and reason: %+v", events)
+	}
+
+	if _, _, err := runPolicy(t, "", "similarity", "exempt", "pypi", "reqeusts", "--remove"); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if r := check(); r.Action != policy.ActionBlock {
+		t.Errorf("after --remove = %+v, want a block", r)
+	}
+	if _, _, err := runPolicy(t, "", "similarity", "exempt", "pypi", "reqeusts", "--remove"); err == nil {
+		t.Error("removing an exemption that is gone succeeded")
 	}
 }
