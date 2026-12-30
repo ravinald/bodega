@@ -25,7 +25,7 @@ By default bodega never fetches an uncataloged pypi distribution or Helm chart, 
 `pip install` needs its whole dependency closure in the catalog, and each new chart version needs its own entry.
 [Proxy/Cache](usage.md#proxycache) explains why.
 
-For pypi, set its admission mode: [`bodega policy mode set pypi open`](usage.md#bodega-policy-mode) proxies every uncataloged distribution through the per-version gates, and `listed` proxies each one an allow-list rule names.
+For pypi, turn `proxy_cache_enabled` on and set its admission mode: [`bodega policy mode set pypi open`](usage.md#bodega-policy-mode) proxies every uncataloged distribution through the per-version gates, and `listed` proxies each one an allow-list rule names.
 Helm has no such mode.
 
 To build the catalog from what clients request, use [`bodega discover generate-manifests`](usage.md#bodega-discover) and [`bodega pkg import`](usage.md#bodega-pkg-import).

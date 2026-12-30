@@ -5235,7 +5235,8 @@ func TestDoctorConfigureSkipsAbsentNpm(t *testing.T) {
 // #463: a set pypi mode proxies distributions no entry names, so the
 // policy-mode row says so while a mode set before the upgrade makes it fetch.
 // A listed mode with no pypi rule admits nothing and the default fetches
-// nothing, so neither is named. The row stays OK: it reports, not warns.
+// nothing, so neither is named, and nor is any mode with proxy_cache_enabled
+// off. The row stays OK: it reports, not warns.
 func TestDoctorPolicyModeNamesAPypiModeThatFetches(t *testing.T) {
 	pypiRule := []audit.PolicyInfo{{RegistryType: manifest.TypePypi, Pattern: "flask"}}
 	for _, tc := range []struct {
@@ -5251,7 +5252,7 @@ func TestDoctorPolicyModeNamesAPypiModeThatFetches(t *testing.T) {
 			"pypi is set open, so a distribution no manifest entry names is fetched from pypi_upstream"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := findingFor(t, serverPosture(context.Background(), tc.store, nil), "policy-mode")
+			f := findingFor(t, serverPosture(context.Background(), tc.store, &config.Config{ProxyCacheEnabled: true}), "policy-mode")
 			if f.Status != host.StatusOK {
 				t.Errorf("%+v, want OK", f)
 			}
@@ -5260,6 +5261,13 @@ func TestDoctorPolicyModeNamesAPypiModeThatFetches(t *testing.T) {
 			}
 			if tc.want != "" && !strings.Contains(f.Detail, tc.want) {
 				t.Errorf("detail = %q, want it to say %q", f.Detail, tc.want)
+			}
+			// With proxy_cache_enabled off the server fetches no uncataloged
+			// name, so no mode is named as fetching.
+			for _, cfg := range []*config.Config{nil, {}} {
+				if off := findingFor(t, serverPosture(context.Background(), tc.store, cfg), "policy-mode"); strings.Contains(off.Detail, "pypi is set") {
+					t.Errorf("proxy_cache_enabled off (%+v): detail = %q, names a pypi mode that fetches nothing", cfg, off.Detail)
+				}
 			}
 		})
 	}

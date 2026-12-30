@@ -2157,7 +2157,7 @@ func serverPosture(ctx context.Context, store postureStore, cfg *config.Config) 
 		policyCoverage(rules, ages, osvs, provs),
 		policyIgnored(ages, osvs, provs),
 		policyEcosystem(ages, osvs),
-		policyMode(rules, modes),
+		policyMode(rules, modes, cfg != nil && cfg.ProxyCacheEnabled),
 		overrideSingleOperator(cfg),
 	}
 	tokens, err := store.ListTokens(ctx)
@@ -2336,7 +2336,7 @@ func approveReach(tokens []audit.TokenInfo, binds []audit.IdentityBinding, cfg *
 // rules has always behaved and turning it into a finding would change the
 // exit status of every install that runs doctor in CI. The row is where an
 // operator learns which open ecosystems were decided and which were not.
-func policyMode(rules []audit.PolicyInfo, modes []audit.AdmissionMode) host.Finding {
+func policyMode(rules []audit.PolicyInfo, modes []audit.AdmissionMode, proxyCache bool) host.Finding {
 	f := host.Finding{Check: "policy-mode", Status: host.StatusOK}
 	hasRules := map[string]bool{}
 	for _, r := range rules {
@@ -2357,9 +2357,11 @@ func policyMode(rules []audit.PolicyInfo, modes []audit.AdmissionMode) host.Find
 	}
 	// A set pypi mode proxies distributions no entry names, which it did not
 	// before #463, so an install that set one earlier starts fetching on
-	// upgrade. The row says so for as long as it holds.
+	// upgrade. The row says so for as long as it holds. Only with
+	// proxy_cache_enabled on: off, the server fetches no uncataloged name.
 	pypi := ""
 	switch {
+	case !proxyCache:
 	case set[manifest.TypePypi] == audit.ModeOpen:
 		pypi = "; pypi is set open, so a distribution no manifest entry names is fetched from pypi_upstream"
 	case set[manifest.TypePypi] == audit.ModeListed && hasRules[manifest.TypePypi]:

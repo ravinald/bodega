@@ -257,7 +257,7 @@ func (s *Server) handlePypiPackage(w http.ResponseWriter, r *http.Request) {
 			// route's hint never reached a pip client. pip prints the body
 			// with -v. Published like the wheel route's: no upstream userinfo.
 			http.Error(w, "no manifest entry names pypi distribution "+normalized+", and bodega serves only cataloged "+
-				"distributions (proxy_cache_enabled does not apply to pypi); catalog it first: bodega pkg create pypi "+
+				"distributions unless pypi's admission mode is set and proxy_cache_enabled is on; catalog it first: bodega pkg create pypi "+
 				normalized+", or read it back from discovery with bodega discover generate-manifests pypi",
 				http.StatusNotFound)
 			return
@@ -488,15 +488,20 @@ func pypiSimpleKey(normalized string, asJSON bool) string {
 // pypiOpenFor reports whether a distribution no manifest entry names is
 // proxied as if it had a version-less proxy entry: its simple page republished
 // from pypi_upstream and its files filled through every gate a proxy entry's
-// pass. That holds only once an operator has set pypi's admission mode with
-// `bodega policy mode set`, and then for every name in open mode and for a name
-// a rule matches in listed mode.
+// pass. That holds only with proxy_cache_enabled on, as npm's uncataloged path
+// requires, and once an operator has set pypi's admission mode with
+// `bodega policy mode set`: then for every name in open mode and for a name a
+// rule matches in listed mode. A cataloged proxy entry fetches whatever
+// proxy_cache_enabled says, and is not decided here.
 //
 // A set mode rather than the mode in effect, because an ecosystem with no rules
 // and no mode set is open too, and pypi stayed catalog-only there for every
 // install before this existed. A name the allow-list refuses, or a mode that
 // cannot be read, keeps the catalog-only 404, which names the entry to create.
 func (s *Server) pypiOpenFor(ctx context.Context, normalized string) bool {
+	if !s.cacheEnabled() {
+		return false
+	}
 	m, err := s.policy.ModeFor(ctx, manifest.TypePypi)
 	if err != nil {
 		s.logFor(ctx).Error("pypi admission mode lookup failed, serving the catalog only", "package", normalized, "error", err)

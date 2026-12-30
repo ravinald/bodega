@@ -347,3 +347,36 @@ func TestPypiOpenModeFetchesNothingOnAFailedCatalogRead(t *testing.T) {
 		t.Errorf("upstream saw %v, want nothing", got)
 	}
 }
+
+// Ravi on #564: an uncataloged distribution fetches only with
+// proxy_cache_enabled on, as npm's uncataloged path does, so an install that
+// keeps upstream fetching off and set pypi's mode earlier fetches nothing on
+// upgrade. The 404 names the setting. A cataloged proxy entry still fetches.
+func TestPypiOpenModeFetchesNothingWithTheCacheOff(t *testing.T) {
+	s := proxyingServer(t)
+	s.cache.Enabled = false
+	up := newRecordingUpstream(t)
+	up.route("/simple/six/", upstreamSimpleIndex(up.ts.URL))
+	up.route(testWheelRel, wheelBytes)
+	s.cfg.PypiUpstream = up.ts.URL
+	if err := s.auditDB.SetAdmissionMode(t.Context(), audit.AdmissionMode{Ecosystem: manifest.TypePypi, Mode: audit.ModeOpen}); err != nil {
+		t.Fatal(err)
+	}
+	s.policy.Invalidate()
+
+	status, body := getStatusAndBody(t, s, "/pypi/simple/six/")
+	if status != http.StatusNotFound || !strings.Contains(body, "proxy_cache_enabled is on") {
+		t.Errorf("index = %d %q, want 404 naming proxy_cache_enabled", status, body)
+	}
+	if status, body := getStatusAndBody(t, s, "/pypi/wheels/"+testWheel); status != http.StatusNotFound {
+		t.Errorf("wheel = %d %q, want 404", status, body)
+	}
+	if got := up.paths(); len(got) != 0 {
+		t.Fatalf("upstream saw %v, want nothing with proxy_cache_enabled off", got)
+	}
+
+	seedProxyPypi(t, s, "six", up.ts.URL)
+	if status, body := getStatusAndBody(t, s, "/pypi/wheels/"+testWheel); status != http.StatusOK || body != wheelBytes {
+		t.Errorf("cataloged proxy entry wheel = %d %q, want 200: a proxy entry fetches whatever proxy_cache_enabled says", status, body)
+	}
+}
