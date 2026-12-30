@@ -74,16 +74,25 @@ func (s *Server) handleBinary(w http.ResponseWriter, r *http.Request) {
 	// shape bodega can read a year-long freshness promise off. The shared-cache
 	// grant is a separate question, and a profile answers it no.
 	w = cachePrivateOn200(w, filename)
+	pm, _ := s.store.GetPackage(r.Context(), manifest.TypeBinary, pkg)
+	stored, entry, ok := pm.BinaryStoredFilename([]byte(s.pepper), version, filename)
+	key := manifest.BinaryKey(pkg, version, stored)
+	if ok {
+		_, hidden := hiddenAtKey(pm, key)
+		if entry != nil {
+			hidden = entry.Hidden
+		}
+		if s.refuseIfHidden(w, r, pm, version, hidden) {
+			return
+		}
+	}
 	if !s.entitleGate(w, r, manifest.TypeBinary, pkg, version) {
 		return
 	}
-	pm, _ := s.store.GetPackage(r.Context(), manifest.TypeBinary, pkg)
-	filename, entry, ok := pm.BinaryStoredFilename([]byte(s.pepper), version, filename)
 	if !ok {
 		http.NotFound(w, r)
 		return
 	}
-	key := manifest.BinaryKey(pkg, version, filename)
 	if entry == nil {
 		s.proxyVersion(w, r, manifest.TypeBinary, pkg, version, key)
 		return
@@ -158,6 +167,13 @@ func (s *Server) handleBinaryUpstream(w http.ResponseWriter, r *http.Request, ns
 	// binary, so it is what a profile lists. The path names no version bodega
 	// can parse, which leaves membership as the whole decision here.
 	w = cachePrivateOn200(w, rest)
+	pm, _ := s.store.GetPackage(ctx, manifest.TypeBinary, pkgName)
+	if pm != nil && pm.Name != pkgName {
+		pm = nil
+	}
+	if s.refuseIfHidden(w, r, pm, "", false) {
+		return
+	}
 	if !s.entitleGate(w, r, manifest.TypeBinary, pkgName, "") {
 		return
 	}
@@ -176,13 +192,10 @@ func (s *Server) handleBinaryUpstream(w http.ResponseWriter, r *http.Request, ns
 	// no encoding change under the manifests already written. Refusing a
 	// "--" in <rest> was the alternative; it would also refuse the legitimate
 	// upstream paths that contain one.
-	if bu.Mode != config.UpstreamModeOpen {
-		pm, _ := s.store.GetPackage(ctx, manifest.TypeBinary, pkgName)
-		if pm == nil || pm.Name != pkgName {
-			s.recordNoManifest(ctx, r, manifest.TypeBinary, pkgName, "", upstream)
-			http.NotFound(w, r)
-			return
-		}
+	if bu.Mode != config.UpstreamModeOpen && pm == nil {
+		s.recordNoManifest(ctx, r, manifest.TypeBinary, pkgName, "", upstream)
+		http.NotFound(w, r)
+		return
 	}
 
 	// One store for the cache read and the cache write. Resolving it twice is

@@ -42,6 +42,12 @@ func (s *Server) handleGitBundle(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	// By ref and not by key: a ref can be stored as a bundle and as a release
+	// archive, and the entry names only the one its source implies now.
+	pm, _ := s.store.GetPackage(r.Context(), manifest.TypeGit, name)
+	if s.refuseIfHidden(w, r, pm, ref, isVersionHidden(pm, ref)) {
+		return
+	}
 	if !s.entitleGate(w, r, manifest.TypeGit, name, ref) {
 		return
 	}
@@ -87,8 +93,16 @@ func (s *Server) handleGitNamespace(w http.ResponseWriter, r *http.Request) {
 	// no repository to judge, and handleGitSmart serves it nothing, refusing a
 	// push and 404ing the rest. Gating it on the namespace instead would leave
 	// a denied row whose hint admits the whole forge.
-	if repo, _, ok := gitSmartService(rest); ok && !s.gitEntitleGate(w, r, ns, gitPkgName(ns, repo)) {
-		return
+	if repo, _, ok := gitSmartService(rest); ok {
+		// The name is compared for the reason gitCataloged gives. A clone
+		// carries every ref, so only hiding the whole entry withdraws it.
+		pkgName := gitPkgName(ns, repo)
+		if pm, _ := s.store.GetPackage(r.Context(), manifest.TypeGit, pkgName); pm != nil && pm.Name == pkgName && s.refuseIfHidden(w, r, pm, "", false) {
+			return
+		}
+		if !s.gitEntitleGate(w, r, ns, pkgName) {
+			return
+		}
 	}
 	s.handleGitSmart(w, r, ns, rest, gu)
 }

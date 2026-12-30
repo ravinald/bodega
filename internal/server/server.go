@@ -3270,6 +3270,69 @@ func isPackageHidden(pm *manifest.PackageManifest) bool {
 	return true
 }
 
+// refuseIfHidden answers a request for a hidden package, or for a version the
+// caller found hidden, and reports whether it did. Every download route calls
+// it before the profile gate and before it reads the entry's mode, since the
+// cache, the upstream and hosted storage each serve bytes without reading the
+// flag.
+func (s *Server) refuseIfHidden(w http.ResponseWriter, r *http.Request, pm *manifest.PackageManifest, version string, versionHidden bool) bool {
+	switch {
+	case pm == nil:
+		return false
+	case isPackageHidden(pm):
+		s.refuseHidden(w, r, pm.Type, pm.Name, "")
+	case versionHidden:
+		s.refuseHidden(w, r, pm.Type, pm.Name, version)
+	default:
+		return false
+	}
+	return true
+}
+
+// hiddenAtKey reports whether the entries of pm stored at key are hidden, for
+// a type whose request names an object rather than a version. An object a
+// visible entry also names stays served: two apt suites or two binary
+// platforms can share a version, and an index still lists the visible one.
+func hiddenAtKey(pm *manifest.PackageManifest, key string) (version string, hidden bool) {
+	if pm == nil {
+		return "", false
+	}
+	for _, ve := range pm.Versions {
+		keys, err := manifest.ArtifactKeys(pm, ve)
+		if err != nil || !slices.Contains(keys, key) {
+			continue
+		}
+		if !ve.Hidden {
+			return "", false
+		}
+		if version, hidden = ve.Version, true; version == "" {
+			version = ve.Ref
+		}
+	}
+	return version, hidden
+}
+
+// withoutHidden narrows an index filter to the versions pm does not hide. The
+// index and the artifact route have to agree: a listed version the route
+// refuses stops an install partway, where an absent one lets the resolver pick
+// another. permit comes back unchanged when nothing is hidden, so nil keeps
+// meaning that the document is served as it is.
+func withoutHidden(pm *manifest.PackageManifest, permit func(string) bool) func(string) bool {
+	if pm == nil {
+		return permit
+	}
+	hidden := &manifest.PackageManifest{Type: pm.Type}
+	for _, ve := range pm.Versions {
+		if ve.Hidden {
+			hidden.Versions = append(hidden.Versions, ve)
+		}
+	}
+	if len(hidden.Versions) == 0 {
+		return permit
+	}
+	return func(v string) bool { return !isVersionHidden(hidden, v) && (permit == nil || permit(v)) }
+}
+
 // packageMode returns the effective mode for a package, derived from the first version entry.
 // Defaults to ModeHosted when no versions are set.
 func packageMode(pm *manifest.PackageManifest) string {
