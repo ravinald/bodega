@@ -110,6 +110,7 @@ func fileOverride(ctx context.Context, adb *audit.DB, cfg *config.Config, req Ov
 			return audit.Override{}, fmt.Errorf("record override: %w", err)
 		}
 		recordOverrideEvent(ctx, adb, o, identity, "approve", map[string]any{"reason": o.Reason, "single_operator": true})
+		notifyOverride(adb, o, audit.NoticeOverrideApplied, identity, now)
 		return withStatus(o, now), nil
 	}
 	if err := adb.InsertOverride(ctx, o); err != nil {
@@ -117,6 +118,7 @@ func fileOverride(ctx context.Context, adb *audit.DB, cfg *config.Config, req Ov
 	}
 	recordOverrideEvent(ctx, adb, o, identity, "requested", map[string]any{"reason": o.Reason,
 		"requester_counts": o.RequesterCounts, "approvals_needed": o.Remaining()})
+	notifyOverride(adb, o, audit.NoticeOverrideRequest, identity, now)
 	return withStatus(o, now), nil
 }
 
@@ -144,7 +146,19 @@ func VoteOverride(ctx context.Context, adb *audit.DB, id string, voter audit.Ove
 		extra["not_counted"] = v.NotCounted
 	}
 	recordOverrideEvent(ctx, adb, o, identity, status, extra)
+	// adb.VoteOverride refuses an approval of an approved override, so an
+	// approval that leaves it approved is the one that reached the quorum.
+	if approve && o.State == audit.OverrideApproved {
+		notifyOverride(adb, o, audit.NoticeOverrideApplied, identity, now)
+	}
 	return withStatus(o, now), nil
+}
+
+// notifyOverride sends event for o. The detail is the request's reason, and
+// identity is who filed or decided it.
+func notifyOverride(adb *audit.DB, o audit.Override, event, identity string, now time.Time) {
+	adb.Notify(audit.Notice{Event: event, Override: o.ID, PkgType: o.PkgType, PkgName: o.PkgName,
+		PkgVersion: o.PkgVersion, Check: o.Check, Detail: o.Reason, Identity: identity, At: now.UTC()})
 }
 
 // VoteBy returns identity's vote on o.

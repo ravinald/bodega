@@ -5253,3 +5253,24 @@ func TestDoctorOverrideSingleOperatorRow(t *testing.T) {
 		t.Errorf("unreadable store: %+v, want SKIP", skip)
 	}
 }
+
+// The notify-webhook row is OK while notify is off or posts over https, and
+// warns naming the risk and the fix when the URL is anything else, without
+// printing the URL's path, which may carry the receiver's own token.
+func TestDoctorNotifyWebhookRow(t *testing.T) {
+	off := findingFor(t, serverPosture(context.Background(), fakePosture{}, &config.Config{}), "notify-webhook")
+	if off.Status != host.StatusOK || !strings.Contains(off.Detail, "notify is off") {
+		t.Errorf("notify off: %+v, want OK", off)
+	}
+	https := &config.Config{Notify: &config.Notify{WebhookURL: "https://hooks.example.com/t/s3cret", WebhookSecretFile: "/k"}}
+	if f := findingFor(t, serverPosture(context.Background(), fakePosture{}, https), "notify-webhook"); f.Status != host.StatusOK ||
+		f.Detail != "notify posts to https://hooks.example.com" {
+		t.Errorf("https: %+v, want OK naming the host alone", f)
+	}
+	plain := &config.Config{Notify: &config.Notify{WebhookURL: "http://hooks.example.com/t/s3cret", WebhookSecretFile: "/k"}}
+	f := findingFor(t, serverPosture(context.Background(), fakePosture{}, plain), "notify-webhook")
+	if f.Status != host.StatusWarn || !strings.Contains(f.Detail, "not https") || !strings.Contains(f.Detail, "identity, client address") ||
+		!strings.Contains(f.Remediation, "https URL") || strings.Contains(f.Detail+f.Remediation, "s3cret") {
+		t.Errorf("http: %+v, want WARN naming what leaves readable and the fix, without the path", f)
+	}
+}

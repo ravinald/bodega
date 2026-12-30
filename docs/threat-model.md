@@ -634,6 +634,13 @@ What reaches upstream depends on the entry's mode:
 
 An operator who wants a mirror no client request can make phone home sets `proxy_cache_enabled: false` and accepts that a package the mirror lacks is a 404.
 
+### What a notification tells its webhook
+
+A [`notify`](usage.md#bodega-queue) block sends each queue row that opens or reopens, and each override requested or applied, to `webhook_url`.
+Every delivery carries the requesting `identity` and `client` address with the package, version, check and detail, so the receiver learns which tokens and hosts asked for what and when, and that data leaves the server.
+The HMAC signature lets the receiver prove bodega sent a delivery; it hides nothing, so over plain http anyone on the path reads the same.
+Point the block only at a receiver trusted with the fleet's install history, over https; [`bodega doctor`](usage.md#bodega-doctor) warns under `notify-webhook` when the URL is not https.
+
 ### A quantum adversary
 
 TLS key exchange is post-quantum.
@@ -988,7 +995,7 @@ For a host that is supposed to fetch software exclusively through a bodega insta
 set npm 7d block`](usage.md#bodega-policy-age) turns the shipped `warn` into a refusal once you have watched it for a release cycle; [`bodega policy add <type> <pattern>`](usage.md#bodega-policy-add) constrains what may be fetched at all.
   Run them on the server, not on the clients: they are the install's own posture, and they take effect without a restart.
 
-On the bodega host itself, `doctor` adds six checks that read the audit database rather than the machine.
+On the bodega host itself, `doctor` adds seven checks that read the audit database rather than the machine.
 They report `N/A` on a client host with no install, and `SKIPPED` where this account cannot read what they read:
 
 - `policy-coverage`: no allow-list rule and no publish-age or OSV gate, so every upstream fetch is admitted.
@@ -1000,6 +1007,7 @@ They report `N/A` on a client host with no install, and `SKIPPED` where this acc
 - `policy-mode`: the ecosystems in open admission mode because they have no allow-list rules, not because anyone ran `policy mode set`.
   It reports OK and names them: open is how a type without rules has always behaved, so it is a decision to record rather than a defect.
 - `override-single-operator`: a warning while [`override_single_operator`](usage.md#bodega-override) lists a check, naming the key and the check, and saying to remove the key once a second person holds `approve`.
+- `notify-webhook`: a warning while the [`notify`](usage.md#bodega-queue) block posts to a URL that is not https, since every delivery carries the requesting identity and client address.
 - `token-scope`: one warning for each unexpired [token](usage.md#token) that holds `read`, `write` and `admin` on every package type, as every token minted before [scopes](usage.md#scope) does, or that holds `superadmin` with `approve`, so its holder can mint a token for a second identity and vote alongside it.
   It also warns when fewer than [`override_quorum`](usage.md#configuration) identities can reach `approve` over the API, so no override can ever be approved there.
 

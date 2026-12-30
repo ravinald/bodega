@@ -87,7 +87,8 @@ var (
 
 // RecordRefusal writes or updates the queue row for f at now. A row that was
 // approved or dismissed before now reopens: the same refusal arriving after
-// its resolution means the resolution did not admit it.
+// its resolution means the resolution did not admit it. A row that opens or
+// reopens sends one notice once the write commits.
 func (a *DB) RecordRefusal(ctx context.Context, f QueueRefusal, now time.Time) error {
 	ts := formatQueueTime(now)
 	tx, err := a.writer().BeginTx(ctx, nil)
@@ -98,6 +99,10 @@ func (a *DB) RecordRefusal(ctx context.Context, f QueueRefusal, now time.Time) e
 
 	var id int64
 	var profiles, state, resolvedAt string
+	// notice is the event this write sends once it commits: one when the
+	// row opens and one when it reopens, none for a refusal of a row that
+	// is already open.
+	var notice string
 	err = tx.QueryRowContext(ctx, `SELECT id, profiles, state, resolved_at FROM refusal_queue
 		WHERE pkg_type = ? AND pkg_name = ? AND pkg_version = ? AND check_name = ?`,
 		f.PkgType, f.PkgName, f.PkgVersion, f.Check).Scan(&id, &profiles, &state, &resolvedAt)
@@ -114,11 +119,12 @@ func (a *DB) RecordRefusal(ctx context.Context, f QueueRefusal, now time.Time) e
 		if id, err = res.LastInsertId(); err != nil {
 			return err
 		}
+		notice = NoticeQueueOpen
 	case err != nil:
 		return err
 	default:
 		if state != QueueOpen && resolvedAt < ts {
-			state = QueueOpen
+			state, notice = QueueOpen, NoticeQueueReopen
 		}
 		if f.Profile != "" && !slices.Contains(splitProfiles(profiles), f.Profile) {
 			profiles = strings.Join(append(splitProfiles(profiles), f.Profile), ",")
@@ -139,7 +145,15 @@ func (a *DB) RecordRefusal(ctx context.Context, f QueueRefusal, now time.Time) e
 		id, f.Identity, f.ClientIP, ts); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if notice != "" {
+		a.Notify(Notice{Event: notice, QueueID: id, PkgType: f.PkgType, PkgName: f.PkgName,
+			PkgVersion: f.PkgVersion, Check: f.Check, Detail: f.Detail, Unwaivable: f.Unwaivable,
+			Identity: f.Identity, ClientIP: f.ClientIP, At: now.UTC()})
+	}
+	return nil
 }
 
 // ListQueue returns the rows f selects, most recently refused first, each

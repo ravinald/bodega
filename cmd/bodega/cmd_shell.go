@@ -38,6 +38,9 @@ Press ? for keybinding help, q to quit.`,
 			auditDB := openAuditDB(gf)
 			if auditDB != nil {
 				defer auditDB.Close()
+				// The queue view approves rows, which can request or
+				// apply an override.
+				defer startNotify(cfg, auditDB)()
 			}
 
 			// The status pane resolves each entry to the backend its manifest
