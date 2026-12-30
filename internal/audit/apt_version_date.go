@@ -64,11 +64,14 @@ func aptDate(t time.Time) string { return t.UTC().Format(time.RFC3339) }
 // (apt_release_indexes); a Packages read says which source versions the bytes
 // of one digest listed (apt_observed_indexes, apt_index_members). A version's
 // published_at is the minimum release_date over the digests that list it.
-// RecordAptRelease and RecordAptIndexMembers each write their half and apply
-// that minimum in one transaction, so whichever commits second sees the
-// other's rows: no arrival order, restart or pair of concurrent writers leaves
-// a date the evidence does not give, and neither needs the other's bytes
-// again.
+// RecordAptRelease writes its half in one transaction and RecordAptIndexMembers
+// in short ones, every one applying that minimum to the rows it writes, so of
+// any two that touch one version, whichever commits second sees the other's
+// rows: no arrival order, restart or pair of concurrent writers leaves a date
+// the evidence does not give, and neither needs the other's bytes again. A
+// Release stays whole because its baseline date and its index rows must land
+// together: a baseline committed without its rows would date the versions the
+// archive already held by a later Release instead of reading as predating.
 
 // aptApplyIndexDate lowers the date of every version the observed Packages
 // digest sum of codename listed to date, where date is earlier or the version
@@ -128,6 +131,46 @@ func (a *DB) RecordAptRelease(ctx context.Context, codename string, releaseDate 
 		}
 	}
 	return tx.Commit()
+}
+
+// A long apt record is written in transactions of at most aptChunkRows
+// items, each ending sooner once it has held the write connection for
+// aptChunkTime. Every other write bodega makes, the audit trail's included,
+// waits for that one connection, and on a slow disk each item can cost tens of
+// milliseconds: one Packages file in one transaction held it for seconds.
+const (
+	aptChunkRows = 500
+	aptChunkTime = 50 * time.Millisecond
+)
+
+// writeAptChunks writes items 0 to n-1 in as many write transactions as
+// aptChunkRows and aptChunkTime allow, releasing the connection between them.
+// begin prepares one transaction and returns the function writing item i in
+// it. An error leaves the items already committed written, so each item's
+// write has to stand on its own.
+func (a *DB) writeAptChunks(ctx context.Context, n int, begin func(*sql.Tx) (func(int) error, error)) error {
+	for i := 0; i < n; {
+		tx, err := a.writer().BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		held := time.Now()
+		write, err := begin(tx)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		for first, end := i, min(i+aptChunkRows, n); i < end && (i == first || time.Since(held) < aptChunkTime); i++ {
+			if err := write(i); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // RecordAptReleaseVersion keeps the Version: and Label: of the newest Release
@@ -191,11 +234,11 @@ func (a *DB) LookupAptIndex(ctx context.Context, codename, sum string) (AptIndex
 }
 
 // AptIndexObserved reports whether the versions the Packages file of codename
-// whose SHA256 is sum lists are recorded, with or without a Release
-// publishing it.
+// whose SHA256 is sum lists are recorded, all of them, with or without a
+// Release publishing it.
 func (a *DB) AptIndexObserved(ctx context.Context, codename, sum string) (bool, error) {
 	var one int
-	err := a.db.QueryRowContext(ctx, `SELECT 1 FROM apt_observed_indexes WHERE codename = ? AND sha256 = ?`, codename, sum).Scan(&one)
+	err := a.db.QueryRowContext(ctx, `SELECT 1 FROM apt_observed_indexes WHERE codename = ? AND sha256 = ? AND complete`, codename, sum).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -213,7 +256,7 @@ func (a *DB) AptIndexObserved(ctx context.Context, codename, sum string) (bool, 
 // architecture bodega happens to read first.
 func (a *DB) PendingAptIndexes(ctx context.Context, codename string, prefer []string) ([]AptReleaseIndex, error) {
 	const observed = `SELECT 1 FROM apt_release_indexes o
-		JOIN apt_observed_indexes x ON x.codename = o.codename AND x.sha256 = o.sha256
+		JOIN apt_observed_indexes x ON x.codename = o.codename AND x.sha256 = o.sha256 AND x.complete
 		WHERE o.codename = i.codename AND o.idx = i.idx`
 	rows, err := a.db.QueryContext(ctx, `SELECT i.path, i.idx, i.sha256
 		FROM apt_release_indexes i JOIN apt_codename_baseline b ON b.codename = i.codename
@@ -267,63 +310,95 @@ func preferAptCompression(found []AptReleaseIndex, prefer []string) AptReleaseIn
 // does, the versions stay undated until RecordAptRelease records one.
 //
 // A digest names its bytes, so recording one a second time changes nothing.
+//
+// A Packages file lists thousands of paragraphs, so they are written in
+// transactions of their own (writeAptChunks), each dating the versions it
+// writes. The file's apt_observed_indexes row comes first, incomplete, and is
+// marked complete last: a reader treats it as unread until then, and a record
+// cut short is finished by the next read of the file.
 func (a *DB) RecordAptIndexMembers(ctx context.Context, archive, codename, sum string, entries []AptIndexEntry) error {
 	if a.readOnly {
 		return errors.New("audit db is read-only")
 	}
-	tx, err := a.writer().BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO apt_observed_indexes (codename, sha256) VALUES (?, ?)`, codename, sum)
-	if err != nil {
+	w := a.writer()
+	if _, err := w.ExecContext(ctx, `INSERT OR IGNORE INTO apt_observed_indexes (codename, sha256, complete) VALUES (?, ?, 0)`, codename, sum); err != nil {
 		return fmt.Errorf("record the %s Packages index %s as read: %w", codename, sum, err)
 	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
-		return nil
-	}
 	var indexID int64
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM apt_observed_indexes WHERE codename = ? AND sha256 = ?`, codename, sum).Scan(&indexID); err != nil {
+	var complete bool
+	if err := w.QueryRowContext(ctx, `SELECT id, complete FROM apt_observed_indexes WHERE codename = ? AND sha256 = ?`, codename, sum).Scan(&indexID, &complete); err != nil {
 		return fmt.Errorf("read back the %s Packages index %s: %w", codename, sum, err)
 	}
-	paths, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO apt_pool_paths
-		(archive, pool_path, source, version, codename) VALUES (?, ?, ?, ?, ?)`)
-	if err != nil {
-		return err
+	if complete {
+		return nil
 	}
-	defer func() { _ = paths.Close() }()
-	versions, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO apt_version_dates (source, version, codename) VALUES (?, ?, ?)`)
-	if err != nil {
-		return err
+	// Each binary of a source package lists the same source version, so
+	// only a pool path is written per paragraph, and a version once.
+	type paragraph struct {
+		AptIndexEntry
+		first bool
 	}
-	defer func() { _ = versions.Close() }()
-	members, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO apt_index_members (index_id, version_id)
-		SELECT ?, id FROM apt_version_dates WHERE source = ? AND version = ? AND codename = ?`)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = members.Close() }()
+	seen := map[[2]string]bool{}
+	todo := make([]paragraph, 0, len(entries))
 	for _, e := range entries {
 		if e.Source == "" || e.Version == "" {
 			continue
 		}
-		if e.Filename != "" {
-			if _, err := paths.ExecContext(ctx, archive, e.Filename, e.Source, e.Version, codename); err != nil {
-				return fmt.Errorf("record the identity of %s: %w", e.Filename, err)
-			}
+		key := [2]string{e.Source, e.Version}
+		if e.Filename != "" || !seen[key] {
+			todo = append(todo, paragraph{e, !seen[key]})
 		}
-		if _, err := versions.ExecContext(ctx, e.Source, e.Version, codename); err != nil {
-			return fmt.Errorf("record %s %s: %w", e.Source, e.Version, err)
-		}
-		if _, err := members.ExecContext(ctx, indexID, e.Source, e.Version, codename); err != nil {
-			return fmt.Errorf("record %s %s as listed by the %s index %s: %w", e.Source, e.Version, codename, sum, err)
-		}
+		seen[key] = true
 	}
-	if err := applyAptIndexDate(ctx, tx, codename, sum); err != nil {
+	err := a.writeAptChunks(ctx, len(todo), func(tx *sql.Tx) (func(int) error, error) {
+		// Read in each transaction, so a Release recorded between two of
+		// them dates the versions written after it as it did those before.
+		var date string
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MIN(release_date), '') FROM apt_release_indexes WHERE codename = ? AND sha256 = ?`, codename, sum).Scan(&date); err != nil {
+			return nil, fmt.Errorf("read the Release date of the %s index %s: %w", codename, sum, err)
+		}
+		paths, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO apt_pool_paths
+			(archive, pool_path, source, version, codename) VALUES (?, ?, ?, ?, ?)`)
+		if err != nil {
+			return nil, err
+		}
+		versions, err := tx.PrepareContext(ctx, `INSERT INTO apt_version_dates (source, version, codename, published_at) VALUES (?1, ?2, ?3, ?4)
+			ON CONFLICT (source, version, codename) DO UPDATE SET published_at = ?4
+			WHERE ?4 != '' AND (published_at = '' OR published_at > ?4)`)
+		if err != nil {
+			return nil, err
+		}
+		members, err := tx.PrepareContext(ctx, `INSERT OR IGNORE INTO apt_index_members (index_id, version_id)
+			SELECT ?, id FROM apt_version_dates WHERE source = ? AND version = ? AND codename = ?`)
+		if err != nil {
+			return nil, err
+		}
+		return func(i int) error {
+			e := todo[i]
+			if e.Filename != "" {
+				if _, err := paths.ExecContext(ctx, archive, e.Filename, e.Source, e.Version, codename); err != nil {
+					return fmt.Errorf("record the identity of %s: %w", e.Filename, err)
+				}
+			}
+			if !e.first {
+				return nil
+			}
+			if _, err := versions.ExecContext(ctx, e.Source, e.Version, codename, date); err != nil {
+				return fmt.Errorf("record %s %s: %w", e.Source, e.Version, err)
+			}
+			if _, err := members.ExecContext(ctx, indexID, e.Source, e.Version, codename); err != nil {
+				return fmt.Errorf("record %s %s as listed by the %s index %s: %w", e.Source, e.Version, codename, sum, err)
+			}
+			return nil
+		}, nil
+	})
+	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	if _, err := w.ExecContext(ctx, `UPDATE apt_observed_indexes SET complete = 1 WHERE id = ?`, indexID); err != nil {
+		return fmt.Errorf("record the %s Packages index %s as read in full: %w", codename, sum, err)
+	}
+	return nil
 }
 
 // CopyAptIndexMembers records the Packages file of codename whose SHA256 is
@@ -331,7 +406,8 @@ func (a *DB) RecordAptIndexMembers(ctx context.Context, archive, codename, sum s
 // versions as RecordAptIndexMembers would. The caller vouches that the two are
 // compressions of one index a Release publishes side by side, so they hold the
 // same paragraphs and this needs neither file's bytes. ok is false, with
-// nothing written, while from is not recorded; sum recorded already is ok.
+// nothing written, while from is not recorded in full; sum recorded already
+// is ok.
 //
 // One statement copies the membership: recording a second compression by
 // parsing it again cost a client's cold by-hash fetch most of its wait (#431).
@@ -346,23 +422,24 @@ func (a *DB) CopyAptIndexMembers(ctx context.Context, codename, from, sum string
 	}
 	defer func() { _ = tx.Rollback() }()
 	var fromID int64
-	err = tx.QueryRowContext(ctx, `SELECT id FROM apt_observed_indexes WHERE codename = ? AND sha256 = ?`, codename, from).Scan(&fromID)
+	err = tx.QueryRowContext(ctx, `SELECT id FROM apt_observed_indexes WHERE codename = ? AND sha256 = ? AND complete`, codename, from).Scan(&fromID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("check whether the %s Packages index %s was read: %w", codename, from, err)
 	}
-	res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO apt_observed_indexes (codename, sha256) VALUES (?, ?)`, codename, sum)
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO apt_observed_indexes (codename, sha256, complete) VALUES (?, ?, 0)`, codename, sum); err != nil {
 		return false, fmt.Errorf("record the %s Packages index %s as read: %w", codename, sum, err)
 	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
-		return true, nil
-	}
+	// A record of sum cut short left its row incomplete; the copy finishes it.
 	var indexID int64
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM apt_observed_indexes WHERE codename = ? AND sha256 = ?`, codename, sum).Scan(&indexID); err != nil {
+	var complete bool
+	if err := tx.QueryRowContext(ctx, `SELECT id, complete FROM apt_observed_indexes WHERE codename = ? AND sha256 = ?`, codename, sum).Scan(&indexID, &complete); err != nil {
 		return false, fmt.Errorf("read back the %s Packages index %s: %w", codename, sum, err)
+	}
+	if complete {
+		return true, nil
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO apt_index_members (index_id, version_id)
 		SELECT ?, version_id FROM apt_index_members WHERE index_id = ?`, indexID, fromID); err != nil {
@@ -370,6 +447,9 @@ func (a *DB) CopyAptIndexMembers(ctx context.Context, codename, from, sum string
 	}
 	if err := applyAptIndexDate(ctx, tx, codename, sum); err != nil {
 		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE apt_observed_indexes SET complete = 1 WHERE id = ?`, indexID); err != nil {
+		return false, fmt.Errorf("record the %s Packages index %s as read in full: %w", codename, sum, err)
 	}
 	return true, tx.Commit()
 }

@@ -294,3 +294,172 @@ func TestAptOnePoolPathInTwoArchivesHasTwoDates(t *testing.T) {
 		t.Error("an archive with no codenames read a date")
 	}
 }
+
+// aptManyEntries is a Packages file of n paragraphs, two binaries for each
+// source version, as a large archive index lists them.
+func aptManyEntries(n int) []AptIndexEntry {
+	out := make([]AptIndexEntry, n)
+	for i := range out {
+		src := fmt.Sprintf("src%05d", i/2)
+		out[i] = AptIndexEntry{Filename: fmt.Sprintf("pool/main/s/%s/bin%05d_1.0-1_amd64.deb", src, i), Source: src, Version: "1.0-1"}
+	}
+	return out
+}
+
+// Every audit row bodega writes waits for the one write connection, so
+// recording a large Packages file must leave it to them between chunks. In one
+// transaction a row written beside the record waited for all of it, and in
+// production that wait outlasted the audit queue's deadline and lost the row.
+// The bound is a share of the record's own time rather than a fixed deadline,
+// because a commit's fsync costs from 1 ms to 60 ms by disk.
+func TestAptIndexRecordLeavesTheWriteConnectionToOthers(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(filepath.Join(t.TempDir(), "audit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	done := make(chan error, 1)
+	began := time.Now()
+	go func() { done <- db.RecordAptIndexMembers(ctx, "", "noble", "aaa", aptManyEntries(20000)) }()
+	var longest time.Duration
+	for wrote := 0; ; wrote++ {
+		select {
+		case err := <-done:
+			took := time.Since(began)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if wrote < 2 {
+				t.Fatalf("only %d audit writes ran beside the %s record", wrote, took)
+			}
+			if longest > took/10 {
+				t.Errorf("an audit write beside the index record took %s of the record's %s; want under a tenth", longest, took)
+			}
+			if ok, err := db.AptIndexObserved(ctx, "noble", "aaa"); err != nil || !ok {
+				t.Fatalf("index observed = %v err=%v; want recorded", ok, err)
+			}
+			return
+		default:
+		}
+		start := time.Now()
+		if _, err := db.RecordBatch(ctx, []Event{{EventType: EventCache, Status: CacheHit, PkgName: fmt.Sprint("m", wrote)}}); err != nil {
+			t.Fatal(err)
+		}
+		longest = max(longest, time.Since(start))
+	}
+}
+
+// A record cut short leaves the index unread, so the gate reads it again,
+// and that read finishes the record and dates every version.
+func TestAptIndexRecordCutShortCountsAsUnread(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "audit.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	base := time.Date(2026, 11, 1, 6, 0, 0, 0, time.UTC)
+	release := func(sum string) []AptReleaseIndex {
+		return []AptReleaseIndex{{Path: "main/binary-amd64/Packages.gz", Index: "main/binary-amd64", SHA256: sum}}
+	}
+	if err := db.RecordAptRelease(ctx, "noble", base, release("aaa")); err != nil {
+		t.Fatal(err)
+	}
+	entries := aptManyEntries(1200)
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	last := entries[len(entries)-1]
+	if last.Filename != "pool/main/s/src00599/bin01199_1.0-1_amd64.deb" {
+		t.Fatalf("the trigger below names the last paragraph, now %s", last.Filename)
+	}
+	if _, err := raw.Exec(`CREATE TRIGGER cut_short BEFORE INSERT ON apt_pool_paths
+		WHEN NEW.pool_path = 'pool/main/s/src00599/bin01199_1.0-1_amd64.deb'
+		BEGIN SELECT RAISE(FAIL, 'cut short'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordAptIndexMembers(ctx, "", "noble", "aaa", entries); err == nil {
+		t.Fatal("record with a failing write succeeded")
+	}
+	if _, ok, err := db.GetAptVersionDate(ctx, []string{"noble"}, entries[0].Source, entries[0].Version); err != nil || !ok {
+		t.Fatalf("setup: the first chunk is not committed (ok=%v err=%v), so nothing was cut short", ok, err)
+	}
+	if ok, err := db.AptIndexObserved(ctx, "noble", "aaa"); err != nil || ok {
+		t.Errorf("index cut short observed = %v err=%v; want unread", ok, err)
+	}
+	if ok, err := db.CopyAptIndexMembers(ctx, "noble", "aaa", "aaa-xz"); err != nil || ok {
+		t.Errorf("copy from an index cut short = %v err=%v; want refused", ok, err)
+	}
+	if err := db.RecordAptRelease(ctx, "noble", base.Add(24*time.Hour), release("bbb")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordAptIndexMembers(ctx, "", "noble", "bbb", entries[:2]); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := db.PendingAptIndexes(ctx, "noble", nil); err != nil || len(got) != 1 || got[0].SHA256 != "aaa" {
+		t.Errorf("pending after a later index was read = %+v err=%v; want the baseline index cut short", got, err)
+	}
+
+	if _, err := raw.Exec(`DROP TRIGGER cut_short`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordAptIndexMembers(ctx, "", "noble", "aaa", entries); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.AptIndexObserved(ctx, "noble", "aaa"); err != nil || !ok {
+		t.Errorf("index observed after the second read = %v err=%v; want recorded", ok, err)
+	}
+	for _, e := range []AptIndexEntry{entries[0], last} {
+		if d, ok, err := db.GetAptVersionDate(ctx, []string{"noble"}, e.Source, e.Version); err != nil || !ok || d.DatedBy != AptDatedByPredates {
+			t.Errorf("%s %s = %+v ok=%v err=%v; want predates", e.Source, e.Version, d, ok, err)
+		}
+	}
+	if got, err := db.PendingAptIndexes(ctx, "noble", nil); err != nil || len(got) != 0 {
+		t.Errorf("pending after the second read = %+v err=%v; want none", got, err)
+	}
+}
+
+// A codename's first Release cut short, then a newer one: the versions the
+// archive already held must still read as predating bodega.
+func TestAptReleaseCutShortKeepsNoBaseline(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "audit.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	release := func(sum string) []AptReleaseIndex {
+		return []AptReleaseIndex{{Path: "main/binary-amd64/Packages.gz", Index: "main/binary-amd64", SHA256: sum}}
+	}
+	if _, err := raw.Exec(`CREATE TRIGGER cut_short BEFORE INSERT ON apt_release_indexes
+		BEGIN SELECT RAISE(FAIL, 'cut short'); END`); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 11, 1, 6, 0, 0, 0, time.UTC)
+	if err := db.RecordAptRelease(ctx, "noble", base, release("aaa")); err == nil {
+		t.Fatal("record with a failing write succeeded")
+	}
+	if _, err := raw.Exec(`DROP TRIGGER cut_short`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordAptRelease(ctx, "noble", base.Add(6*time.Hour), release("bbb")); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordAptIndexMembers(ctx, "", "noble", "bbb", aptManyEntries(2)); err != nil {
+		t.Fatal(err)
+	}
+	d, ok, err := db.GetAptVersionDate(ctx, []string{"noble"}, "src00000", "1.0-1")
+	if err != nil || !ok || d.DatedBy != AptDatedByPredates {
+		t.Errorf("dated %+v ok=%v err=%v; want predates", d, ok, err)
+	}
+}
