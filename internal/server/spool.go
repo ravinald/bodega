@@ -307,6 +307,10 @@ func lockSpoolDir(dir string) (*os.File, error) {
 // call it before the listener opens, so no request of any live server can own
 // one.
 //
+// The rewritten apt indexes a hidden mirrored version is served from
+// (aptIndexFilePrefix) go too: they belong to the snapshot of the process that
+// wrote them, and the first rebuild writes its own.
+//
 // Only regular files go. A symlink is skipped rather than followed, and if a
 // file is swapped for one between the check and the removal, os.Remove unlinks
 // the link itself and never touches its target. The move-*.part files bodega
@@ -325,7 +329,8 @@ func sweepSpoolLeftovers(dir string, logger *slog.Logger) {
 	var removed int
 	var total int64
 	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), spoolFilePrefix) || !e.Type().IsRegular() {
+		ours := strings.HasPrefix(e.Name(), spoolFilePrefix) || strings.HasPrefix(e.Name(), aptIndexFilePrefix)
+		if !ours || !e.Type().IsRegular() {
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
@@ -343,5 +348,27 @@ func sweepSpoolLeftovers(dir string, logger *slog.Logger) {
 	if removed > 0 {
 		logger.Error("removed proxy spool files left by an earlier process",
 			"spool_dir", dir, "files", removed, "bytes", total)
+	}
+}
+
+// removeAptIndexFiles removes this server's rewritten apt indexes from dir on a
+// clean stop, after the listener has drained, so stopping bodega frees the
+// disk they took. Their descriptors stay valid until the process exits. Like
+// the sweep, it skips anything not a regular file, and reports at Error.
+func removeAptIndexFiles(dir string, logger *slog.Logger) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		logger.Error("rewritten apt indexes not removed at shutdown; the next start sweeps them",
+			"spool_dir", dir, "error", err)
+		return
+	}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), aptIndexFilePrefix) || !e.Type().IsRegular() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logger.Error("rewritten apt index not removed at shutdown; the next start sweeps it",
+				"path", filepath.Join(dir, e.Name()), "error", err)
+		}
 	}
 }
