@@ -1036,10 +1036,10 @@ function entryMatches(type, e, terms) {
 
 // fleetSection lists the advisories /api/v1/advisories ranks across the
 // catalog: worst distribution priority first, then the most captures. An
-// admin session also reads /api/v1/advisories/installed and adds an Installed
-// column: the hosts whose latest inventory report holds a flagged version.
-// Its count opens the advisory's flagged versions, each of whose details
-// lists the hosts running it.
+// admin session also reads the installed counts and adds an Installed column:
+// the hosts whose latest inventory report holds a flagged version. Its count
+// opens the advisory's flagged versions, each of whose details lists the
+// hosts running it.
 async function fleetSection() {
   var f;
   try {
@@ -1048,10 +1048,10 @@ async function fleetSection() {
   } catch (e) { f = null; }
   if (!f || !f.flagged_versions) return '';
   var installed = null;
-  var inv = await inventoryFetch('/api/v1/advisories/installed');
-  if (inv && inv.body) {
+  var inv = await installedFetch();
+  if (inv) {
     installed = {};
-    for (const a of inv.body.advisories || []) installed[a.id] = a.installed;
+    for (const a of inv.advisories || []) installed[a.id] = a.installed;
   }
   var html = '<div class="dash-section"><h3>Vulnerabilities</h3><div class="dash-tiles-inline">' +
     filterLink(f.flagged_versions + ' flagged versions', 'is:flagged') + ' across ' +
@@ -1168,8 +1168,7 @@ function showHost(h) {
 //
 // Everything below reads /api/v1/inventory, which names real hosts. The
 // operator's rule is that nobody who has not signed in sees one, so the page
-// requests it, and the installed counts beside the advisories, only through
-// inventoryFetch, and inventoryFetch only for a
+// requests it only through inventoryFetch, and inventoryFetch only for a
 // session whose token holds admin. The server refuses the rest anyway; this
 // keeps a signed-out page from asking, so the refusal never reads as a fault.
 
@@ -1179,21 +1178,31 @@ function isAdminSession() {
   return String(authState.scopes || '').split(/[\s,]+/).indexOf('admin') >= 0;
 }
 
-// inventoryFetch is the one place the page requests an inventory read: a
-// route under /api/v1/inventory, or /api/v1/advisories/installed. It answers
-// {status, body, cidr}: cidr is true when the server refused the address
-// rather than the credential, which the page reports by name.
-async function inventoryFetch(url) {
+// inventoryFetch is the one place the page requests an inventory route. It
+// answers {status, body, cidr}: cidr is true when the server refused the
+// address rather than the credential, which the page reports by name.
+async function inventoryFetch(path) {
   if (!isAdminSession()) return null;
   var res;
   try {
-    res = await fetch(url, { credentials: 'same-origin' });
+    res = await fetch('/api/v1/inventory' + path, { credentials: 'same-origin' });
   } catch (e) {
     return {status: 0, body: null, cidr: false, error: e.message};
   }
   if (res.ok) return {status: res.status, body: await res.json(), cidr: false};
   var text = res.text ? await res.text().catch(function() { return ''; }) : '';
   return {status: res.status, body: null, cidr: res.status === 403 && text.indexOf('admin_permit_cidr') >= 0, error: text};
+}
+
+// installedFetch reads /api/v1/advisories/installed, how many hosts run a
+// version each advisory flags. That is an inventory read, so it starts with
+// the same admin check as inventoryFetch, and a refusal leaves the column off.
+async function installedFetch() {
+  if (!isAdminSession()) return null;
+  try {
+    var res = await fetch('/api/v1/advisories/installed', { credentials: 'same-origin' });
+    return res.ok ? await res.json() : null;
+  } catch (e) { return null; }
 }
 
 // inventoryRefusal is the message for a refused inventory read.
@@ -1251,7 +1260,7 @@ async function showInventoryHosts() {
   var d = document.getElementById('detail');
   d.className = '';
   d.innerHTML = '<div class="detail-title">Hosts</div><div class="detail-empty">Loading...</div>';
-  var r = await inventoryFetch('/api/v1/inventory');
+  var r = await inventoryFetch('');
   if (gen !== detailGen) return;
   if (!r || !r.body) { d.innerHTML = '<div class="detail-title">Hosts</div><div class="detail-empty">' + escapeHtml(inventoryRefusal(r)) + '</div>'; return; }
   var hosts = r.body.slice().sort(function(a, b) { return (b.alert ? 1 : 0) - (a.alert ? 1 : 0) || a.identity.localeCompare(b.identity); });
@@ -1303,7 +1312,7 @@ async function showInventoryHost(id) {
   var d = document.getElementById('detail');
   d.className = '';
   d.innerHTML = '<div class="detail-title"><span class="type-badge">host</span> ' + escapeHtml(id) + '</div><div class="detail-empty">Loading...</div>';
-  var r = await inventoryFetch('/api/v1/inventory/' + encodeURIComponent(id));
+  var r = await inventoryFetch('/' + encodeURIComponent(id));
   if (gen !== detailGen) return;
   var html = '<div class="detail-title"><span class="type-badge">host</span> ' + escapeHtml(id) + '</div>';
   if (!r || !r.body) { d.innerHTML = html + '<div class="detail-empty">' + escapeHtml(inventoryRefusal(r)) + '</div>'; return; }
@@ -1343,7 +1352,7 @@ async function showInventoryHost(id) {
 
 // fillRunningHosts draws a version's Hosts running this version list.
 async function fillRunningHosts(d, gen, type, name, version) {
-  var r = await inventoryFetch('/api/v1/inventory/by-package/' + encodeURIComponent(type) + '/' + encodeURIComponent(name) + '?version=' + encodeURIComponent(version));
+  var r = await inventoryFetch('/by-package/' + encodeURIComponent(type) + '/' + encodeURIComponent(name) + '?version=' + encodeURIComponent(version));
   if (gen !== detailGen) return;
   var el = d.querySelector('.inventory-hosts');
   if (!el) return;
@@ -1997,7 +2006,7 @@ async function statsHostHtml(p) {
   }
   html += '<div class="dash-cards">' + dashCard(pulls, 'Pulls') + dashCard(humanBytes(bytes), 'Bytes served') + dashCard(escapeHtml(last ? last.slice(0, 16).replace('T', ' ') : 'never'), 'Last seen') + '</div>';
   if (p.host) {
-    var inv = await inventoryFetch('/api/v1/inventory/' + encodeURIComponent(p.host));
+    var inv = await inventoryFetch('/' + encodeURIComponent(p.host));
     if (inv && inv.body) html += '<div class="detail-note">' + openLink('Inventory report for ' + p.host, {inventory: p.host}) + '</div>';
   }
   html += '<div class="dash-section"><h3>By type</h3><table class="advisories"><thead><tr><th>Type</th><th>Pulls</th><th>Bytes</th></tr></thead><tbody>';
