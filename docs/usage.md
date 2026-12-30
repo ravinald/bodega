@@ -777,6 +777,7 @@ Settled, they take about what the hidden group's plain and gzip `Packages` take 
 Groups the hide set does not reach are never written there: a rebuild counts what each of their indexes drops without writing it, and writes only a group that drops something or has to stay bodega-signed.
 So the first rebuild after a start peaks at the settled size, and so does a rebuild with nothing changed.
 A rebuild that refilters the hidden group, after a hide is added or removed or the archive publishes a new `Packages`, holds the old files and the new ones together until the old ones are released, up to twice the settled size: about 490 MB for that noble group.
+
 They do not count toward [`spool_max_total_bytes`](#spool_max_total_bytes), which bounds proxy fetches in flight: a rewrite is served for as long as the hide lasts, so charging it there would refuse fetches for that whole time.
 Size the spool volume for twice the settled size as well as for proxy fetches.
 
