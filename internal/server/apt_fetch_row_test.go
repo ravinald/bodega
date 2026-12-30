@@ -155,6 +155,8 @@ func TestParsePackagePathOtherTypesUnchanged(t *testing.T) {
 		"/go/example.com/mod/@v/v1.30.0.zip":                   {"gomod", "example.com/mod", "v1.30.0"},
 		"/helm/charts/cert-manager-1.14.0-rc.1.tgz":            {"helm", "cert-manager", "1.14.0-rc.1"},
 		"/helm/index.yaml":                                     {"helm", "index", ""},
+		"/helm/example/charts/metrics-server-3.14.0.tgz":       {"helm", "metrics-server", "3.14.0"},
+		"/helm/example/index.yaml":                             {"helm", "index", ""},
 		"/npm/left-pad/-/left-pad-1.3.0.tgz":                   {"npm", "left-pad", "1.3.0"},
 		"/cargo/serde/1.0.0/download":                          {"cargo", "serde", "1.0.0"},
 		"/rubygems/gems/rake-13.0.6.gem":                       {"rubygems", "rake", "13.0.6"},

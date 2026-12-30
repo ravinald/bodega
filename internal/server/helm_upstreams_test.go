@@ -147,3 +147,95 @@ func TestHelmUpstreamsCatalogModeServesCatalogedChartsOnly(t *testing.T) {
 		t.Errorf("no_manifest row = %+v, want redis with upstream_url %s", rows[0], up.ts.URL)
 	}
 }
+
+// An index whose chart URLs bodega cannot find to rewrite is refused rather
+// than served with the upstream's URLs in it; CRLF line endings are read.
+func TestHelmUpstreamsIndexFailsClosed(t *testing.T) {
+	s := proxyingServer(t)
+	up := newRecordingUpstream(t)
+	release := "  - name: podinfo\n    urls:\n    - https://charts.example.com/podinfo-6.7.0.tgz\n    version: 6.7.0\n"
+	for name, tc := range map[string]struct {
+		index string
+		want  int
+	}{
+		"json":            {`{"apiVersion":"v1","entries":{"podinfo":[{"name":"podinfo","urls":["https://charts.example.com/podinfo-6.7.0.tgz"],"version":"6.7.0"}]}}`, http.StatusBadGateway},
+		"quoted-entries":  {"apiVersion: v1\n\"entries\":\n  podinfo:\n" + release, http.StatusBadGateway},
+		"entries-comment": {"apiVersion: v1\nentries: # charts\n  podinfo:\n" + release, http.StatusBadGateway},
+		"quoted-urls":     {"apiVersion: v1\nentries:\n  podinfo:\n  - name: podinfo\n    \"urls\":\n    - https://charts.example.com/podinfo-6.7.0.tgz\n    version: 6.7.0\n", http.StatusBadGateway},
+		"crlf":            {strings.ReplaceAll("apiVersion: v1\nentries:\n  podinfo:\n"+release, "\n", "\r\n"), http.StatusOK},
+		"empty":           {"apiVersion: v1\nentries: {}\n", http.StatusOK},
+	} {
+		up.route("/"+name+"/index.yaml", tc.index)
+		s.cfg.HelmUpstreams = map[string]config.HelmUpstream{name: {URL: up.ts.URL + "/" + name + "/", Mode: config.UpstreamModeOpen}}
+		status, body := getStatusAndBody(t, s, "/helm/"+name+"/index.yaml")
+		if status != tc.want || strings.Contains(body, "charts.example.com") {
+			t.Errorf("%s: GET = %d, want %d and no upstream URL:\n%s", name, status, tc.want, body)
+		}
+	}
+}
+
+// A release published only as an oci:// URL is left out of the index, since
+// the chart route serves archives; a chart left with no release goes too.
+func TestHelmUpstreamsLeaveOCIReleasesOut(t *testing.T) {
+	s := proxyingServer(t)
+	up := newRecordingUpstream(t)
+	up.route("/index.yaml", `apiVersion: v1
+entries:
+  nginx:
+  - name: nginx
+    urls:
+    - oci://registry.example.com/charts/nginx:25.2.22
+    version: 25.2.22
+  - name: nginx
+    urls:
+    - https://charts.example.com/nginx-15.0.0.tgz
+    version: 15.0.0
+  redis:
+  - name: redis
+    urls:
+    - oci://registry.example.com/charts/redis:20.0.0
+    version: 20.0.0
+`)
+	s.cfg.HelmUpstreams = map[string]config.HelmUpstream{"acme": {URL: up.ts.URL + "/", Mode: config.UpstreamModeOpen}}
+	status, index := getStatusAndBody(t, s, "/helm/acme/index.yaml")
+	if status != http.StatusOK || strings.Contains(index, "oci://") || strings.Contains(index, "25.2.22") ||
+		strings.Contains(index, "redis") || !strings.Contains(index, `- "charts/nginx-15.0.0.tgz"`) {
+		t.Fatalf("GET = %d, want 200 with nginx 15.0.0 only:\n%s", status, index)
+	}
+}
+
+// A hidden chart or release is neither listed nor served, in either mode.
+func TestHelmUpstreamsRefuseHiddenCharts(t *testing.T) {
+	for _, mode := range []string{config.UpstreamModeCatalog, config.UpstreamModeOpen} {
+		s := proxyingServer(t)
+		up := newRecordingUpstream(t)
+		up.route("/charts/podinfo-6.7.0.tgz", "podinfo bytes")
+		up.route("/redis-1.2.0.tgz", "redis bytes")
+		up.route("/index.yaml", helmRepoIndex(sha256Hex("podinfo bytes"), "redis-1.2.0.tgz", sha256Hex("redis bytes")))
+		s.cfg.HelmUpstreams = map[string]config.HelmUpstream{"acme": {URL: up.ts.URL + "/", Mode: mode}}
+		for chart, ve := range map[string]manifest.VersionEntry{
+			"podinfo": {Version: "6.7.0", URL: up.ts.URL, Mode: manifest.ModeProxy, Hidden: true},
+			"redis":   {Version: "1.2.0", URL: up.ts.URL, Mode: manifest.ModeProxy, Hidden: true},
+		} {
+			pm := &manifest.PackageManifest{ConfigVersion: manifest.CurrentConfigVersion, Name: chart, Type: manifest.TypeHelm, Versions: []manifest.VersionEntry{ve}}
+			if chart == "redis" {
+				// redis keeps a visible version, so only the release is hidden.
+				pm.Versions = append(pm.Versions, manifest.VersionEntry{Version: "1.0.0", URL: up.ts.URL, Mode: manifest.ModeProxy})
+			}
+			if err := s.store.SavePackage(t.Context(), pm); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if status, index := getStatusAndBody(t, s, "/helm/acme/index.yaml"); status != http.StatusOK || strings.Contains(index, "podinfo") || strings.Contains(index, "1.2.0") {
+			t.Errorf("%s: GET index = %d, want 200 listing neither hidden release:\n%s", mode, status, index)
+		}
+		for _, file := range []string{"podinfo-6.7.0.tgz", "redis-1.2.0.tgz"} {
+			if status, body := getStatusAndBody(t, s, "/helm/acme/charts/"+file); status != http.StatusNotFound || !strings.Contains(body, "hidden") {
+				t.Errorf("%s: GET %s = %d %q, want the hidden refusal", mode, file, status, body)
+			}
+		}
+		if up.sawPath("/charts/podinfo-6.7.0.tgz") || up.sawPath("/redis-1.2.0.tgz") {
+			t.Errorf("%s: a hidden chart was fetched", mode)
+		}
+	}
+}

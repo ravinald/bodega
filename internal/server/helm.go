@@ -187,7 +187,9 @@ func helmFillEntry(pm *manifest.PackageManifest, version, chartURL string) manif
 // The cached object is the upstream's document and the rewrite runs on the way
 // out, so the chart route reads the upstream's own URLs and digests from it.
 // The index is not put to the allow-list: an operator named the repository in
-// config, and the allow-list rules each chart archive it lists.
+// config, and the allow-list rules each chart archive it lists. A hidden chart
+// or release is left out, and a release published only as an oci:// URL too:
+// the chart route serves archives, and the OCI routes serve those charts.
 func (s *Server) handleHelmRepoIndex(w http.ResponseWriter, r *http.Request) {
 	repo := r.PathValue("repo")
 	hu, ok := s.cfg.HelmUpstreams[repo]
@@ -196,12 +198,27 @@ func (s *Server) handleHelmRepoIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	noSharedCache(w)
-	covers, permit := helmProfileFilter(s.profileFor(r))
-	if hu.Mode != config.UpstreamModeOpen {
-		profile := covers
-		covers = func(chart string) bool {
-			return s.helmCataloged(r.Context(), chart) && (profile == nil || profile(chart))
+	// covers is never nil here, so filterHelmIndex always runs and drops a
+	// chart key whose every release was left out.
+	profileCovers, profilePermit := helmProfileFilter(s.profileFor(r))
+	covers := func(chart string) bool {
+		pm, _ := s.store.GetPackage(r.Context(), manifest.TypeHelm, chart)
+		if pm != nil && pm.Name != chart {
+			pm = nil
 		}
+		switch {
+		case pm == nil && hu.Mode != config.UpstreamModeOpen:
+			return false
+		case pm != nil && isPackageHidden(pm):
+			return false
+		}
+		return profileCovers == nil || profileCovers(chart)
+	}
+	permit := func(chart, version string) bool {
+		if pm, _ := s.store.GetPackage(r.Context(), manifest.TypeHelm, chart); pm != nil && pm.Name == chart && isVersionHidden(pm, version) {
+			return false
+		}
+		return profilePermit == nil || profilePermit(chart, version)
 	}
 	rw := &indexFilterWriter{
 		ResponseWriter: w,
@@ -251,6 +268,16 @@ func (s *Server) handleHelmRepoChart(w http.ResponseWriter, r *http.Request) {
 	_, chartName, chartVersion := manifest.ParseKey(manifest.HelmChartKey(strings.TrimSuffix(file, ".tgz"), ""))
 	if !s.entitleGate(w, r, manifest.TypeHelm, chartName, chartVersion) {
 		return
+	}
+	if pm, _ := s.store.GetPackage(ctx, manifest.TypeHelm, chartName); pm != nil && pm.Name == chartName {
+		if isPackageHidden(pm) {
+			s.refuseHidden(w, r, manifest.TypeHelm, chartName, "")
+			return
+		}
+		if isVersionHidden(pm, chartVersion) {
+			s.refuseHidden(w, r, manifest.TypeHelm, chartName, chartVersion)
+			return
+		}
 	}
 	if hu.Mode != config.UpstreamModeOpen && !s.helmCataloged(ctx, chartName) {
 		s.recordNoManifest(ctx, r, manifest.TypeHelm, chartName, chartVersion, strings.TrimSuffix(hu.URL, "/"))
@@ -351,6 +378,9 @@ func helmRepoChartURL(raw string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if strings.EqualFold(u.Scheme, "oci") {
+		return "", errHelmOCIRelease
+	}
 	name, err := url.PathUnescape(path.Base(u.Path))
 	if err != nil || name == "" || name == "." || name == "/" {
 		return "", fmt.Errorf("chart URL %q names no file", raw)
@@ -358,11 +388,17 @@ func helmRepoChartURL(raw string) (string, error) {
 	return "charts/" + url.PathEscape(name), nil
 }
 
+// errHelmOCIRelease is what a rewrite returns for a release published as an
+// oci:// URL, which scanHelmIndex then leaves out of the document.
+var errHelmOCIRelease = errors.New("an oci:// chart URL")
+
 // helmRelease is one release of an index.yaml: the URLs its urls field lists
 // and the hex sha256 its digest field records.
 type helmRelease struct {
 	urls   []string
 	digest string
+	// read is whether a urls field was read for it, [] included.
+	read bool
 }
 
 var (
@@ -379,24 +415,53 @@ var (
 
 // scanHelmIndex reads the releases of an index.yaml and, when rewrite is not
 // nil, returns the document with every chart URL replaced by what rewrite
-// makes of it.
+// makes of it, and every release whose URL rewrite answers errHelmOCIRelease
+// left out.
 //
 // Line-based for the reason filterHelmIndex is, over the same two-space
-// layout. It fails closed: a urls field it cannot read item by item (a flow
-// sequence other than [], a URL that names no file) is an error rather than
+// layout, with CRLF line endings read as LF. It fails closed: a document with
+// no entries: line it recognizes (JSON, a quoted key, a comment after it), a
+// release with no urls field it could read item by item (a quoted key, a flow
+// sequence other than []), or a URL that names no file is an error rather than
 // a document passed through, because a URL left as the upstream wrote it sends
-// helm past bodega.
+// helm past bodega. `entries: {}` is an empty repository.
 func scanHelmIndex(body []byte, rewrite func(string) (string, error)) ([]byte, []helmRelease, error) {
-	lines := strings.Split(string(body), "\n")
+	lines := strings.Split(strings.ReplaceAll(string(body), "\r\n", "\n"), "\n")
+	drop := make([]bool, len(lines))
 	var releases []helmRelease
-	inEntries, inURLs := false, false
-	urlsIndent := 0
+	seen, inEntries, inURLs := false, false, false
+	urlsIndent, start := 0, -1
+	dropping := false
+	// closeRelease ends the release opened at start, at line end (exclusive).
+	closeRelease := func(end int) error {
+		if start < 0 {
+			return nil
+		}
+		if !releases[len(releases)-1].read {
+			return fmt.Errorf("line %d: a release with no urls field bodega could read", start+1)
+		}
+		if dropping {
+			for j := start; j < end; j++ {
+				drop[j] = true
+			}
+		}
+		start, dropping = -1, false
+		return nil
+	}
 	for i, line := range lines {
 		if !inEntries {
-			inEntries = strings.TrimRight(line, " \t") == "entries:"
+			switch strings.TrimRight(line, " \t") {
+			case "entries:":
+				seen, inEntries = true, true
+			case "entries: {}":
+				seen = true
+			}
 			continue
 		}
 		if line != "" && !strings.HasPrefix(line, " ") {
+			if err := closeRelease(i); err != nil {
+				return nil, nil, err
+			}
 			inEntries, inURLs = false, false
 			continue
 		}
@@ -412,10 +477,14 @@ func scanHelmIndex(body []byte, rewrite func(string) (string, error)) ([]byte, [
 				rel.urls = append(rel.urls, raw)
 				if rewrite != nil {
 					out, err := rewrite(raw)
-					if err != nil {
+					switch {
+					case errors.Is(err, errHelmOCIRelease):
+						dropping = true
+					case err != nil:
 						return nil, nil, fmt.Errorf("line %d: %w", i+1, err)
+					default:
+						lines[i] = m[1] + "- " + strconv.Quote(out)
 					}
-					lines[i] = m[1] + "- " + strconv.Quote(out)
 				}
 				continue
 			}
@@ -425,23 +494,47 @@ func scanHelmIndex(body []byte, rewrite func(string) (string, error)) ([]byte, [
 			inURLs = false
 		}
 		if strings.HasPrefix(line, "  - ") {
+			if err := closeRelease(i); err != nil {
+				return nil, nil, err
+			}
 			releases = append(releases, helmRelease{})
+			start = i
+		} else if helmChartKeyPattern.MatchString(line) {
+			if err := closeRelease(i); err != nil {
+				return nil, nil, err
+			}
 		}
 		if m := helmDigestPattern.FindStringSubmatch(line); m != nil && len(releases) > 0 {
 			releases[len(releases)-1].digest = strings.ToLower(m[1])
 		}
 		if m := helmURLsPattern.FindStringSubmatch(line); m != nil {
-			if len(releases) == 0 {
+			if start < 0 {
 				return nil, nil, fmt.Errorf("line %d: a urls field outside any release", i+1)
 			}
-			if m[3] != "" && m[3] != "[]" {
+			switch m[3] {
+			case "":
+				inURLs, urlsIndent = true, len(m[1])+len(m[2])
+			case "[]":
+			default:
 				return nil, nil, fmt.Errorf("line %d: a urls field written as %q rather than as a block list, which bodega cannot rewrite", i+1, m[3])
 			}
-			inURLs, urlsIndent = true, len(m[1])+len(m[2])
+			releases[len(releases)-1].read = true
 		}
+	}
+	if err := closeRelease(len(lines)); err != nil {
+		return nil, nil, err
+	}
+	if !seen {
+		return nil, nil, errors.New("no entries: line bodega recognizes, so its chart URLs cannot be rewritten")
 	}
 	if rewrite == nil {
 		return body, releases, nil
 	}
-	return []byte(strings.Join(lines, "\n")), releases, nil
+	out := lines[:0]
+	for i, l := range lines {
+		if !drop[i] {
+			out = append(out, l)
+		}
+	}
+	return []byte(strings.Join(out, "\n")), releases, nil
 }
