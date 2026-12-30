@@ -694,7 +694,7 @@ Name your proxy on those networks, or write `[]` and let bodega answer to the pe
 `admin_permit_cidr` gates the whole admin surface, which is two sets of endpoints:
 
 - **The mutation API**: POST, DELETE and PATCH on `/api/v1/...`, gated by `MutationAuthMiddleware`.
-- **The ten admin reads**: `GET /api/v1/audit`, `/api/v1/config`, `/api/v1/policies`, `/api/v1/tokens`, `/api/v1/inventory`, `/api/v1/inventory/{identity}`, `/api/v1/inventory/by-package/{type}/{name}`, `/api/v1/profiles/{name}/pins`, `/api/v1/overrides` and `/api/v1/queue`, gated by `requireAdmin` inside each handler.
+- **The eleven admin reads**: `GET /api/v1/audit`, `/api/v1/config`, `/api/v1/policies`, `/api/v1/tokens`, `/api/v1/inventory`, `/api/v1/inventory/{identity}`, `/api/v1/inventory/by-package/{type}/{name}`, `/api/v1/advisories/installed`, `/api/v1/profiles/{name}/pins`, `/api/v1/overrides` and `/api/v1/queue`, gated by `requireAdmin` inside each handler.
   They sit outside the mutation middleware, which passes GET through so apt, pip, go and npm can fetch packages with no credential.
   `requireAdmin` checks the address first, then that a token or session the middleware held to the route's [scope](usage.md#scope) came with the request, from every address, loopback included: every one of these reads can name a host, and a host is shown only to a caller who authenticated.
   A tokenless read gets `403`.
@@ -1648,7 +1648,7 @@ The page changes no package state; creating, editing, hiding, freezing and queue
 - **Dashboard:** package, version, storage, frozen, hidden, dependency and orphan counts, and packages by type.
 - **Browser:** the type tree with a filter, apt grouped by release, per-type metrics, and a detail view per entry with permalinks of the form `#type/name/version`.
 - **Advisories and captures:** the fleet's worst OSV advisories, each flagged version's advisory table, and a page per host whose import put versions in the catalog.
-- **Hosts:** for an `admin` session, every mapped host's latest inventory report and the hosts running each version.
+- **Hosts:** for an `admin` session, every mapped host's latest inventory report, the hosts running each version, and how many run a version each advisory flags.
 - **Copy buttons:** the client line for each entry's type and its package JSON.
 - **Theme:** light, dark, or following the system.
 - **Version:** the running server's version, linked to its release notes when it is a release tag.

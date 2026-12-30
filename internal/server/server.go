@@ -1430,6 +1430,7 @@ func (s *Server) registerRoutes() {
 	// REST API
 	m.HandleFunc("GET /api/v1/packages", s.handleAPIPackages)
 	m.HandleFunc("GET /api/v1/advisories", s.handleAPIAdvisories)
+	m.HandleFunc("GET /api/v1/advisories/installed", s.handleAPIAdvisoriesInstalled)
 	m.HandleFunc("GET /api/v1/packages/{type}", s.handleAPIPackagesByType)
 	m.HandleFunc("GET /api/v1/packages/{type}/{name}", s.handleAPIPackage)
 	m.HandleFunc("GET /api/v1/packages/{type}/{name}/{version}", s.handleAPIPackageVersion)
