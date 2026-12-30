@@ -992,8 +992,8 @@ func TestMirrorIndexCacheFollowsThePublishedSnapshot(t *testing.T) {
 	archive.setObject(rel, release)
 	s.aptUpstreamIdx.Clear()
 
-	// A group whose last hide is removed goes back to proxy and drops its
-	// entries; the other group keeps its own.
+	// A group whose last hide is removed goes back to proxy and keeps only
+	// that it drops nothing, with no body; the other group keeps its own.
 	if _, err := s.auditDB.DeleteAptMirrorHide(context.Background(), "otherpkg", "2.0-1"); err != nil {
 		t.Fatalf("remove the hide: %v", err)
 	}
@@ -1001,20 +1001,88 @@ func TestMirrorIndexCacheFollowsThePublishedSnapshot(t *testing.T) {
 	if proxied.mirrorRewritten[hideGroupOther] {
 		t.Fatal("the group with no hide left is still rewritten")
 	}
-	for key := range proxied.mirrorIndexes {
-		if key.codename == hideGroupOther {
-			t.Errorf("the proxied group still holds a cache entry for %s", key.path)
+	kept := 0
+	for key, idx := range proxied.mirrorIndexes {
+		switch {
+		case key.codename != hideGroupOther:
+			kept++
+		case !idx.unkept || idx.body.plain.file != nil || idx.body.gz.file != nil:
+			t.Errorf("the proxied group still holds a body for %s", key.path)
 		}
 	}
-	if got := len(proxied.mirrorIndexes); got != hideGroupIndexCount-1 {
-		t.Errorf("cache holds %d entries after the other group returned to proxy, want %d", got, hideGroupIndexCount-1)
+	if kept != hideGroupIndexCount-1 {
+		t.Errorf("cache holds %d rewritten entries after the other group returned to proxy, want %d", kept, hideGroupIndexCount-1)
 	}
 }
 
-// BenchmarkAptMirrorRewrite measures one group's rewrite over a synthetic
-// archive-sized index, from nothing and from the previous rebuild. The
-// upstream reads are served from the metadata cache in both, so the figures
-// are the filter, compression and hashing a reuse skips.
+// A group the hide does not reach is counted once and never written to
+// spool_dir, and a rebuild with nothing changed does not count it again. If
+// it later has to publish, it is filtered into files then, whole.
+func TestMirrorRewriteProxiedGroupIsFilteredOnceAndLeavesNoFiles(t *testing.T) {
+	indexes := hideGroupIndexes()
+	indexes[hideGroupOther]["arm64"] = hideStanza("otherpkg", "2.0-1", "arm64")
+	s, archive := hideGroupServer(t, indexes)
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	spoolFiles := func() int {
+		files, err := filepath.Glob(filepath.Join(s.spool.dir, aptIndexFilePrefix+"*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(files)
+	}
+	calls := countMirrorFilter(t)
+	counts := 0
+	savedCount := aptMirrorCount
+	aptMirrorCount = func(index []byte, keep func(map[string]string) bool) (int, error) {
+		counts++
+		return savedCount(index, keep)
+	}
+	t.Cleanup(func() { aptMirrorCount = savedCount })
+	cold := buildFrom(t, s, nil)
+	// Both groups counted; only the base group, which drops htop, written.
+	if counts != hideGroupIndexCount+1 || *calls != 4 {
+		t.Fatalf("cold build counted %d indexes and wrote %d, want %d and 4", counts, *calls, hideGroupIndexCount+1)
+	}
+	if cold.mirrorRewritten[hideGroupOther] {
+		t.Fatal("the group the hide does not reach was rewritten")
+	}
+	// The base group's four indexes, two files each, and none of the other's.
+	if n := spoolFiles(); n != 8 {
+		t.Errorf("spool_dir holds %d index files after the cold build, want 8: the proxied group's should be gone already", n)
+	}
+
+	*calls, counts = 0, 0
+	warm := buildFrom(t, s, cold)
+	if *calls != 0 || counts != 0 {
+		t.Errorf("a rebuild with nothing changed counted %d indexes and wrote %d, want 0 and 0", counts, *calls)
+	}
+	if n := spoolFiles(); n != 8 {
+		t.Errorf("spool_dir holds %d index files after the warm build, want 8", n)
+	}
+
+	// The archive publishes the hidden htop in one index of the proxied
+	// group. That index drops it, so the group publishes, and its other
+	// index, remembered as dropping nothing, is filtered again to be served.
+	indexes[hideGroupOther]["arm64"] += hideStanza("htop", "1.0-1", "arm64")
+	for rel, body := range hideGroupDists(hideGroupOther, indexes[hideGroupOther]) {
+		archive.setObject(rel, body)
+	}
+	s.aptUpstreamIdx.Clear()
+	*calls, counts = 0, 0
+	reached := buildFrom(t, s, warm)
+	if !reached.mirrorRewritten[hideGroupOther] {
+		t.Fatal("the group the archive's change brought under the hide was not rewritten")
+	}
+	if counts != 1 || *calls != 2 {
+		t.Errorf("publishing the group counted %d indexes and wrote %d, want 1 (the changed one) and 2 (both)", counts, *calls)
+	}
+	amd64 := string(blobBytes(t, reached.suites[hideGroupOther].packages["main"]["amd64"]))
+	arm64 := string(blobBytes(t, reached.suites[hideGroupOther].packages["main"]["arm64"]))
+	if !strings.Contains(amd64, "Package: vim") || !strings.Contains(arm64, "Package: otherpkg") || strings.Contains(arm64, "Package: htop") {
+		t.Errorf("the newly rewritten group serves the wrong Packages:\namd64:\n%s\narm64:\n%s", amd64, arm64)
+	}
+}
+
 // A rewrite serves its Packages from files under spool_dir rather than from
 // the heap, charges none of them to the proxy's spool budget, and answers
 // by-hash for each with the bytes the named path serves, keeping the
@@ -1074,6 +1142,23 @@ func TestMirrorRewriteServesFromSpoolDirAndByHash(t *testing.T) {
 	}
 	if code, _ := mirrorGet(t, s, dir+"binary-amd64/by-hash/SHA256/"+strings.Repeat("0", 64)); code != http.StatusNotFound {
 		t.Errorf("by-hash for a digest the rewrite does not serve = %d, want 404", code)
+	}
+}
+
+// A by-hash fetch of a rewritten Packages is recorded under the index it
+// delivered. The digest is one only bodega's signed Release names, so the
+// lookup reads that Release rather than the archive's.
+func TestMirrorRewriteByHashRowNamesTheIndex(t *testing.T) {
+	s, _ := hideGroupServer(t, hideGroupIndexes())
+	recordHide(t, s, "htop", "1.0-1", hideGroupBase)
+	snap := buildFrom(t, s, nil)
+	idx := snap.suites[hideGroupBase]
+	for name, blob := range map[string]aptIndexBlob{"Packages": idx.packages["main"]["amd64"], "Packages.gz": idx.packagesGz["main"]["amd64"]} {
+		path := "/apt/dists/" + hideGroupBase + "/main/binary-amd64/by-hash/SHA256/" + blob.sum
+		got, _, _ := aptFetchRow(path, s.aptReleaseFile)
+		if want := hideGroupBase + "/main/binary-amd64/Packages"; got != want {
+			t.Errorf("by-hash row for the rewritten %s names %q, want %q", name, got, want)
+		}
 	}
 }
 
@@ -1145,6 +1230,10 @@ func TestMirrorRewriteReplacedIndexOutlivesItsReader(t *testing.T) {
 	})
 }
 
+// BenchmarkAptMirrorRewrite measures one group's rewrite over a synthetic
+// archive-sized index, from nothing and from the previous rebuild. The
+// upstream reads are served from the metadata cache in both, so the figures
+// are the filter, compression and hashing a reuse skips.
 func BenchmarkAptMirrorRewrite(b *testing.B) {
 	const stanzas = 50_000
 	var body strings.Builder

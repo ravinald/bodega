@@ -350,3 +350,25 @@ func sweepSpoolLeftovers(dir string, logger *slog.Logger) {
 			"spool_dir", dir, "files", removed, "bytes", total)
 	}
 }
+
+// removeAptIndexFiles removes this server's rewritten apt indexes from dir on a
+// clean stop, after the listener has drained, so stopping bodega frees the
+// disk they took. Their descriptors stay valid until the process exits. Like
+// the sweep, it skips anything not a regular file, and reports at Error.
+func removeAptIndexFiles(dir string, logger *slog.Logger) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		logger.Error("rewritten apt indexes not removed at shutdown; the next start sweeps them",
+			"spool_dir", dir, "error", err)
+		return
+	}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), aptIndexFilePrefix) || !e.Type().IsRegular() {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logger.Error("rewritten apt index not removed at shutdown; the next start sweeps it",
+				"path", filepath.Join(dir, e.Name()), "error", err)
+		}
+	}
+}

@@ -411,6 +411,25 @@ func (s *Server) handleAptPackagesByHash(w http.ResponseWriter, r *http.Request,
 	http.NotFound(w, r)
 }
 
+// fileByDigest is the Release-relative path of the Packages or Packages.gz in
+// dir (such as main/binary-amd64) whose SHA256 is sum, or "" when this index
+// serves none. Plain wins over gzip when both share a digest, as the lowest
+// path does in aptReleaseFilesByDigest.
+func (idx *aptSuiteIndex) fileByDigest(dir, sum string) string {
+	comp, arch, ok := strings.Cut(dir, "/binary-")
+	if !ok {
+		return ""
+	}
+	sum = strings.ToLower(sum)
+	if b, ok := idx.packages[comp][arch]; ok && b.sum == sum {
+		return dir + "/Packages"
+	}
+	if b, ok := idx.packagesGz[comp][arch]; ok && b.sum == sum {
+		return dir + "/Packages.gz"
+	}
+	return ""
+}
+
 // aptIndex looks a suite up in the loaded snapshot, writing the response
 // itself and returning ok=false when it cannot. An unserved suite is a 404;
 // no snapshot at all is a 503, because the suite may well be served and the

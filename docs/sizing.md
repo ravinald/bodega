@@ -126,7 +126,10 @@ The peak is `VmHWM` once the pool index is ready and one `.deb` has been served;
 The live heap with a hide is now at most 17% above the no-hide figure, against 76% to 246% above it before, and the rewritten group moved to the spool volume: 242 MB for noble's three pockets, the only group the hide reaches in either case.
 The cold peak still sits above no hide, by 26 MB for one release and 242 MB for three.
 Steady RSS swings with the collector's timing, as [Idle](#idle) says, so read it alongside the live heap.
-Size a server that hides a mirrored version from the no-hide figures and the formula above plus that difference, and size its `spool_dir` volume for the rewrite as well as for proxy fetches.
+
+The spool column is the settled size, and it is also the peak on the first rebuild after a start: groups the hide does not reach are counted without being written.
+A rebuild that refilters the hidden group, after a hide change or a new upstream `Packages`, holds the old and new files together for a few minutes, up to twice the settled size (about 490 MB in both cases here).
+Size a server that hides a mirrored version from the no-hide figures and the formula above plus that difference, and size its `spool_dir` volume for twice the rewrite as well as for proxy fetches.
 
 ## Memory limit
 

@@ -1922,6 +1922,14 @@ func (s *Server) aptReleaseFile(archive, codename, dir, sum string) string {
 	if !ok {
 		return ""
 	}
+	// A rewritten codename is served bodega's Release, not the archive's, and
+	// the rewritten Packages are digests only that Release names.
+	if snap := s.aptSnap.Load(); snap != nil && snap.mirrorRewritten[key] {
+		if idx := snap.suites[key]; idx != nil {
+			return idx.fileByDigest(dir, sum)
+		}
+		return ""
+	}
 	files, ok := s.aptReleaseFiles.Load(key)
 	if !ok {
 		return ""

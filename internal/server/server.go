@@ -1051,9 +1051,14 @@ func (s *Server) Start(ctx context.Context) error {
 		sdNotifyStopping()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if err := srv.Shutdown(shutdownCtx); err != nil {
+		err := srv.Shutdown(shutdownCtx)
+		if err != nil {
 			s.logger.Error("graceful shutdown failed, forcing close", "error", err)
 			_ = srv.Close()
+		}
+		// After the listener drains, while the spool lock is still held.
+		removeAptIndexFiles(s.spool.dir, s.logger)
+		if err != nil {
 			return err
 		}
 		s.logger.Info("server stopped")

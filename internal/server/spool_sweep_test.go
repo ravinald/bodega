@@ -65,9 +65,15 @@ func TestStartSweepsSpoolLeftovers(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- s.Start(ctx) }()
 	waitFor(t, func() bool { return strings.Contains(buf.String(), "bodega server listening") })
+	// A rewritten index the running server wrote goes at a clean stop.
+	served := filepath.Join(dir, aptIndexFilePrefix+"live")
+	write(served, "Package: y\n")
 	cancel()
 	if err := <-done; err != nil {
 		t.Fatalf("Start: %v", err)
+	}
+	if _, err := os.Lstat(served); !os.IsNotExist(err) {
+		t.Errorf("%s survived a clean stop (err=%v)", served, err)
 	}
 
 	for _, p := range leftovers {
