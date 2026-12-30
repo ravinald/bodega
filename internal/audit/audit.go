@@ -133,7 +133,7 @@ func EventTypes() []EventType {
 		EventServeStart, EventServeStop,
 		EventServeFetch, EventCache,
 		EventDenied, EventOverride, EventInventory, EventQueue, EventGC,
-		EventNpmAudit,
+		EventNpmAudit, EventNotify,
 	}
 }
 
@@ -434,6 +434,9 @@ type DB struct {
 	// yet written. Nil when nothing queues rows for this handle. See
 	// SetPending.
 	pending func(context.Context) error
+	// notify sends a queue or override event to the notify block. Nil when
+	// none is configured for this process. See SetNotify.
+	notify func(Notice)
 }
 
 // SetPending registers flush as the way to store every row a queue in this

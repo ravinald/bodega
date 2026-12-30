@@ -45,6 +45,7 @@ import (
 	"github.com/ravinald/bodega/internal/inventory"
 	"github.com/ravinald/bodega/internal/inventory/reconcile"
 	"github.com/ravinald/bodega/internal/manifest"
+	"github.com/ravinald/bodega/internal/notify"
 	"github.com/ravinald/bodega/internal/policy"
 	"github.com/ravinald/bodega/internal/storage"
 )
@@ -848,6 +849,17 @@ func (s *Server) Start(ctx context.Context) error {
 		return s.spoolErr
 	}
 
+	// The notify block's sender starts before the listener, so a secret it
+	// cannot read stops serve rather than every event being dropped later.
+	var notifier *notify.Sender
+	if s.cfg.Notify != nil && s.auditDB != nil {
+		n, err := notify.Start(s.cfg.Notify, s.auditDB, s.logger)
+		if err != nil {
+			return err
+		}
+		notifier = n
+	}
+
 	// Ahead of the spool lock: a second server started to learn whether a
 	// posture is refused must be told about the posture, and the lock would
 	// answer first with a conflict that says nothing of it.
@@ -995,6 +1007,10 @@ func (s *Server) Start(ctx context.Context) error {
 	// returned by then, so every handler that queued a row has, and the stop
 	// row still follows every row the run served.
 	defer s.drainAuditQueue()
+	// Deferred after the drain so it runs first: every handler has returned,
+	// so nothing queues a notice after it, and the dropped rows it writes for
+	// what it could not deliver still come before the stop row.
+	defer closeNotifier(notifier)
 
 	// Apt index refresh. Valid-Until is stamped when a snapshot is built and
 	// does not move, so without this loop a long-running server eventually
@@ -1059,6 +1075,18 @@ func (s *Server) Start(ctx context.Context) error {
 		s.logger.Info("server stopped")
 		return nil
 	}
+}
+
+// notifyStopWait is how long a stopping server waits for queued
+// notifications.
+const notifyStopWait = 5 * time.Second
+
+// closeNotifier gives the notify sender notifyStopWait to deliver what is
+// queued; the rest is dropped with a notify audit event.
+func closeNotifier(n *notify.Sender) {
+	ctx, cancel := context.WithTimeout(context.Background(), notifyStopWait)
+	defer cancel()
+	n.Close(ctx)
 }
 
 // drainAuditQueue writes every queued audit row. The process exits after

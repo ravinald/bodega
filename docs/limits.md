@@ -44,12 +44,17 @@ The `osv`, `upstream_provenance`, `name_similarity` and integration refusals can
 
 ## Alerting
 
-bodega sends nothing when it refuses a package or when someone requests an override.
-The client sees its install fail, and the operator finds out by looking.
+A [`notify`](usage.md#bodega-queue) block sends a signed webhook when a queue row opens or reopens and when an override is requested or applied.
+Without it, bodega sends nothing, and the operator finds out by looking.
 
-Poll [`bodega queue list`](usage.md#bodega-queue) and [`bodega policy report`](usage.md#bodega-policy-report) from your monitoring.
+The webhook does not cover everything:
+
+- A check in `warn` mode refuses nothing and opens no queue row, so it sends no event; read it in [`bodega policy report`](usage.md#bodega-policy-report).
+- Deliveries wait in memory, so a restart loses those not yet sent, and an event the receiver refuses with a 4xx, or still failing after five attempts, is dropped. Each drop writes a `notify` audit event, and the queue still holds the row.
+- There is no email; bridge the webhook to mail on the receiving side.
+
+Poll [`bodega queue list`](usage.md#bodega-queue) and [`bodega policy report`](usage.md#bodega-policy-report) from your monitoring for what the webhook does not send.
 Sending the audit trail to `syslog` or `jsonl` lets a log pipeline alert on it, but the policy report then has no table to read and exits with an error; see [Choosing a sink](usage.md#choosing-a-sink).
-[#466](https://github.com/ravinald/bodega/issues/466) tracks a webhook.
 
 ## Slow disks
 

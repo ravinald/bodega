@@ -2043,7 +2043,7 @@ func isZeroJSON(raw json.RawMessage) bool {
 // postureChecks names the server-posture rows in the order doctor prints them.
 // The set is fixed so the table has the same shape on a host with an install
 // and one without, which is what lets a pipeline diff the output.
-var postureChecks = []string{"policy-coverage", "policy-ignored", "policy-ecosystem", "policy-mode", "override-single-operator", "token-scope"}
+var postureChecks = []string{"policy-coverage", "policy-ignored", "policy-ecosystem", "policy-mode", "override-single-operator", "notify-webhook", "token-scope"}
 
 // postureStore is the read surface the posture checks need. An interface so
 // they can be driven against a store built by hand, without a config file or
@@ -2159,6 +2159,7 @@ func serverPosture(ctx context.Context, store postureStore, cfg *config.Config) 
 		policyEcosystem(ages, osvs),
 		policyMode(rules, modes),
 		overrideSingleOperator(cfg),
+		notifyWebhook(cfg),
 	}
 	tokens, err := store.ListTokens(ctx)
 	if err != nil {
@@ -2187,6 +2188,25 @@ func overrideSingleOperator(cfg *config.Config) host.Finding {
 	f.Detail = fmt.Sprintf("override_single_operator lists %s: one operator can release a version refused by it from the queue alone",
 		strings.Join(cfg.OverrideSingleOperator, ", "))
 	f.Remediation = "remove override_single_operator from config.json once a second person holds approve"
+	return f
+}
+
+// notifyWebhook warns when the notify block posts to a URL that is not
+// https: every delivery carries the requesting identity and client address,
+// and its signature proves who sent it but hides nothing.
+func notifyWebhook(cfg *config.Config) host.Finding {
+	f := host.Finding{Check: "notify-webhook", Status: host.StatusOK, Detail: "notify is off: no webhook is configured"}
+	if cfg == nil || cfg.Notify == nil {
+		return f
+	}
+	u, err := url.Parse(cfg.Notify.WebhookURL)
+	if err == nil && u.Scheme == "https" {
+		f.Detail = "notify posts to https://" + u.Host
+		return f
+	}
+	f.Status = host.StatusWarn
+	f.Detail = "notify.webhook_url is not https: each delivery's identity, client address and package cross the network readable"
+	f.Remediation = "point notify.webhook_url at an https URL"
 	return f
 }
 

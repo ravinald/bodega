@@ -267,6 +267,10 @@ type Config struct {
 	OverrideQuorum         int      `json:"override_quorum,omitempty"`
 	OverrideSingleOperator []string `json:"override_single_operator,omitempty"`
 
+	// Notify sends a signed webhook when a queue row opens or reopens and
+	// when an override is requested or applied. Off when absent.
+	Notify *Notify `json:"notify,omitempty"`
+
 	// Proxy spool. spool_dir is where an upstream artifact is copied on its
 	// way to storage and the client; see ResolveSpoolDir for the default. The
 	// two ceilings are in bytes, and 0 in either means unbounded.
@@ -2014,6 +2018,46 @@ func (c *Config) ResolveOverrideQuorum() int {
 	return c.OverrideQuorum
 }
 
+// Notify is the notify block. webhook_secret_file holds the HMAC key that
+// signs every delivery, read when the sender starts; events lists what is
+// sent, every event when empty.
+type Notify struct {
+	WebhookURL        string   `json:"webhook_url"`
+	WebhookSecretFile string   `json:"webhook_secret_file"`
+	Events            []string `json:"events,omitempty"`
+}
+
+// NotifyEvents is what n sends: its events list, or every event when the
+// list is empty.
+func (n *Notify) NotifyEvents() []string {
+	if len(n.Events) == 0 {
+		return audit.NoticeEvents()
+	}
+	return n.Events
+}
+
+// validate refuses a notify block that could not send: a URL that is not an
+// absolute http or https URL, no secret file, or an event bodega never sends.
+// An http URL is accepted, and bodega doctor warns about it.
+func (n *Notify) validate() error {
+	if n == nil {
+		return nil
+	}
+	u, err := url.Parse(n.WebhookURL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return fmt.Errorf("notify.webhook_url %q must be an absolute https (or http) URL", n.WebhookURL)
+	}
+	if !filepath.IsAbs(n.WebhookSecretFile) {
+		return fmt.Errorf("notify.webhook_secret_file %q must be an absolute path to the file holding the HMAC key every delivery is signed with", n.WebhookSecretFile)
+	}
+	for _, ev := range n.Events {
+		if !slices.Contains(audit.NoticeEvents(), ev) {
+			return fmt.Errorf("invalid notify.events entry %q (want one of %s)", ev, strings.Join(audit.NoticeEvents(), ", "))
+		}
+	}
+	return nil
+}
+
 // SingleOperatorAge is the one check override_single_operator accepts.
 const SingleOperatorAge = "age"
 
@@ -2293,6 +2337,10 @@ func Load(manifestDir, flagBucket, flagRegion, flagBuildRoot string, localConfig
 		if check != SingleOperatorAge {
 			return nil, fmt.Errorf("invalid override_single_operator entry %q: only %q may be listed, because every other check's refusal needs a second person to release", check, SingleOperatorAge)
 		}
+	}
+
+	if err := cfg.Notify.validate(); err != nil {
+		return nil, err
 	}
 
 	// Discover mode: "" or "observe" — typo'd values fail loudly so operators

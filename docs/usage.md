@@ -1772,7 +1772,7 @@ See [Audit Trail](#audit-trail).
 | `--kind`     |         | `package` or `index`: one kind of `serve_fetch` row, see below                                                                        |
 | `--limit`    | `20`    | Max events to show                                                                                                                    |
 
-`--type` takes one of `init`, `reset`, `status`, `fetch`, `build`, `package`, `upload`, `sync`, `create`, `delete`, `repair`, `refresh`, `hide`, `freeze`, `edit`, `show`, `policy`, `revet`, `checksum_database`, `override`, `queue`, `inventory`, `gc`, `npm_audit`, `serve_start`, `serve_stop`, `serve_fetch`, `cache` and `denied`.
+`--type` takes one of `init`, `reset`, `status`, `fetch`, `build`, `package`, `upload`, `sync`, `create`, `delete`, `repair`, `refresh`, `hide`, `freeze`, `edit`, `show`, `policy`, `revet`, `checksum_database`, `override`, `queue`, `inventory`, `gc`, `npm_audit`, `notify`, `serve_start`, `serve_stop`, `serve_fetch`, `cache` and `denied`.
 `fetch` is one entry of a `bodega build fetch`; a client downloading a package is `serve_fetch`.
 See [Audit Trail](#audit-trail) for what each type records.
 
@@ -6797,6 +6797,76 @@ The rows live in the `refusal_queue` and `refusal_queue_requesters` tables of th
 
 The TUI's `Q` key and [`/api/v1/queue`](#queue-endpoints) do the same, and the web UI dashboard shows the open rows read-only to a session signed in with `admin` or `approve`.
 
+**Notifications.** A [`notify`](#configuration) block in config.json sends a signed webhook when a row opens or reopens and when an override is requested or applied, so whoever can release a version hears about the refusal without polling the queue.
+It is off when the block is absent:
+
+```json
+"notify": {
+  "webhook_url": "https://hooks.example.com/bodega",
+  "webhook_secret_file": "/etc/bodega/notify.key",
+  "events": ["queue_open", "queue_reopen", "override_request", "override_applied"]
+}
+```
+
+| Key                   | Effect                                                                                                                                                        |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `webhook_url`         | Where each event is POSTed. An absolute https URL; an http one loads, and [`bodega doctor`](#bodega-doctor) warns about it under `notify-webhook`.            |
+| `webhook_secret_file` | An absolute path to the file holding the HMAC key, read when the sender starts. Surrounding whitespace is trimmed; an unreadable or empty file stops `serve`. |
+| `events`              | Which of the four events to send. Empty or unset sends all four; any other name fails the config load.                                                        |
+
+| Event              | Sent when                                                                                                                       |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| `queue_open`       | A refusal writes a new queue row.                                                                                               |
+| `queue_reopen`     | A refusal reopens a row that was approved or dismissed.                                                                         |
+| `override_request` | An override is requested, from [`bodega override request`](#bodega-override), the API, or a queue approval of a two-person row. |
+| `override_applied` | An override starts to apply: its last needed approval, or a single-operator release from the queue.                             |
+
+One event goes out per row open and per reopen, never per refused request, so a client retrying one refused version sends one event.
+A refusal of a row that is already open sends nothing.
+
+**What a delivery carries.** Each event is one JSON object:
+
+```json
+{
+  "event": "queue_open",
+  "queue_id": 14,
+  "type": "npm",
+  "package": "left-pad",
+  "version": "1.3.0",
+  "check": "age",
+  "detail": "published 2h ago, under the 7d minimum",
+  "identity": "ci-runner",
+  "client": "10.0.0.5",
+  "at": "2026-12-01T10:00:00Z",
+  "resolve": "bodega queue approve 14 --reason <text>"
+}
+```
+
+`detail` is the row's detail as the refusal wrote it; on an override event it is the request's reason.
+Queue events carry `queue_id`, and override events carry `override_id` in its place.
+`resolve` is the command that releases what the event names: `bodega queue approve` for a row, `bodega queue dismiss` for a row no approval can release (`malware` and the other unwaivable refusals), `bodega override approve <id>` for a request, and empty for an applied override.
+`identity` is who made the request or the decision, and `client` is the requesting address on a queue event and empty on an override event.
+
+**Identity and client leave the server.** Every delivery sends the requesting identity and client address, with the package and version it asked for, to `webhook_url`.
+The receiver learns which hosts and tokens install what; point the block only at a receiver trusted with that, over https.
+
+**Signing.** The body is signed the way the [re-vet webhook](#bodega-policy-revet) checks an inbound call: `X-Bodega-Signature: sha256=<hex>`, an HMAC-SHA256 of the raw body keyed by the secret file's contents.
+`X-Bodega-Event` names the event and `X-Bodega-Delivery` carries an id unique to the delivery, the same on each retry, for a receiver that de-duplicates.
+
+**Delivery.** Events wait in an in-memory queue of 256, drained by one sender, so a refusal only enqueues.
+A delivery succeeds on a 2xx.
+A 4xx other than 408 and 429 is final: the receiver refused that delivery and would refuse it again.
+Anything else, a 408, a 429, a 5xx, a redirect, or no answer within 10 seconds, is retried after 10s, 40s, 160s and 10m, up to five attempts in all.
+An event waiting for a retry does not hold up the ones behind it: they go out as they arrive.
+
+**Dropped events.** An event that is never delivered, because the queue was full, the receiver refused it, all five attempts failed, or the process stopped first, is dropped and writes a `notify` audit event (`bodega audit events --type notify`) with status `dropped` and the event, delivery id, attempts and reason in its details.
+The reason names the webhook by its scheme and host only, since a webhook URL often carries the receiver's credential in its path or query.
+Nothing is persisted: the queue and the overrides tables stay the record, and a restart loses only what was not yet delivered.
+
+The server sends the events its refusals and API calls make, and waits up to 5 seconds on shutdown.
+`bodega override request`, `approve` and `reject`, `bodega queue approve` and the TUI write the audit store themselves, so each sends its own events and waits up to 12 seconds for them before it exits; a secret it cannot read is a warning and the write still happens.
+The TUI discards delivery warnings rather than print them over its screen; the `notify` audit row records a dropped event either way.
+
 ### bodega discover
 
 ```text
@@ -7264,6 +7334,7 @@ All fields are optional.
   "override_max_ttl": "30d",
   "override_quorum": 2,
   "override_single_operator": [],
+  "notify": null,
   "apt_codename": "noble",
   "apt_suites": ["noble"],
   "apt_signing_name": "",
@@ -14762,6 +14833,7 @@ Batched, the drain stops being what limits either store: on `postgres`, observat
 | `denied`                                                          | A request the server refused                                                                                                                                 |
 | `gc`                                                              | One [`bodega gc oci`](#bodega-gc-oci) run, dry or applied, with what it removed. See [`bodega gc oci`](#bodega-gc-oci)                                       |
 | `npm_audit`                                                       | An `npm audit` request: the client, how many packages it asked about, and the advisory ids returned. See [`npm audit`](#npm-audit)                           |
+| `notify`                                                          | A notification that was not delivered, with the event, delivery id, attempts and reason. See [`bodega queue`](#bodega-queue)                                 |
 | `serve_start`, `serve_stop`                                       | `bodega serve` bound its listener / shut down                                                                                                                |
 | `inventory`                                                       | An inventory report holding a refused or unknown component (`bypass`), or two sources disagreeing (`source_disagreement`); see [Audit events](#audit-events) |
 

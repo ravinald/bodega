@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"strings"
 	"text/tabwriter"
@@ -12,6 +15,8 @@ import (
 
 	"github.com/ravinald/bodega/internal/admit"
 	"github.com/ravinald/bodega/internal/audit"
+	"github.com/ravinald/bodega/internal/config"
+	"github.com/ravinald/bodega/internal/notify"
 )
 
 // newOverrideCmd is the two-person exception process: one identity requests
@@ -97,6 +102,7 @@ func newOverrideRequestCmd(gf *globalFlags) *cobra.Command {
 				return err
 			}
 			defer adb.Close()
+			defer startNotify(cfg, adb, os.Stderr)()
 			o, err := admit.RequestOverride(backgroundCtx(), adb, cfg, req, audit.LocalOverrideCaller(audit.CurrentActor()), time.Now())
 			if err != nil {
 				return err
@@ -133,11 +139,12 @@ func newOverrideVoteCmd(gf *globalFlags, approve bool) *cobra.Command {
 		Short: short,
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			_, adb, err := openACLStore(gf)
+			cfg, adb, err := openACLStore(gf)
 			if err != nil {
 				return err
 			}
 			defer adb.Close()
+			defer startNotify(cfg, adb, os.Stderr)()
 			voter := audit.LocalOverrideCaller(audit.CurrentActor())
 			o, err := admit.VoteOverride(backgroundCtx(), adb, args[0], voter, approve, comment, time.Now())
 			if err != nil {
@@ -242,4 +249,31 @@ func newOverrideListCmd(gf *globalFlags) *cobra.Command {
 	c.Flags().BoolVar(&asJSON, "json", false, "print as JSON")
 	c.MarkFlagsMutuallyExclusive("pending", "active", "expired")
 	return c
+}
+
+// cliNotifyWait is how long a command waits for the notifications its writes
+// queued before it exits, since a command cannot wait out the server's
+// retries.
+const cliNotifyWait = 12 * time.Second
+
+// startNotify sends the notifications this command's writes make when
+// config.json has a notify block, and returns what waits for them on exit.
+// A secret it cannot read is a warning: the write the operator asked for
+// still happens, and its events are not sent. Delivery warnings go to logw;
+// the audit row records a dropped event either way.
+func startNotify(cfg *config.Config, adb *audit.DB, logw io.Writer) func() {
+	if cfg == nil || cfg.Notify == nil || adb == nil {
+		return func() {}
+	}
+	logger := slog.New(slog.NewTextHandler(logw, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	n, err := notify.Start(cfg.Notify, adb, logger)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: %v; this command's notifications are not sent\n", err)
+		return func() {}
+	}
+	return func() {
+		ctx, cancel := context.WithTimeout(context.Background(), cliNotifyWait)
+		defer cancel()
+		n.Close(ctx)
+	}
 }

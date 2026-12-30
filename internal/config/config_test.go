@@ -232,6 +232,9 @@ func fillConfig(t *testing.T, cfg *config.Config) {
 		"override_quorum":  3,
 		// Load accepts age alone.
 		"override_single_operator": []string{"age"},
+		// Load requires an absolute URL and secret path, and known events.
+		"notify": &config.Notify{WebhookURL: "https://hooks.example.com/bodega", WebhookSecretFile: "/etc/bodega/notify.key", //nolint:gosec // G101: a path to a key file, not a credential
+			Events: []string{"queue_open"}},
 		// Load runs every instance through the source registry, so the
 		// filled value has to be one a registered type accepts. Numbers are
 		// float64 because that is what a JSON object decodes them to.
@@ -940,6 +943,44 @@ func TestOverrideSingleOperatorKey(t *testing.T) {
 	writeConfig(t, `{"override_single_operator": ["age"], "override_quorum": 1}`)
 	if _, err := config.Load("", "", "", "", false, false); err == nil || !strings.Contains(err.Error(), "invalid override_quorum 1") {
 		t.Errorf("quorum 1 with the key set: Load = %v, want the quorum refused", err)
+	}
+}
+
+// TestNotifyBlock holds the notify block to what can send: an absolute http
+// or https URL, an absolute secret file and known events, with an empty
+// events list meaning all four. Load reads no secret file: the accepted path
+// does not exist.
+func TestNotifyBlock(t *testing.T) {
+	isolateConfig(t)
+	writeConfig(t, `{}`)
+	if cfg, err := config.Load("", "", "", "", false, false); err != nil || cfg.Notify != nil {
+		t.Fatalf("no block: %+v, %v; want notify off", cfg.Notify, err)
+	}
+	for body, events := range map[string]string{ //nolint:gosec // G101: a path to a key file, not a credential
+		`{"notify": {"webhook_url": "https://hooks.example.com/bodega", "webhook_secret_file": "/nonexistent/notify.key"}}`:                "queue_open,queue_reopen,override_request,override_applied",
+		`{"notify": {"webhook_url": "http://10.0.0.1:9000/", "webhook_secret_file": "/nonexistent/notify.key", "events": ["queue_open"]}}`: "queue_open",
+	} {
+		writeConfig(t, body)
+		cfg, err := config.Load("", "", "", "", false, false)
+		if err != nil {
+			t.Fatalf("%s: Load: %v", body, err)
+		}
+		if got := strings.Join(cfg.Notify.NotifyEvents(), ","); got != events {
+			t.Errorf("%s: events = %s, want %s", body, got, events)
+		}
+	}
+	for body, want := range map[string]string{ //nolint:gosec // G101: a path to a key file, not a credential
+		`{"notify": {"webhook_secret_file": "/etc/bodega/notify.key"}}`:                                               "notify.webhook_url",
+		`{"notify": {"webhook_url": "hooks.example.com/bodega", "webhook_secret_file": "/etc/bodega/notify.key"}}`:    "notify.webhook_url",
+		`{"notify": {"webhook_url": "ftp://hooks.example.com/", "webhook_secret_file": "/etc/bodega/notify.key"}}`:    "notify.webhook_url",
+		`{"notify": {"webhook_url": "https://hooks.example.com/bodega"}}`:                                             "notify.webhook_secret_file",
+		`{"notify": {"webhook_url": "https://hooks.example.com/bodega", "webhook_secret_file": "notify.key"}}`:        "notify.webhook_secret_file",
+		`{"notify": {"webhook_url": "https://hooks.example.com/b", "webhook_secret_file": "/k", "events": ["warn"]}}`: `notify.events entry "warn"`,
+	} {
+		writeConfig(t, body)
+		if _, err := config.Load("", "", "", "", false, false); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: Load = %v, want an error naming %s", body, err, want)
+		}
 	}
 }
 
