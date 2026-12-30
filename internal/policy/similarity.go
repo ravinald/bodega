@@ -620,6 +620,7 @@ type SimilarityStore interface {
 	GetPoliciesByType(ctx context.Context, registryType string) ([]Rule, error)
 	NameBaseline(ctx context.Context) (audit.NameBaselineState, error)
 	InNameBaseline(ctx context.Context, pkgType, key string) (bool, error)
+	GetSimilarityExemption(ctx context.Context, ecosystem, key string) (audit.SimilarityExemption, error)
 }
 
 // SimilarityAction returns the configured action for an ecosystem: warn when
@@ -713,9 +714,10 @@ func NewNameSimilarityChecker(store SimilarityStore) *NameSimilarityChecker {
 
 // Check compares pm's name with the ecosystem's popular names. A name near
 // one it is not equal to (PopularNames.Near) fails under the configured
-// action, unless an exact allow-list rule names it or the store held it when
-// the baseline was taken. A git entry is compared by its version's upstream
-// URL (GitSimilarityName) and exempted under its catalog name.
+// action, unless an exact allow-list rule names it, an operator exempted it,
+// or the store held it when the baseline was taken. A git entry is compared
+// by its version's upstream URL (GitSimilarityName) and exempted under its
+// catalog name.
 func (c *NameSimilarityChecker) Check(ctx context.Context, pm *manifest.PackageManifest, ve *manifest.VersionEntry) Result {
 	r := Result{Check: audit.CheckNameSimilarity, Action: ActionPass}
 	if pm == nil {
@@ -808,9 +810,10 @@ func (c *NameSimilarityChecker) check(ctx context.Context, typ, name, compared s
 }
 
 // exemption says why a near name is exempt, or "" when it is not. An exact
-// allow-list rule is an operator having named this package on purpose; the
-// baseline is a name already in use when the check arrived, which refusing
-// now would break rather than protect.
+// allow-list rule is an operator having named this package on purpose; so is
+// a per-name exemption, which records who and why and leaves the admission
+// mode alone; the baseline is a name already in use when the check arrived,
+// which refusing now would break rather than protect.
 func (c *NameSimilarityChecker) exemption(ctx context.Context, typ, name string) (string, error) {
 	rules, err := c.Store.GetPoliciesByType(ctx, typ)
 	if err != nil {
@@ -820,6 +823,13 @@ func (c *NameSimilarityChecker) exemption(ctx context.Context, typ, name string)
 		if ExactRule(typ, rule.Pattern) && NormalizeName(typ, rule.Pattern) == NormalizeName(typ, name) {
 			return "allow-listed by an exact rule", nil
 		}
+	}
+	e, err := c.Store.GetSimilarityExemption(ctx, typ, NormalizeName(typ, name))
+	switch {
+	case err == nil:
+		return fmt.Sprintf("exempted by %s on %s (%q)", e.Actor, e.CreatedAt.UTC().Format("2006-01-02"), e.Reason), nil
+	case !errors.Is(err, audit.ErrSimilarityExemptionNotFound):
+		return "", err
 	}
 	baseline, err := c.Store.NameBaseline(ctx)
 	if err != nil {

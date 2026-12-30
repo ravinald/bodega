@@ -5918,7 +5918,7 @@ Verification itself reaches no network: the transparency-log inclusion proof and
 ### bodega policy similarity
 
 ```text
-bodega policy similarity <set|list|load>
+bodega policy similarity <set|list|load|exempt>
 ```
 
 Catches a typosquat the allow-list lets through.
@@ -5929,6 +5929,7 @@ This check compares every admitted npm, pypi, cargo, rubygems, maven, composer, 
 bodega policy similarity set pypi block
 bodega policy similarity list
 bodega policy similarity load npm ./top-npm.txt
+bodega policy similarity exempt npm acme-ui --reason "our design system, not a squat"
 ```
 
 The check runs at the same points as the age, OSV and upstream provenance checks: import (`bodega pkg import`, `bodega pkg edit`, `bodega pkg create`, `POST /api/v1/packages`), a build's fetch, every proxy cache miss for a versioned npm, pypi, cargo, rubygems, maven, composer, rpm or helm artifact, every oci manifest request by tag, and the first smart-HTTP request for a git repository bodega has not mirrored yet, after the allow-list and before the clone.
@@ -5990,7 +5991,8 @@ gomod, binary, apt, freebsd and distfiles record `not_evaluated`, because no lis
 
 **Exemptions.** So that turning the check on refuses nothing already in use, a near name passes, with the reason in the detail, when:
 
-- an exact allow-list rule names it (a pypi, cargo, rubygems or composer rule, an npm rule that is not `@scope/*`, an oci rule that is not a `/*` prefix, or a maven rule that is not `<groupId>:*`), compared under the same normalization; or
+- an exact allow-list rule names it (a pypi, cargo, rubygems or composer rule, an npm rule that is not `@scope/*`, an oci rule that is not a `/*` prefix, or a maven rule that is not `<groupId>:*`), compared under the same normalization;
+- an operator exempted it by name with `exempt`, compared under the same normalization; or
 - it was in use when the name baseline was taken: the manifest store held it, or the `admissions` table held an `admitted` row for it.
 
 The admissions source covers the pass-through proxy, whose fills write an admission row and no manifest, so a name clients have been pulling through the proxy is in use even though the store has never listed it.
@@ -6000,6 +6002,18 @@ The baseline is taken once per audit database, by the first process to hold both
 It records every package name the store lists and every name with an admitted row, and `list` prints how many came from each source and when.
 
 It is never retaken: a name admitted after it is judged like any other, including a squat admitted under `warn`, so the baseline cannot launder one in.
+
+**Exempting one name.** `exempt` is the reviewed, named alternative to a retake: one name in one ecosystem, recorded with the operator who ran it and the `--reason` it requires.
+The admission row of a near name it exempts passes and cites it, for example `exempt, exempted by alice on 2026-12-29 ("our design system, not a squat"): acme-ui is distance 1 ...`.
+It writes no allow-list rule, so unlike an exact rule it leaves the [admission mode](#bodega-policy-mode) alone: an ecosystem with no rules stays `open`.
+A git exemption names the catalog entry, as an exact rule does.
+Exempting a name again replaces its reason; `--remove` takes the exemption away.
+Both write a `policy` audit event naming who ran it, `list` prints every exemption, and the exemptions are part of the [policy digest](#audit-trail).
+
+```bash
+bodega policy similarity exempt npm acme-ui --reason "our design system, not a squat"
+bodega policy similarity exempt npm acme-ui --remove
+```
 
 **Actions.** One row per ecosystem in `name_similarity_policy`; `set` overwrites, and `list` prints all ten, with the unset ones at their default:
 
@@ -14923,7 +14937,7 @@ The table goes wherever the events go: SQLite migration 024 and postgres migrati
 | `object_key`    | NULL until the artifact's digest is pinned, then the key the bytes are stored under                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `decision`      | `admitted`, `policy_blocked` or `invalid`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `checks`        | A JSON array of `{check, action, status, detail}`, one entry each for `allowlist`, `age`, `osv`, `upstream_provenance` and `name_similarity`, one `integration:<instance>` entry per enabled [integration](#integrations), plus `override` on a row the retired `pkg create` prompt decided; the `upstream_provenance` entry adds a `provenance` object (`outcome`, `source_repository_uri`, `workflow_ref`, `builder_id`, `bundle_digest`) when the check ran, an `overridden` entry adds `override`, the override's id, and a `block` entry may add `unwaivable`, the reason no override or queue approval admits past it, set when the result named the version as hostile |
-| `policy_digest` | `sha256:` over the allow-list rules, the `age_policy`, `osv_policy`, `osv_malware_policy`, `upstream_provenance_policy`, `name_similarity_policy` and `integration_policy` rows, and the SHA-256 of each popular-name list, in force at the decision                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| `policy_digest` | `sha256:` over the allow-list rules, the `age_policy`, `osv_policy`, `osv_malware_policy`, `upstream_provenance_policy`, `name_similarity_policy`, `name_similarity_exemptions` and `integration_policy` rows, and the SHA-256 of each popular-name list, in force at the decision                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | `actor`         | The OS user, for a CLI decision                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `identity`      | The host an identity binding resolved the request to, for an API decision or a proxy fill                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | `decided_at`    | When the decision was made                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |

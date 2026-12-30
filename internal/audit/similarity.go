@@ -142,6 +142,85 @@ func (a *DB) ListPopularLists(ctx context.Context) ([]PopularList, error) {
 	return out, rows.Err()
 }
 
+// SimilarityExemption exempts one name in one ecosystem from the
+// name-similarity check, recording who exempted it and why. Key is the name
+// under the check's normalization; Name is as the operator typed it.
+type SimilarityExemption struct {
+	Ecosystem string
+	Key       string
+	Name      string
+	Reason    string
+	Actor     string
+	CreatedAt time.Time
+}
+
+// ErrSimilarityExemptionNotFound means the name has no exemption.
+var ErrSimilarityExemptionNotFound = errors.New("no name similarity exemption for this name")
+
+// SetSimilarityExemption records e, replacing the reason, actor and time of
+// an earlier exemption for the same key.
+func (a *DB) SetSimilarityExemption(ctx context.Context, e SimilarityExemption) error {
+	_, err := a.writer().ExecContext(ctx, `
+		INSERT INTO name_similarity_exemptions (ecosystem, pkg_key, name, reason, actor, created_at)
+		VALUES (?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+		ON CONFLICT(ecosystem, pkg_key) DO UPDATE SET
+			name       = excluded.name,
+			reason     = excluded.reason,
+			actor      = excluded.actor,
+			created_at = excluded.created_at
+	`, e.Ecosystem, e.Key, e.Name, e.Reason, e.Actor)
+	return err
+}
+
+// DeleteSimilarityExemption removes the exemption for key and reports
+// whether there was one.
+func (a *DB) DeleteSimilarityExemption(ctx context.Context, ecosystem, key string) (bool, error) {
+	res, err := a.writer().ExecContext(ctx,
+		`DELETE FROM name_similarity_exemptions WHERE ecosystem = ? AND pkg_key = ?`, ecosystem, key)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func (a *DB) GetSimilarityExemption(ctx context.Context, ecosystem, key string) (SimilarityExemption, error) {
+	var e SimilarityExemption
+	var ts string
+	err := a.db.QueryRowContext(ctx,
+		`SELECT ecosystem, pkg_key, name, reason, actor, created_at FROM name_similarity_exemptions WHERE ecosystem = ? AND pkg_key = ?`,
+		ecosystem, key,
+	).Scan(&e.Ecosystem, &e.Key, &e.Name, &e.Reason, &e.Actor, &ts)
+	if errors.Is(err, sql.ErrNoRows) {
+		return e, ErrSimilarityExemptionNotFound
+	}
+	if err != nil {
+		return e, err
+	}
+	e.CreatedAt, _ = time.Parse(time.RFC3339Nano, ts)
+	return e, nil
+}
+
+func (a *DB) ListSimilarityExemptions(ctx context.Context) ([]SimilarityExemption, error) {
+	rows, err := a.db.QueryContext(ctx,
+		`SELECT ecosystem, pkg_key, name, reason, actor, created_at FROM name_similarity_exemptions ORDER BY ecosystem, pkg_key`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SimilarityExemption
+	for rows.Next() {
+		var e SimilarityExemption
+		var ts string
+		if err := rows.Scan(&e.Ecosystem, &e.Key, &e.Name, &e.Reason, &e.Actor, &ts); err != nil {
+			return nil, err
+		}
+		e.CreatedAt, _ = time.Parse(time.RFC3339Nano, ts)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 // NameBaselineKey is one package the manifest store held when the
 // name-similarity baseline was taken, under the check's normalization.
 type NameBaselineKey struct {
