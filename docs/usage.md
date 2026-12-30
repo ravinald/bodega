@@ -699,6 +699,14 @@ Hidden packages are not served to clients but remain in the manifest for record-
 When VERSION is given, only that specific version is toggled.
 Without VERSION, all versions of the package are toggled.
 
+A request for a hidden package or version is answered 404 and writes a `denied` audit row with status `hidden`, whether the bytes are cached, hosted or still upstream.
+A `.deb` that comes from a mirrored codename is hidden differently: see [Mirrored apt versions](#mirrored-apt-versions).
+The PyPI simple index and the Go `@v/list` leave a hidden version out, so `pip` and `go` resolve to another one.
+Go's `@latest` is refused when the version it names is hidden.
+
+A `git clone` through a [`git_upstreams`](#configuration) namespace carries every ref, so hiding one version of the entry does not withhold it from a clone.
+Hiding every version refuses the clone.
+
 ```bash
 bodega pkg hide apt libssl3                # hide all versions
 bodega pkg hide apt libssl3 3.0.0-ubuntu2  # hide specific version

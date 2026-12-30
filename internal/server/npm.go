@@ -204,10 +204,15 @@ func npmVersionFromTarball(pkgName, tarball string) string {
 	return v
 }
 
-// Silent on unknown versions; the manifest's silence is not a hide.
+// Silent on unknown versions; the manifest's silence is not a hide. An empty
+// version names a listing, and would otherwise match every entry that records
+// no ref.
 func isVersionHidden(pm *manifest.PackageManifest, version string) bool {
+	if pm == nil || version == "" {
+		return false
+	}
 	for _, ve := range pm.Versions {
-		if ve.Version == version || ve.Ref == version {
+		if ve.Version == version || ve.Ref == version || (pm.Type == manifest.TypePypi && pypiSameVersion(ve.Version, version)) {
 			return ve.Hidden
 		}
 	}

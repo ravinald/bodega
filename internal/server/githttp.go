@@ -326,6 +326,14 @@ func (s *Server) handleGitSmart(w http.ResponseWriter, r *http.Request, ns, rest
 			"namespace", ns, "repo", repo, "error", err)
 	}
 
+	// After the profile gate, unlike the other routes, because reading the entry
+	// has to follow the write deadline above. The name is compared for the
+	// reason gitCataloged gives. A clone carries every ref, so only hiding the
+	// whole entry withdraws it.
+	if pm, _ := s.store.GetPackage(ctx, manifest.TypeGit, pkgName); pm != nil && pm.Name == pkgName && s.refuseIfHidden(w, r, pm, "", false) {
+		return
+	}
+
 	if gu.Mode != config.UpstreamModeOpen {
 		if !s.gitCataloged(ctx, pkgName) {
 			s.recordNoManifest(ctx, r, manifest.TypeGit, pkgName, "", upstream)
