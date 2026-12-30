@@ -781,6 +781,13 @@ func HelmChartKey(name, version string) string {
 	return helmPrefix + SafeName(name) + "-" + version + ".tgz"
 }
 
+// HelmRepoKey is the key a helm_upstreams repository's index.yaml or one of
+// its chart archives is cached under: a directory per repository, because two
+// repositories can publish the same chart file with different bytes.
+func HelmRepoKey(repo, file string) string {
+	return helmPrefix + repo + "/" + file
+}
+
 // NpmTarballKey returns the key for a package tarball. The safe name appears
 // twice: once as the directory and once in the filename. A scoped package is
 // requested as "@scope/pkg/-/pkg-<version>.tgz" on the wire, so the filename a

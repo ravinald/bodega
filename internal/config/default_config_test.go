@@ -49,6 +49,7 @@ func TestDefaultConfigContent(t *testing.T) {
 		// /binaries/ route serving from storage.
 		"git_upstreams":     map[string]any{},
 		"binary_upstreams":  map[string]any{},
+		"helm_upstreams":    map[string]any{},
 		"apt_architectures": []any{"amd64", "arm64"},
 	}
 	if c, _ := got["_comment_apt_architectures"].(string); !strings.Contains(c, "probed") {

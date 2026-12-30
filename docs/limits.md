@@ -12,7 +12,7 @@ Two ways of getting a new package into bodega cover fewer of them:
 
 | Workflow                          | Types                                                                          | What to do for the rest                                                                      |
 | --------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
-| Fetch a name nobody has cataloged | Every type except pypi and helm; git and binary only under an `open` namespace | Catalog it first; see [Python and Helm](#python-and-helm)                                    |
+| Fetch a name nobody has cataloged | Every type except pypi; git, binary and helm only under an `open` namespace    | Catalog it first; see [Python and Helm](#python-and-helm)                                    |
 | Upload with the native client     | npm, pypi, maven, and oci, which takes Helm charts as well                     | Add a manifest entry and run the [build pipeline](usage.md#pipeline), where the type has one |
 
 [Publishing](usage.md#publishing) has the routes and the clients.
@@ -21,7 +21,7 @@ The Package support page's Hosted column says `no` for oci because it scores pac
 
 ## Python and Helm
 
-bodega never fetches an uncataloged pypi distribution or Helm chart, whatever [`proxy_cache_enabled`](usage.md#configuration) says.
+bodega never fetches an uncataloged pypi distribution or Helm chart, whatever [`proxy_cache_enabled`](usage.md#configuration) says, except a chart from a [`helm_upstreams`](usage.md#helm_upstreams) repository in `open` mode.
 `pip install` needs its whole dependency closure in the catalog, and each new chart version needs its own entry.
 [Proxy/Cache](usage.md#proxycache) explains why.
 
