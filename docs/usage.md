@@ -6833,7 +6833,8 @@ A delivery succeeds on a 2xx.
 A 4xx other than 408 and 429 is final: the receiver refused that delivery and would refuse it again.
 Anything else, a 408, a 429, a 5xx, a redirect, or no answer within 10 seconds, is retried after 10s, 40s, 160s and 10m, up to five attempts in all.
 An event waiting for a retry does not hold up the ones behind it: they go out as they arrive.
-An event that is never delivered, because the queue was full, the receiver refused it, all five attempts failed, or the process stopped first, is dropped and writes a `notify` audit event (`bodega audit events --type notify`) with status `dropped` and the event, delivery id, attempts and reason in its details.
+
+**Dropped events.** An event that is never delivered, because the queue was full, the receiver refused it, all five attempts failed, or the process stopped first, is dropped and writes a `notify` audit event (`bodega audit events --type notify`) with status `dropped` and the event, delivery id, attempts and reason in its details.
 The reason names the webhook by its scheme and host only, since a webhook URL often carries the receiver's credential in its path or query.
 Nothing is persisted: the queue and the overrides tables stay the record, and a restart loses only what was not yet delivered.
 
