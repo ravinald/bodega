@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -312,5 +314,36 @@ func TestPypiWheelFillReadsTheCachedIndex(t *testing.T) {
 				t.Errorf("upstream served the simple index %d times, want 1: the fill must read the cached page (saw %v)", n, up.paths())
 			}
 		})
+	}
+}
+
+// failingReads is a manifest backend whose every read fails.
+type failingReads struct{ manifest.Backend }
+
+func (failingReads) Read(context.Context, string) ([]byte, error) {
+	return nil, errors.New("503 SlowDown")
+}
+
+// A catalog read that fails says nothing about whether an entry names the
+// distribution, so open mode must not fetch it: the entry may hide it, or
+// hold a private package of the same name.
+func TestPypiOpenModeFetchesNothingOnAFailedCatalogRead(t *testing.T) {
+	s := proxyingServer(t)
+	up := newRecordingUpstream(t)
+	up.route("/simple/six/", upstreamSimpleIndex(up.ts.URL))
+	up.route(testWheelRel, wheelBytes)
+	s.cfg.PypiUpstream = up.ts.URL
+	if err := s.auditDB.SetAdmissionMode(t.Context(), audit.AdmissionMode{Ecosystem: manifest.TypePypi, Mode: audit.ModeOpen}); err != nil {
+		t.Fatal(err)
+	}
+	s.policy.Invalidate()
+	s.store = manifest.NewStore(failingReads{Backend: &manifest.LocalBackend{Dir: t.TempDir()}})
+	for _, p := range []string{"/pypi/simple/six/", "/pypi/wheels/" + testWheel} {
+		if status, body := getStatusAndBody(t, s, p); status != http.StatusBadGateway {
+			t.Errorf("GET %s = %d %.80q, want 502", p, status, body)
+		}
+	}
+	if got := up.paths(); len(got) != 0 {
+		t.Errorf("upstream saw %v, want nothing", got)
 	}
 }

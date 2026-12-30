@@ -115,7 +115,15 @@ func (s *Server) handlePypiPackage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pkgName := r.PathValue("package")
-	pkg, _ := s.store.GetPackage(r.Context(), manifest.TypePypi, pkgName)
+	// A failed read is not a distribution no entry names: in a set pypi mode
+	// that would fetch from pypi_upstream a name the catalog may hide, or hold
+	// as a private package, so the request stops here.
+	pkg, err := s.store.GetPackage(r.Context(), manifest.TypePypi, pkgName)
+	if err != nil {
+		s.logger.Error("pypi catalog read failed", "package", pkgName, "error", err)
+		http.Error(w, "catalog read failed", http.StatusBadGateway)
+		return
+	}
 	if pkg != nil && isPackageHidden(pkg) {
 		s.refuseHidden(w, r, manifest.TypePypi, pkgName, "")
 		return
@@ -404,7 +412,14 @@ func (s *Server) handlePypiWheel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if dist != "" {
-		pkg, _ := s.store.GetPackage(r.Context(), manifest.TypePypi, normalized)
+		// Stopped for the reason handlePypiPackage stops: a failed read
+		// must not reach pypiOpenFor as a missing entry.
+		pkg, err := s.store.GetPackage(r.Context(), manifest.TypePypi, normalized)
+		if err != nil {
+			s.logger.Error("pypi catalog read failed", "package", normalized, "error", err)
+			http.Error(w, "catalog read failed", http.StatusBadGateway)
+			return
+		}
 		if holdsPublished(pkg) {
 			version := pypiPageVersion(normalized, file)
 			if pub, sent := pypiPublishedFile(pkg, version, key); !pypiHoldsVersion(pkg, version) || (pub && !sent) {
