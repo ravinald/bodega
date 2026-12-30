@@ -3272,9 +3272,8 @@ func isPackageHidden(pm *manifest.PackageManifest) bool {
 
 // refuseIfHidden answers a request for a hidden package, or for a version the
 // caller found hidden, and reports whether it did. Every download route calls
-// it before the profile gate and before it reads the entry's mode, since the
-// cache, the upstream and hosted storage each serve bytes without reading the
-// flag.
+// it before it reads the entry's mode, since the cache, the upstream and
+// hosted storage each serve bytes without reading the flag.
 func (s *Server) refuseIfHidden(w http.ResponseWriter, r *http.Request, pm *manifest.PackageManifest, version string, versionHidden bool) bool {
 	switch {
 	case pm == nil:
