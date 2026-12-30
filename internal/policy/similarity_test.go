@@ -267,6 +267,7 @@ type similarityStore struct {
 	rules    []Rule
 	taken    bool
 	baseline map[string]bool
+	exempt   map[string]audit.SimilarityExemption
 	err      error
 }
 
@@ -290,6 +291,12 @@ func (s *similarityStore) GetPoliciesByType(context.Context, string) ([]Rule, er
 }
 func (s *similarityStore) NameBaseline(context.Context) (audit.NameBaselineState, error) {
 	return audit.NameBaselineState{Taken: s.taken, TakenAt: time.Date(2026, 10, 13, 0, 0, 0, 0, time.UTC), Packages: len(s.baseline)}, nil
+}
+func (s *similarityStore) GetSimilarityExemption(_ context.Context, eco, key string) (audit.SimilarityExemption, error) {
+	if e, ok := s.exempt[eco+"/"+key]; ok {
+		return e, nil
+	}
+	return audit.SimilarityExemption{}, audit.ErrSimilarityExemptionNotFound
 }
 func (s *similarityStore) InNameBaseline(_ context.Context, typ, key string) (bool, error) {
 	return s.baseline[typ+"/"+key], nil
@@ -365,6 +372,28 @@ func TestNameSimilarityExemptions(t *testing.T) {
 	}
 	if r := checkName(t, inUse, manifest.TypePypi, "reqests"); r.Action != ActionBlock {
 		t.Errorf("a name outside the baseline = %+v, want a block", r)
+	}
+
+	// A per-name exemption is keyed by the normalized name, and the row
+	// cites who exempted it and why.
+	exempted := &similarityStore{action: ActionBlock, exempt: map[string]audit.SimilarityExemption{
+		"pypi/reqeusts": {Ecosystem: manifest.TypePypi, Key: "reqeusts", Reason: "an internal fork, not a squat", Actor: "ravi",
+			CreatedAt: time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)},
+	}}
+	r := checkName(t, exempted, manifest.TypePypi, "Reqeusts")
+	if r.Action != ActionPass {
+		t.Errorf("exempted name = %+v, want a pass", r)
+	}
+	for _, want := range []string{"exempted by ravi on 2026-12-23", "an internal fork, not a squat", "distance 1 from the popular pypi name requests"} {
+		if !strings.Contains(r.Reason, want) {
+			t.Errorf("exempted reason %q does not cite %q", r.Reason, want)
+		}
+	}
+	if r := checkName(t, exempted, manifest.TypePypi, "reqests"); r.Action != ActionBlock {
+		t.Errorf("a name the exemption does not name = %+v, want a block", r)
+	}
+	if r := checkName(t, exempted, manifest.TypeNpm, "reqeusts"); r.Action == ActionPass && strings.Contains(r.Reason, "exempted") {
+		t.Errorf("a pypi exemption exempted an npm name: %+v", r)
 	}
 }
 
