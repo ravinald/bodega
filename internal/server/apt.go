@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -277,6 +279,12 @@ func (s *Server) serveAptDists(w http.ResponseWriter, r *http.Request, archive, 
 		}
 	}
 
+	// <suite>/<component>/binary-<arch>/by-hash/SHA256/<sum>
+	if len(parts) == 6 && strings.HasPrefix(parts[2], "binary-") && parts[3] == "by-hash" && parts[4] == "SHA256" {
+		s.handleAptPackagesByHash(w, r, suite, parts[1], strings.TrimPrefix(parts[2], "binary-"), parts[5])
+		return
+	}
+
 	http.NotFound(w, r)
 }
 
@@ -363,16 +371,12 @@ func (s *Server) handleAptPackages(w http.ResponseWriter, r *http.Request, suite
 	if !ok {
 		return
 	}
-	data, found := idx.packages[component][arch]
+	body, found := idx.packages[component][arch]
 	if !found {
 		http.NotFound(w, r)
 		return
 	}
-
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	body.serve(w, r, "application/octet-stream")
 }
 
 // handleAptPackagesGz serves the gzip-compressed Packages index.
@@ -381,16 +385,30 @@ func (s *Server) handleAptPackagesGz(w http.ResponseWriter, r *http.Request, sui
 	if !ok {
 		return
 	}
-	data, found := idx.packagesGz[component][arch]
+	body, found := idx.packagesGz[component][arch]
 	if !found {
 		http.NotFound(w, r)
 		return
 	}
+	body.serve(w, r, "application/gzip")
+}
 
-	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+// handleAptPackagesByHash serves the Packages or Packages.gz of one
+// architecture whose SHA256 is sum, the by-hash name a Release that says
+// Acquire-By-Hash sends apt to. It is the same blob the named path serves,
+// looked up in the same snapshot, so the two cannot disagree.
+func (s *Server) handleAptPackagesByHash(w http.ResponseWriter, r *http.Request, suite, component, arch, sum string) {
+	idx, _, ok := s.aptIndex(w, r, suite)
+	if !ok {
+		return
+	}
+	for _, body := range []aptIndexBlob{idx.packages[component][arch], idx.packagesGz[component][arch]} {
+		if body.sum != "" && body.sum == sum {
+			body.serve(w, r, "application/octet-stream")
+			return
+		}
+	}
+	http.NotFound(w, r)
 }
 
 // aptIndex looks a suite up in the loaded snapshot, writing the response
@@ -506,8 +524,8 @@ type aptSuiteIndex struct {
 	// components is the Release's Components: line, in its order, and the
 	// one a client stanza for this suite has to name.
 	components []string
-	packages   map[string]map[string][]byte // component -> arch -> Packages
-	packagesGz map[string]map[string][]byte // component -> arch -> Packages.gz
+	packages   map[string]map[string]aptIndexBlob // component -> arch -> Packages
+	packagesGz map[string]map[string]aptIndexBlob // component -> arch -> Packages.gz
 }
 
 // aptSnapshot is one internally consistent generation of every served suite's
@@ -1123,18 +1141,55 @@ func (s *Server) aptIndexFrom(suite string, components []string, packages map[st
 // for a backports pocket rather than 500). apt compares that pin across
 // updates like the identity fields and fails apt update when it changes, so
 // a rewrite that dropped them would break every host the moment a hide lands.
+//
+// acquireByHash is the archive's Acquire-By-Hash, which a rewrite keeps so a
+// host fetching by hash goes on doing so; the snapshot answers by-hash for
+// every Packages it serves (handleAptPackagesByHash).
 type aptReleaseHeader struct {
 	origin, label, suite, codename, version string
 	notAutomatic, butAutomaticUpgrades      string
+	acquireByHash                           string
 }
 
-// aptIndexBody is one Packages body in the two forms a Release vouches for,
-// with the SHA256 of each as the Release prints it. Held together so a
-// rewrite that reuses a body reuses its gzip and digests with it, rather than
-// paying for them again on bytes that did not change.
+// aptIndexBody is one Packages body in the two forms a Release vouches for.
+// Held together so a rewrite that reuses a body reuses its gzip and digests
+// with it, rather than paying for them again on bytes that did not change.
 type aptIndexBody struct {
-	plain, gz       []byte
-	plainSum, gzSum string
+	plain, gz aptIndexBlob
+}
+
+// aptIndexBlob is one served index file and its SHA256 as the Release prints
+// it. A generated suite holds its bytes in mem; a rewritten mirrored group
+// holds them in a file under spool_dir (aptIndexFile), because a rewrite
+// carries every architecture the archive publishes and the heap was the
+// largest cost of a hide (docs/sizing.md).
+type aptIndexBlob struct {
+	mem  []byte
+	file *aptIndexFile
+	size int64
+	sum  string
+}
+
+func newAptIndexBlob(b []byte) aptIndexBlob {
+	sum := sha256.Sum256(b)
+	return aptIndexBlob{mem: b, size: int64(len(b)), sum: hex.EncodeToString(sum[:])}
+}
+
+// serve writes the blob as the response body. A file-backed blob is read
+// through its own descriptor, which the snapshot it came from keeps open: a
+// request that began before that snapshot was replaced reads the whole of the
+// old file, not the start of one and the end of another.
+func (b aptIndexBlob) serve(w http.ResponseWriter, r *http.Request, contentType string) {
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
+	var body io.ReadSeeker = bytes.NewReader(b.mem)
+	if b.file != nil {
+		body = io.NewSectionReader(b.file.f, 0, b.size)
+	}
+	http.ServeContent(w, r, "", time.Time{}, body)
+	// The section reader holds the descriptor and not b.file, whose cleanup
+	// closes it; this keeps the file open until the response is written.
+	runtime.KeepAlive(b.file)
 }
 
 func newAptIndexBody(plain []byte) aptIndexBody {
@@ -1143,12 +1198,7 @@ func newAptIndexBody(plain []byte) aptIndexBody {
 	_, _ = gw.Write(plain)
 	_ = gw.Close()
 	// Cloned to its length, for the reason filterAptParagraphs gives.
-	gzBytes := bytes.Clone(gz.Bytes())
-	plainSum, gzSum := sha256.Sum256(plain), sha256.Sum256(gzBytes)
-	return aptIndexBody{
-		plain: plain, gz: gzBytes,
-		plainSum: hex.EncodeToString(plainSum[:]), gzSum: hex.EncodeToString(gzSum[:]),
-	}
+	return aptIndexBody{plain: newAptIndexBlob(plain), gz: newAptIndexBlob(bytes.Clone(gz.Bytes()))}
 }
 
 // aptIndexWithHeader is aptIndexFrom with the Release's identity fields named
@@ -1185,26 +1235,26 @@ func aptUnsignedIndex(header aptReleaseHeader, components []string, bodies map[s
 
 	idx := &aptSuiteIndex{
 		components: components,
-		packages:   make(map[string]map[string][]byte, len(components)),
-		packagesGz: make(map[string]map[string][]byte, len(components)),
+		packages:   make(map[string]map[string]aptIndexBlob, len(components)),
+		packagesGz: make(map[string]map[string]aptIndexBlob, len(components)),
 	}
 	type indexEntry struct {
 		path string
 		sum  string
-		size int
+		size int64
 	}
 	var entries []indexEntry
 	for _, comp := range components {
-		idx.packages[comp] = map[string][]byte{}
-		idx.packagesGz[comp] = map[string][]byte{}
+		idx.packages[comp] = map[string]aptIndexBlob{}
+		idx.packagesGz[comp] = map[string]aptIndexBlob{}
 		for _, arch := range arches {
 			body, ok := bodies[comp][arch]
 			if !ok {
 				continue
 			}
 			entries = append(entries,
-				indexEntry{path: comp + "/binary-" + arch + "/Packages", sum: body.plainSum, size: len(body.plain)},
-				indexEntry{path: comp + "/binary-" + arch + "/Packages.gz", sum: body.gzSum, size: len(body.gz)})
+				indexEntry{path: comp + "/binary-" + arch + "/Packages", sum: body.plain.sum, size: body.plain.size},
+				indexEntry{path: comp + "/binary-" + arch + "/Packages.gz", sum: body.gz.sum, size: body.gz.size})
 			idx.packages[comp][arch] = body.plain
 			idx.packagesGz[comp][arch] = body.gz
 		}
@@ -1227,6 +1277,9 @@ func aptUnsignedIndex(header aptReleaseHeader, components []string, bodies map[s
 	}
 	if header.butAutomaticUpgrades != "" {
 		fmt.Fprintf(&buf, "ButAutomaticUpgrades: %s\n", header.butAutomaticUpgrades)
+	}
+	if header.acquireByHash != "" {
+		fmt.Fprintf(&buf, "Acquire-By-Hash: %s\n", header.acquireByHash)
 	}
 	fmt.Fprintf(&buf, "Components: %s\n", strings.Join(components, " "))
 	fmt.Fprintf(&buf, "Architectures: %s\n", strings.Join(arches, " "))

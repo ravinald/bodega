@@ -93,7 +93,7 @@ Adding an architecture to [`apt_architectures`](usage.md#configuration) adds its
 
 ## Hiding a mirrored version
 
-A server that hides a version of a mirrored apt package rewrites and re-signs that codename's group at startup, and that first rewrite raises the cold peak well above the figures above.
+A server that hides a version of a mirrored apt package rewrites and re-signs that codename's group at startup, and that first rewrite raises the cold peak above the figures above.
 The startup build waits for the rewrite, so the peak is the rewrite's own.
 
 These figures were measured on December 12, 2026, on bodega commit `e256db2`, on a 16-core, 32 GB Linux host, with the default [`apt_architectures`](usage.md#configuration) and one hidden version (`hello 2.10-3build1` in noble).
@@ -108,9 +108,25 @@ The paragraph counts are lower than in the table above, because these runs took 
 | Three Ubuntu releases, 4 pockets each | 366,142    | 974 MB  | 4,074 MB | 4,363 MB                          |
 
 The rewrite multiplies the cold peak by about four on that commit.
-[#482](https://github.com/ravinald/bodega/pull/482) has since cut it: the reported peak with one hidden version is 790 MB for the one-release case and 1,891 MB for the three-release case, against 286 MB and 956 MB with none ([#469](https://github.com/ravinald/bodega/issues/469)).
-Running the build alongside it would add 3% for one release and 7% for three.
-Size a server that hides a mirrored version from those newer figures or, for a margin, from the hide column, not from the formula above.
+[#482](https://github.com/ravinald/bodega/pull/482) cut it to 790 MB for the one-release case and 1,891 MB for the three-release case, against 286 MB and 956 MB with none.
+Since [#469](https://github.com/ravinald/bodega/issues/469) the rewrite is written to files under [`spool_dir`](usage.md#spool_dir) as it is filtered and served from them, so a hide no longer holds its group in memory.
+
+These figures were measured on December 30, 2026, on a 4-core, 8 GB Linux host shared with other work, with the same upstreams, architectures and hidden version as above, two cold runs per figure, alternating `5b999cb` (before) with the change (after).
+The peak is `VmHWM` once the pool index is ready and one `.deb` has been served; steady state is resident memory and live heap 150 seconds later.
+
+| Case                                  | Commit         | Cold peak | Steady RSS | Live heap | Spool files |
+| ------------------------------------- | -------------- | --------- | ---------- | --------- | ----------- |
+| One Ubuntu release (noble, 3 pockets) | before, hide   | 777 MB    | 695 MB     | 360 MB    | 0           |
+| One Ubuntu release (noble, 3 pockets) | after, hide    | 346 MB    | 286 MB     | 118 MB    | 242 MB      |
+| One Ubuntu release (noble, 3 pockets) | after, no hide | 320 MB    | 314 MB     | 104 MB    | 0           |
+| Three Ubuntu releases, 4 pockets each | before, hide   | 1,916 MB  | 1,108 MB   | 720 MB    | 0           |
+| Three Ubuntu releases, 4 pockets each | after, hide    | 1,354 MB  | 734 MB     | 477 MB    | 243 MB      |
+| Three Ubuntu releases, 4 pockets each | after, no hide | 1,112 MB  | 1,034 MB   | 408 MB    | 0           |
+
+The live heap with a hide is now at most 17% above the no-hide figure, against 76% to 246% above it before, and the rewritten group moved to the spool volume: 242 MB for noble's three pockets, the only group the hide reaches in either case.
+The cold peak still sits above no hide, by 26 MB for one release and 242 MB for three.
+Steady RSS swings with the collector's timing, as [Idle](#idle) says, so read it alongside the live heap.
+Size a server that hides a mirrored version from the no-hide figures and the formula above plus that difference, and size its `spool_dir` volume for the rewrite as well as for proxy fetches.
 
 ## Memory limit
 

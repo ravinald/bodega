@@ -744,8 +744,9 @@ What changes on the host:
 - The stanza for that codename names bodega's keyring (`Signed-By: /etc/apt/keyrings/bodega-archive-keyring.gpg`) in place of the distro keyring.
   [`bodega doctor --write-apt-sources`](#bodega-doctor) installs the new stanza and the keyring together.
   A host still carrying the old stanza fails `apt update` with a signature error on that codename until it is rewritten.
-- The rewritten `Release` lists `Packages` alone, so `Translation-*`, `Contents-*` and the `by-hash` tree are not served for that codename.
+- The rewritten `Release` lists `Packages` and `Packages.gz` alone, so `Translation-*` and `Contents-*` are not served for that codename.
   A filtered codename has the same limit.
+  Both files are also served under `by-hash/SHA256/`, with the same bytes as the named path, and the `Release` keeps the archive's `Acquire-By-Hash`, so a host that fetched the archive by hash goes on doing so.
 - The chain of trust ends at the archive's TLS certificate rather than at its signing key, as it does for a filtered codename.
   See [docs/threat-model.md](threat-model.md).
 - The rewritten `Release` is dated 24 hours before the rebuild, as every `Release` bodega generates is, unless the archive's own `Release` is newer than that.
@@ -768,6 +769,17 @@ It retries the rewrite after 15 seconds, doubling the wait each time up to the h
 The archive's own `InRelease` is no substitute: hosts holding the rewrite trust only bodega's key for that codename.
 The pool keeps refusing hidden versions meanwhile.
 When the group does return to the archive's `InRelease`, the host's stanza has to go back to the distro keyring with it.
+
+**Where a rewrite lives.** The rewritten `Packages` and `Packages.gz` are files under [`spool_dir`](#spool_dir), named `bodega-apt-index-*`, not copies in memory.
+bodega writes and hashes each one as it filters the upstream index, so a rewrite holds one upstream `Packages` in memory at a time rather than its whole group, and serving it costs disk rather than heap; [Hiding a mirrored version](sizing.md#hiding-a-mirrored-version) has the measured peaks.
+They take about what the group's plain and gzip `Packages` take upstream, for every architecture the archive publishes: about 240 MB for noble with its `-updates` and `-security` from `archive.ubuntu.com`.
+They do not count toward [`spool_max_total_bytes`](#spool_max_total_bytes), which bounds proxy fetches in flight: a rewrite is served for as long as the hide lasts, so charging it there would refuse fetches for that whole time.
+Size the spool volume for both.
+
+A rebuild that replaces a rewritten index leaves the old file in place until no request is reading it, so a host part-way through a download gets the whole of the old file; the file is removed within a few minutes of its last reader.
+For a while after a rebuild that refiltered the group, the old and new files are both on disk.
+A server that was killed or crashed leaves its files behind, and the next [`bodega serve`](#bodega-serve) removes them at startup, before it binds, with the proxy spool's own leftovers.
+A file in the spool that is changed on disk no longer matches the digest the signed `Release` names, so a host refuses it with `Hash Sum mismatch` rather than installing from it.
 
 **Rebuild cost while a hide is active.** The first rebuild after a hide is added or removed, or after the archive publishes a new `Packages`, refilters the indexes that change reaches: every index of every rewritten group for a hide change, since each one is filtered against the whole hide set, and only the changed index for an upstream change.
 Every other rebuild, the hourly one and the one each profile write triggers, reuses the filtered `Packages`, its gzip and both digests from the previous rebuild, so it costs fetching and parsing each `Release`, writing the new one and signing it.
@@ -7565,6 +7577,7 @@ A profile learned from a window that logged either line is missing those package
 
 `spool_dir`, `spool_max_artifact_bytes` and `spool_max_total_bytes` bound the disk the proxy spends copying upstream artifacts.
 An empty `spool_dir` means `{storage_path}/tmp`, `/var/lib/bodega/tmp` by default, and `bodega serve` refuses to start when it cannot create that directory or write in it.
+The apt indexes a [hidden mirrored version](#mirrored-apt-versions) is served from live there too, outside both ceilings.
 See [Large artifacts and the spool directory](#large-artifacts-and-the-spool-directory) for the two ceilings, what a refused client is told, and where the pressure is reported.
 
 #### `spool_max_artifact_bytes`
@@ -11550,6 +11563,9 @@ An absent key takes the default; `0` is an operator turning the bound off, which
 A `spool_max_artifact_bytes` above a non-zero `spool_max_total_bytes` is refused at config load, by every bodega command and not just `serve`: no artifact that large could ever be admitted, so every fetch over the budget would be refused naming the wrong key.
 Lowering the budget alone is the way that bites.
 A host with a 4 GiB spool volume needs both keys moved, or the artifact ceiling set to `0`, which leaves the shared budget as the only bound.
+
+**Rewritten apt indexes share the directory.** A server hiding a [mirrored apt version](#mirrored-apt-versions) serves the rewritten `Packages` from files in `spool_dir` for as long as the hide lasts.
+Neither ceiling counts them, and `used_bytes` below does not include them; [Where a rewrite lives](#mirrored-apt-versions) says how large they are and when they are removed.
 
 **`spool_dir` is a startup condition.** `bodega serve` creates the directory and writes a probe file in it before it binds, and refuses to start naming the path if either fails.
 Left to the first large fetch, a misplaced spool surfaces as an `ENOSPC` or a permission error inside one proxy request — on the filesystem that by default also holds [`audit_db`](#configuration) and the local store, which means the next thing to fail is something unrelated to the proxy.

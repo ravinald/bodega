@@ -18,7 +18,8 @@ import (
 )
 
 // A SIGKILL mid-fetch leaves its spool file behind, and nothing but startup
-// can tell it from a live one. The sweep must take those and nothing that
+// can tell it from a live one; so does one mid-way through serving a
+// rewritten apt index. The sweep must take those and nothing that
 // merely sits beside them: bodega move's parts, a directory, or what a
 // symlink points at.
 func TestStartSweepsSpoolLeftovers(t *testing.T) {
@@ -42,9 +43,11 @@ func TestStartSweepsSpoolLeftovers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	leftovers := []string{filepath.Join(dir, "bodega-upstream-111"), filepath.Join(dir, "bodega-upstream-222")}
+	// The third is a rewritten apt index a killed process was serving.
+	leftovers := []string{filepath.Join(dir, "bodega-upstream-111"), filepath.Join(dir, "bodega-upstream-222"), filepath.Join(dir, aptIndexFilePrefix+"333")}
 	write(leftovers[0], "12345")
 	write(leftovers[1], "123")
+	write(leftovers[2], "Package: x\n")
 	part := filepath.Join(dir, "move-abc.part")
 	write(part, "part")
 	subdir := filepath.Join(dir, "bodega-upstream-dir")
@@ -91,7 +94,7 @@ func TestStartSweepsSpoolLeftovers(t *testing.T) {
 	}
 	line := log[sweep:]
 	line = line[:strings.IndexByte(line, '\n')]
-	for _, want := range []string{"spool_dir=" + dir, "files=2", "bytes=8"} {
+	for _, want := range []string{"spool_dir=" + dir, "files=3", "bytes=19"} {
 		if !strings.Contains(line, want) {
 			t.Errorf("sweep line missing %q: %s", want, line)
 		}

@@ -307,6 +307,10 @@ func lockSpoolDir(dir string) (*os.File, error) {
 // call it before the listener opens, so no request of any live server can own
 // one.
 //
+// The rewritten apt indexes a hidden mirrored version is served from
+// (aptIndexFilePrefix) go too: they belong to the snapshot of the process that
+// wrote them, and the first rebuild writes its own.
+//
 // Only regular files go. A symlink is skipped rather than followed, and if a
 // file is swapped for one between the check and the removal, os.Remove unlinks
 // the link itself and never touches its target. The move-*.part files bodega
@@ -325,7 +329,8 @@ func sweepSpoolLeftovers(dir string, logger *slog.Logger) {
 	var removed int
 	var total int64
 	for _, e := range entries {
-		if !strings.HasPrefix(e.Name(), spoolFilePrefix) || !e.Type().IsRegular() {
+		ours := strings.HasPrefix(e.Name(), spoolFilePrefix) || strings.HasPrefix(e.Name(), aptIndexFilePrefix)
+		if !ours || !e.Type().IsRegular() {
 			continue
 		}
 		path := filepath.Join(dir, e.Name())

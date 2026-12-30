@@ -1,16 +1,22 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"log/slog"
 	"maps"
 	"net/http"
+	"os"
 	"path"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -251,7 +257,97 @@ func (s *Server) retryAptMirrorEvidence(ctx context.Context, indexes map[aptMirr
 
 // aptMirrorFilter is the filter a rewrite runs on an index it cannot reuse.
 // A variable so a test can count the calls.
-var aptMirrorFilter = filterAptParagraphs
+var aptMirrorFilter = spoolAptIndex
+
+// aptIndexFilePrefix names every file a rewrite writes in spool_dir. Nothing
+// else there starts with it, which is what lets startup sweep the files a
+// killed process left (sweepSpoolLeftovers).
+const aptIndexFilePrefix = "bodega-apt-index-"
+
+// aptIndexFile is one rewritten index held open in spool_dir.
+//
+// Nothing closes or removes it by hand. A rebuild that reuses an index shares
+// the file with the snapshot before it, and a request that loaded a replaced
+// snapshot may still be reading it, so the file has to outlive whichever of
+// those lets go of it last. A runtime cleanup closes and removes it once
+// nothing refers to it, the way the collector frees an index held in memory.
+// The runtime collects at least every two minutes, so a replaced rewrite
+// leaves spool_dir within minutes of its last reader.
+type aptIndexFile struct {
+	f *os.File
+}
+
+// aptIndexFileWriter writes one index file into spool_dir and hashes it on the
+// way, so the Release gets its size and SHA256 without the bytes being held.
+type aptIndexFileWriter struct {
+	f   *os.File
+	buf *bufio.Writer
+	sum hash.Hash
+	n   int64
+}
+
+func createAptIndexFile(dir string) (*aptIndexFileWriter, error) {
+	f, err := os.CreateTemp(dir, aptIndexFilePrefix+"*")
+	if err != nil {
+		return nil, fmt.Errorf("create a rewritten apt index in spool_dir: %w", err)
+	}
+	return &aptIndexFileWriter{f: f, buf: bufio.NewWriterSize(f, 64<<10), sum: sha256.New()}, nil
+}
+
+func (w *aptIndexFileWriter) Write(p []byte) (int, error) {
+	w.sum.Write(p)
+	w.n += int64(len(p))
+	return w.buf.Write(p)
+}
+
+// blob hands the written file to the snapshot, which from then on owns it.
+func (w *aptIndexFileWriter) blob() aptIndexBlob {
+	file := &aptIndexFile{f: w.f}
+	runtime.AddCleanup(file, func(f *os.File) {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+	}, w.f)
+	return aptIndexBlob{file: file, size: w.n, sum: hex.EncodeToString(w.sum.Sum(nil))}
+}
+
+func (w *aptIndexFileWriter) abort() {
+	_ = w.f.Close()
+	_ = os.Remove(w.f.Name())
+}
+
+// spoolAptIndex filters one upstream Packages into two files under dir, the
+// plain index and its gzip, and returns them with how many paragraphs it
+// dropped. Only the upstream body being filtered is in memory, so a rewrite's
+// peak is one index rather than its whole group, and what the snapshot then
+// serves costs disk rather than heap. A failure removes both files.
+func spoolAptIndex(dir string, index []byte, keep func(fields map[string]string) bool) (aptIndexBody, int, error) {
+	plain, err := createAptIndexFile(dir)
+	if err != nil {
+		return aptIndexBody{}, 0, err
+	}
+	gz, err := createAptIndexFile(dir)
+	if err != nil {
+		plain.abort()
+		return aptIndexBody{}, 0, err
+	}
+	zw := gzip.NewWriter(gz)
+	_, dropped, err := filterAptParagraphsTo(io.MultiWriter(plain, zw), index, keep)
+	if err == nil {
+		err = zw.Close()
+	}
+	if err == nil {
+		err = plain.buf.Flush()
+	}
+	if err == nil {
+		err = gz.buf.Flush()
+	}
+	if err != nil {
+		plain.abort()
+		gz.abort()
+		return aptIndexBody{}, 0, err
+	}
+	return aptIndexBody{plain: plain.blob(), gz: gz.blob()}, dropped, nil
+}
 
 // aptMirrorPass is what one rebuild's rewrites share: the hide set and the
 // indexes the previous snapshot served.
@@ -762,12 +858,12 @@ func (s *Server) aptMirrorRewrite(ctx context.Context, codename string, pass *ap
 				if read.notPublished {
 					continue
 				}
-				body, _, d, err := aptMirrorFilter(read.body, pass.hidden.permits)
+				body, d, err := aptMirrorFilter(s.spool.dir, read.body, pass.hidden.permits)
 				if err != nil {
 					return nil, 0, 0, fmt.Errorf("filter the upstream Packages for %s/%s/%s: %w", codename, comp.name, arch, err)
 				}
 				idx = aptMirrorIndex{
-					body: newAptIndexBody(body), dropped: d,
+					body: body, dropped: d,
 					evidence: s.aptMirrorEvidence(ctx, codename, key.path, key.upstreamSHA256, read.body),
 				}
 				refiltered++
@@ -796,6 +892,7 @@ func (s *Server) aptMirrorRewrite(ctx context.Context, codename string, pass *ap
 
 		notAutomatic:         release["NotAutomatic"],
 		butAutomaticUpgrades: release["ButAutomaticUpgrades"],
+		acquireByHash:        release["Acquire-By-Hash"],
 	}
 	if header.suite == "" {
 		header.suite = config.AptCodenameOf(codename)
