@@ -10,10 +10,10 @@ The Package support page on the project website lists what each package type sup
 All fifteen types serve their native clients through the proxy.
 Two ways of getting a new package into bodega cover fewer of them:
 
-| Workflow                          | Types                                                                          | What to do for the rest                                                                      |
-| --------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
-| Fetch a name nobody has cataloged | Every type except pypi; git, binary and helm only under an `open` namespace    | Catalog it first; see [Python and Helm](#python-and-helm)                                    |
-| Upload with the native client     | npm, pypi, maven, and oci, which takes Helm charts as well                     | Add a manifest entry and run the [build pipeline](usage.md#pipeline), where the type has one |
+| Workflow                          | Types                                                                                        | What to do for the rest                                                                      |
+| --------------------------------- | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Fetch a name nobody has cataloged | Every type; pypi only with its mode set; git, binary and helm only under an `open` namespace | Catalog it first; see [Python and Helm](#python-and-helm)                                    |
+| Upload with the native client     | npm, pypi, maven, and oci, which takes Helm charts as well                                   | Add a manifest entry and run the [build pipeline](usage.md#pipeline), where the type has one |
 
 [Publishing](usage.md#publishing) has the routes and the clients.
 OCI push is off until [`oci_local_registry`](usage.md#oci-push) is set.
@@ -21,13 +21,17 @@ The Package support page's Hosted column says `no` for oci because it scores pac
 
 ## Python and Helm
 
-bodega never fetches an uncataloged pypi distribution or Helm chart, whatever [`proxy_cache_enabled`](usage.md#configuration) says, except a chart from a [`helm_upstreams`](usage.md#helm_upstreams) repository in `open` mode.
+By default bodega never fetches an uncataloged pypi distribution or Helm chart, whatever [`proxy_cache_enabled`](usage.md#configuration) says.
 `pip install` needs its whole dependency closure in the catalog, and each new chart version needs its own entry.
 [Proxy/Cache](usage.md#proxycache) explains why.
 
+For pypi, turn `proxy_cache_enabled` on and set its admission mode: [`bodega policy mode set pypi open`](usage.md#bodega-policy-mode) proxies every uncataloged distribution through the per-version gates, and `listed` proxies each one an allow-list rule names.
+
+For Helm, name the chart repository in [`helm_upstreams`](usage.md#helm_upstreams) with `mode` set to `open`: bodega serves every chart that repository's index lists.
+A repository in `catalog` mode, the default, and `/helm/charts/` still need an entry for each chart.
+
 To build the catalog from what clients request, use [`bodega discover generate-manifests`](usage.md#bodega-discover) and [`bodega pkg import`](usage.md#bodega-pkg-import).
 Expect to repeat the round for each level of dependencies: `pip install requests` took three.
-[#463](https://github.com/ravinald/bodega/issues/463) and [#464](https://github.com/ravinald/bodega/issues/464) track opening these up.
 
 ## One operator
 
@@ -44,12 +48,17 @@ The `osv`, `upstream_provenance`, `name_similarity` and integration refusals can
 
 ## Alerting
 
-bodega sends nothing when it refuses a package or when someone requests an override.
-The client sees its install fail, and the operator finds out by looking.
+A [`notify`](usage.md#bodega-queue) block sends a signed webhook when a queue row opens or reopens and when an override is requested or applied.
+Without it, bodega sends nothing, and the operator finds out by looking.
 
-Poll [`bodega queue list`](usage.md#bodega-queue) and [`bodega policy report`](usage.md#bodega-policy-report) from your monitoring.
+The webhook does not cover everything:
+
+- A check in `warn` mode refuses nothing and opens no queue row, so it sends no event; read it in [`bodega policy report`](usage.md#bodega-policy-report).
+- Deliveries wait in memory, so a restart loses those not yet sent, and an event the receiver refuses with a 4xx, or still failing after five attempts, is dropped. Each drop writes a `notify` audit event, and the queue still holds the row.
+- There is no email; bridge the webhook to mail on the receiving side.
+
+Poll [`bodega queue list`](usage.md#bodega-queue) and [`bodega policy report`](usage.md#bodega-policy-report) from your monitoring for what the webhook does not send.
 Sending the audit trail to `syslog` or `jsonl` lets a log pipeline alert on it, but the policy report then has no table to read and exits with an error; see [Choosing a sink](usage.md#choosing-a-sink).
-[#466](https://github.com/ravinald/bodega/issues/466) tracks a webhook.
 
 ## Slow disks
 

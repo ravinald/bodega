@@ -1,16 +1,22 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
+	"io"
 	"log/slog"
 	"maps"
 	"net/http"
+	"os"
 	"path"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -184,10 +190,21 @@ type aptMirrorIndexKey struct {
 // read again, so this is the one copy the age gate can still be told about;
 // it is keyed by the immutable upstream digest through the index key, so a
 // later or delayed read of the same mutable path cannot replace it.
+//
+// unkept marks an index of a group that went back to proxy: it dropped
+// nothing, and its body was not kept, because nothing serves it. It is still
+// recorded so the next rebuild learns the group drops nothing without
+// filtering it again; a group that has to publish refilters it.
 type aptMirrorIndex struct {
 	body     aptIndexBody
 	dropped  int
 	evidence *aptIndexEvidence
+	unkept   bool
+}
+
+// withoutBody is idx as a group back on proxy keeps it.
+func (idx aptMirrorIndex) withoutBody() aptMirrorIndex {
+	return aptMirrorIndex{dropped: idx.dropped, evidence: idx.evidence, unkept: true}
 }
 
 // aptIndexEvidence is the parsed membership of one upstream Packages whose
@@ -251,7 +268,127 @@ func (s *Server) retryAptMirrorEvidence(ctx context.Context, indexes map[aptMirr
 
 // aptMirrorFilter is the filter a rewrite runs on an index it cannot reuse.
 // A variable so a test can count the calls.
-var aptMirrorFilter = filterAptParagraphs
+var aptMirrorFilter = spoolAptIndex
+
+// aptMirrorCount is the filter a rewrite runs to learn how many stanzas an
+// index drops without writing it (aptMirrorPass.countOnly). A variable so a
+// test can count the calls.
+var aptMirrorCount = func(index []byte, keep func(fields map[string]string) bool) (int, error) {
+	_, dropped, err := filterAptParagraphsTo(io.Discard, index, keep)
+	return dropped, err
+}
+
+// aptIndexFilePrefix names every file a rewrite writes in spool_dir. Nothing
+// else there starts with it, which is what lets startup sweep the files a
+// killed process left (sweepSpoolLeftovers).
+const aptIndexFilePrefix = "bodega-apt-index-"
+
+// aptIndexFile is one rewritten index held open in spool_dir.
+//
+// Nothing closes or removes it by hand. A rebuild that reuses an index shares
+// the file with the snapshot before it, and a request that loaded a replaced
+// snapshot may still be reading it, so the file has to outlive whichever of
+// those lets go of it last. A runtime cleanup closes and removes it once
+// nothing refers to it, the way the collector frees an index held in memory.
+// The runtime collects at least every two minutes, so a replaced rewrite
+// leaves spool_dir within minutes of its last reader.
+//
+// A file no snapshot ever served, one a rebuild filtered for a group that went
+// back to proxy or failed, is released at once instead (release).
+type aptIndexFile struct {
+	f       *os.File
+	cleanup runtime.Cleanup
+}
+
+// release closes and removes a file no snapshot serves. The cleanup is
+// stopped first, so it cannot later remove a file a new rewrite created under
+// the same name.
+func (f *aptIndexFile) release() {
+	if f == nil {
+		return
+	}
+	f.cleanup.Stop()
+	_ = f.f.Close()
+	_ = os.Remove(f.f.Name())
+}
+
+// release frees both files of a body no snapshot serves.
+func (b aptIndexBody) release() {
+	b.plain.file.release()
+	b.gz.file.release()
+}
+
+// aptIndexFileWriter writes one index file into spool_dir and hashes it on the
+// way, so the Release gets its size and SHA256 without the bytes being held.
+type aptIndexFileWriter struct {
+	f   *os.File
+	buf *bufio.Writer
+	sum hash.Hash
+	n   int64
+}
+
+func createAptIndexFile(dir string) (*aptIndexFileWriter, error) {
+	f, err := os.CreateTemp(dir, aptIndexFilePrefix+"*")
+	if err != nil {
+		return nil, fmt.Errorf("create a rewritten apt index in spool_dir: %w", err)
+	}
+	return &aptIndexFileWriter{f: f, buf: bufio.NewWriterSize(f, 64<<10), sum: sha256.New()}, nil
+}
+
+func (w *aptIndexFileWriter) Write(p []byte) (int, error) {
+	w.sum.Write(p)
+	w.n += int64(len(p))
+	return w.buf.Write(p)
+}
+
+// blob hands the written file to the snapshot, which from then on owns it.
+func (w *aptIndexFileWriter) blob() aptIndexBlob {
+	file := &aptIndexFile{f: w.f}
+	file.cleanup = runtime.AddCleanup(file, func(f *os.File) {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+	}, w.f)
+	return aptIndexBlob{file: file, size: w.n, sum: hex.EncodeToString(w.sum.Sum(nil))}
+}
+
+func (w *aptIndexFileWriter) abort() {
+	_ = w.f.Close()
+	_ = os.Remove(w.f.Name())
+}
+
+// spoolAptIndex filters one upstream Packages into two files under dir, the
+// plain index and its gzip, and returns them with how many paragraphs it
+// dropped. Only the upstream body being filtered is in memory, so a rewrite's
+// peak is one index rather than its whole group, and what the snapshot then
+// serves costs disk rather than heap. A failure removes both files.
+func spoolAptIndex(dir string, index []byte, keep func(fields map[string]string) bool) (aptIndexBody, int, error) {
+	plain, err := createAptIndexFile(dir)
+	if err != nil {
+		return aptIndexBody{}, 0, err
+	}
+	gz, err := createAptIndexFile(dir)
+	if err != nil {
+		plain.abort()
+		return aptIndexBody{}, 0, err
+	}
+	zw := gzip.NewWriter(gz)
+	_, dropped, err := filterAptParagraphsTo(io.MultiWriter(plain, zw), index, keep)
+	if err == nil {
+		err = zw.Close()
+	}
+	if err == nil {
+		err = plain.buf.Flush()
+	}
+	if err == nil {
+		err = gz.buf.Flush()
+	}
+	if err != nil {
+		plain.abort()
+		gz.abort()
+		return aptIndexBody{}, 0, err
+	}
+	return aptIndexBody{plain: plain.blob(), gz: gz.blob()}, dropped, nil
+}
 
 // aptMirrorPass is what one rebuild's rewrites share: the hide set and the
 // indexes the previous snapshot served.
@@ -267,6 +404,19 @@ type aptMirrorPass struct {
 	upstreamDate time.Time
 	lastServed   time.Time
 	servedDate   time.Time
+
+	// refilterUnkept makes an unkept index count as absent, for a group that
+	// has to publish. Without it an unkept index is reused for its drop count
+	// alone and the rewrite builds no index (partial).
+	refilterUnkept bool
+	partial        bool
+	// countOnly counts what each index drops and writes nothing, for a
+	// group not yet known to publish. A group the hide does not reach is
+	// then never written to spool_dir; one that publishes is filtered again.
+	countOnly bool
+	// fresh collects every body this rebuild filtered for the group, so one
+	// that ends up served by nothing is released at once.
+	fresh *[]aptIndexBody
 }
 
 // aptMirrorRewriteDate is the Date: of a rewrite built at date from an
@@ -303,6 +453,9 @@ func (p *aptMirrorPass) reuse(key aptMirrorIndexKey) (aptMirrorIndex, bool) {
 		return aptMirrorIndex{}, false
 	}
 	idx, ok := p.prev[key]
+	if ok && idx.unkept && p.refilterUnkept {
+		return aptMirrorIndex{}, false
+	}
 	return idx, ok
 }
 
@@ -431,12 +584,23 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 		if !mayHold && !promised && (len(hidden) == 0 || unsigned) {
 			continue
 		}
+		var fresh []aptIndexBody
+		// releaseFresh removes what this rebuild filtered for a group no
+		// snapshot will serve, rather than leaving it in spool_dir until a
+		// collection. A full spool volume is then at most one group over.
+		releaseFresh := func() {
+			for _, body := range fresh {
+				body.release()
+			}
+			fresh = nil
+		}
 		// fail decides every group whose rewrite this rebuild cannot publish:
 		// the previous rewrite keeps serving if there was one; a group hosts
 		// may hold a rewrite of answers 503, since the archive's Release is
 		// signed with a key they do not trust or dated before what they hold;
 		// any other group goes back to proxy.
 		fail := func(reason string, err error) {
+			releaseFresh()
 			if carried := prev.mirrorGroup(group); carried != nil {
 				s.logger.Error(reason, "group", strings.Join(group, " "), "carried", true, "error", err)
 				maps.Copy(out, carried)
@@ -470,24 +634,58 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 		built := map[aptMirrorIndexKey]aptMirrorIndex{}
 		dropped, refiltered := 0, 0
 		var failed error
-		for _, codename := range group {
-			// A pocket may sit in another archive than its base (Debian's
-			// security archive), and a hide applies per archive, so each
-			// member filters with its own archive's set. The group is still
-			// rewritten and signed as one below, since one client stanza
-			// names every member under a single Signed-By:.
-			memberHidden := hidden.in(s.cfg.AptArchiveOf(codename))
-			pass := &aptMirrorPass{hidden: memberHidden, hideSet: memberHidden.digest(), prev: prevIndexes, lastServed: served[codename]}
-			idx, d, n, err := s.aptMirrorRewrite(ctx, codename, pass, built, date, validUntil)
-			if err != nil {
-				failed = fmt.Errorf("%s: %w", codename, err)
-				break
+		// rewrite builds every member. With refilterUnkept false, an index
+		// the last rebuild found drops nothing is counted without being
+		// filtered, and a member reusing one builds no index (partial); with
+		// countOnly, so is every index this pass filters.
+		rewrite := func(refilterUnkept, countOnly bool) (partial bool) {
+			dropped = 0
+			// A rerun reuses what the first pass already filtered.
+			from := prevIndexes
+			if refilterUnkept {
+				from = maps.Clone(prevIndexes)
+				if from == nil {
+					from = map[aptMirrorIndexKey]aptMirrorIndex{}
+				}
+				for key, idx := range built {
+					if !idx.unkept {
+						from[key] = idx
+					}
+				}
 			}
-			indexes[codename] = idx
-			upstreamDates[codename] = pass.upstreamDate
-			servedDates[codename] = pass.servedDate
-			dropped += d
-			refiltered += n
+			for _, codename := range group {
+				// A pocket may sit in another archive than its base (Debian's
+				// security archive), and a hide applies per archive, so each
+				// member filters with its own archive's set. The group is still
+				// rewritten and signed as one below, since one client stanza
+				// names every member under a single Signed-By:.
+				memberHidden := hidden.in(s.cfg.AptArchiveOf(codename))
+				pass := &aptMirrorPass{
+					hidden: memberHidden, hideSet: memberHidden.digest(), prev: from, lastServed: served[codename],
+					refilterUnkept: refilterUnkept, countOnly: countOnly, fresh: &fresh,
+				}
+				idx, d, n, err := s.aptMirrorRewrite(ctx, codename, pass, built, date, validUntil)
+				if err != nil {
+					failed = fmt.Errorf("%s: %w", codename, err)
+					return partial
+				}
+				indexes[codename] = idx
+				upstreamDates[codename] = pass.upstreamDate
+				servedDates[codename] = pass.servedDate
+				dropped += d
+				refiltered += n
+				partial = partial || pass.partial
+			}
+			return partial
+		}
+		// A group not yet known to publish is counted first and written only
+		// if it turns out to: the spool then holds the groups that are
+		// served, not every group a rebuild reads.
+		partial := rewrite(false, !mayHold && !promised)
+		mustPublish := failed == nil && (dropped > 0 || (!servedKnown && mayHold) || promised ||
+			aptMirrorHeld(group, served, servedKnown, prev, upstreamDates))
+		if mustPublish && partial {
+			rewrite(true, false)
 		}
 		publish := func() {
 			sign := s.aptSign.Load()
@@ -519,11 +717,18 @@ func (s *Server) aptMirrorRewrites(ctx context.Context, hidden aptHidesByArchive
 			s.logger.Info("rewrote and re-signed a mirrored apt group to drop hidden versions",
 				"group", strings.Join(group, " "), "dropped", dropped, "refiltered", refiltered)
 			publish()
-		case !servedKnown && mayHold, promised, aptMirrorHeld(group, served, servedKnown, prev, upstreamDates):
+		case mustPublish:
 			s.logger.Info("kept a mirrored apt group bodega-signed with nothing hidden, because its upstream Release is not newer than the rewrite hosts may hold",
 				"group", strings.Join(group, " "))
 			publish()
 		default:
+			// Back to proxy. Each index is remembered as dropping nothing, so
+			// the next rebuild does not filter it again, and what this one
+			// wrote for it leaves spool_dir now.
+			releaseFresh()
+			for key, idx := range built {
+				reusable[key] = idx.withoutBody()
+			}
 			s.clearAptMirrorRewriteDates(ctx, group, served)
 		}
 	}
@@ -762,13 +967,22 @@ func (s *Server) aptMirrorRewrite(ctx context.Context, codename string, pass *ap
 				if read.notPublished {
 					continue
 				}
-				body, _, d, err := aptMirrorFilter(read.body, pass.hidden.permits)
-				if err != nil {
-					return nil, 0, 0, fmt.Errorf("filter the upstream Packages for %s/%s/%s: %w", codename, comp.name, arch, err)
-				}
-				idx = aptMirrorIndex{
-					body: newAptIndexBody(body), dropped: d,
-					evidence: s.aptMirrorEvidence(ctx, codename, key.path, key.upstreamSHA256, read.body),
+				evidence := s.aptMirrorEvidence(ctx, codename, key.path, key.upstreamSHA256, read.body)
+				if pass.countOnly {
+					d, err := aptMirrorCount(read.body, pass.hidden.permits)
+					if err != nil {
+						return nil, 0, 0, fmt.Errorf("filter the upstream Packages for %s/%s/%s: %w", codename, comp.name, arch, err)
+					}
+					idx = aptMirrorIndex{dropped: d, evidence: evidence, unkept: true}
+				} else {
+					body, d, err := aptMirrorFilter(s.spool.dir, read.body, pass.hidden.permits)
+					if err != nil {
+						return nil, 0, 0, fmt.Errorf("filter the upstream Packages for %s/%s/%s: %w", codename, comp.name, arch, err)
+					}
+					idx = aptMirrorIndex{body: body, dropped: d, evidence: evidence}
+					if pass.fresh != nil {
+						*pass.fresh = append(*pass.fresh, body)
+					}
 				}
 				refiltered++
 			}
@@ -777,12 +991,21 @@ func (s *Server) aptMirrorRewrite(ctx context.Context, codename string, pass *ap
 				built[key] = idx
 			}
 			dropped += idx.dropped
+			if idx.unkept {
+				pass.partial = true
+				continue
+			}
 			if bodies[comp.name] == nil {
 				bodies[comp.name] = map[string]aptIndexBody{}
 				components = append(components, comp.name)
 			}
 			bodies[comp.name][arch] = idx.body
 		}
+	}
+	if pass.partial {
+		// Some index was reused for its drop count alone, so there is no
+		// whole index to build; the caller refilters if the group publishes.
+		return nil, dropped, refiltered, nil
 	}
 	if len(bodies) == 0 {
 		return nil, 0, 0, fmt.Errorf("%s publishes none of the architectures its Release names in any component bodega mirrors", codename)
@@ -796,6 +1019,7 @@ func (s *Server) aptMirrorRewrite(ctx context.Context, codename string, pass *ap
 
 		notAutomatic:         release["NotAutomatic"],
 		butAutomaticUpgrades: release["ButAutomaticUpgrades"],
+		acquireByHash:        release["Acquire-By-Hash"],
 	}
 	if header.suite == "" {
 		header.suite = config.AptCodenameOf(codename)

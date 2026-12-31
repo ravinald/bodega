@@ -35,6 +35,11 @@ existed. Open admission is admission by criteria: no person approves each
 name, and the gates decide each version. unset returns an ecosystem to that
 default; a mode set to open stays open after allow-list rules are added.
 
+With proxy_cache_enabled on, a pypi mode set here also proxies a
+distribution no manifest entry names: every one in open mode, each one a
+rule names in listed mode. With no mode set, or proxy_cache_enabled off,
+pypi serves only cataloged distributions.
+
   bodega policy mode list
   bodega policy mode set npm open
   bodega policy mode set pypi listed

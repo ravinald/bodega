@@ -483,23 +483,36 @@ func aptProfilePermits(p *entitle.Profile, fields map[string]string) bool {
 // reasons filterAptPackages gives.
 func filterAptParagraphs(index []byte, keep func(fields map[string]string) bool) (out []byte, kept, dropped int, err error) {
 	var buf bytes.Buffer
+	if kept, dropped, err = filterAptParagraphsTo(&buf, index, keep); err != nil {
+		return nil, kept, dropped, err
+	}
+	// The buffer grew by doubling, so its slice can hold up to twice what it
+	// wrote. The caller keeps the result for as long as it serves it.
+	return bytes.Clone(buf.Bytes()), kept, dropped, nil
+}
+
+// filterAptParagraphsTo is filterAptParagraphs writing to w as it goes.
+func filterAptParagraphsTo(w io.Writer, index []byte, keep func(fields map[string]string) bool) (kept, dropped int, err error) {
+	var writeErr error
 	err = deb822.ParseStreamRaw(bytes.NewReader(index), func(raw []byte, fields map[string]string) error {
 		if !keep(fields) {
 			dropped++
 			return nil
 		}
 		kept++
-		buf.Write(raw)
-		buf.WriteByte('\n')
-		return nil
+		if _, writeErr = w.Write(raw); writeErr == nil {
+			_, writeErr = w.Write([]byte{'\n'})
+		}
+		return writeErr
 	})
+	if writeErr != nil {
+		return kept, dropped, fmt.Errorf("write the filtered index: %w", writeErr)
+	}
 	if err != nil {
-		return nil, kept, dropped, fmt.Errorf("paragraph %d does not parse, and everything after it would be missing from an index bodega signs: %w",
+		return kept, dropped, fmt.Errorf("paragraph %d does not parse, and everything after it would be missing from an index bodega signs: %w",
 			kept+dropped+1, err)
 	}
-	// The buffer grew by doubling, so its slice can hold up to twice what it
-	// wrote. The caller keeps the result for as long as it serves it.
-	return bytes.Clone(buf.Bytes()), kept, dropped, nil
+	return kept, dropped, nil
 }
 
 // aptUpstreamComponent is one component a filtered codename carries, the
@@ -1246,9 +1259,11 @@ func (s *Server) aptProfileIndexLists(p *entitle.Profile, key string) bool {
 		if profile != p.Name() || idx == nil || s.cfg.AptArchiveOf(snap.profileBases[codename]) != archive {
 			continue
 		}
+		// A filtered codename is generated in memory; only a mirrored
+		// rewrite is file-backed.
 		for _, arches := range idx.packages {
-			for _, body := range arches {
-				if bytes.HasPrefix(body, line[1:]) || bytes.Contains(body, line) {
+			for _, blob := range arches {
+				if body := blob.mem; bytes.HasPrefix(body, line[1:]) || bytes.Contains(body, line) {
 					return true
 				}
 			}

@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -207,5 +209,174 @@ func TestRepublishedIndexSurvivesTheFirstCachedWheel(t *testing.T) {
 	}
 	if after := up.paths(); len(after) != before {
 		t.Errorf("upstream saw %v, want nothing after %d: the cached wheel must serve from storage", after[before:], before)
+	}
+}
+
+// Issue #463: a distribution no entry names proxies as a version-less proxy
+// entry would, but only once an operator set pypi's admission mode, and then
+// for a name that mode admits. With no mode set pypi is open by the allow-list's
+// reading and still catalog-only, which is why the default with a rule naming
+// six is a case: deciding on the mode in effect would open it.
+func TestPypiUncatalogedDistributionFollowsTheSetMode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mode     string // "" sets none
+		rule     string // "" adds none
+		open     bool
+		decision string
+	}{
+		{name: "default", open: false},
+		{name: "default with a rule naming it", rule: "six", open: false},
+		{name: "listed without a rule naming it", mode: audit.ModeListed, rule: "flask", open: false},
+		{name: "listed with a rule naming it", mode: audit.ModeListed, rule: "six", open: true, decision: audit.DecisionAllowed},
+		{name: "open", mode: audit.ModeOpen, open: true, decision: audit.DecisionNoPolicy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := proxyingServer(t)
+			up := newRecordingUpstream(t)
+			up.route("/simple/six/", upstreamSimpleIndex(up.ts.URL))
+			up.route(testWheelRel, wheelBytes)
+			s.cfg.PypiUpstream = up.ts.URL
+			if tc.mode != "" {
+				if err := s.auditDB.SetAdmissionMode(t.Context(), audit.AdmissionMode{Ecosystem: manifest.TypePypi, Mode: tc.mode}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.rule != "" {
+				if err := s.auditDB.InsertPolicy(t.Context(), audit.PolicyInfo{
+					ID: "pypi-allow-" + tc.rule, RegistryType: manifest.TypePypi, RuleKind: policy.KindPackage, Pattern: tc.rule,
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.policy.Invalidate()
+
+			indexStatus, index := getStatusAndBody(t, s, "/pypi/simple/six/")
+			wheelStatus, wheel := getStatusAndBody(t, s, "/pypi/wheels/"+testWheel)
+			if !tc.open {
+				if indexStatus != http.StatusNotFound || wheelStatus != http.StatusNotFound {
+					t.Fatalf("index = %d, wheel = %d, want 404 for both: pypi stays catalog-only here", indexStatus, wheelStatus)
+				}
+				if !strings.Contains(index, "bodega pkg create pypi six") {
+					t.Errorf("index body = %q, want the catalog command", index)
+				}
+				if got := up.paths(); len(got) != 0 {
+					t.Errorf("upstream saw %v, want nothing", got)
+				}
+				return
+			}
+			if indexStatus != http.StatusOK {
+				t.Fatalf("index = %d, want 200 (body %q)", indexStatus, index)
+			}
+			if want := `href="/pypi/wheels/` + testWheel + `#sha256=` + wheelSHA256() + `"`; !strings.Contains(index, want) {
+				t.Errorf("index = %q, want the republished href %s", index, want)
+			}
+			if wheelStatus != http.StatusOK || wheel != wheelBytes {
+				t.Fatalf("wheel = %d %q, want 200 and the fixture's bytes; upstream saw %v", wheelStatus, wheel, up.paths())
+			}
+			waitForBinaryRows(t, s, tc.decision, 1)
+		})
+	}
+}
+
+// Ravi on #463: a wheel fill reads the simple page the index route cached
+// rather than fetching it again, so an install costs one index fetch per
+// distribution. The JSON case serves only JSON, the form pip and uv ask for,
+// so the fill can resolve the file only from the cached page.
+func TestPypiWheelFillReadsTheCachedIndex(t *testing.T) {
+	jsonPage := func(fixtureURL string) string {
+		return `{"meta":{"api-version":"1.1"},"name":"six","files":[{"filename":"` + testWheel + `","url":"` +
+			fixtureURL + testWheelRel + `","hashes":{"sha256":"` + wheelSHA256() + `"}}]}`
+	}
+	for _, tc := range []struct {
+		name   string
+		accept string
+		page   func(string) string
+	}{
+		{"html", "text/html", upstreamSimpleIndex},
+		{"json", pypiSimpleJSON, jsonPage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := proxyingServer(t)
+			up := newRecordingUpstream(t)
+			up.route("/simple/six/", tc.page(up.ts.URL))
+			up.route(testWheelRel, wheelBytes)
+			s.cfg.PypiUpstream = up.ts.URL
+			seedProxyPypi(t, s, "six", up.ts.URL)
+
+			if rec := getPath(s, "/pypi/simple/six/", "Accept", tc.accept); rec.Code != http.StatusOK {
+				t.Fatalf("index = %d, want 200 (body %q)", rec.Code, rec.Body.String())
+			}
+			if rec := getPath(s, "/pypi/wheels/"+testWheel); rec.Code != http.StatusOK || rec.Body.String() != wheelBytes {
+				t.Fatalf("wheel = %d %q, want 200 and the fixture's bytes; upstream saw %v", rec.Code, rec.Body.String(), up.paths())
+			}
+			if n := up.hits("/simple/six/"); n != 1 {
+				t.Errorf("upstream served the simple index %d times, want 1: the fill must read the cached page (saw %v)", n, up.paths())
+			}
+		})
+	}
+}
+
+// failingReads is a manifest backend whose every read fails.
+type failingReads struct{ manifest.Backend }
+
+func (failingReads) Read(context.Context, string) ([]byte, error) {
+	return nil, errors.New("503 SlowDown")
+}
+
+// A catalog read that fails says nothing about whether an entry names the
+// distribution, so open mode must not fetch it: the entry may hide it, or
+// hold a private package of the same name.
+func TestPypiOpenModeFetchesNothingOnAFailedCatalogRead(t *testing.T) {
+	s := proxyingServer(t)
+	up := newRecordingUpstream(t)
+	up.route("/simple/six/", upstreamSimpleIndex(up.ts.URL))
+	up.route(testWheelRel, wheelBytes)
+	s.cfg.PypiUpstream = up.ts.URL
+	if err := s.auditDB.SetAdmissionMode(t.Context(), audit.AdmissionMode{Ecosystem: manifest.TypePypi, Mode: audit.ModeOpen}); err != nil {
+		t.Fatal(err)
+	}
+	s.policy.Invalidate()
+	s.store = manifest.NewStore(failingReads{Backend: &manifest.LocalBackend{Dir: t.TempDir()}})
+	for _, p := range []string{"/pypi/simple/six/", "/pypi/wheels/" + testWheel} {
+		if status, body := getStatusAndBody(t, s, p); status != http.StatusBadGateway {
+			t.Errorf("GET %s = %d %.80q, want 502", p, status, body)
+		}
+	}
+	if got := up.paths(); len(got) != 0 {
+		t.Errorf("upstream saw %v, want nothing", got)
+	}
+}
+
+// An uncataloged distribution fetches only with proxy_cache_enabled on, as
+// npm's uncataloged path does, so an install that keeps upstream fetching off
+// and set pypi's mode earlier fetches nothing on upgrade. The 404 names the
+// setting. A cataloged proxy entry still fetches.
+func TestPypiOpenModeFetchesNothingWithTheCacheOff(t *testing.T) {
+	s := proxyingServer(t)
+	s.cache.Enabled = false
+	up := newRecordingUpstream(t)
+	up.route("/simple/six/", upstreamSimpleIndex(up.ts.URL))
+	up.route(testWheelRel, wheelBytes)
+	s.cfg.PypiUpstream = up.ts.URL
+	if err := s.auditDB.SetAdmissionMode(t.Context(), audit.AdmissionMode{Ecosystem: manifest.TypePypi, Mode: audit.ModeOpen}); err != nil {
+		t.Fatal(err)
+	}
+	s.policy.Invalidate()
+
+	status, body := getStatusAndBody(t, s, "/pypi/simple/six/")
+	if status != http.StatusNotFound || !strings.Contains(body, "proxy_cache_enabled is on") {
+		t.Errorf("index = %d %q, want 404 naming proxy_cache_enabled", status, body)
+	}
+	if status, body := getStatusAndBody(t, s, "/pypi/wheels/"+testWheel); status != http.StatusNotFound {
+		t.Errorf("wheel = %d %q, want 404", status, body)
+	}
+	if got := up.paths(); len(got) != 0 {
+		t.Fatalf("upstream saw %v, want nothing with proxy_cache_enabled off", got)
+	}
+
+	seedProxyPypi(t, s, "six", up.ts.URL)
+	if status, body := getStatusAndBody(t, s, "/pypi/wheels/"+testWheel); status != http.StatusOK || body != wheelBytes {
+		t.Errorf("cataloged proxy entry wheel = %d %q, want 200: a proxy entry fetches whatever proxy_cache_enabled says", status, body)
 	}
 }

@@ -2043,7 +2043,7 @@ func isZeroJSON(raw json.RawMessage) bool {
 // postureChecks names the server-posture rows in the order doctor prints them.
 // The set is fixed so the table has the same shape on a host with an install
 // and one without, which is what lets a pipeline diff the output.
-var postureChecks = []string{"policy-coverage", "policy-ignored", "policy-ecosystem", "policy-mode", "override-single-operator", "token-scope"}
+var postureChecks = []string{"policy-coverage", "policy-ignored", "policy-ecosystem", "policy-mode", "override-single-operator", "notify-webhook", "token-scope"}
 
 // postureStore is the read surface the posture checks need. An interface so
 // they can be driven against a store built by hand, without a config file or
@@ -2157,8 +2157,9 @@ func serverPosture(ctx context.Context, store postureStore, cfg *config.Config) 
 		policyCoverage(rules, ages, osvs, provs),
 		policyIgnored(ages, osvs, provs),
 		policyEcosystem(ages, osvs),
-		policyMode(rules, modes),
+		policyMode(rules, modes, cfg != nil && cfg.ProxyCacheEnabled),
 		overrideSingleOperator(cfg),
+		notifyWebhook(cfg),
 	}
 	tokens, err := store.ListTokens(ctx)
 	if err != nil {
@@ -2187,6 +2188,25 @@ func overrideSingleOperator(cfg *config.Config) host.Finding {
 	f.Detail = fmt.Sprintf("override_single_operator lists %s: one operator can release a version refused by it from the queue alone",
 		strings.Join(cfg.OverrideSingleOperator, ", "))
 	f.Remediation = "remove override_single_operator from config.json once a second person holds approve"
+	return f
+}
+
+// notifyWebhook warns when the notify block posts to a URL that is not
+// https: every delivery carries the requesting identity and client address,
+// and its signature proves who sent it but hides nothing.
+func notifyWebhook(cfg *config.Config) host.Finding {
+	f := host.Finding{Check: "notify-webhook", Status: host.StatusOK, Detail: "notify is off: no webhook is configured"}
+	if cfg == nil || cfg.Notify == nil {
+		return f
+	}
+	u, err := url.Parse(cfg.Notify.WebhookURL)
+	if err == nil && u.Scheme == "https" {
+		f.Detail = "notify posts to https://" + u.Host
+		return f
+	}
+	f.Status = host.StatusWarn
+	f.Detail = "notify.webhook_url is not https: each delivery's identity, client address and package cross the network readable"
+	f.Remediation = "point notify.webhook_url at an https URL"
 	return f
 }
 
@@ -2336,7 +2356,7 @@ func approveReach(tokens []audit.TokenInfo, binds []audit.IdentityBinding, cfg *
 // rules has always behaved and turning it into a finding would change the
 // exit status of every install that runs doctor in CI. The row is where an
 // operator learns which open ecosystems were decided and which were not.
-func policyMode(rules []audit.PolicyInfo, modes []audit.AdmissionMode) host.Finding {
+func policyMode(rules []audit.PolicyInfo, modes []audit.AdmissionMode, proxyCache bool) host.Finding {
 	f := host.Finding{Check: "policy-mode", Status: host.StatusOK}
 	hasRules := map[string]bool{}
 	for _, r := range rules {
@@ -2355,17 +2375,31 @@ func policyMode(rules []audit.PolicyInfo, modes []audit.AdmissionMode) host.Find
 			byDefault = append(byDefault, eco)
 		}
 	}
+	// A set pypi mode proxies distributions no entry names, which it did not
+	// before #463, so an install that set one earlier starts fetching on
+	// upgrade. The row says so for as long as it holds. Only with
+	// proxy_cache_enabled on: off, the server fetches no uncataloged name.
+	pypi := ""
+	switch {
+	case !proxyCache:
+	case set[manifest.TypePypi] == audit.ModeOpen:
+		pypi = "; pypi is set open, so a distribution no manifest entry names is fetched from pypi_upstream"
+	case set[manifest.TypePypi] == audit.ModeListed && hasRules[manifest.TypePypi]:
+		pypi = "; pypi is set listed, so a distribution no manifest entry names is fetched from pypi_upstream when an allow-list rule names it"
+	}
 	if len(byDefault) == 0 {
 		f.Detail = "every open ecosystem was set open with `bodega policy mode set`"
 		if len(chosen) == 0 {
 			f.Detail = "no ecosystem is in open admission mode"
 		}
+		f.Detail += pypi
 		return f
 	}
 	f.Detail = "open because it has no allow-list rules, not because a mode was set: " + strings.Join(byDefault, ", ")
 	if len(chosen) > 0 {
 		f.Detail += "; set open: " + strings.Join(chosen, ", ")
 	}
+	f.Detail += pypi
 	f.Remediation = "bodega policy mode set " + byDefault[0] + " open to record the choice, or listed to admit only allow-listed names"
 	return f
 }

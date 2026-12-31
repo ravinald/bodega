@@ -752,8 +752,9 @@ What changes on the host:
 - The stanza for that codename names bodega's keyring (`Signed-By: /etc/apt/keyrings/bodega-archive-keyring.gpg`) in place of the distro keyring.
   [`bodega doctor --write-apt-sources`](#bodega-doctor) installs the new stanza and the keyring together.
   A host still carrying the old stanza fails `apt update` with a signature error on that codename until it is rewritten.
-- The rewritten `Release` lists `Packages` alone, so `Translation-*`, `Contents-*` and the `by-hash` tree are not served for that codename.
+- The rewritten `Release` lists `Packages` and `Packages.gz` alone, so `Translation-*` and `Contents-*` are not served for that codename.
   A filtered codename has the same limit.
+  Both files are also served under `by-hash/SHA256/`, with the same bytes as the named path, and the `Release` keeps the archive's `Acquire-By-Hash`, so a host that fetched the archive by hash goes on doing so.
 - The chain of trust ends at the archive's TLS certificate rather than at its signing key, as it does for a filtered codename.
   See [docs/threat-model.md](threat-model.md).
 - The rewritten `Release` is dated 24 hours before the rebuild, as every `Release` bodega generates is, unless the archive's own `Release` is newer than that.
@@ -777,11 +778,36 @@ The archive's own `InRelease` is no substitute: hosts holding the rewrite trust 
 The pool keeps refusing hidden versions meanwhile.
 When the group does return to the archive's `InRelease`, the host's stanza has to go back to the distro keyring with it.
 
+**Where a rewrite lives.** The rewritten `Packages` and `Packages.gz` are files under [`spool_dir`](#spool_dir), named `bodega-apt-index-*`, not copies in memory.
+bodega writes and hashes each one as it filters the upstream index, so a rewrite holds one upstream `Packages` in memory at a time rather than its whole group, and serving it costs disk rather than heap; [Hiding a mirrored version](sizing.md#hiding-a-mirrored-version) has the measured peaks.
+
+Settled, they take about what the hidden group's plain and gzip `Packages` take upstream, for every architecture the archive publishes: about 240 MB for noble with its `-updates` and `-security` from `archive.ubuntu.com`.
+Groups the hide set does not reach are never written there: a rebuild counts what each of their indexes drops without writing it, and writes only a group that drops something or has to stay bodega-signed.
+So the first rebuild after a start peaks at the settled size, and so does a rebuild with nothing changed.
+A rebuild that refilters the hidden group, after a hide is added or removed or the archive publishes a new `Packages`, holds the old files and the new ones together until the old ones are released, up to twice the settled size: about 490 MB for that noble group.
+
+They do not count toward [`spool_max_total_bytes`](#spool_max_total_bytes), which bounds proxy fetches in flight: a rewrite is served for as long as the hide lasts, so charging it there would refuse fetches for that whole time.
+Size the spool volume for twice the settled size as well as for proxy fetches.
+
+A rebuild that replaces a rewritten index leaves the old file in place until no request is reading it, so a host part-way through a download gets the whole of the old file; the file is removed within a few minutes of its last reader.
+For a while after a rebuild that refiltered the group, the old and new files are both on disk.
+A clean stop removes them once the listener has drained.
+A server that was killed or crashed leaves its files behind, and the next [`bodega serve`](#bodega-serve) removes them at startup, before it binds, with the proxy spool's own leftovers.
+A file in the spool that is changed on disk no longer matches the digest the signed `Release` names, so a host refuses it with `Hash Sum mismatch` rather than installing from it.
+
+**A full spool volume fails the rewrite, not the hosts' indexes.** A write that fails while a group is filtered fails that group's rewrite, and its files are removed at once.
+The group then goes where any failed rewrite goes: the previous rewrite keeps serving if this process published one; a group hosts may hold a rewrite of, with none published since the server started, answers 503 for its `InRelease`, `Release` and `Release.gpg`; any other group is proxied as the archive publishes it.
+The pool keeps refusing the hidden version throughout, and the error log names the group and the write that failed.
+The case to size against is a restart: the first rebuild after it has no previous rewrite to keep serving, so a group the hide reaches answers 503 until the volume has room.
+
 **Rebuild cost while a hide is active.** The first rebuild after a hide is added or removed, or after the archive publishes a new `Packages`, refilters the indexes that change reaches: every index of every rewritten group for a hide change, since each one is filtered against the whole hide set, and only the changed index for an upstream change.
 Every other rebuild, the hourly one and the one each profile write triggers, reuses the filtered `Packages`, its gzip and both digests from the previous rebuild, so it costs fetching and parsing each `Release`, writing the new one and signing it.
 
 An index is reused only while the `SHA256` its upstream `Release` publishes is unchanged.
-A proxied group keeps nothing to reuse, so a hide set that reaches one group still has every other mirrored group read and filtered at each rebuild to confirm it drops nothing.
+A group the hide set does not reach is parsed once, to learn that it drops nothing, and goes back to proxy.
+The next rebuild remembers that under the same digests and hide set, so it is not parsed again until one of them changes.
+If that change brings a hidden version into one of its indexes, the group is filtered whole into `spool_dir` and published.
+A group that does drop something is parsed twice on the rebuild that first finds it: once to count, once to write.
 
 With no apt signing key installed, bodega does not rewrite the index, because an unsigned rewrite would need `[trusted=yes]` on every host.
 The pool still refuses the version, and the server logs an error saying the index still lists it.
@@ -1772,7 +1798,7 @@ See [Audit Trail](#audit-trail).
 | `--kind`     |         | `package` or `index`: one kind of `serve_fetch` row, see below                                                                        |
 | `--limit`    | `20`    | Max events to show                                                                                                                    |
 
-`--type` takes one of `init`, `reset`, `status`, `fetch`, `build`, `package`, `upload`, `sync`, `create`, `delete`, `repair`, `refresh`, `hide`, `freeze`, `edit`, `show`, `policy`, `revet`, `checksum_database`, `override`, `queue`, `inventory`, `gc`, `npm_audit`, `serve_start`, `serve_stop`, `serve_fetch`, `cache` and `denied`.
+`--type` takes one of `init`, `reset`, `status`, `fetch`, `build`, `package`, `upload`, `sync`, `create`, `delete`, `repair`, `refresh`, `hide`, `freeze`, `edit`, `show`, `policy`, `revet`, `checksum_database`, `override`, `queue`, `inventory`, `gc`, `npm_audit`, `notify`, `serve_start`, `serve_stop`, `serve_fetch`, `cache` and `denied`.
 `fetch` is one entry of a `bodega build fetch`; a client downloading a package is `serve_fetch`.
 See [Audit Trail](#audit-trail) for what each type records.
 
@@ -1797,6 +1823,7 @@ With no `--kind`, every row is listed; any value other than `package` or `index`
 
 The `VERSION` column is the version the row recorded, blank where the request named none.
 An apt `serve_fetch` row names the package and version a pool download delivered, or, for a by-hash request, the index the suite's last recorded `Release` lists under that digest in the requested directory, as `{suite}/{path}` without the compression suffix (`noble-security/universe/i18n/Translation-en`).
+For a codename bodega rewrote to drop a [hidden version](#mirrored-apt-versions), that is the `Release` bodega signed, which names the rewritten `Packages` and `Packages.gz`.
 A digest no recorded `Release` lists reads as `{suite}/{directory}/by-hash`; bodega keeps the last `Release` per suite in memory, so the first by-hash requests after a restart, before a client reads `InRelease` again, read that way too.
 Any other apt path is named by the path itself (`dists/noble/InRelease`).
 Every apt row keeps the path the client requested in `details` as `{"request_path": "/apt/..."}`, with `"by_hash": true` on a by-hash request; rows written before bodega recorded this keep the request path as their name.
@@ -6410,6 +6437,9 @@ In `open` mode an admission row records the allow-list check with action `none` 
 `bodega doctor` names each ecosystem that is open because it has no rules rather than because someone set it, in its `policy-mode` row.
 The server's allow-list cache picks up a mode change within 30 seconds.
 
+With [`proxy_cache_enabled`](#configuration) on, setting pypi's mode also opens pypi to distributions no manifest entry names: `open` proxies every one and `listed` each one a rule names, as [Proxy/Cache](#proxycache) describes.
+An install with `proxy_cache_enabled` on that set pypi's mode before bodega honored it on the pypi routes starts fetching from `pypi_upstream` on that upgrade; the `policy-mode` row says so while it holds, and `bodega policy mode unset pypi` returns pypi to catalog-only.
+
 ### bodega policy enforce
 
 ```text
@@ -6796,6 +6826,76 @@ Through the API the server applies the rule and the pin at once.
 The rows live in the `refusal_queue` and `refusal_queue_requesters` tables of the embedded SQLite store (migration 035).
 
 The TUI's `Q` key and [`/api/v1/queue`](#queue-endpoints) do the same, and the web UI dashboard shows the open rows read-only to a session signed in with `admin` or `approve`.
+
+**Notifications.** A [`notify`](#configuration) block in config.json sends a signed webhook when a row opens or reopens and when an override is requested or applied, so whoever can release a version hears about the refusal without polling the queue.
+It is off when the block is absent:
+
+```json
+"notify": {
+  "webhook_url": "https://hooks.example.com/bodega",
+  "webhook_secret_file": "/etc/bodega/notify.key",
+  "events": ["queue_open", "queue_reopen", "override_request", "override_applied"]
+}
+```
+
+| Key                   | Effect                                                                                                                                                        |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `webhook_url`         | Where each event is POSTed. An absolute https URL; an http one loads, and [`bodega doctor`](#bodega-doctor) warns about it under `notify-webhook`.            |
+| `webhook_secret_file` | An absolute path to the file holding the HMAC key, read when the sender starts. Surrounding whitespace is trimmed; an unreadable or empty file stops `serve`. |
+| `events`              | Which of the four events to send. Empty or unset sends all four; any other name fails the config load.                                                        |
+
+| Event              | Sent when                                                                                                                       |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------------- |
+| `queue_open`       | A refusal writes a new queue row.                                                                                               |
+| `queue_reopen`     | A refusal reopens a row that was approved or dismissed.                                                                         |
+| `override_request` | An override is requested, from [`bodega override request`](#bodega-override), the API, or a queue approval of a two-person row. |
+| `override_applied` | An override starts to apply: its last needed approval, or a single-operator release from the queue.                             |
+
+One event goes out per row open and per reopen, never per refused request, so a client retrying one refused version sends one event.
+A refusal of a row that is already open sends nothing.
+
+**What a delivery carries.** Each event is one JSON object:
+
+```json
+{
+  "event": "queue_open",
+  "queue_id": 14,
+  "type": "npm",
+  "package": "left-pad",
+  "version": "1.3.0",
+  "check": "age",
+  "detail": "published 2h ago, under the 7d minimum",
+  "identity": "ci-runner",
+  "client": "10.0.0.5",
+  "at": "2026-12-01T10:00:00Z",
+  "resolve": "bodega queue approve 14 --reason <text>"
+}
+```
+
+`detail` is the row's detail as the refusal wrote it; on an override event it is the request's reason.
+Queue events carry `queue_id`, and override events carry `override_id` in its place.
+`resolve` is the command that releases what the event names: `bodega queue approve` for a row, `bodega queue dismiss` for a row no approval can release (`malware` and the other unwaivable refusals), `bodega override approve <id>` for a request, and empty for an applied override.
+`identity` is who made the request or the decision, and `client` is the requesting address on a queue event and empty on an override event.
+
+**Identity and client leave the server.** Every delivery sends the requesting identity and client address, with the package and version it asked for, to `webhook_url`.
+The receiver learns which hosts and tokens install what; point the block only at a receiver trusted with that, over https.
+
+**Signing.** The body is signed the way the [re-vet webhook](#bodega-policy-revet) checks an inbound call: `X-Bodega-Signature: sha256=<hex>`, an HMAC-SHA256 of the raw body keyed by the secret file's contents.
+`X-Bodega-Event` names the event and `X-Bodega-Delivery` carries an id unique to the delivery, the same on each retry, for a receiver that de-duplicates.
+
+**Delivery.** Events wait in an in-memory queue of 256, drained by one sender, so a refusal only enqueues.
+A delivery succeeds on a 2xx.
+A 4xx other than 408 and 429 is final: the receiver refused that delivery and would refuse it again.
+Anything else, a 408, a 429, a 5xx, a redirect, or no answer within 10 seconds, is retried after 10s, 40s, 160s and 10m, up to five attempts in all.
+An event waiting for a retry does not hold up the ones behind it: they go out as they arrive.
+
+**Dropped events.** An event that is never delivered, because the queue was full, the receiver refused it, all five attempts failed, or the process stopped first, is dropped and writes a `notify` audit event (`bodega audit events --type notify`) with status `dropped` and the event, delivery id, attempts and reason in its details.
+The reason names the webhook by its scheme and host only, since a webhook URL often carries the receiver's credential in its path or query.
+Nothing is persisted: the queue and the overrides tables stay the record, and a restart loses only what was not yet delivered.
+
+The server sends the events its refusals and API calls make, and waits up to 5 seconds on shutdown.
+`bodega override request`, `approve` and `reject`, `bodega queue approve` and the TUI write the audit store themselves, so each sends its own events and waits up to 12 seconds for them before it exits; a secret it cannot read is a warning and the write still happens.
+The TUI discards delivery warnings rather than print them over its screen; the `notify` audit row records a dropped event either way.
 
 ### bodega discover
 
@@ -7266,6 +7366,7 @@ All fields are optional.
   "override_max_ttl": "30d",
   "override_quorum": 2,
   "override_single_operator": [],
+  "notify": null,
   "apt_codename": "noble",
   "apt_suites": ["noble"],
   "apt_signing_name": "",
@@ -7589,6 +7690,7 @@ A profile learned from a window that logged either line is missing those package
 
 `spool_dir`, `spool_max_artifact_bytes` and `spool_max_total_bytes` bound the disk the proxy spends copying upstream artifacts.
 An empty `spool_dir` means `{storage_path}/tmp`, `/var/lib/bodega/tmp` by default, and `bodega serve` refuses to start when it cannot create that directory or write in it.
+The apt indexes a [hidden mirrored version](#mirrored-apt-versions) is served from live there too, outside both ceilings.
 See [Large artifacts and the spool directory](#large-artifacts-and-the-spool-directory) for the two ceilings, what a refused client is told, and where the pressure is reported.
 
 #### `spool_max_artifact_bytes`
@@ -11612,6 +11714,9 @@ A `spool_max_artifact_bytes` above a non-zero `spool_max_total_bytes` is refused
 Lowering the budget alone is the way that bites.
 A host with a 4 GiB spool volume needs both keys moved, or the artifact ceiling set to `0`, which leaves the shared budget as the only bound.
 
+**Rewritten apt indexes share the directory.** A server hiding a [mirrored apt version](#mirrored-apt-versions) serves the rewritten `Packages` from files in `spool_dir` for as long as the hide lasts.
+Neither ceiling counts them, and `used_bytes` below does not include them; [Where a rewrite lives](#mirrored-apt-versions) says how large they are and when they are removed.
+
 **`spool_dir` is a startup condition.** `bodega serve` creates the directory and writes a probe file in it before it binds, and refuses to start naming the path if either fails.
 Left to the first large fetch, a misplaced spool surfaces as an `ENOSPC` or a permission error inside one proxy request — on the filesystem that by default also holds [`audit_db`](#configuration) and the local store, which means the next thing to fail is something unrelated to the proxy.
 
@@ -14318,8 +14423,15 @@ For `gomod` that covers the whole module protocol — `@v/list`, `.info`, `.mod`
 
 For `npm` it covers the packument and the tarball together, for the same reason at one remove: the proxied packument has every `dist.tarball` rewritten onto this server's own `/npm/{pkg}/-/{tarball}`, so a tarball route that refused what the packument published would fail `npm install` on a URL bodega itself named.
 
-**`pypi` wheels and `helm` charts stay catalog-only, for different reasons.** A wheel URL is read out of the simple index rather than composed from a filename, and nothing publishes one for a distribution no entry names: `/pypi/simple/{dist}/` republishes the upstream index for a `proxy`-mode distribution only and lists stored wheels otherwise.
-Opening the wheel route would pay a simple-index fetch per request for addresses only a guess produces.
+**`pypi` wheels and `helm` charts stay catalog-only by default, for different reasons.** A wheel URL is read out of the simple index rather than composed from a filename, and nothing publishes one for a distribution no entry names: `/pypi/simple/{dist}/` republishes the upstream index for a `proxy`-mode distribution only and lists stored wheels otherwise.
+Opening the wheel route alone would pay a simple-index fetch per request for addresses only a guess produces.
+
+**`pypi` proxies a distribution no entry names once its admission mode is set and [`proxy_cache_enabled`](#configuration) is on.** After [`bodega policy mode set pypi open`](#bodega-policy-mode), both routes treat every such distribution as if it had a version-less `proxy` entry; after `bodega policy mode set pypi listed`, only one an allow-list rule names.
+With `proxy_cache_enabled` off they answer the catalog 404 and fetch nothing, as npm's uncataloged path does; a cataloged `proxy` entry fetches either way.
+
+The simple index is fetched from [`pypi_upstream`](#configuration), republished onto `/pypi/wheels/` and cached for `metadata_ttl`, and every file still passes the age, OSV, malware, upstream provenance and name similarity gates, with the same queue rows and overrides as a cataloged one.
+A wheel fill reads the index the cache already holds, so one install costs one index fetch per distribution, and the discovery row records `no_policy` in `open` mode, so [`bodega discover promote`](#bodega-discover) can still turn what the fleet uses into rules.
+With no mode set, pypi stays catalog-only even though the allow-list reads it as `open`, and a name the allow-list refuses keeps the 404 below, which names both switches.
 
 On `/helm/charts/`, a chart repository URL is recorded per version entry rather than in config, so an uncatalogued chart names no host to reach at all, and composing one from the chart name is the guess [`pkg import`](#bodega-pkg-import) already refuses.
 A repository in [`helm_upstreams`](#helm_upstreams) names its host in config instead, and its `open` mode serves charts no entry names; see that section.
@@ -14802,6 +14914,7 @@ Batched, the drain stops being what limits either store: on `postgres`, observat
 | `denied`                                                          | A request the server refused                                                                                                                                 |
 | `gc`                                                              | One [`bodega gc oci`](#bodega-gc-oci) run, dry or applied, with what it removed. See [`bodega gc oci`](#bodega-gc-oci)                                       |
 | `npm_audit`                                                       | An `npm audit` request: the client, how many packages it asked about, and the advisory ids returned. See [`npm audit`](#npm-audit)                           |
+| `notify`                                                          | A notification that was not delivered, with the event, delivery id, attempts and reason. See [`bodega queue`](#bodega-queue)                                 |
 | `serve_start`, `serve_stop`                                       | `bodega serve` bound its listener / shut down                                                                                                                |
 | `inventory`                                                       | An inventory report holding a refused or unknown component (`bypass`), or two sources disagreeing (`source_disagreement`); see [Audit events](#audit-events) |
 
