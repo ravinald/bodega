@@ -46,7 +46,10 @@ func (s *Server) handleNpm(w http.ResponseWriter, r *http.Request) {
 		}
 		storageKey := manifest.NpmTarballKey(pkgName, reqVersion)
 
-		pm, _ := s.store.GetPackage(ctx, manifest.TypeNpm, pkgName)
+		pm, read := s.catalogEntry(w, r, manifest.TypeNpm, pkgName)
+		if !read {
+			return
+		}
 		if pm != nil {
 			if isPackageHidden(pm) {
 				s.refuseHidden(w, r, manifest.TypeNpm, pkgName, "")
@@ -119,7 +122,10 @@ func (s *Server) handleNpm(w http.ResponseWriter, r *http.Request) {
 	noSharedCache(w)
 	pkgName := npmPackageFromPath(fullPath)
 	reqVersion := strings.TrimPrefix(strings.TrimPrefix(fullPath, pkgName), "/")
-	pm, _ := s.store.GetPackage(ctx, manifest.TypeNpm, pkgName)
+	pm, read := s.catalogEntry(w, r, manifest.TypeNpm, pkgName)
+	if !read {
+		return
+	}
 
 	if pm != nil {
 		if isPackageHidden(pm) {
@@ -819,7 +825,15 @@ func (s *Server) handleNpmAuditBulk(w http.ResponseWriter, r *http.Request) {
 	ask := make(map[string][]string, len(req))
 	var published []string
 	for name, versions := range req {
-		if pm, _ := s.store.GetPackage(r.Context(), manifest.TypeNpm, name); holdsPublished(pm) {
+		// Stopped rather than asked about: the name of a package published to
+		// this server goes to no advisory service.
+		pm, err := s.store.GetPackage(r.Context(), manifest.TypeNpm, name)
+		if err != nil {
+			s.logger.Error("catalog read failed", "type", manifest.TypeNpm, "package", name, "error", err)
+			fail(http.StatusBadGateway, map[string]string{"error": "catalog read failed"})
+			return
+		}
+		if holdsPublished(pm) {
 			published = append(published, name)
 			continue
 		}

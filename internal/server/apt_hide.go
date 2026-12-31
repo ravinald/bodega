@@ -1197,15 +1197,21 @@ func (s *Server) aptPoolHidden(w http.ResponseWriter, r *http.Request, archive, 
 	if !hidden {
 		return false
 	}
+	s.refuseMirroredDeb(w, r, poolPath, name, version, "install a version the index lists")
+	return true
+}
+
+// refuseMirroredDeb answers a pool request for a hidden version an archive
+// publishes. instead is what the client can do about it.
+func (s *Server) refuseMirroredDeb(w http.ResponseWriter, r *http.Request, poolPath, name, version, instead string) {
 	f := newRefusal(checkHidden, manifest.TypeApt, name, version, http.StatusForbidden)
 	f.reason = "an operator has withdrawn this version from every host this server answers."
-	f.next = fmt.Sprintf("install a version the index lists; if this one should be served again, `bodega pkg hide apt %s %s` toggles the hide off.", name, version)
+	f.next = fmt.Sprintf("%s; if this one should be served again, `bodega pkg hide apt %s %s` toggles the hide off.", instead, name, version)
 	s.logger.Info("refused a hidden mirrored apt version at the pool",
 		"pool_path", poolPath, "package", name, "version", version, "incident", f.incident)
 	recordDenialFor(s.auditDB, r, manifest.TypeApt, name, version, audit.DenialHidden,
 		map[string]string{"incident": f.incident, "pool_path": poolPath})
 	f.write(w, r)
-	return true
 }
 
 // LocateMirroredAptVersion names the mirrored codenames whose upstream Packages

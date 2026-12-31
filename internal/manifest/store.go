@@ -681,6 +681,16 @@ func (s *Store) ListPackages(typ string) []string {
 	return out
 }
 
+// Lists reports whether the loaded index names a package, without the backend
+// read GetPackage makes for a name it does not hold. True with no index
+// loaded, when only a read can tell.
+func (s *Store) Lists(typ, name string) bool {
+	safe := SafeName(CanonicalName(typ, name))
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.index == nil || slices.Contains(s.index.Packages[typ], safe)
+}
+
 // AllPackages returns a map of package type -> slice of safe names for every
 // type recorded in the index.
 func (s *Store) AllPackages() map[string][]string {

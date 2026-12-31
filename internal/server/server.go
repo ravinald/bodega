@@ -3308,6 +3308,26 @@ func isPackageHidden(pm *manifest.PackageManifest) bool {
 	return true
 }
 
+// catalogEntry reads the manifest entry a download route decides by, nil when
+// no entry names the package, and answers 502 and reports false when the read
+// fails. A failed read taken for a missing entry skips the hidden check, the
+// version constraint and a published name's claim, and a route that fetches
+// uncataloged names then serves what the entry withholds. The cause stays in
+// the log: it can name the backend.
+func (s *Server) catalogEntry(w http.ResponseWriter, r *http.Request, typ, name string) (*manifest.PackageManifest, bool) {
+	pm, err := s.store.GetPackage(r.Context(), typ, name)
+	if err != nil {
+		s.catalogReadFailed(w, r, typ, name, err)
+		return nil, false
+	}
+	return pm, true
+}
+
+func (s *Server) catalogReadFailed(w http.ResponseWriter, r *http.Request, typ, name string, err error) {
+	s.logFor(r.Context()).Error("catalog read failed", "type", typ, "package", name, "error", err)
+	http.Error(w, "catalog read failed", http.StatusBadGateway)
+}
+
 // refuseIfHidden answers a request for a hidden package, or for a version the
 // caller found hidden, and reports whether it did. Every download route calls
 // it before it reads the entry's mode, since the cache, the upstream and

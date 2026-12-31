@@ -733,7 +733,10 @@ func (s *Server) handleOCITagList(w *ociResponseWriter, r *http.Request, t ociTa
 		s.ociListAdmits(r, manifest.TypeHelm, t, listKey) {
 		typ = manifest.TypeHelm
 	}
-	pm, _ := s.store.GetPackage(ctx, typ, name)
+	pm, read := s.catalogEntry(w, r, typ, name)
+	if !read {
+		return
+	}
 	if pm != nil && isPackageHidden(pm) {
 		s.refuseHidden(w, r, typ, name, "")
 		return

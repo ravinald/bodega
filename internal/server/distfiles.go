@@ -305,7 +305,11 @@ func (s *Server) handleDistfiles(w http.ResponseWriter, r *http.Request) {
 	// reach one manifest.
 	ctx := r.Context()
 	store := s.typeStore(manifest.TypeDistfiles)
-	if pm, _ := s.store.GetPackage(ctx, manifest.TypeDistfiles, name); pm != nil && pm.Name == name {
+	pm, read := s.catalogEntry(w, r, manifest.TypeDistfiles, name)
+	if !read {
+		return
+	}
+	if pm != nil && pm.Name == name {
 		if isPackageHidden(pm) {
 			s.refuseHidden(w, r, manifest.TypeDistfiles, name, "")
 			return
