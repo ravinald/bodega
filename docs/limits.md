@@ -10,10 +10,10 @@ The Package support page on the project website lists what each package type sup
 All fifteen types serve their native clients through the proxy.
 Two ways of getting a new package into bodega cover fewer of them:
 
-| Workflow                          | Types                                                                          | What to do for the rest                                                                      |
-| --------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------- |
-| Fetch a name nobody has cataloged | Every type except pypi and helm; git and binary only under an `open` namespace | Catalog it first; see [Python and Helm](#python-and-helm)                                    |
-| Upload with the native client     | npm, pypi, maven, and oci, which takes Helm charts as well                     | Add a manifest entry and run the [build pipeline](usage.md#pipeline), where the type has one |
+| Workflow                          | Types                                                                                              | What to do for the rest                                                                      |
+| --------------------------------- | -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| Fetch a name nobody has cataloged | Every type except helm; pypi only with its mode set; git and binary only under an `open` namespace | Catalog it first; see [Python and Helm](#python-and-helm)                                    |
+| Upload with the native client     | npm, pypi, maven, and oci, which takes Helm charts as well                                         | Add a manifest entry and run the [build pipeline](usage.md#pipeline), where the type has one |
 
 [Publishing](usage.md#publishing) has the routes and the clients.
 OCI push is off until [`oci_local_registry`](usage.md#oci-push) is set.
@@ -21,13 +21,16 @@ The Package support page's Hosted column says `no` for oci because it scores pac
 
 ## Python and Helm
 
-bodega never fetches an uncataloged pypi distribution or Helm chart, whatever [`proxy_cache_enabled`](usage.md#configuration) says.
+By default bodega never fetches an uncataloged pypi distribution or Helm chart, whatever [`proxy_cache_enabled`](usage.md#configuration) says.
 `pip install` needs its whole dependency closure in the catalog, and each new chart version needs its own entry.
 [Proxy/Cache](usage.md#proxycache) explains why.
 
+For pypi, turn `proxy_cache_enabled` on and set its admission mode: [`bodega policy mode set pypi open`](usage.md#bodega-policy-mode) proxies every uncataloged distribution through the per-version gates, and `listed` proxies each one an allow-list rule names.
+Helm has no such mode.
+
 To build the catalog from what clients request, use [`bodega discover generate-manifests`](usage.md#bodega-discover) and [`bodega pkg import`](usage.md#bodega-pkg-import).
 Expect to repeat the round for each level of dependencies: `pip install requests` took three.
-[#463](https://github.com/ravinald/bodega/issues/463) and [#464](https://github.com/ravinald/bodega/issues/464) track opening these up.
+[#464](https://github.com/ravinald/bodega/issues/464) tracks opening Helm up.
 
 ## One operator
 

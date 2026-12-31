@@ -6437,6 +6437,9 @@ In `open` mode an admission row records the allow-list check with action `none` 
 `bodega doctor` names each ecosystem that is open because it has no rules rather than because someone set it, in its `policy-mode` row.
 The server's allow-list cache picks up a mode change within 30 seconds.
 
+With [`proxy_cache_enabled`](#configuration) on, setting pypi's mode also opens pypi to distributions no manifest entry names: `open` proxies every one and `listed` each one a rule names, as [Proxy/Cache](#proxycache) describes.
+An install with `proxy_cache_enabled` on that set pypi's mode before bodega honored it on the pypi routes starts fetching from `pypi_upstream` on that upgrade; the `policy-mode` row says so while it holds, and `bodega policy mode unset pypi` returns pypi to catalog-only.
+
 ### bodega policy enforce
 
 ```text
@@ -14381,8 +14384,15 @@ For `gomod` that covers the whole module protocol — `@v/list`, `.info`, `.mod`
 
 For `npm` it covers the packument and the tarball together, for the same reason at one remove: the proxied packument has every `dist.tarball` rewritten onto this server's own `/npm/{pkg}/-/{tarball}`, so a tarball route that refused what the packument published would fail `npm install` on a URL bodega itself named.
 
-**`pypi` wheels and `helm` charts stay catalog-only, for different reasons.** A wheel URL is read out of the simple index rather than composed from a filename, and nothing publishes one for a distribution no entry names: `/pypi/simple/{dist}/` republishes the upstream index for a `proxy`-mode distribution only and lists stored wheels otherwise.
-Opening the wheel route would pay a simple-index fetch per request for addresses only a guess produces.
+**`pypi` wheels and `helm` charts stay catalog-only by default, for different reasons.** A wheel URL is read out of the simple index rather than composed from a filename, and nothing publishes one for a distribution no entry names: `/pypi/simple/{dist}/` republishes the upstream index for a `proxy`-mode distribution only and lists stored wheels otherwise.
+Opening the wheel route alone would pay a simple-index fetch per request for addresses only a guess produces.
+
+**`pypi` proxies a distribution no entry names once its admission mode is set and [`proxy_cache_enabled`](#configuration) is on.** After [`bodega policy mode set pypi open`](#bodega-policy-mode), both routes treat every such distribution as if it had a version-less `proxy` entry; after `bodega policy mode set pypi listed`, only one an allow-list rule names.
+With `proxy_cache_enabled` off they answer the catalog 404 and fetch nothing, as npm's uncataloged path does; a cataloged `proxy` entry fetches either way.
+
+The simple index is fetched from [`pypi_upstream`](#configuration), republished onto `/pypi/wheels/` and cached for `metadata_ttl`, and every file still passes the age, OSV, malware, upstream provenance and name similarity gates, with the same queue rows and overrides as a cataloged one.
+A wheel fill reads the index the cache already holds, so one install costs one index fetch per distribution, and the discovery row records `no_policy` in `open` mode, so [`bodega discover promote`](#bodega-discover) can still turn what the fleet uses into rules.
+With no mode set, pypi stays catalog-only even though the allow-list reads it as `open`, and a name the allow-list refuses keeps the 404 below, which names both switches.
 
 A chart repository URL is recorded per version entry rather than in config, so an uncatalogued chart names no host to reach at all, and composing one from the chart name is the guess [`pkg import`](#bodega-pkg-import) already refuses.
 Both routes answer the missing entry rather than a bare 404: the response names the distribution or chart, what bodega would have needed to fetch it, and the [`bodega pkg create`](#bodega-pkg-create) line that supplies it.
