@@ -14318,9 +14318,9 @@ The journal has the same lines, but it rotates on size and time, it is not serve
 ## Proxy/Cache
 
 When [`proxy_cache_enabled`](#configuration) is `true`, the server fetches from upstream on cache miss.
-For a package no manifest entry names, that holds only for the types that proxy an uncataloged name, and pypi is not one of them: an uncataloged pypi distribution is never fetched from upstream, whatever `proxy_cache_enabled` says.
-`/pypi/simple/<dist>/` republishes the upstream index only for a proxy-mode entry, so an uncataloged distribution never gets a wheel URL for pip to follow, and serving the index for it anyway would cost a simple-index fetch per request.
-Catalog pypi distributions with the generate-manifests and import rounds under [`bodega discover ...`](#bodega-discover) instead.
+For a package no manifest entry names, that holds only for the types that proxy an uncataloged name.
+pypi is one of them only once you set its [admission mode](#bodega-policy-mode) to `open` or `listed`; until then `/pypi/simple/<dist>/` fetches the upstream index only for a proxy-mode entry, and an uncataloged distribution is a `404` that fetches nothing.
+Set the mode, or catalog the distributions with the generate-manifests and import rounds under [`bodega discover ...`](#bodega-discover).
 
 See [Upstream hosts](#upstream-hosts) for which registry each type reaches.
 
