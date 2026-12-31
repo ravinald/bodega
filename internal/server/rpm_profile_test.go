@@ -2405,7 +2405,14 @@ func TestReviewB209ShutdownWaitsForQueuedBuild(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- f.s.Start(ctx) }()
-	pollUntil(func() bool { return strings.Contains(logs.String(), "bodega server listening") })
+	pollUntil(func() bool {
+		select {
+		case err := <-done:
+			t.Fatalf("Server.Start returned before it listened: %v", err)
+		default:
+		}
+		return strings.Contains(logs.String(), "bodega server listening")
+	})
 	f.warm(t)
 	href := f.moveFilelists(t)
 	release := f.m.stall(t, href)
