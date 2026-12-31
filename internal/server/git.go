@@ -44,7 +44,10 @@ func (s *Server) handleGitBundle(w http.ResponseWriter, r *http.Request) {
 	}
 	// By ref and not by key: a ref can be stored as a bundle and as a release
 	// archive, and the entry names only the one its source implies now.
-	pm, _ := s.store.GetPackage(r.Context(), manifest.TypeGit, name)
+	pm, read := s.catalogEntry(w, r, manifest.TypeGit, name)
+	if !read {
+		return
+	}
 	if s.refuseIfHidden(w, r, pm, ref, isVersionHidden(pm, ref)) {
 		return
 	}

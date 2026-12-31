@@ -50,7 +50,10 @@ func (s *Server) handleMaven(w http.ResponseWriter, r *http.Request) {
 		s.mavenArtifacts.add(name)
 	}
 
-	pm, _ := s.store.GetPackage(ctx, manifest.TypeMaven, name)
+	pm, read := s.catalogEntry(w, r, manifest.TypeMaven, name)
+	if !read {
+		return
+	}
 	if pm != nil {
 		if isPackageHidden(pm) {
 			s.refuseHidden(w, r, manifest.TypeMaven, name, "")

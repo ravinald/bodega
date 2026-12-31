@@ -107,7 +107,10 @@ func rubygemsRelease(version string) string {
 func (s *Server) handleRubygemsVersioned(w http.ResponseWriter, r *http.Request, name, version, s3Key, p string) {
 	ctx := r.Context()
 	release := rubygemsRelease(version)
-	pm, _ := s.store.GetPackage(ctx, manifest.TypeRubygems, name)
+	pm, read := s.catalogEntry(w, r, manifest.TypeRubygems, name)
+	if !read {
+		return
+	}
 	if pm != nil {
 		if isPackageHidden(pm) {
 			s.refuseHidden(w, r, manifest.TypeRubygems, name, "")
@@ -158,7 +161,10 @@ func (s *Server) handleRubygemsCompactIndex(w http.ResponseWriter, r *http.Reque
 	prof := s.profileFor(r)
 	rw := &compactIndexWriter{ResponseWriter: w, r: r, subject: p}
 	if gem != "" {
-		pm, _ := s.store.GetPackage(r.Context(), manifest.TypeRubygems, gem)
+		pm, read := s.catalogEntry(w, r, manifest.TypeRubygems, gem)
+		if !read {
+			return
+		}
 		if pm != nil && isPackageHidden(pm) {
 			s.refuseHidden(w, r, manifest.TypeRubygems, gem, "")
 			return

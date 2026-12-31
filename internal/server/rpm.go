@@ -708,7 +708,10 @@ func (s *Server) handleRpmPackage(w http.ResponseWriter, r *http.Request, t rpmT
 	}
 	name, version := pkg.name, pkg.evr()
 
-	pm, _ := s.store.GetPackage(ctx, manifest.TypeRpm, name)
+	pm, read := s.catalogEntry(w, r, manifest.TypeRpm, name)
+	if !read {
+		return
+	}
 	if pm != nil {
 		if isPackageHidden(pm) {
 			s.refuseHidden(w, r, manifest.TypeRpm, name, "")

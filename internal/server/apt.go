@@ -87,11 +87,17 @@ func (s *Server) serveAptPoolPath(w http.ResponseWriter, r *http.Request, archiv
 	if s.aptPoolHidden(w, r, archive, poolPath) {
 		return
 	}
-	if archive == "" {
-		if name, version, hidden := s.aptPoolEntryHidden(r.Context(), poolPath); hidden {
-			s.refuseHidden(w, r, manifest.TypeApt, name, version)
-			return
-		}
+	hidden, err := s.aptPoolEntryHidden(r.Context(), archive, poolPath)
+	switch {
+	case err != nil:
+		s.catalogReadFailed(w, r, manifest.TypeApt, path.Base(p), err)
+		return
+	case hidden != nil && hidden.mirrored:
+		s.refuseMirroredDeb(w, r, poolPath, hidden.name, hidden.version, "install another version")
+		return
+	case hidden != nil:
+		s.refuseHidden(w, r, manifest.TypeApt, hidden.name, hidden.version)
+		return
 	}
 	// The backstop, and the one route where the profile predicate is not the
 	// control: apt_profile.go states why the filtered index carries that
@@ -1068,43 +1074,77 @@ func aptPoolMap(keys []string, mirrored map[string]bool) map[string]string {
 	return poolMap
 }
 
-// aptPoolEntryHidden reports whether the entries owning a pool path in the
-// default archive are hidden, and the version they name.
+// aptHiddenEntry is a hidden catalog entry a pool request falls under.
+type aptHiddenEntry struct {
+	name, version string
+	// mirrored is set for an entry with no _pool_path on a server that
+	// mirrors apt: a version recorded from a host, whose .deb the archive
+	// publishes and its index may list.
+	mirrored bool
+}
+
+// aptPoolEntryHidden finds the hidden entry a pool path falls under, nil when
+// there is none. A read that fails is an error, never "not hidden".
 //
-// Before the first snapshot nothing says who owns a path, so every package is
-// read rather than serving a withdrawn .deb until the first build ends. An
-// entry with no _pool_path is found by filename, as the index finds it, on an
-// instance that mirrors nothing; on one that does, a filename match cannot
-// tell bodega's .deb from the archive's, and the archive's is hidden through
-// aptPoolHidden.
-func (s *Server) aptPoolEntryHidden(ctx context.Context, poolPath string) (name, version string, hidden bool) {
-	var names []string
-	if snap := s.aptSnap.Load(); snap != nil {
-		names = snap.poolOwners[poolPath]
-	} else {
-		names = s.store.ListPackages(manifest.TypeApt)
-	}
-	key := manifest.AptKey(poolPath)
-	for _, n := range names {
-		pm, _ := s.store.GetPackage(ctx, manifest.TypeApt, n)
-		if v, h := hiddenAtKey(pm, key); h {
-			return pm.Name, v, true
+// An entry with a _pool_path owns that path in the default archive, the one
+// that holds bodega's own .debs. Before the first snapshot nothing says who
+// owns a path, so every package is read rather than serving a withdrawn .deb
+// until the first build ends.
+//
+// An entry with none is matched by the filename's name and version, in every
+// archive: it does not record which one its host installed from. The index of
+// a mirrored codename keeps listing the version, unlike one hidden through
+// aptPoolHidden. Dropping it re-signs the codename with bodega's key, which
+// fails apt update on every host still trusting the archive's, and a re-vet
+// sets this flag with no operator present.
+func (s *Server) aptPoolEntryHidden(ctx context.Context, archive, poolPath string) (*aptHiddenEntry, error) {
+	if archive == "" {
+		var names []string
+		if snap := s.aptSnap.Load(); snap != nil {
+			names = snap.poolOwners[poolPath]
+		} else {
+			names = s.store.ListPackages(manifest.TypeApt)
+		}
+		key := manifest.AptKey(poolPath)
+		for _, n := range names {
+			pm, err := s.store.GetPackage(ctx, manifest.TypeApt, n)
+			if err != nil {
+				return nil, err
+			}
+			if v, hidden := hiddenAtKey(pm, key); hidden {
+				return &aptHiddenEntry{name: pm.Name, version: v}, nil
+			}
 		}
 	}
-	debName, debVersion := manifest.AptDebIdentity(path.Base(poolPath))
-	if len(s.cfg.AptUpstreams) > 0 || debName == "" {
-		return "", "", false
+	name, version := manifest.AptDebIdentity(path.Base(poolPath))
+	// Asked of the index first: the store keeps no record of a miss, so
+	// reading an uncataloged name costs a backend read per .deb.
+	if name == "" || !s.store.Lists(manifest.TypeApt, name) {
+		return nil, nil
 	}
-	pm, _ := s.store.GetPackage(ctx, manifest.TypeApt, debName)
-	if pm == nil {
-		return "", "", false
+	pm, err := s.store.GetPackage(ctx, manifest.TypeApt, name)
+	if err != nil || pm == nil {
+		return nil, err
 	}
+	var hidden *aptHiddenEntry
+	visible := map[string]bool{}
 	for _, ve := range pm.Versions {
-		if ve.Hidden && ve.Metadata["_pool_path"] == "" && aptStripEpoch(ve.Version) == aptStripEpoch(debVersion) {
-			return pm.Name, ve.Version, true
+		switch own := ve.Metadata["_pool_path"]; {
+		case own != "":
+			if !ve.Hidden && archive == "" && own == poolPath {
+				return nil, nil
+			}
+		case aptStripEpoch(ve.Version) != aptStripEpoch(version):
+		case ve.Hidden:
+			hidden = &aptHiddenEntry{name: pm.Name, version: ve.Version, mirrored: len(s.cfg.AptUpstreams) > 0}
+		default:
+			visible[ve.Version] = true
 		}
 	}
-	return "", "", false
+	if hidden == nil || visible[hidden.version] {
+		return nil, nil
+	}
+	return hidden, nil
 }
 
 // aptPoolEntries maps each pooled path to the backend its version entry names

@@ -136,7 +136,10 @@ func composerMetadataPath(name string, dev bool) string {
 // gomod route's does: a hosted package lists versions admitted on import.
 func (s *Server) handleComposerMetadata(w http.ResponseWriter, r *http.Request, name string, dev bool) {
 	noSharedCache(w)
-	pm, _ := s.store.GetPackage(r.Context(), manifest.TypeComposer, name)
+	pm, read := s.catalogEntry(w, r, manifest.TypeComposer, name)
+	if !read {
+		return
+	}
 	if pm != nil && isPackageHidden(pm) {
 		s.refuseHidden(w, r, manifest.TypeComposer, name, "")
 		return
@@ -194,7 +197,10 @@ func (s *Server) handleComposerMetadata(w http.ResponseWriter, r *http.Request, 
 // before the metadata is read for the archive's URL.
 func (s *Server) handleComposerDist(w http.ResponseWriter, r *http.Request, d composerDist) {
 	ctx := r.Context()
-	pm, _ := s.store.GetPackage(ctx, manifest.TypeComposer, d.name)
+	pm, read := s.catalogEntry(w, r, manifest.TypeComposer, d.name)
+	if !read {
+		return
+	}
 	if pm != nil {
 		if isPackageHidden(pm) {
 			s.refuseHidden(w, r, manifest.TypeComposer, d.name, "")

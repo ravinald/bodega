@@ -32,7 +32,6 @@ import (
 // ---- Go module proxy -------------------------------------------------------
 
 func (s *Server) handleGomod(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
 	fullPath := r.PathValue("path")
 	// No module path can begin "sumdb/": the first element of one carries a
 	// dot, which is the rule that lets the protocol put the checksum database
@@ -71,7 +70,10 @@ func (s *Server) handleGomod(w http.ResponseWriter, r *http.Request) {
 	s3Key := manifest.GomodFileKey(module, file)
 	immutable := file != "list" && !strings.HasSuffix(file, "latest")
 
-	pm, _ := s.store.GetPackage(ctx, manifest.TypeGomod, module)
+	pm, read := s.catalogEntry(w, r, manifest.TypeGomod, module)
+	if !read {
+		return
+	}
 	// An entry spells a version as go.mod does, and the wire escapes its
 	// uppercase letters as it does the module path's.
 	version := gomodVersionFromFile(file)

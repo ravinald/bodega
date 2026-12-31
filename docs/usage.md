@@ -701,6 +701,7 @@ Without VERSION, all versions of the package are toggled.
 
 A request for a hidden package or version is answered 404 and writes a `denied` audit row with status `hidden`, whether the bytes are cached, hosted or still upstream.
 A `.deb` that comes from a mirrored codename is hidden differently: see [Mirrored apt versions](#mirrored-apt-versions).
+When bodega cannot read the package's manifest entry, a download answers 502 with `catalog read failed` and fetches nothing, because the entry it could not read may be a hidden one; the server log has the cause.
 The PyPI simple index and the Go `@v/list` leave a hidden version out, so `pip` and `go` resolve to another one.
 Go's `@latest` is refused when the version it names is hidden.
 
@@ -715,7 +716,13 @@ bodega pkg hide apt libssl3                # unhide (toggle)
 
 #### Mirrored apt versions
 
-An apt package bodega serves only from a mirrored codename (one in [`apt_upstreams`](#configuration)) has no manifest entry to flag.
+**A version a manifest entry records.** A version [captured from a host](#bodega-pkg-convert) has an entry, and its `.deb` is still the archive's.
+Hiding that entry, with `pkg hide` or through a [re-vet](#bodega-policy-revet), makes the pool refuse the `.deb` with 403 in every archive bodega mirrors.
+The mirrored index keeps listing the version, so `apt install` or `apt upgrade` can select it and stop on the 403 until another version is pinned or published.
+bodega leaves it listed because dropping it would re-sign the codename with bodega's key, and every host still on the distro keyring would then fail `apt update`.
+Only the versions the entry records are refused: a newer one the archive publishes stays available.
+
+**A version no entry records.** An apt package bodega serves only from a mirrored codename (one in [`apt_upstreams`](#configuration)) has no manifest entry to flag.
 For one of those, `VERSION` is required, and `pkg hide` records a server-wide hide on that binary package and version instead of answering "not found":
 
 ```bash

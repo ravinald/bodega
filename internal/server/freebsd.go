@@ -91,7 +91,10 @@ func (s *Server) serveFreeBSD(w http.ResponseWriter, r *http.Request, abi, repo,
 	}
 
 	ctx := r.Context()
-	pm, _ := s.store.GetPackage(ctx, manifest.TypeFreeBSD, repo)
+	pm, read := s.catalogEntry(w, r, manifest.TypeFreeBSD, repo)
+	if !read {
+		return
+	}
 	ve, configured := freeBSDVersion(pm, abi)
 	// One entry decides everything about this request, and it is the entry
 	// for the ABI that was asked for. A repository carries one per ABI and

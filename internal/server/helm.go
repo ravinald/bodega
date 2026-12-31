@@ -112,7 +112,10 @@ func (s *Server) handleHelmChart(w http.ResponseWriter, r *http.Request) {
 	// cert-manager at 1.14.0-rc.1, not cert-manager-1.14.0 at rc.1.
 	key := manifest.HelmChartKey(strings.TrimSuffix(file, ".tgz"), "")
 	_, chartName, chartVersion := manifest.ParseKey(key)
-	pm, _ := s.store.GetPackage(ctx, manifest.TypeHelm, chartName)
+	pm, read := s.catalogEntry(w, r, manifest.TypeHelm, chartName)
+	if !read {
+		return
+	}
 	if pm != nil {
 		if isPackageHidden(pm) {
 			s.refuseHidden(w, r, manifest.TypeHelm, chartName, "")

@@ -239,7 +239,12 @@ func (s *Server) ociEntryAdmits(r *http.Request, typ string, t ociTarget, tags [
 	if len(tags) > 0 {
 		version = tags[0]
 	}
-	pm, _ := s.store.GetPackage(r.Context(), typ, t.name())
+	pm, err := s.store.GetPackage(r.Context(), typ, t.name())
+	if err != nil {
+		// Not admitted: the gate that answers the request reads the entry
+		// again and says why.
+		return false
+	}
 	if pm == nil {
 		return true
 	}
@@ -354,7 +359,10 @@ func (s *Server) ociGateEntry(w http.ResponseWriter, r *http.Request, typ string
 	if len(tags) > 0 {
 		version = tags[0]
 	}
-	pm, _ := s.store.GetPackage(r.Context(), typ, name)
+	pm, read := s.catalogEntry(w, r, typ, name)
+	if !read {
+		return nil, false
+	}
 	if pm != nil {
 		if isPackageHidden(pm) {
 			s.refuseHidden(w, r, typ, name, "")
@@ -499,7 +507,10 @@ func (s *Server) ociBlobGate(w http.ResponseWriter, r *http.Request, t ociTarget
 		return "", nil, false
 	}
 	if len(owners) == 0 {
-		pm, _ := s.store.GetPackage(ctx, manifest.TypeOCI, name)
+		pm, read := s.catalogEntry(w, r, manifest.TypeOCI, name)
+		if !read {
+			return "", nil, false
+		}
 		if pm != nil && isPackageHidden(pm) {
 			s.refuseHidden(w, r, manifest.TypeOCI, name, "")
 			return "", pm, false
@@ -559,7 +570,7 @@ func (s *Server) ociListAdmits(r *http.Request, typ string, t ociTarget, key str
 // hide and the profile's membership.
 func (s *Server) ociListEntryAdmits(r *http.Request, typ string, t ociTarget) bool {
 	name := t.name()
-	if pm, _ := s.store.GetPackage(r.Context(), typ, name); pm != nil && isPackageHidden(pm) {
+	if pm, err := s.store.GetPackage(r.Context(), typ, name); err != nil || (pm != nil && isPackageHidden(pm)) {
 		return false
 	}
 	p := s.profileFor(r)

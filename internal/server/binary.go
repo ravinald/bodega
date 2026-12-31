@@ -74,7 +74,10 @@ func (s *Server) handleBinary(w http.ResponseWriter, r *http.Request) {
 	// shape bodega can read a year-long freshness promise off. The shared-cache
 	// grant is a separate question, and a profile answers it no.
 	w = cachePrivateOn200(w, filename)
-	pm, _ := s.store.GetPackage(r.Context(), manifest.TypeBinary, pkg)
+	pm, read := s.catalogEntry(w, r, manifest.TypeBinary, pkg)
+	if !read {
+		return
+	}
 	stored, entry, ok := pm.BinaryStoredFilename([]byte(s.pepper), version, filename)
 	key := manifest.BinaryKey(pkg, version, stored)
 	if ok {
@@ -113,13 +116,15 @@ func (s *Server) handleBinary(w http.ResponseWriter, r *http.Request) {
 // hostsBinary reports whether a hosted binary manifest names exactly the
 // package p resolves to. The name is compared rather than trusting the lookup,
 // because GetPackage folds "/" to "--" and would answer for a different entry.
+// A failed read counts as named: the route then reads the entry itself and
+// answers the failure, where a false would answer 404.
 func (s *Server) hostsBinary(r *http.Request, p string) bool {
 	pkg, _, _ := manifest.BinaryPathIdentity(p)
 	if pkg == "" {
 		return false
 	}
-	pm, _ := s.store.GetPackage(r.Context(), manifest.TypeBinary, pkg)
-	return pm != nil && pm.Name == pkg
+	pm, err := s.store.GetPackage(r.Context(), manifest.TypeBinary, pkg)
+	return err != nil || (pm != nil && pm.Name == pkg)
 }
 
 // warnShadowedBinaries logs the hosted binary entries a binary_upstreams key of
@@ -167,7 +172,10 @@ func (s *Server) handleBinaryUpstream(w http.ResponseWriter, r *http.Request, ns
 	// binary, so it is what a profile lists. The path names no version bodega
 	// can parse, which leaves membership as the whole decision here.
 	w = cachePrivateOn200(w, rest)
-	pm, _ := s.store.GetPackage(ctx, manifest.TypeBinary, pkgName)
+	pm, read := s.catalogEntry(w, r, manifest.TypeBinary, pkgName)
+	if !read {
+		return
+	}
 	if pm != nil && pm.Name != pkgName {
 		pm = nil
 	}

@@ -93,8 +93,10 @@ func (s *Server) handleCargoIndex(w http.ResponseWriter, r *http.Request, p stri
 		return
 	}
 
-	ctx := r.Context()
-	pm, _ := s.store.GetPackage(ctx, manifest.TypeCargo, crate)
+	pm, read := s.catalogEntry(w, r, manifest.TypeCargo, crate)
+	if !read {
+		return
+	}
 	if pm != nil && isPackageHidden(pm) {
 		s.refuseHidden(w, r, manifest.TypeCargo, crate, "")
 		return
@@ -330,7 +332,10 @@ func (s *Server) handleCargoDownload(w http.ResponseWriter, r *http.Request, p s
 	}
 
 	ctx := r.Context()
-	pm, _ := s.store.GetPackage(ctx, manifest.TypeCargo, crate)
+	pm, read := s.catalogEntry(w, r, manifest.TypeCargo, crate)
+	if !read {
+		return
+	}
 	if pm != nil {
 		if isPackageHidden(pm) {
 			s.refuseHidden(w, r, manifest.TypeCargo, crate, "")

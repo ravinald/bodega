@@ -239,7 +239,11 @@ func (s *Server) ociLocalReadGate(w http.ResponseWriter, r *http.Request, t ociL
 			typ = manifest.TypeHelm
 		}
 		name := ot.name()
-		if pm, _ := s.store.GetPackage(ctx, typ, name); pm != nil && isPackageHidden(pm) {
+		pm, read := s.catalogEntry(w, r, typ, name)
+		if !read {
+			return false
+		}
+		if pm != nil && isPackageHidden(pm) {
 			s.refuseHidden(w, r, typ, name, "")
 			return false
 		}
@@ -283,7 +287,11 @@ func (s *Server) ociLocalBlobGate(w http.ResponseWriter, r *http.Request, t ociT
 		return false
 	}
 	if len(owners) == 0 {
-		if pm, _ := s.store.GetPackage(ctx, manifest.TypeOCI, name); pm != nil && isPackageHidden(pm) {
+		pm, read := s.catalogEntry(w, r, manifest.TypeOCI, name)
+		if !read {
+			return false
+		}
+		if pm != nil && isPackageHidden(pm) {
 			s.refuseHidden(w, r, manifest.TypeOCI, name, "")
 			return false
 		}
@@ -1184,7 +1192,7 @@ func (s *Server) ociLocalTagsPermitted(r *http.Request, store storage.ObjectStor
 	ot := ociTarget{registry: local, repo: t.repo, kind: ociManifests}
 	name := ot.name()
 	governs := func(typ string) bool {
-		if pm, _ := s.store.GetPackage(ctx, typ, name); pm != nil {
+		if pm, err := s.store.GetPackage(ctx, typ, name); err != nil || pm != nil {
 			return true
 		}
 		return p != nil && p.Covers(typ, name).Governed
