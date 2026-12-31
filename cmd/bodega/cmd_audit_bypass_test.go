@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ravinald/bodega/internal/audit"
 	"github.com/ravinald/bodega/internal/config"
@@ -191,6 +192,9 @@ func TestAuditBypassCountsWhatItCannotAttribute(t *testing.T) {
 	}
 
 	// A binding written after the serve: the host was something else then.
+	// created_at keeps milliseconds, so a binding written in the serve's own
+	// millisecond does not read as later than it.
+	time.Sleep(2 * time.Millisecond)
 	if _, err := db.AddIdentityBinding(t.Context(), audit.IdentityBinding{Kind: audit.BindToken, Key: "tok-new", Identity: "web-new"}); err != nil {
 		t.Fatal(err)
 	}
