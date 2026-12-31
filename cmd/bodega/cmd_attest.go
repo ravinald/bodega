@@ -557,6 +557,13 @@ func servedPath(typ, name, version, key string) (string, error) {
 		// serves it at, which only primary records.
 		return "", fmt.Errorf("no served route for %s object %q: its key does not record the href primary gives it; pass --artifact with a local copy", typ, key)
 	}
+	// A helm_upstreams chart is cached under charts/{repo}/ and served under
+	// /helm/{repo}/charts/.
+	if rest, ok := strings.CutPrefix(key, "charts/"); ok && typ == manifest.TypeHelm {
+		if repo, file, nested := strings.Cut(rest, "/"); nested && repo != "" && file != "" {
+			return "/helm/" + url.PathEscape(repo) + "/charts/" + url.PathEscape(file), nil
+		}
+	}
 	for _, m := range []struct{ key, route string }{
 		{manifest.AptPrefix, "/apt/"},
 		{manifest.PypiWheelPrefix, "/pypi/wheels/"},

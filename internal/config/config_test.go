@@ -190,15 +190,18 @@ func fillConfig(t *testing.T, cfg *config.Config) {
 		"storage_by_group": map[string]string{"mirror-set": "bulk"},
 		// Load parses each value as a duration.
 		"not_found_ttl": map[string]string{"maven": "720h"},
-		// git_upstreams and binary_upstreams keys and values are both
-		// validated, and an empty mode is defaulted by Load, so the round trip
-		// only measures Save when the filled value is already the shape Load
+		// git_upstreams, binary_upstreams and helm_upstreams keys and values are
+		// all validated, and an empty mode is defaulted by Load, so the round
+		// trip only measures Save when the filled value is already the shape Load
 		// would produce.
 		"git_upstreams": map[string]config.GitUpstream{
 			"corp": {URL: "https://git.corp.example/", Mode: config.UpstreamModeOpen},
 		},
 		"binary_upstreams": map[string]config.BinaryUpstream{
 			"example-vendor": {URL: "https://downloads.example.com/", Mode: config.UpstreamModeOpen},
+		},
+		"helm_upstreams": map[string]config.HelmUpstream{
+			"example": {URL: "https://charts.example.com/", Mode: config.UpstreamModeCatalog},
 		},
 		// The codename is deliberately not one the slice filler produces for
 		// apt_suites: Load refuses a codename in both, so a collision here

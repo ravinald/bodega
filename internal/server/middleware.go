@@ -929,6 +929,20 @@ func aptByHashName(archive, codename, under string, releaseFile func(archive, co
 	return codename + "/" + rel
 }
 
+// helmChartPath is parsePackagePath for a chart archive's filename, by the same
+// two lines handleHelmChart runs, so the serve_fetch event names the chart and
+// version the request path resolved. A rule of its own here recorded
+// "cert-manager-1.14.0" at "rc.1" for a request the handler served as
+// cert-manager 1.14.0-rc.1.
+func helmChartPath(filename string) (pkgType, pkgName, pkgVersion string) {
+	base, isChart := strings.CutSuffix(filename, ".tgz")
+	if !isChart {
+		return "helm", filename, ""
+	}
+	_, name, version := manifest.ParseKey(manifest.HelmChartKey(base, ""))
+	return "helm", name, version
+}
+
 // parsePackagePath extracts package type, name, and version from a request path.
 func parsePackagePath(path string) (pkgType, pkgName, pkgVersion string) {
 	switch {
@@ -967,18 +981,12 @@ func parsePackagePath(path string) (pkgType, pkgName, pkgVersion string) {
 		}
 		return "gomod", full, ""
 	case strings.HasPrefix(path, "/helm/charts/"):
-		filename := strings.TrimPrefix(path, "/helm/charts/")
-		base, isChart := strings.CutSuffix(filename, ".tgz")
-		if !isChart {
-			return "helm", filename, ""
-		}
-		// The same two lines handleHelmChart runs, so the serve_fetch event
-		// names the chart and version the request path resolved. A rule of its
-		// own here recorded "cert-manager-1.14.0" at "rc.1" for a request the
-		// handler served as cert-manager 1.14.0-rc.1.
-		_, name, version := manifest.ParseKey(manifest.HelmChartKey(base, ""))
-		return "helm", name, version
+		return helmChartPath(strings.TrimPrefix(path, "/helm/charts/"))
 	case strings.HasPrefix(path, "/helm/"):
+		// /helm/{repo}/charts/{file} is a helm_upstreams repository's chart.
+		if repo, file, ok := strings.Cut(strings.TrimPrefix(path, "/helm/"), "/charts/"); ok && repo != "" && !strings.Contains(repo, "/") {
+			return helmChartPath(file)
+		}
 		return "helm", "index", ""
 	case strings.HasPrefix(path, "/npm/"):
 		full := strings.TrimPrefix(path, "/npm/")

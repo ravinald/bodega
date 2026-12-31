@@ -395,6 +395,12 @@ type Config struct {
 	// gomod_upstream kind cannot name what an install actually pulls from.
 	BinaryUpstreams map[string]BinaryUpstream `json:"binary_upstreams,omitempty"`
 
+	// HelmUpstreams maps a repository name under /helm/ onto a classic chart
+	// repository, served at /helm/{name}/index.yaml with its charts under
+	// /helm/{name}/charts/. One path per repository rather than one merged
+	// index, because two repositories can publish the same chart name.
+	HelmUpstreams map[string]HelmUpstream `json:"helm_upstreams,omitempty"`
+
 	// AptUpstreams maps an apt codename onto the upstream archives that serve
 	// it, mirroring their dists/ tree byte-for-byte under /apt/dists/<codename>/.
 	// A codename here is served entirely from upstream, signature included, and
@@ -609,6 +615,7 @@ type Upstream struct {
 type (
 	GitUpstream    = Upstream
 	BinaryUpstream = Upstream
+	HelmUpstream   = Upstream
 )
 
 // upstreamNamespacePattern is what a namespace key may look like. The key is
@@ -2425,6 +2432,17 @@ func Load(manifestDir, flagBucket, flagRegion, flagBuildRoot string, localConfig
 		return nil, err
 	}
 
+	// The reserved names and the key pattern refuse "charts" and "index.yaml",
+	// the two /helm/ paths a repository name would otherwise take.
+	if err := validateUpstreams("helm_upstreams", "/helm/", cfg.HelmUpstreams); err != nil {
+		return nil, err
+	}
+	for name, up := range cfg.HelmUpstreams {
+		if len(up.Revalidate) > 0 {
+			return nil, fmt.Errorf("helm_upstreams[%q]: revalidate applies to binary_upstreams only — a repository's index.yaml follows metadata_ttl and its charts never move. Remove the key", name)
+		}
+	}
+
 	if err := cfg.validateDistfiles(); err != nil {
 		return nil, err
 	}
@@ -3389,6 +3407,9 @@ func defaultConfigContent() []byte {
   "_comment_binary_upstreams_paths": "While this is empty, /binaries/{path...} serves from storage exactly as it always has. Once any entry exists, a request whose first segment names no key here 404s and is recorded as no_namespace instead of falling through to a storage read — including a path that used to resolve. Name a namespace for every tree you still serve locally, or leave the block empty.",
   "_comment_binary_upstreams_auth": "Only public, unauthenticated upstreams are supported. A namespace pointing at a private release endpoint fails as a 404 with no credential prompt, which looks identical to a typo in the path — check the upstream by hand before hunting the path.",
   "binary_upstreams": {},
+
+  "_comment_helm_upstreams": "helm_upstreams: maps a repository name onto a classic chart repository, e.g. {\"example\": {\"url\": \"https://charts.example.com/\"}}, served at /helm/{name}/index.yaml (helm repo add example https://bodega-host/helm/example) with the upstream index's chart URLs rewritten to /helm/{name}/charts/. Same key, url and mode rules as git_upstreams; \"charts\" and \"index.yaml\" are refused because /helm/ already serves both. catalog (the default) lists and serves only charts a helm manifest entry names, recording a no_manifest row with the repository URL for the rest; open serves every chart the index lists. Either way a chart fill runs the helm proxy checks and is held to the digest the index lists.",
+  "helm_upstreams": {},
 
   "_comment_osv": "osv_db_dir: where 'bodega policy osv sync' writes the OSV database, one archive per ecosystem. Empty means {storage_path}/osv. Admission matches against this directory and reaches no network. On an air-gapped host, sync where the network is, copy the directory over, and point this key at the copy. osv_api_fallback: authorize a live api.osv.dev query when the local copy cannot answer. Off by default — on a restricted network every version would otherwise stall for the client timeout against a host that never answers. osv_db_max_age: how old a synced ecosystem may be before a clean answer warns instead of passing; a Go duration, default 168h.",
   "osv_db_dir": "",

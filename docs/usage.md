@@ -77,7 +77,7 @@ It decides the scheme and host of every client file, snippet and banner bodega e
 
 ### Namespace mode
 
-A [`git_upstreams`](#configuration) or [`binary_upstreams`](#configuration) namespace runs in `catalog` mode by default, answering only paths a manifest entry names and 404 for the rest, or in `open` mode, fetching whatever path a client asks for.
+A [`git_upstreams`](#configuration), [`binary_upstreams`](#configuration) or [`helm_upstreams`](#helm_upstreams) namespace runs in `catalog` mode by default, answering only paths a manifest entry names and 404 for the rest, or in `open` mode, fetching whatever path a client asks for.
 Separately, each ecosystem has an admission mode set by [`bodega policy mode`](#bodega-policy-mode): `listed` admits only names an allow-list rule matches, and `open` admits any name whose versions pass the gates.
 [Git smart-HTTP](#git-smart-http) and [Upstream hosts](#upstream-hosts) cover the namespaces, and [`bodega policy mode`](#bodega-policy-mode) the admission modes.
 
@@ -6967,7 +6967,7 @@ Nothing is deleted, and nothing writes `would_deny` again.
 | npm       | packument, tarball                                                     | every request; `no_manifest` on a tarball for an unknown package                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | pypi      | simple index, wheel                                                    | every request bodega proxies, cache hit or miss, including the read of the upstream simple index a wheel is resolved through. `no_manifest` twice: on a wheel for an unknown distribution, and on `/pypi/simple/<dist>/` for a distribution no manifest entry names. The second is the one an observe window runs on: pip meets an uncataloged distribution at the index and never composes a wheel URL, so the wheel route is never reached. Both carry the upstream simple index URL, which is what `generate-manifests` turns into a proxy-mode entry naming the distribution and no version                                                                                                                       |
 | gomod     | `/go/...`                                                              | every request; `no_manifest` on a module with no entry                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| helm      | `/helm/charts/*.tgz`                                                   | every request; `no_manifest` on a chart with no entry, with an empty upstream URL (a chart repo is named per version entry, so with no entry there is no URL to record). A `no_manifest` row takes both halves from the chart key, so `cert-manager-1.14.0-rc.1.tgz` is recorded as `cert-manager` at `1.14.0-rc.1` and a promote names a chart that exists. Every other decision still takes its version from a split at the last `-`, recording the same file at `rc.1`, so a chart observed before its entry existed and fetched after it appears in `discover list` at two versions. `promote --as manifest` and `generate-manifests` read `no_manifest` rows only, so the split version never reaches a manifest |
+| helm      | `/helm/charts/*.tgz`, `/helm/{repo}/charts/*.tgz`                      | a [`helm_upstreams`](#helm_upstreams) chart: every request under an `open` repository, and `no_manifest` on an uncataloged chart under a `catalog` one, carrying the repository URL, which `promote --as manifest` writes into the entry. `/helm/charts/`: every request; `no_manifest` on a chart with no entry, with an empty upstream URL (a chart repo is named per version entry, so with no entry there is no URL to record). A `no_manifest` row takes both halves from the chart key, so `cert-manager-1.14.0-rc.1.tgz` is recorded as `cert-manager` at `1.14.0-rc.1` and a promote names a chart that exists. Every other decision still takes its version from a split at the last `-`, recording the same file at `rc.1`, so a chart observed before its entry existed and fetched after it appears in `discover list` at two versions. `promote --as manifest` and `generate-manifests` read `no_manifest` rows only, so the split version never reaches a manifest |
 | git       | `/git/{namespace}/...`                                                 | one row per clone under an `open` namespace, with an empty version. A clone is two requests, an `info/refs` GET and a `git-upload-pack` POST, and both pass the allow-list; only the `info/refs` leg is recorded, so a git count means the same thing as every other type's. `no_manifest` on an uncataloged repository under a `catalog` one; `no_namespace` on a first segment naming no `git_upstreams` entry, with the namespace as both the package and the pattern                                                                                                                                                                                                                                              |
 | binary    | `/binaries/{namespace}/...`                                            | every request under an `open` namespace; `no_manifest` on an uncataloged path under a `catalog` one; `no_namespace` on a first segment naming neither a `binary_upstreams` entry nor a hosted binary entry, once any entry exists                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | freebsd   | `/freebsd/{abi}/{repo}/...`                                            | every request bodega answers from the cache or proxies to upstream. A row names the repository and the path under it (`latest/meta.conf`, `latest/All/Hashed/<file>.pkg`) with the ABI as its version, so one `pkg update` and `pkg install` leave a row per metadata file and package fetched. The upstream host is the row's pattern, which is what `discover list` aggregates on and what `promote` writes: the allow-list keys this type on the host, as it does apt. A repository no entry names is a 404 with no row, because the entry is what supplies the upstream URL and there is none to record                                                                                                           |
@@ -6996,6 +6996,7 @@ A quiet discovery log for one of them means the hook does not reach it, not that
   A key of the same name wins over that entry, and `bodega serve` logs a `WARN` naming it at startup and on every reload.
   A first segment naming neither a key nor a hosted entry is not this case: it 404s without touching storage and records a `no_namespace` row, which is in the table above.
 - **helm `index.yaml`** and the generated apt indexes: regenerated locally, never fetched.
+  A [`helm_upstreams`](#helm_upstreams) repository's index is fetched, and records no row: the repository is already named in config, and its charts are recorded.
 - **apt pool hits with several archives configured**: a pool path names no archive, so bodega probes on the first miss and remembers the answer for an hour.
   A cached `.deb` is served without that probe.
   With one entry in `apt_upstreams` the archive is unambiguous and the hit is recorded; with several and no remembered route, the row is skipped rather than filed under a pattern that is not the host, which would split one archive's traffic across two buckets.
@@ -7354,6 +7355,7 @@ All fields are optional.
   "discover_mode": "",
   "binary_upstreams": {},
   "git_upstreams": {},
+  "helm_upstreams": {},
   "osv_db_dir": "",
   "osv_api_fallback": false,
   "osv_db_max_age": "168h",
@@ -8516,6 +8518,43 @@ Tracked as #227.
 #### `gomod_root`
 
 `gomod_root` roots gomod builds at `<root>/gomod`.
+
+#### `helm_upstreams`
+
+`helm_upstreams` maps a repository name you choose onto a classic chart repository (an `index.yaml` and `.tgz` archives), served under `/helm/{name}/`:
+
+```json
+"helm_upstreams": {
+  "example": { "url": "https://charts.example.com/", "mode": "open" },
+  "example-team": { "url": "https://charts.example.com/team/" }
+}
+```
+
+```sh
+helm repo add example https://bodega-host:8080/helm/example
+helm install web example/web --version 1.2.0
+```
+
+Each repository has its own path rather than a share of one merged index, because two repositories can publish the same chart name.
+`/helm/index.yaml` and `/helm/charts/` serve the cataloged charts as before, so `charts` and `index.yaml` are refused as repository names at load, along with the other names a git or binary namespace refuses.
+The `url` follows a git namespace's rules: https, ending in `/`, with no userinfo, query or fragment; `revalidate` is refused.
+
+`GET /helm/{name}/index.yaml` fetches `{url}index.yaml` and caches it for [`metadata_ttl`](#configuration).
+Every chart URL in it is rewritten to `charts/{file}`, relative to the index, so helm fetches each chart from bodega whatever host the repository publishes it on, and the charts and releases this host's [profile](#bodega-profile) refuses are removed, as on `/helm/index.yaml`.
+bodega reads the index in the layout `helm repo index` writes, CRLF line endings included, and refuses with `502`, rather than serve an upstream URL, an index it cannot rewrite: one with no plain `entries:` line (the JSON `helm repo index --json` writes, a quoted key, a comment after it), a release with no `urls` it can read item by item (a quoted key, a flow list), a chart whose releases are written inline as a flow list, or a URL naming no file.
+A release whose URL is `oci://` is left out, since this route serves chart archives; pull those charts through the OCI routes, as [Charts from an OCI registry](#helm-specific-fields) describes.
+
+A chart or release hidden with [`bodega pkg hide`](#bodega-pkg-hide) is left out of the index and refused on the chart route, in either mode.
+A catalog read that fails is a `502` on both routes rather than read as a chart no entry names, which in `open` mode would list and serve a hidden chart.
+
+`GET /helm/{name}/charts/{file}` fills from the URL the index lists for that file, and holds the bytes to the `digest` the index lists for it; bytes that differ are refused and not cached.
+The chart URL is put to the [allow-list](#upstream-allow-list) as a helm candidate, and the fill runs the checks a helm proxy entry's runs: the `.prov` beside that URL against [`helm_keyrings`](#helm_keyrings), and [name similarity](#bodega-policy-similarity).
+A cache is kept per repository, under `charts/{name}/`, so two repositories' files of one name never share bytes.
+A fill reads the index already cached while it is inside `metadata_ttl`, and fetches it again only when that copy does not list the file.
+
+`mode` is `catalog` when absent, so adding a repository opens nothing.
+A `catalog` repository lists in its index, and serves, only charts a helm manifest entry names; any other chart is a `404` that fetches nothing and writes a `no_manifest` [discovery](#bodega-discover) row carrying the repository URL, so [`discover promote --as manifest`](#bodega-discover) writes an entry needing no hand-supplied URL.
+An `open` repository serves every chart its index lists.
 
 #### `helm_root`
 
@@ -14394,7 +14433,8 @@ The simple index is fetched from [`pypi_upstream`](#configuration), republished 
 A wheel fill reads the index the cache already holds, so one install costs one index fetch per distribution, and the discovery row records `no_policy` in `open` mode, so [`bodega discover promote`](#bodega-discover) can still turn what the fleet uses into rules.
 With no mode set, pypi stays catalog-only even though the allow-list reads it as `open`, and a name the allow-list refuses keeps the 404 below, which names both switches.
 
-A chart repository URL is recorded per version entry rather than in config, so an uncatalogued chart names no host to reach at all, and composing one from the chart name is the guess [`pkg import`](#bodega-pkg-import) already refuses.
+On `/helm/charts/`, a chart repository URL is recorded per version entry rather than in config, so an uncatalogued chart names no host to reach at all, and composing one from the chart name is the guess [`pkg import`](#bodega-pkg-import) already refuses.
+A repository in [`helm_upstreams`](#helm_upstreams) names its host in config instead, and its `open` mode serves charts no entry names; see that section.
 Both routes answer the missing entry rather than a bare 404: the response names the distribution or chart, what bodega would have needed to fetch it, and the [`bodega pkg create`](#bodega-pkg-create) line that supplies it.
 A `no_manifest` discovery row is written either way, as before.
 

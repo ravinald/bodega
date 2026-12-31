@@ -1389,6 +1389,11 @@ func (s *Server) registerRoutes() {
 	// Helm chart repository
 	m.HandleFunc("GET /helm/index.yaml", s.handleHelmIndex)
 	m.HandleFunc("GET /helm/charts/{file}", s.handleHelmChart)
+	// {file} rather than a literal index.yaml: "/helm/{repo}/index.yaml" and
+	// "/helm/charts/{file}" both match /helm/charts/index.yaml with neither
+	// more specific, which the mux refuses at registration.
+	m.HandleFunc("GET /helm/{repo}/{file}", s.handleHelmRepoIndex)
+	m.HandleFunc("GET /helm/{repo}/charts/{file}", s.handleHelmRepoChart)
 
 	// npm registry
 	m.HandleFunc("GET /npm/{path...}", s.handleNpm)
